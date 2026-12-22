@@ -1,4 +1,4 @@
-//! `wp_color_management_v1` (version 1): clients learn the output's image
+//! `wp_color_management_v1` (versions 1 to 3): clients learn the output's image
 //! description (sRGB, or BT.2100 PQ while HDR is on, with the display's own
 //! gamut and luminance as the target) and may describe their surfaces
 //! parametrically. The GPU renderer converts described surfaces into the
@@ -7,7 +7,10 @@
 //!
 //! ICC creators and Windows scRGB are not offered (no `icc_v2_v4` or
 //! `windows_scrgb` feature); asking for them is a protocol error, as the
-//! protocol requires.
+//! protocol requires. Windows-BT.2100 (version 3) is BT.2020 with PQ, so
+//! the GPU renderer takes it. Version 2 replaces the ambiguous sRGB
+//! transfer function with gamma 2.2, which is what Crystal shows anyway,
+//! and sends 64-bit identities.
 
 use super::{
     Arguments, ClientContext, Connection, Message, Object, Reader, ensure_new_id, protocol_error,
@@ -18,13 +21,14 @@ use crystal_renderer::color::Primaries;
 use std::collections::HashMap;
 use std::io;
 
-pub(super) const MANAGER_VERSION: u32 = 1;
+pub(super) const MANAGER_VERSION: u32 = 3;
 
 // wp_color_manager_v1 enums.
 const INTENT_PERCEPTUAL: u32 = 0;
 const FEATURE_PARAMETRIC: u32 = 1;
 const FEATURE_SET_LUMINANCES: u32 = 4;
 const FEATURE_SET_MASTERING_DISPLAY_PRIMARIES: u32 = 5;
+const FEATURE_WINDOWS_BT2100: u32 = 8;
 const PRIMARIES_SRGB: u32 = 1;
 const PRIMARIES_BT2020: u32 = 6;
 const PRIMARIES_DISPLAY_P3: u32 = 9;
@@ -124,6 +128,7 @@ impl Description {
 /// A `wp_image_description_creator_params_v1` being filled in.
 #[derive(Default)]
 pub(super) struct Params {
+    version: u32,
     transfer: Option<Transfer>,
     primaries: Option<ColorPrimaries>,
     luminances: Option<(u32, u32, u32)>,
@@ -161,12 +166,18 @@ fn converts(context: &ClientContext<'_>) -> bool {
     context.gpu.dmabuf.locked().is_some()
 }
 
-fn supported_transfers(context: &ClientContext<'_>) -> &'static [u32] {
-    if converts(context) {
-        &[TF_SRGB, TF_GAMMA22, TF_BT1886, TF_EXT_LINEAR, TF_ST2084_PQ]
-    } else {
-        &[TF_SRGB, TF_GAMMA22]
+fn supported_transfers(context: &ClientContext<'_>, version: u32) -> &'static [u32] {
+    match (converts(context), version >= 2) {
+        (true, false) => &[TF_SRGB, TF_GAMMA22, TF_BT1886, TF_EXT_LINEAR, TF_ST2084_PQ],
+        (true, true) => &[TF_GAMMA22, TF_BT1886, TF_EXT_LINEAR, TF_ST2084_PQ],
+        (false, false) => &[TF_SRGB, TF_GAMMA22],
+        (false, true) => &[TF_GAMMA22],
     }
+}
+
+/// Windows-BT.2100: BT.2020 primaries, PQ, a 203 cd/m² reference white.
+fn offers_bt2100(context: &ClientContext<'_>, version: u32) -> bool {
+    version >= 3 && converts(context)
 }
 
 fn supported_primaries(context: &ClientContext<'_>) -> &'static [u32] {
@@ -181,17 +192,22 @@ fn supported_primaries(context: &ClientContext<'_>) -> &'static [u32] {
 pub(super) fn send_capabilities(
     connection: &mut Connection,
     id: u32,
+    version: u32,
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
     connection.send(id, 0, Arguments::new().uint(INTENT_PERCEPTUAL))?;
+    let bt2100 = offers_bt2100(context, version).then_some(FEATURE_WINDOWS_BT2100);
     for feature in [
         FEATURE_PARAMETRIC,
         FEATURE_SET_LUMINANCES,
         FEATURE_SET_MASTERING_DISPLAY_PRIMARIES,
-    ] {
+    ]
+    .into_iter()
+    .chain(bt2100)
+    {
         connection.send(id, 1, Arguments::new().uint(feature))?;
     }
-    for &tf in supported_transfers(context) {
+    for &tf in supported_transfers(context, version) {
         connection.send(id, 2, Arguments::new().uint(tf))?;
     }
     for &primaries in supported_primaries(context) {
@@ -208,6 +224,7 @@ fn new_description(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     id: u32,
+    version: u32,
     description: Description,
 ) -> io::Result<()> {
     ensure_new_id(objects, id)?;
@@ -215,11 +232,18 @@ fn new_description(
         id,
         Object::ImageDescription {
             description: Some(description),
+            version,
         },
     );
     connection.register_interface(id, "wp_image_description_v1");
-    // ready(identity)
-    connection.send(id, 1, Arguments::new().uint(description.identity()))
+    let identity = description.identity();
+    if version >= 2 {
+        // ready2(identity_hi, identity_lo)
+        connection.send(id, 2, Arguments::new().uint(0).uint(identity))
+    } else {
+        // ready(identity)
+        connection.send(id, 1, Arguments::new().uint(identity))
+    }
 }
 
 fn surface_exists(objects: &HashMap<u32, Object>, surface: u32) -> io::Result<()> {
@@ -249,6 +273,7 @@ fn chromaticity_args(arguments: Arguments, primaries: &Primaries) -> Arguments {
 fn send_information(
     connection: &mut Connection,
     id: u32,
+    version: u32,
     output: &OutputDescription,
 ) -> io::Result<()> {
     connection.register_interface(id, "wp_image_description_info_v1");
@@ -261,7 +286,9 @@ fn send_information(
             (50, 10_000, output.sdr_white_nits),
         )
     } else {
-        (Primaries::SRGB, PRIMARIES_SRGB, TF_SRGB, (2000, 80, 80))
+        // From version 2, the display's sRGB is named for what it is.
+        let tf = if version >= 2 { TF_GAMMA22 } else { TF_SRGB };
+        (Primaries::SRGB, PRIMARIES_SRGB, tf, (2000, 80, 80))
     };
     connection.send(id, 2, chromaticity_args(Arguments::new(), &signal))?;
     connection.send(id, 3, Arguments::new().uint(named))?;
@@ -314,8 +341,8 @@ pub(super) fn dispatch(
     };
     match (objects.get(&id), message.opcode) {
         // wp_color_manager_v1
-        (Some(Object::ColorManager), 0) => destroy(connection, objects),
-        (Some(Object::ColorManager), 1) => {
+        (Some(Object::ColorManager { .. }), 0) => destroy(connection, objects),
+        (Some(&Object::ColorManager { version }), 1) => {
             let new_id = reader.uint()?;
             let output = reader.uint()?;
             ensure_new_id(objects, new_id)?;
@@ -324,10 +351,10 @@ pub(super) fn dispatch(
                     "wp_color_manager_v1.get_output: not a wl_output",
                 ));
             }
-            objects.insert(new_id, Object::ColorOutput);
+            objects.insert(new_id, Object::ColorOutput { version });
             connection.register_interface(new_id, "wp_color_management_output_v1");
         }
-        (Some(Object::ColorManager), 2) => {
+        (Some(Object::ColorManager { .. }), 2) => {
             let new_id = reader.uint()?;
             let surface = reader.uint()?;
             ensure_new_id(objects, new_id)?;
@@ -340,30 +367,67 @@ pub(super) fn dispatch(
             objects.insert(new_id, Object::ColorSurface { surface });
             connection.register_interface(new_id, "wp_color_management_surface_v1");
         }
-        (Some(Object::ColorManager), 3) => {
+        (Some(&Object::ColorManager { version }), 3) => {
             let new_id = reader.uint()?;
             let surface = reader.uint()?;
             ensure_new_id(objects, new_id)?;
             surface_exists(objects, surface)?;
-            objects.insert(new_id, Object::ColorFeedback { surface });
+            objects.insert(new_id, Object::ColorFeedback { surface, version });
             connection.register_interface(new_id, "wp_color_management_surface_feedback_v1");
         }
-        (Some(Object::ColorManager), 4 | 6) => {
+        (Some(Object::ColorManager { .. }), 4 | 6) => {
             return Err(protocol_error("wp_color_manager_v1: unsupported_feature"));
         }
-        (Some(Object::ColorManager), 5) => {
+        (Some(&Object::ColorManager { version }), 5) => {
             let new_id = reader.uint()?;
             ensure_new_id(objects, new_id)?;
-            objects.insert(new_id, Object::ColorParams(Box::default()));
+            let params = Params {
+                version,
+                ..Params::default()
+            };
+            objects.insert(new_id, Object::ColorParams(Box::new(params)));
             connection.register_interface(new_id, "wp_image_description_creator_params_v1");
         }
 
+        // get_image_description (version 2): nothing Crystal offers makes
+        // a wp_image_description_reference_v1, so no object can be one.
+        (Some(Object::ColorManager { version }), 7) if *version >= 2 => {
+            return Err(protocol_error(
+                "wp_color_manager_v1.get_image_description: not an image description reference",
+            ));
+        }
+        // create_windows_bt2100 (version 3).
+        (Some(&Object::ColorManager { version }), 8) if version >= 3 => {
+            if !offers_bt2100(context, version) {
+                return Err(protocol_error("wp_color_manager_v1: unsupported_feature"));
+            }
+            let new_id = reader.uint()?;
+            let color = SurfaceColor {
+                transfer: Transfer::Pq,
+                primaries: ColorPrimaries::Bt2020,
+                max_nits: DEFAULT_PQ_PEAK_NITS,
+            };
+            new_description(
+                connection,
+                objects,
+                new_id,
+                version,
+                Description::Surface(color),
+            )?;
+        }
+
         // wp_color_management_output_v1
-        (Some(Object::ColorOutput), 0) => destroy(connection, objects),
-        (Some(Object::ColorOutput), 1) => {
+        (Some(Object::ColorOutput { .. }), 0) => destroy(connection, objects),
+        (Some(&Object::ColorOutput { version }), 1) => {
             let new_id = reader.uint()?;
             let output = current_output(context);
-            new_description(connection, objects, new_id, Description::Output(output))?;
+            new_description(
+                connection,
+                objects,
+                new_id,
+                version,
+                Description::Output(output),
+            )?;
         }
 
         // wp_color_management_surface_v1
@@ -386,6 +450,7 @@ pub(super) fn dispatch(
             }
             let Some(Object::ImageDescription {
                 description: Some(description),
+                ..
             }) = objects.get(&description)
             else {
                 return Err(protocol_error(
@@ -410,15 +475,21 @@ pub(super) fn dispatch(
 
         // wp_color_management_surface_feedback_v1
         (Some(Object::ColorFeedback { .. }), 0) => destroy(connection, objects),
-        (Some(Object::ColorFeedback { surface }), 1 | 2) => {
-            if !matches!(objects.get(surface), Some(Object::Surface { .. })) {
+        (Some(&Object::ColorFeedback { surface, version }), 1 | 2) => {
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
                 return Err(protocol_error(
                     "wp_color_management_surface_feedback_v1: inert",
                 ));
             }
             let new_id = reader.uint()?;
             let output = current_output(context);
-            new_description(connection, objects, new_id, Description::Output(output))?;
+            new_description(
+                connection,
+                objects,
+                new_id,
+                version,
+                Description::Output(output),
+            )?;
         }
 
         // wp_image_description_creator_params_v1
@@ -431,8 +502,10 @@ pub(super) fn dispatch(
                 0 => {
                     let new_id = reader.uint()?;
                     let color = params.finish()?;
+                    let version = params.version;
                     destroy(connection, objects);
-                    new_description(connection, objects, new_id, Description::Surface(color))?;
+                    let description = Description::Surface(color);
+                    new_description(connection, objects, new_id, version, description)?;
                 }
                 1 => {
                     let tf = reader.uint()?;
@@ -530,13 +603,19 @@ pub(super) fn dispatch(
 
         // wp_image_description_v1
         (Some(Object::ImageDescription { .. }), 0) => destroy(connection, objects),
-        (Some(Object::ImageDescription { description }), 1) => {
-            let Some(Description::Output(output)) = *description else {
+        (
+            Some(&Object::ImageDescription {
+                description,
+                version,
+            }),
+            1,
+        ) => {
+            let Some(Description::Output(output)) = description else {
                 return Err(protocol_error("wp_image_description_v1: no_information"));
             };
             let new_id = reader.uint()?;
             ensure_new_id(objects, new_id)?;
-            send_information(connection, new_id, &output)?;
+            send_information(connection, new_id, version, &output)?;
         }
         _ => return Err(protocol_error("invalid wp_color_management_v1 request")),
     }
@@ -554,9 +633,13 @@ pub(super) fn send_output_changed(
     let mut outputs = false;
     for (&id, object) in objects {
         match object {
-            Object::ColorOutput => {
+            Object::ColorOutput { .. } => {
                 connection.send(id, 0, Arguments::new())?;
                 outputs = true;
+            }
+            // preferred_changed2 from version 2, preferred_changed before.
+            Object::ColorFeedback { version, .. } if *version >= 2 => {
+                connection.send(id, 1, Arguments::new().uint(0).uint(identity))?;
             }
             Object::ColorFeedback { .. } => {
                 connection.send(id, 0, Arguments::new().uint(identity))?;

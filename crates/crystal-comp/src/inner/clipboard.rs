@@ -60,6 +60,8 @@ pub(super) struct DragDescriptor {
     pub(super) origin_client: u64,
     pub(super) origin_surface: u32,
     pub(super) icon_surface: Option<u32>,
+    /// The icon's top left relative to the pointer (`wl_surface.offset`).
+    pub(super) icon_offset: (i32, i32),
     pub(super) target: Option<(u64, u32)>,
     pub(super) dropped: bool,
     /// The origin client's toplevel that follows the pointer
@@ -1188,7 +1190,10 @@ fn send_held_drag_motion(
         connection.send(
             device,
             3,
-            Arguments::new().uint(0).int(to_fixed(x)).int(to_fixed(y)),
+            Arguments::new()
+                .uint(super::now_msec())
+                .int(to_fixed(x))
+                .int(to_fixed(y)),
         )?;
     }
     Ok(())

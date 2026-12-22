@@ -1,0 +1,90 @@
+#!/bin/bash
+# Frees space at the end of a mounted btrfs-on-LUKS (1 or 2) partition (the usual
+# Arch-family layout: Garuda, EndeavourOS, Arch with encryption) so Crystal
+# Linux can be installed next to it. Run as root from that OS:
+#
+#   tools/shrink-btrfs-luks PARTITION SIZE           show the plan
+#   tools/shrink-btrfs-luks PARTITION SIZE --apply   do it
+#   (add --yes after --apply to skip the typed confirmation)
+#
+#   e.g. tools/shrink-btrfs-luks /dev/nvme0n1p2 80G --apply
+#
+# Order: shrink btrfs (with 1 GiB to spare), then the LUKS mapping, then the
+# partition's end; finally grow btrfs back to fill the mapping. Each step
+# only shrinks something already larger than what is inside it, so a step
+# that fails leaves the data intact (grow back with
+# `btrfs filesystem resize max /`). Back up first anyway.
+set -euo pipefail
+die() { echo "shrink-btrfs-luks: $*" >&2; exit 1; }
+[[ $# -ge 2 ]] || { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+part="$1"
+by="$(numfmt --from=iec "${2%B}")" || die "bad size: $2"
+apply=0
+yes=0
+[[ "${3:-}" == --apply ]] && apply=1
+[[ "${4:-}" == --yes ]] && yes=1
+[[ $EUID -eq 0 ]] || die "run as root"
+[[ "$(lsblk -dno TYPE "$part")" == part ]] || die "$part is not a partition"
+
+MiB=$((1024 * 1024))
+GiB=$((1024 * MiB))
+disk="/dev/$(lsblk -dno PKNAME "$part")"
+sys="/sys/class/block/$(basename "$part")"
+num="$(cat "$sys/partition")"
+start="$(cat "$sys/start")"
+
+cryptsetup isLuks "$part" || die "$part is not LUKS"
+mapper="$(lsblk -lnpo NAME,TYPE "$part" | awk '$2 == "crypt" { print $1 }')"
+[[ -n "$mapper" ]] || die "$part is not unlocked"
+name="$(basename "$mapper")"
+mnt="$(findmnt -nr -o TARGET -S "$mapper" | head -1)"
+[[ -n "$mnt" ]] || die "$mapper is not mounted"
+[[ "$(findmnt -nr -o FSTYPE -S "$mapper" | head -1)" == btrfs ]] || die "$mapper is not btrfs"
+[[ "$(btrfs filesystem show "$mnt" | grep -c 'devid')" -eq 1 ]] || die "multi-device btrfs is not supported"
+devid="$(btrfs filesystem show "$mnt" | awk '/devid/ { print $2 }')"
+
+part_bytes="$(blockdev --getsize64 "$part")"
+if cryptsetup isLuks --type luks2 "$part"; then
+    offset="$(cryptsetup luksDump "$part" | awk '/^Data segments:/ { s = 1 } s && /offset:/ { print $2; exit }')"
+else
+    # LUKS1 gives the payload offset in 512-byte sectors.
+    offset="$(cryptsetup luksDump "$part" | awk '/^Payload offset:/ { print $3 * 512; exit }')"
+fi
+[[ "$offset" =~ ^[0-9]+$ ]] || die "cannot read the LUKS data offset"
+unalloc="$(btrfs filesystem usage -b "$mnt" | awk '/Device unallocated:/ { print $3; exit }')"
+
+new_part=$(( (part_bytes - by) / MiB * MiB ))
+new_dm=$(( new_part - offset ))
+fs_target=$(( new_dm - GiB ))
+freed=$(( part_bytes - new_part ))
+(( unalloc >= freed + 4 * GiB )) || die "btrfs has $((unalloc / GiB)) GiB unallocated; need $(( (freed + 4 * GiB) / GiB )) (run: btrfs balance start -dusage=50 $mnt)"
+(( new_part > 8 * GiB )) || die "that leaves too little"
+
+printf 'partition %s (#%s on %s), LUKS mapping %s, btrfs at %s\n' "$part" "$num" "$disk" "$name" "$mnt"
+printf '  partition   %6d MiB -> %6d MiB (frees %d MiB after it)\n' $((part_bytes / MiB)) $((new_part / MiB)) $((freed / MiB))
+printf '  LUKS data   %6d MiB -> %6d MiB (offset %d MiB)\n' $(( (part_bytes - offset) / MiB )) $((new_dm / MiB)) $((offset / MiB))
+printf '  btrfs       shrink to %d MiB, then grow to fill the mapping\n' $((fs_target / MiB))
+printf '  btrfs unallocated now: %d MiB\n' $((unalloc / MiB))
+[[ $apply -eq 1 ]] || { echo "(dry run; add --apply)"; exit 0; }
+if [[ $yes -eq 0 ]]; then
+    read -r -p "Back up first. Type shrink to continue: " answer
+    [[ "$answer" == shrink ]] || die "cancelled"
+fi
+
+echo "1/4 btrfs"
+btrfs filesystem resize "$devid:$fs_target" "$mnt"
+echo "2/4 LUKS"
+key=()
+# LUKS2 needs a key to resize when the volume key is in the kernel keyring.
+cryptsetup isLuks --type luks2 "$part" && [[ -f /crypto_keyfile.bin ]] && cryptsetup open --test-passphrase --key-file /crypto_keyfile.bin "$part" 2>/dev/null &&
+    key=(--key-file /crypto_keyfile.bin)
+cryptsetup resize "${key[@]}" --size $((new_dm / 512)) "$name"
+[[ "$(blockdev --getsize64 "$mapper")" -eq "$new_dm" ]] || die "LUKS mapping did not resize; btrfs is smaller but intact"
+echo "3/4 partition"
+echo "$start,$((new_part / 512))" | sfdisk --no-reread --quiet -N "$num" "$disk"
+partx -u --nr "$num" "$disk"
+[[ "$(cat "$sys/size")" -eq $((new_part / 512)) ]] || die "kernel still sees the old partition size; reboot before installing"
+echo "4/4 btrfs grow"
+btrfs filesystem resize "$devid:max" "$mnt"
+echo "done: $((freed / MiB)) MiB free after $part"
+sfdisk -F "$disk"

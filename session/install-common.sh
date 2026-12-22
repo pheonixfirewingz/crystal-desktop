@@ -133,12 +133,15 @@ crystal_install_system_extras() {
     sudo install -Dm 644 session/org.freedesktop.impl.portal.desktop.crystal.capture.service \
         /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.crystal.capture.service
     echo "installed the Crystal portal backend"
+    sudo install -Dm 644 session/71-crystal-input.rules /etc/udev/rules.d/71-crystal-input.rules
     sudo install -Dm 644 session/90-crystal-power.rules /etc/udev/rules.d/90-crystal-power.rules
     sudo udevadm control --reload-rules >/dev/null 2>&1 || true
+    sudo udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
     sudo udevadm trigger --subsystem-match=backlight --subsystem-match=power_supply --subsystem-match=platform-profile --subsystem-match=cpu >/dev/null 2>&1 || true
     if [ -e /sys/power/state ]; then
         sudo chgrp video /sys/power/state && sudo chmod g+w /sys/power/state
     fi
+    echo "installed /etc/udev/rules.d/71-crystal-input.rules (input for the active session)"
     echo "installed /etc/udev/rules.d/90-crystal-power.rules (video group)"
     case " $(id -nG 2>/dev/null) " in
         *" video "*) ;;

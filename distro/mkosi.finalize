@@ -1,0 +1,9 @@
+#!/bin/bash
+# Keeps the image's /etc as the factory copy that tmpfiles links to or
+# copies from on the installed system, whose /etc starts empty.
+set -euo pipefail
+# PAM lives in /usr/lib/pam.d (mkosi.postinst.chroot); systemd's factory
+# copy of it would shadow the image's.
+rm -rf "$BUILDROOT/etc/pam.d" "$BUILDROOT/usr/share/factory/etc/pam.d"
+mkdir -p "$BUILDROOT/usr/share/factory"
+cp --archive --no-target-directory --update=none "$BUILDROOT/etc" "$BUILDROOT/usr/share/factory/etc"

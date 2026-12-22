@@ -1,0 +1,9 @@
+# Secure Boot / verity signing key: never commit it. Back it up offline.
+/mkosi.key
+/mkosi.crt
+/mkosi.cache/
+/mkosi.output/
+/mkosi.tools/
+/mkosi.local.conf
+/.mkosi-private/
+/mkosi.tools.manifest

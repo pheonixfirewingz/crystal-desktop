@@ -27,7 +27,6 @@ impl Session {
                 bell: Arc::new(Bell::default()),
                 surfaces: Arc::default(),
                 presentation: Arc::new(AtomicU64::new(0)),
-                presented_at: Arc::new(AtomicU64::new(0)),
                 keymap: Arc::new(Mutex::new(None)),
                 output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
                 physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -456,4 +455,37 @@ fn a_free_picker_sits_mid_screen_takes_keys_and_copies_its_pick() {
     roundtrip(&mut ime, 97);
     let mut hub = session.shared.input.locked();
     assert!(!input_method::grab_key(&mut hub, 31, true));
+}
+
+#[test]
+fn text_input_v2_takes_actions_and_panel_hints_and_refuses_bad_actions() {
+    let session = Session::new();
+    let mut app = session.connect(APP);
+    let globals = globals(&mut app);
+    bind(&mut app, &globals, "wl_seat", 7, 5);
+    bind(&mut app, &globals, "zwp_text_input_manager_v3", 2, 6);
+    app.send(6, 1, Arguments::new().new_id(TEXT_INPUT).object(5))
+        .unwrap();
+    let submit = 1u32.to_ne_bytes();
+    app.send(TEXT_INPUT, 8, Arguments::new().array(&submit))
+        .unwrap();
+    app.send(TEXT_INPUT, 9, Arguments::new()).unwrap();
+    app.send(TEXT_INPUT, 10, Arguments::new()).unwrap();
+    app.send(TEXT_INPUT, 7, Arguments::new()).unwrap();
+    roundtrip(&mut app, 90);
+    // `none` may not be listed.
+    let none = 0u32.to_ne_bytes();
+    app.send(TEXT_INPUT, 8, Arguments::new().array(&none))
+        .unwrap();
+    app.send(1, 0, Arguments::new().new_id(91)).unwrap();
+    // The connection ends in an error, before the sync is answered.
+    let error = loop {
+        match app.receive() {
+            Ok(event) if (event.sender_id, event.opcode) == (1, 0) => break true,
+            Ok(event) if event.sender_id == 91 => break false,
+            Ok(_) => continue,
+            Err(_) => break true,
+        }
+    };
+    assert!(error);
 }

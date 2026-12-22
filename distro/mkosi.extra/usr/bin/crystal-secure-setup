@@ -1,0 +1,33 @@
+#!/bin/bash
+# Run once after first login: run0 crystal-secure-setup [--pin]
+#
+# The root partition unlocks with the TPM alone, sealed to Crystal Linux's
+# signed boot images. This adds a recovery key (shown once: write it down or
+# store it offline) for when the TPM cannot unlock it, such as after a
+# motherboard swap, a TPM reset, or losing the image signing key.
+# --pin also asks for a PIN at every boot (TPM2 + PIN), so a stolen,
+# powered-off machine does not boot to its login screen on its own.
+set -euo pipefail
+die() { echo "crystal-secure-setup: $*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "run as root: run0 crystal-secure-setup"
+pin=0
+[[ "${1:-}" == --pin ]] && pin=1
+
+src="$(findmnt -nvo SOURCE /)"
+dm="$(basename "$(realpath "$src")")"
+dev="/dev/$(ls "/sys/class/block/$dm/slaves" | head -1)"
+cryptsetup isLuks "$dev" || die "/ is not on LUKS"
+
+if cryptsetup luksDump "$dev" | grep -q 'systemd-recovery'; then
+    echo "a recovery key is already enrolled on $dev"
+else
+    echo "Recovery key for $dev (shown once):"
+    systemd-cryptenroll --unlock-tpm2-device=auto --recovery-key "$dev"
+fi
+if [[ $pin -eq 1 ]]; then
+    systemd-cryptenroll --unlock-tpm2-device=auto --wipe-slot=tpm2 \
+        --tpm2-device=auto --tpm2-with-pin=yes --tpm2-pcrs= \
+        --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem --tpm2-public-key-pcrs=11 \
+        "$dev"
+    echo "TPM2 + PIN enrolled"
+fi

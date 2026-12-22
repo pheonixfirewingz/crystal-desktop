@@ -115,6 +115,10 @@ pub(super) fn read_whole(
 ) -> io::Result<(Arc<[u32]>, DamageHistory, Option<PixelFrame>)> {
     let (width, height) = (full.width, full.height);
     let len = width as usize * height as usize;
+    // The surface's history continues even when its old pixels cannot be
+    // reused: a GPU backend frees the wallpaper's copy once uploaded, and a
+    // restarted count would make the next wallpaper look unchanged.
+    let prior = previous.as_ref().map(|(_, history)| history.clone());
     // A dma-buf commit left no pixels to copy from.
     let previous = previous.filter(|(pixels, _)| shm.is_none() || pixels.len() == len);
     let keep_spare = len.saturating_mul(4) <= MAX_SPARE_BYTES;
@@ -193,7 +197,7 @@ pub(super) fn read_whole(
                 0..height as usize,
                 0..width as usize,
             )?;
-            (pixels, DamageHistory::default().after(full), None)
+            (pixels, prior.unwrap_or_default().after(full), None)
         }
     })
 }
@@ -399,6 +403,52 @@ fn drawn_bounds(pixels: &[u32], width: usize, top: i32) -> Option<Rect> {
 
 /// Reads an SHM buffer through a `wp_viewport` source rectangle and destination
 /// size, then crops to `crop` (the surface's window geometry).
+/// Reads `buffer`, which its client drew rotated or flipped by `transform`
+/// (`wl_output.transform`, 1..=7), the right way round: the `crop`
+/// (`x, y, width, height`) of the surface it shows, whose size is
+/// `surface_size`.
+pub(super) fn read_transformed_shm(
+    buffer: &Buffer,
+    transform: u32,
+    surface_size: (u32, u32),
+    crop: (u32, u32, u32, u32),
+) -> io::Result<Arc<[u32]>> {
+    let raw_w = buffer.width as usize;
+    let raw_h = buffer.height as usize;
+    let mut raw = vec![0u32; raw_w * raw_h];
+    read_buffer_rows(buffer, &mut raw, (raw_w, (0, 0)), 0..raw_h, 0..raw_w)?;
+    let (width, height) = (surface_size.0 as usize, surface_size.1 as usize);
+    let (crop_x, crop_y, crop_w, crop_h) = (
+        crop.0 as usize,
+        crop.1 as usize,
+        crop.2 as usize,
+        crop.3 as usize,
+    );
+    let mut out = vec![0u32; crop_w * crop_h];
+    for y in 0..crop_h {
+        for x in 0..crop_w {
+            let (sx, sy) = (crop_x + x, crop_y + y);
+            if sx >= width || sy >= height {
+                continue;
+            }
+            let (bx, by) = match transform {
+                1 => (sy, width - 1 - sx),
+                2 => (width - 1 - sx, height - 1 - sy),
+                3 => (height - 1 - sy, sx),
+                4 => (width - 1 - sx, sy),
+                5 => (sy, sx),
+                6 => (sx, height - 1 - sy),
+                7 => (height - 1 - sy, width - 1 - sx),
+                _ => (sx, sy),
+            };
+            if bx < raw_w && by < raw_h {
+                out[y * crop_w + x] = raw[by * raw_w + bx];
+            }
+        }
+    }
+    Ok(Arc::from(out))
+}
+
 pub(super) fn read_viewport_shm(
     buffer: &Buffer,
     src_fixed: (i32, i32, i32, i32),

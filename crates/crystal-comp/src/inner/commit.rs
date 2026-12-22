@@ -5,9 +5,9 @@ use super::dispatch::{apply_toplevel_icon, transient_of, xdg_toplevel_of};
 use super::{
     ClientContext, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput, SurfaceKind,
     SurfaceRole, SurfaceSnapshot, SyncobjRelease, anchor_subsurface, content_rect,
-    discard_feedback, follow_anchors, input_method, next_serial, protocol_error, queue_input,
-    read_trimmed, read_viewport_shm, read_whole, set_keyboard_focus, settle_resize,
-    shown_input_region, union_damage, unmap_surface,
+    discard_feedback, follow_anchors, input_method, next_serial, protocol_error, publish_cursor,
+    queue_input, read_buffer_rows, read_transformed_shm, read_trimmed, read_viewport_shm,
+    read_whole, set_keyboard_focus, settle_resize, shown_input_region, union_damage, unmap_surface,
 };
 use crate::desktop::DamageHistory;
 use crate::sync::Locked;
@@ -54,11 +54,31 @@ pub(super) fn xdg_role_surface(objects: &HashMap<u32, Object>, xdg_surface: u32)
 /// attach, or destruction): the buffer goes back to the client once the
 /// compositor no longer reads it, signaling its explicit-sync release timeline
 /// point if one was attached.
+/// `wl_surface.get_release` callbacks whose buffer is free: `done` (with
+/// 0), and the objects are gone.
+pub(super) fn fire_release_callbacks(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    callbacks: Vec<u32>,
+) -> io::Result<()> {
+    for callback in callbacks {
+        if objects.remove(&callback).is_some() {
+            connection.send(callback, 0, Arguments::new().uint(0))?;
+            connection.send(1, 1, Arguments::new().uint(callback))?;
+            connection.unregister_interface(callback);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn retire_dmabuf(
     context: &mut ClientContext<'_>,
     surface: u32,
     next: Option<(u32, Option<SyncobjRelease>)>,
 ) {
+    // The release callbacks of the commit shown so far fire once the GPU
+    // is done with its buffer.
+    let retired_callbacks = context.shown_release_callbacks.remove(&surface);
     let next_id = next.as_ref().map(|(id, _)| *id);
     let previous = match next {
         Some(entry) => context.current_dmabufs.insert(surface, entry),
@@ -80,6 +100,113 @@ pub(super) fn retire_dmabuf(
             .pending_releases
             .push((release_buf, generation, prev_release));
     }
+    if let Some(callbacks) = retired_callbacks {
+        let generation = context.gpu.replaced.load(Ordering::Acquire);
+        context.release_callback_queue.push((generation, callbacks));
+    }
+}
+
+pub(super) const STATE_MAXIMIZED: u32 = 1;
+pub(super) const STATE_FULLSCREEN: u32 = 2;
+pub(super) const STATE_RESIZING: u32 = 3;
+pub(super) const STATE_ACTIVATED: u32 = 4;
+/// `tiled_left`, `tiled_right`, `tiled_top`, `tiled_bottom` (version 2).
+pub(super) const STATES_TILED: [u32; 4] = [5, 6, 7, 8];
+/// `suspended` (version 6): not visible, so frames are wasted.
+const STATE_SUSPENDED: u32 = 9;
+/// `constrained_left` … `constrained_bottom` (version 7).
+const STATES_CONSTRAINED: [u32; 4] = [10, 11, 12, 13];
+
+/// Sends `xdg_toplevel.configure` (after `configure_bounds`) for
+/// `toplevel` on `surface`: the size respects the client's size limits
+/// unless the window fills an area, and states the client's version does
+/// not know are left out. The caller follows with `xdg_surface.configure`.
+pub(super) fn send_toplevel_configure(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &ClientContext<'_>,
+    (toplevel, surface): (u32, u32),
+    size: (i32, i32),
+    mut states: Vec<u32>,
+) -> io::Result<()> {
+    let Some(Object::XdgToplevel {
+        version,
+        min_size,
+        max_size,
+        ..
+    }) = objects.get(&toplevel)
+    else {
+        return Ok(());
+    };
+    let version = *version;
+    let fills = states
+        .iter()
+        .any(|state| matches!(*state, STATE_MAXIMIZED | STATE_FULLSCREEN));
+    let tiled = states.contains(&STATES_TILED[0]);
+    let limit = |value: i32, min: u32, max: u32| {
+        if value <= 0 || fills {
+            return value;
+        }
+        let value = if max > 0 {
+            value.min(max as i32)
+        } else {
+            value
+        };
+        value.max(min as i32)
+    };
+    let size = (
+        limit(size.0, min_size.0, max_size.0),
+        limit(size.1, min_size.1, max_size.1),
+    );
+    let (suspended, area) = {
+        let input = context.input.locked();
+        let suspended = input.session_locked
+            || input
+                .wm
+                .window((context.client_id, surface))
+                .is_some_and(|w| w.minimized || w.workspace != input.active_workspace);
+        let output = unpack_size(context.output_size.load(Ordering::Acquire));
+        (
+            suspended,
+            wm::work_area(output, (input.reserved_top, input.reserved_bottom)),
+        )
+    };
+    if suspended {
+        states.push(STATE_SUSPENDED);
+    }
+    if tiled || fills {
+        states.extend(STATES_CONSTRAINED);
+    }
+    states.retain(|&state| match state {
+        5..=8 => version >= 2,
+        STATE_SUSPENDED => version >= 6,
+        10..=13 => version >= 7,
+        _ => true,
+    });
+    if version >= 4 {
+        // The largest a floating window should ask for: the work area.
+        let title_bar = if context.server_decorated.contains(&toplevel) {
+            Theme::TITLEBAR_HEIGHT
+        } else {
+            0
+        };
+        connection.send(
+            toplevel,
+            2,
+            Arguments::new()
+                .int(area.width as i32)
+                .int(area.height.saturating_sub(title_bar) as i32),
+        )?;
+    }
+    let bytes: Vec<u8> = states
+        .iter()
+        .flat_map(|state| state.to_ne_bytes())
+        .collect();
+    connection.send(
+        toplevel,
+        0,
+        Arguments::new().int(size.0).int(size.1).array(&bytes),
+    )
 }
 
 pub(super) fn configure_window(
@@ -98,17 +225,41 @@ pub(super) fn configure_window(
     let packed = context.output_size.load(Ordering::Acquire);
     let width = (packed >> 32) as i32;
     let height = packed as u32 as i32;
-    let (is_phone, area) = {
+    let key = (context.client_id, surface);
+    // In tiling mode a tiled window keeps its tile: maximizing is
+    // remembered for floating mode, and the configure keeps the tile size.
+    let fixed = matches!(
+        objects.get(&toplevel),
+        Some(Object::XdgToplevel { min_size, max_size, .. })
+            if min_size.0 > 0 && min_size.1 > 0 && min_size == max_size
+    );
+    let transient = transient_of(objects, context.client_id, toplevel)
+        .0
+        .is_some();
+    let (is_phone, area, tile) = {
         let input = context.input.locked();
-        (
-            input.wm.is_phone(),
-            wm::work_area(
-                (width as u32, height as u32),
-                (input.reserved_top, input.reserved_bottom),
-            ),
-        )
+        let output = (width as u32, height as u32);
+        let reserved = (input.reserved_top, input.reserved_bottom);
+        let tiling = input.wm.layout_mode() == LayoutMode::Tiling && !input.wm.is_phone();
+        let tile = match input.wm.window(key) {
+            Some(w) if tiling && !w.floating && !fullscreen => input
+                .wm
+                .target_content_rect(key)
+                .map(|rect| (rect.width as i32, rect.height as i32)),
+            None if tiling && !transient && !fixed && !fullscreen => {
+                let (w, h) = configured_size_for_new_window(
+                    &input.wm,
+                    output,
+                    reserved,
+                    !context.server_decorated.contains(&toplevel),
+                );
+                Some((w as i32, h as i32))
+            }
+            _ => None,
+        };
+        (input.wm.is_phone(), wm::work_area(output, reserved), tile)
     };
-    let effective_maximized = maximized && !is_phone;
+    let effective_maximized = maximized && !is_phone && tile.is_none();
     // Client-decorated windows draw their own title bar.
     let title_bar = if context.server_decorated.contains(&toplevel) {
         Theme::TITLEBAR_HEIGHT
@@ -117,15 +268,20 @@ pub(super) fn configure_window(
     };
     let mut states = Vec::new();
     if effective_maximized {
-        states.extend(1u32.to_ne_bytes());
+        states.push(STATE_MAXIMIZED);
     }
     if fullscreen {
-        states.extend(2u32.to_ne_bytes());
+        states.push(STATE_FULLSCREEN);
     }
-    states.extend(4u32.to_ne_bytes());
+    states.push(STATE_ACTIVATED);
     let phone = wm::phone_area((width as u32, height as u32));
+    if tile.is_some() {
+        states.extend(STATES_TILED);
+    }
     let (configured_width, configured_height) = if fullscreen {
         (width, height)
+    } else if let Some(tile) = tile {
+        tile
     } else if is_phone {
         (phone.width as i32, phone.height as i32)
     } else if effective_maximized {
@@ -136,13 +292,13 @@ pub(super) fn configure_window(
     } else {
         (0, 0)
     };
-    connection.send(
-        toplevel,
-        0,
-        Arguments::new()
-            .int(configured_width)
-            .int(configured_height)
-            .array(&states),
+    send_toplevel_configure(
+        connection,
+        objects,
+        context,
+        (toplevel, surface),
+        (configured_width, configured_height),
+        states,
     )?;
     let serial = next_serial(context);
     let Some(Object::XdgSurface {
@@ -155,10 +311,10 @@ pub(super) fn configure_window(
     connection.send(xdg_surface, 0, Arguments::new().uint(serial))?;
     let mut surfaces = context.shared.locked();
     let mut input = context.input.locked();
-    let key = (context.client_id, surface);
     if let Some(w) = input.wm.window_mut(key) {
         if !is_phone {
-            w.maximized = effective_maximized;
+            // A tiled window remembers the request for floating mode.
+            w.maximized = maximized;
         }
         w.fullscreen = fullscreen;
         let ws = w.workspace;
@@ -454,7 +610,7 @@ pub(super) fn commit_surface(
     *buffer_scale = (*pending_buffer_scale).max(1);
     let committed_buffer_scale = *buffer_scale;
     let buffer_change = attached.take();
-    let committed_damage = damage.take();
+    let mut committed_damage = damage.take();
     let committed_surface_damage = surface_damage.take();
     let surface_role = *role;
     let callbacks = std::mem::take(frame_callbacks);
@@ -556,7 +712,27 @@ pub(super) fn commit_surface(
             snapshot.input_region = shown;
         }
     }
+    super::constraints::commit(objects, context, surface_id);
+    if let Some(transform) = context.pending_transforms.remove(&surface_id) {
+        let previous = if transform == 0 {
+            context.buffer_transforms.remove(&surface_id)
+        } else {
+            context.buffer_transforms.insert(surface_id, transform)
+        };
+        // Turned another way, every pixel moves.
+        if previous.unwrap_or(0) != transform {
+            committed_damage = Some(Rect {
+                x: 0,
+                y: 0,
+                width: MAX_DAMAGE_EXTENT as u32,
+                height: MAX_DAMAGE_EXTENT as u32,
+            });
+        }
+    }
     if let Some(requested) = context.feedback_requests.remove(&surface_id) {
+        // The frame that can show this update: read before anything goes
+        // out, so a frame drawn meanwhile cannot claim it.
+        let target = context.presentation.load(Ordering::Acquire) + 1;
         // Updates not yet shown are superseded by this one.
         let mut superseded = Vec::new();
         context.feedback_queue.retain(|&(feedback, surface, _)| {
@@ -568,7 +744,6 @@ pub(super) fn commit_surface(
         for feedback in superseded {
             discard_feedback(connection, objects, feedback)?;
         }
-        let target = context.presentation.load(Ordering::Acquire) + 1;
         context.feedback_queue.extend(
             requested
                 .into_iter()
@@ -599,7 +774,9 @@ pub(super) fn commit_surface(
     if let Some(SurfaceRole::Xdg(xdg)) = surface_role
         && let Some((toplevel, serial)) = context.initial_configures.remove(&xdg)
     {
-        let transient = transient_of(objects, toplevel).0.is_some();
+        let transient = transient_of(objects, context.client_id, toplevel)
+            .0
+            .is_some();
         let (width, height, tiled) = {
             let input = context.input.locked();
             if transient && !input.wm.is_phone() {
@@ -616,31 +793,54 @@ pub(super) fn commit_surface(
                 (w, h, tiled)
             }
         };
-        let toplevel_version = match objects.get(&toplevel) {
-            Some(Object::XdgToplevel { version, .. }) => *version,
-            _ => 1,
+        let states = if tiled {
+            STATES_TILED.to_vec()
+        } else {
+            Vec::new()
         };
-        let mut states = Vec::new();
-        if tiled && toplevel_version >= 2 {
-            for state in 5u32..=8 {
-                states.extend(state.to_ne_bytes());
-            }
-        }
-        connection.send(
-            toplevel,
-            0,
-            Arguments::new()
-                .int(width as i32)
-                .int(height as i32)
-                .array(&states),
+        send_toplevel_configure(
+            connection,
+            objects,
+            context,
+            (toplevel, surface_id),
+            (width as i32, height as i32),
+            states,
         )?;
         connection.send(xdg, 0, Arguments::new().uint(serial))?;
     }
-    match buffer_change {
-        // Pointer images are not shown; hand the buffer back.
-        Some(Some(buffer_id)) if surface_role == Some(SurfaceRole::Cursor) => {
-            connection.send(buffer_id, 0, Arguments::new())?;
+    let release_callbacks = context
+        .pending_release_callbacks
+        .remove(&surface_id)
+        .unwrap_or_default();
+    if !release_callbacks.is_empty() && !matches!(buffer_change, Some(Some(_))) {
+        return Err(protocol_error(
+            "no_buffer: wl_surface.get_release without a buffer",
+        ));
+    }
+    let offset = context.pending_offsets.remove(&surface_id);
+    if surface_role == Some(SurfaceRole::Cursor) {
+        commit_cursor(
+            connection,
+            objects,
+            surface_id,
+            buffer_change,
+            committed_buffer_scale,
+            offset.unwrap_or_default(),
+            context,
+        )?;
+    } else if let (Some(SurfaceRole::DragIcon), Some(offset)) = (surface_role, offset) {
+        let mut clipboard = context.clipboard.locked();
+        if let Some(drag) = clipboard.drag.as_mut()
+            && drag.origin_client == context.client_id
+            && drag.icon_surface == Some(surface_id)
+        {
+            drag.icon_offset.0 = drag.icon_offset.0.saturating_add(offset.0);
+            drag.icon_offset.1 = drag.icon_offset.1.saturating_add(offset.1);
         }
+    }
+    match buffer_change {
+        // Pointer images are copied above; the buffer is handed back.
+        Some(_) if surface_role == Some(SurfaceRole::Cursor) => {}
         Some(Some(buffer_id)) => commit_buffer(
             objects,
             buffer_id,
@@ -654,7 +854,17 @@ pub(super) fn commit_surface(
             explicit_sync,
             context,
         )?,
-        Some(None) => unmap_surface(context, surface_id),
+        Some(None) => {
+            // An unmapped popup no longer holds its grab.
+            if let Some(SurfaceRole::Xdg(xdg)) = surface_role
+                && let Some(&Object::XdgSurface {
+                    popup: Some(popup), ..
+                }) = objects.get(&xdg)
+            {
+                super::dispatch::release_popup_grab(context, popup);
+            }
+            unmap_surface(context, surface_id);
+        }
         None => {
             if dirty_glass
                 && let Some(snapshot) = context.shared.locked().iter_mut().find(|surface| {
@@ -663,6 +873,31 @@ pub(super) fn commit_surface(
             {
                 snapshot.glass_regions = regions;
             }
+        }
+    }
+    if let Some(Some(buffer)) = buffer_change
+        && !release_callbacks.is_empty()
+    {
+        if matches!(objects.get(&buffer), Some(Object::DmabufBuffer(_))) {
+            // Read until a later commit replaces it.
+            context
+                .shown_release_callbacks
+                .insert(surface_id, release_callbacks);
+        } else {
+            // SHM and single-pixel contents were copied: free already.
+            fire_release_callbacks(connection, objects, release_callbacks)?;
+        }
+    }
+    if matches!(buffer_change, Some(Some(_))) && context.on_output.insert(surface_id) {
+        context.output_changes.push((surface_id, true));
+        // A grabbing popup takes the keyboard once it is shown.
+        let mut hub = context.input.locked();
+        if hub
+            .popup_grabs
+            .last()
+            .is_some_and(|&(c, _, s)| c == context.client_id && s == surface_id)
+        {
+            set_keyboard_focus(&mut hub, Some((context.client_id, surface_id)));
         }
     }
     if surface_role == Some(SurfaceRole::InputPopup) {
@@ -690,6 +925,83 @@ pub(super) fn commit_surface(
     context
         .pending_callbacks
         .extend(callbacks.into_iter().map(|id| (id, target)));
+    Ok(())
+}
+
+/// Largest client pointer image, in buffer pixels per side.
+const MAX_CURSOR_PIXELS: u32 = 512;
+
+/// Applies a commit to a cursor-role surface: the image is copied (SHM or
+/// single-pixel; a dma-buf shows the arrow), the buffer released, and the
+/// hotspot moved by the attach offset.
+fn commit_cursor(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    surface_id: u32,
+    buffer_change: Option<Option<u32>>,
+    scale: u32,
+    offset: (i32, i32),
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let image = match buffer_change {
+        None => None,
+        Some(None) => {
+            context.cursor_images.remove(&surface_id);
+            None
+        }
+        Some(Some(buffer_id)) => {
+            let image = match objects.get(&buffer_id) {
+                Some(Object::Buffer(buffer))
+                    if buffer.width <= MAX_CURSOR_PIXELS && buffer.height <= MAX_CURSOR_PIXELS =>
+                {
+                    let (width, height) = (buffer.width as usize, buffer.height as usize);
+                    let mut pixels = vec![0u32; width * height];
+                    read_buffer_rows(buffer, &mut pixels, (width, (0, 0)), 0..height, 0..width)?;
+                    if !buffer.argb {
+                        for pixel in &mut pixels {
+                            *pixel |= 0xff00_0000;
+                        }
+                    }
+                    Some((Arc::from(pixels), buffer.width, buffer.height, scale))
+                }
+                Some(Object::SinglePixelBuffer { pixel, .. }) => {
+                    Some((Arc::from(vec![*pixel]), 1, 1, scale))
+                }
+                _ => None,
+            };
+            connection.send(buffer_id, 0, Arguments::new())?;
+            match &image {
+                Some(image) => context.cursor_images.insert(surface_id, image.clone()),
+                None => context.cursor_images.remove(&surface_id),
+            };
+            image
+        }
+    };
+    let mut hub = context.input.locked();
+    let Some((client, surface, hotspot)) = hub.cursor_surface else {
+        return Ok(());
+    };
+    if client != context.client_id || surface != surface_id {
+        return Ok(());
+    }
+    // The image moves by the offset, so the hotspot moves the other way.
+    let hotspot = (
+        hotspot.0.saturating_sub(offset.0),
+        hotspot.1.saturating_sub(offset.1),
+    );
+    hub.cursor_surface = Some((client, surface, hotspot));
+    match (buffer_change, image) {
+        (_, Some(image)) => publish_cursor(&mut hub, client, image, hotspot),
+        (Some(_), None) => hub.client_cursor = None,
+        (None, None) if offset != (0, 0) => {
+            if let Some(image) = context.cursor_images.get(&surface_id).cloned() {
+                publish_cursor(&mut hub, client, image, hotspot);
+            }
+        }
+        (None, None) => return Ok(()),
+    }
+    drop(hub);
+    context.bell.ring_compositor();
     Ok(())
 }
 
@@ -734,6 +1046,20 @@ pub(super) fn commit_buffer(
         ),
         (None, None, Some((_, argb))) => (1, 1, argb),
         (None, None, None) => unreachable!("a buffer is SHM, dma-buf, or single-pixel"),
+    };
+    // An SHM buffer drawn rotated or flipped is read the right way round,
+    // so from here on its size is the surface's. (A dma-buf is shown as
+    // it is: the GPU renderer does not turn client buffers.)
+    let transform = context
+        .buffer_transforms
+        .get(&surface_id)
+        .copied()
+        .filter(|_| shm.is_some())
+        .unwrap_or(0);
+    let (raw_width, raw_height) = if transform % 2 == 1 {
+        (raw_height, raw_width)
+    } else {
+        (raw_width, raw_height)
     };
     let (vp_source, vp_dest) = viewport.unwrap_or((None, None));
     if let Some((sx, sy, sw, sh)) = vp_source {
@@ -881,6 +1207,15 @@ pub(super) fn commit_buffer(
     let spare = spare.flatten();
     let (pixels, history, pixel_bounds): (Arc<[u32]>, DamageHistory, Option<Rect>) =
         match (shm, single_pixel, previous) {
+            (Some(buffer), None, _) if transform != 0 && vp_source.is_none() => {
+                let pixels = read_transformed_shm(
+                    buffer,
+                    transform,
+                    (raw_width, raw_height),
+                    (buf_x, buf_y, buf_w, buf_h),
+                )?;
+                (pixels, DamageHistory::default().after(full), None)
+            }
             (None, Some((pixel, _)), _) => (
                 Arc::from(vec![pixel; (buf_w as usize) * (buf_h as usize)]),
                 DamageHistory::default().after(full),
@@ -985,7 +1320,7 @@ pub(super) fn commit_buffer(
         Some(Object::XdgSurface {
             toplevel: Some(toplevel),
             ..
-        }) => transient_of(objects, *toplevel),
+        }) => transient_of(objects, context.client_id, *toplevel),
         _ => (None, false),
     };
     // The client acked the latest configure, so this commit answers it.
@@ -1003,7 +1338,7 @@ pub(super) fn commit_buffer(
             _ => None,
         })
         .is_some_and(|toplevel| !context.server_decorated.contains(&toplevel));
-    let (title, app_id, maximized, fullscreen, min_size) = role
+    let (title, app_id, maximized, fullscreen, (min_size, max_size)) = role
         .and_then(|role| match role {
             SurfaceRole::Xdg(id) => Some(id),
             SurfaceRole::Shell(_)
@@ -1023,13 +1358,14 @@ pub(super) fn commit_buffer(
                     maximized,
                     fullscreen,
                     min_size,
+                    max_size,
                     ..
                 }) => Some((
                     title.clone(),
                     app_id.clone(),
                     *maximized,
                     *fullscreen,
-                    *min_size,
+                    (*min_size, *max_size),
                 )),
                 _ => None,
             },
@@ -1114,8 +1450,17 @@ pub(super) fn commit_buffer(
         }
         SurfaceKind::Overlay => {
             if matches!(role, Some(SurfaceRole::DragIcon)) {
+                let offset = context
+                    .clipboard
+                    .locked()
+                    .drag
+                    .as_ref()
+                    .map_or((0, 0), |drag| drag.icon_offset);
                 let input = context.input.locked();
-                (input.pointer_x as i32, input.pointer_y as i32)
+                (
+                    input.pointer_x as i32 + offset.0,
+                    input.pointer_y as i32 + offset.1,
+                )
             } else {
                 (0, 0)
             }
@@ -1154,7 +1499,6 @@ pub(super) fn commit_buffer(
             if !input.wm.contains(id) {
                 let parent = transient
                     .0
-                    .map(|parent| (context.client_id, parent))
                     .filter(|&parent| input.wm.contains(parent) && !input.wm.is_phone());
                 let area = wm::work_area(output, reserved);
                 // A toplevel being dragged opens under the pointer; a
@@ -1211,10 +1555,18 @@ pub(super) fn commit_buffer(
                     w.fullscreen = fullscreen;
                     w.client_decorated = client_decorated;
                     w.min_content_size = min_size;
-                    if min_size != (0, 0) {
-                        let min_frame = w.min_frame_size();
-                        w.float_frame =
-                            wm::clamp_floating_frame_with_min(area, w.float_frame, min_frame);
+                    w.max_content_size = max_size;
+                    if w.is_fixed_size() {
+                        w.floating = true;
+                    }
+                    if (min_size, max_size) != ((0, 0), (0, 0)) {
+                        let (min_frame, max_frame) = (w.min_frame_size(), w.max_frame_size());
+                        w.float_frame = wm::clamp_floating_frame_with_limits(
+                            area,
+                            w.float_frame,
+                            min_frame,
+                            max_frame,
+                        );
                     }
                     if dragged.is_some() {
                         w.floating = true;
@@ -1230,7 +1582,7 @@ pub(super) fn commit_buffer(
                     .iter()
                     .find(|rule| rule.matches(&app_id, toplevel_tag.as_deref()))
                     .cloned();
-                let mut rule_changed = min_size != (0, 0);
+                let mut rule_changed = (min_size, max_size) != ((0, 0), (0, 0));
                 // Restore saved session state (xx_session_manager_v1 first, then fallback)
                 // before applying explicit window rules so rules take precedence.
                 let restored = input.pending_session_restore.remove(&id).or_else(|| {
@@ -1477,6 +1829,16 @@ pub(super) fn commit_buffer(
         0,
     );
     anchor_subsurface(objects, context.client_id, &mut surfaces, surface_id);
+    if inserted {
+        // A newly shown surface takes its place in its tree's stack.
+        let root = super::input::subsurface_root(objects, surface_id).unwrap_or(surface_id);
+        super::subsurface::restack(
+            &context.subsurface_stacks,
+            context.client_id,
+            &mut surfaces,
+            root,
+        );
+    }
     // Other windows this commit re-tiled carry their subsurfaces along.
     follow_anchors(&mut surfaces);
     if inserted && kind == SurfaceKind::Application && surface_workspace == input.active_workspace {

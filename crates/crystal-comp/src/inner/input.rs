@@ -69,10 +69,14 @@ pub(super) fn sync_surfaces_into_wm(hub: &mut InputHub, surfaces: &[SurfaceSnaps
             w.client_decorated = surface.client_decorated;
         }
     }
-    if hub.keyboard_focus.is_none() {
-        hub.keyboard_focus = hub.wm.focused();
-    } else if hub.wm.focused() != hub.keyboard_focus {
-        hub.wm.set_focused(hub.keyboard_focus);
+    // A grabbing popup with the keyboard is no window: its toplevel stays
+    // the focused one, and gets the keyboard back when the grab ends.
+    match hub.keyboard_focus {
+        None => hub.keyboard_focus = hub.wm.focused(),
+        Some(focus) if hub.wm.contains(focus) && hub.wm.focused() != Some(focus) => {
+            hub.wm.set_focused(Some(focus));
+        }
+        Some(_) => {}
     }
 }
 
@@ -95,13 +99,22 @@ pub(super) fn sync_wm_to_surfaces_and_configure(
         surface.fullscreen = w.fullscreen;
         surface.tiled = w.is_tiled(mode);
         surface.floating = w.floating;
-        if w.minimized {
-            continue;
-        }
-        if let Some(target) = hub.wm.target_content_rect(id) {
+        // Hidden windows are told they are suspended (xdg_toplevel v6),
+        // so they stop drawing frames nobody sees.
+        let suspended = w.minimized || w.workspace != hub.active_workspace || hub.session_locked;
+        let suspension_changed = if suspended {
+            hub.suspended.insert(id)
+        } else {
+            hub.suspended.remove(&id)
+        };
+        let mut configured = false;
+        if !w.minimized
+            && let Some(target) = hub.wm.target_content_rect(id)
+        {
             surface.x = target.x;
             surface.y = target.y;
             if (surface.width, surface.height) != (target.width, target.height) {
+                configured = true;
                 queue_input(
                     hub,
                     surface.client_id,
@@ -113,7 +126,20 @@ pub(super) fn sync_wm_to_surfaces_and_configure(
                 );
             }
         }
+        if suspension_changed && !configured {
+            queue_input(
+                hub,
+                surface.client_id,
+                RoutedInput::Configure {
+                    surface: surface.surface_id,
+                    width: surface.width,
+                    height: surface.height,
+                },
+            );
+        }
     }
+    hub.suspended
+        .retain(|id| surfaces.iter().any(|s| (s.client_id, s.surface_id) == *id));
     follow_anchors(surfaces);
 }
 
@@ -162,14 +188,24 @@ pub(super) fn anchor_root<'a>(
 pub(super) fn stack_keys(
     wm: &WindowManager,
     surfaces: &[SurfaceSnapshot],
-) -> Vec<((u8, u8, u64), bool)> {
+) -> Vec<((u8, u8, u64), i32)> {
     surfaces
         .iter()
-        .map(|surface| match anchor_root(surfaces, surface) {
-            Some(root) => (surface_stack_key(wm, root), true),
-            None => (surface_stack_key(wm, surface), false),
-        })
+        .map(|surface| subsurface_stack_key(wm, surfaces, surface))
         .collect()
+}
+
+/// A subsurface stacks with its root window, above or below it by its
+/// place in the tree.
+fn subsurface_stack_key(
+    wm: &WindowManager,
+    surfaces: &[SurfaceSnapshot],
+    surface: &SurfaceSnapshot,
+) -> ((u8, u8, u64), i32) {
+    match (anchor_root(surfaces, surface), surface.anchor) {
+        (Some(root), Some(anchor)) => (surface_stack_key(wm, root), anchor.z),
+        _ => (surface_stack_key(wm, surface), 0),
+    }
 }
 
 /// Moves anchored subsurfaces to their offsets from their roots.
@@ -226,9 +262,13 @@ pub(super) fn anchor_subsurface(
         .iter_mut()
         .find(|candidate| candidate.client_id == client && candidate.surface_id == surface)
     {
+        // Its place in the stack stays (`subsurface::restack` sets it); a
+        // new subsurface starts above its parent.
+        let z = snapshot.anchor.map_or(1, |anchor| anchor.z);
         snapshot.anchor = root.map(|(root, x, y)| SubsurfaceAnchor {
             root,
             offset: (snapshot.x - x, snapshot.y - y),
+            z,
         });
     }
 }
@@ -258,8 +298,10 @@ pub(super) fn begin_resize(
     if !edges.any() {
         return;
     }
-    let min_size = hub.wm.window(id).map_or((0, 0), |w| w.min_content_size);
-    let resize = ResizeDrag::new(id, pointer, start, edges, min_size);
+    let limits = hub.wm.window(id).map_or(((0, 0), (0, 0)), |w| {
+        (w.min_content_size, w.max_content_size)
+    });
+    let resize = ResizeDrag::new(id, pointer, start, edges, limits);
     hub.resize_anchor = Some(resize.anchor());
     hub.resize_hover = None;
     if let Some(w) = hub.wm.window_mut(id) {
@@ -464,13 +506,8 @@ pub(super) fn stacked_candidates<'a>(
             takes_input(surface) && anchor_root(surfaces, surface).is_none_or(takes_input)
         })
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|(index, surface)| {
-        let key = match anchor_root(surfaces, surface) {
-            Some(root) => (surface_stack_key(wm, root), true),
-            None => (surface_stack_key(wm, surface), false),
-        };
-        (key, *index)
-    });
+    candidates
+        .sort_by_key(|(index, surface)| (subsurface_stack_key(wm, surfaces, surface), *index));
     candidates.into_iter().rev().map(|(_, surface)| surface)
 }
 
@@ -1349,9 +1386,37 @@ pub(super) fn release_stale_pointer_lock(hub: &mut InputHub) {
     }
 }
 
+/// Ends the popup grab: every grabbing popup gets `popup_done`, topmost
+/// first. The keyboard focus is the caller's to move.
+pub(super) fn end_popup_grab(hub: &mut InputHub) {
+    for (client, popup, _) in std::mem::take(&mut hub.popup_grabs).into_iter().rev() {
+        queue_input(hub, client, RoutedInput::PopupDone { popup });
+    }
+}
+
+/// The keyboard target while `focus` is the focused window: the topmost
+/// grabbing popup when it belongs to that window's client.
+pub(super) fn popup_focus(hub: &InputHub, focus: Option<(u64, u32)>) -> Option<(u64, u32)> {
+    match (hub.popup_grabs.last(), focus) {
+        (Some(&(client, _, surface)), Some((focused, _))) if client == focused => {
+            Some((client, surface))
+        }
+        _ => focus,
+    }
+}
+
 pub(super) fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) {
+    // Focus moving to another client ends its popup grab.
+    if let Some(&(grab_client, _, _)) = hub.popup_grabs.first()
+        && focus.is_none_or(|(client, _)| client != grab_client)
+    {
+        end_popup_grab(hub);
+    }
     // A window with a modal dialog open hands the keyboard to the dialog.
     let focus = focus.map(|id| hub.wm.modal_target(id));
+    if let Some(id) = focus {
+        hub.attention.remove(&id);
+    }
     if focus == hub.keyboard_focus {
         return;
     }
@@ -1392,6 +1457,13 @@ pub(super) fn hub_pointer_x(hub: &InputHub) -> f64 {
 }
 pub(super) fn hub_pointer_y(hub: &InputHub) -> f64 {
     hub.pointer_y
+}
+
+/// Notes that `client` gets a `wl_touch.frame` with the next frame.
+pub(super) fn mark_touch(hub: &mut InputHub, client: u64) {
+    if !hub.touch_dirty.contains(&client) {
+        hub.touch_dirty.push(client);
+    }
 }
 
 pub(super) fn queue_input(hub: &mut InputHub, client: u64, event: RoutedInput) {

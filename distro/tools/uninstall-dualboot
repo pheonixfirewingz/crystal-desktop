@@ -1,0 +1,46 @@
+#!/bin/bash
+# Removes Crystal Linux from a dual-boot disk (run as root from the other OS):
+# its partitions (labels CrystalLinux*), its files in the ESP, and its UEFI
+# boot entry. Everything on its root partition is lost. The freed space is
+# left unallocated.
+#
+#   tools/uninstall-dualboot DISK [--esp DIR]
+set -euo pipefail
+die() { echo "uninstall-dualboot: $*" >&2; exit 1; }
+[[ $# -ge 1 ]] || { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+disk="$1"; shift
+esp=""
+[[ "${1:-}" == --esp ]] && esp="$2"
+[[ $EUID -eq 0 ]] || die "run as root"
+if [[ -z "$esp" ]]; then
+    for dir in /efi /boot/efi /boot; do
+        [[ "$(findmnt -no FSTYPE "$dir" 2>/dev/null)" == vfat ]] && { esp="$dir"; break; }
+    done
+fi
+[[ -n "$esp" ]] || die "no mounted ESP found; pass --esp DIR"
+
+# Crystal's own labels, and the empty B slots by their /usr partition types.
+usr_types="8484680c-9521-48c6-9c11-b0720656f69e 77ff5f63-e7b6-4633-acf4-1565b864c0e6 e7bb33fb-06cf-4e81-8273-e543b413e2e2"
+mapfile -t parts < <(lsblk -lnpo NAME,PARTLABEL,PARTTYPE "$disk" | awk -v usr="$usr_types" '
+    BEGIN { n = split(usr, t, " "); for (i = 1; i <= n; i++) slot[t[i]] = 1 }
+    $2 ~ /^CrystalLinux/ || ($2 == "_empty" && ($3 in slot)) { print $1 " " $2 }')
+echo "partitions to delete on $disk:"
+for p in "${parts[@]}"; do echo "    $p"; done
+echo "ESP files: $esp/EFI/Linux/CrystalLinux_*.efi, $esp/EFI/systemd, $esp/loader/entries/crystal-dualboot-*"
+read -r -p "Type yes to remove Crystal Linux and its data: " answer
+[[ "$answer" == yes ]] || die "cancelled"
+for p in "${parts[@]}"; do
+    dev="${p%% *}"
+    findmnt -S "$dev" >/dev/null && die "$dev is mounted"
+    num="$(cat "/sys/class/block/$(basename "$dev")/partition")"
+    sfdisk --no-reread --delete "$disk" "$num"
+done
+partx -u "$disk" || true
+rm -f "$esp"/EFI/Linux/CrystalLinux_*.efi "$esp"/loader/entries/crystal-dualboot-*.conf \
+    "$esp"/loader/credentials/crystal-linux.signing-key.cred
+rm -rf "$esp/crystal-linux" "$esp/EFI/crystal-linux"
+rm -rf "$esp/EFI/systemd"
+for n in $(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* Crystal Linux.*/\1/p'); do
+    efibootmgr --quiet --bootnum "$n" --delete-bootnum
+done
+echo "removed Crystal Linux"

@@ -1,0 +1,16 @@
+# One Crystal Linux entry in the boot menu (crystal-linux-prune-boot).
+# multi-user.target pulls it in; DefaultDependencies=no keeps that target
+# from ordering itself after this unit, which would loop through
+# boot-complete.target (it waits for multi-user.target).
+[Unit]
+Description=Remove older Crystal Linux boot entries
+DefaultDependencies=no
+Requires=boot-complete.target
+After=boot-complete.target systemd-bless-boot.service
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/sys/firmware/efi/efivars
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/crystal-linux/crystal-linux-prune-boot

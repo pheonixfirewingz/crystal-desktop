@@ -1,6 +1,6 @@
 //! Minimal isolated inner Wayland server for Crystal clients.
 use crate::a11y::{self, A11yConn, A11yHub, ConsumerKind, SharedHub};
-use crate::desktop::{ClientBuffer, DamageHistory, InputEvent};
+use crate::desktop::{ClientBuffer, ClientCursor, DamageHistory, InputEvent, ScrollSource};
 use crate::overview::{AltTab, Overview};
 use crate::phone::{self, Switcher, SwitcherScene};
 use crate::sync::Locked;
@@ -30,40 +30,46 @@ mod clipboard;
 mod clipboard_send;
 mod color_management;
 mod commit;
+mod constraints;
 mod dispatch;
 mod events;
+mod fifo;
+mod foreign;
 mod globals;
 mod input;
 mod input_method;
 mod presentation_hints;
+mod subsurface;
+mod tablet;
 pub use clipboard::WindowIcon;
 pub use color_management::OutputDescription;
 pub use commit::initial_window_size;
 
 use self::commit::{
-    commit_surface, configure_window, configured_size_for_new_window, frame_of, popup_bounds,
-    popup_geometry, retire_dmabuf, unpack_size, xdg_role_surface,
+    configure_window, configured_size_for_new_window, frame_of, popup_bounds, popup_geometry,
+    retire_dmabuf, unpack_size, xdg_role_surface,
 };
 use self::dispatch::{
     dispatch, move_dragged_toplevel, send_pending_dmabuf_feedback, unmap_surface,
 };
 use self::input::{
     abandon_gestures, anchor_subsurface, apply_home_gesture, begin_resize, close_panel, close_view,
-    content_rect, end_resize, follow_anchors, hit_menu, hit_surface, hit_window, hub_pointer_x,
-    hub_pointer_y, keyboard_target, lock_session, open_alt_tab, open_overview, open_switcher,
-    phone_go_home, pointer_lock_allowed, queue_input, refresh_resize_hover, refresh_views,
-    release_stale_pointer_lock, resize_hit, route_alt_tab_input, route_overview_input,
-    route_switcher_input, send_resize_configure, set_keyboard_focus, set_keyboard_grab,
-    settle_resize, stack_keys, stacked_candidates, sync_surfaces_into_wm,
-    sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize, toggle_start,
-    track_held, unlock_session, update_pointer_focus,
+    content_rect, end_popup_grab, end_resize, follow_anchors, hit_menu, hit_surface, hit_window,
+    hub_pointer_x, hub_pointer_y, keyboard_target, lock_session, mark_touch, open_alt_tab,
+    open_overview, open_switcher, phone_go_home, pointer_lock_allowed, popup_focus, queue_input,
+    refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
+    route_alt_tab_input, route_overview_input, route_switcher_input, send_resize_configure,
+    set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
+    sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize,
+    toggle_start, track_held, unlock_session, update_pointer_focus,
 };
 
 use self::a11y_dispatch::{
     dispatch_a11y_consumer, dispatch_a11y_provider, send_a11y_state, truncate_utf8, with_a11y,
 };
 use self::buffer::{
-    MAX_DAMAGE_EXTENT, read_buffer_rows, read_trimmed, read_viewport_shm, read_whole, union_damage,
+    MAX_DAMAGE_EXTENT, read_buffer_rows, read_transformed_shm, read_trimmed, read_viewport_shm,
+    read_whole, union_damage,
 };
 use self::clipboard::{
     ClipboardCapture, ClipboardEvent, ClipboardHub, DragDescriptor, DraggedToplevel,
@@ -72,8 +78,9 @@ use self::clipboard::{
     send_primary_selection_offer, send_selection_offer, set_drag_copy, spawn_clipboard_capture,
 };
 use self::events::{
-    integer_output_scale, send_capture_results, send_output, send_pending_input,
-    send_pending_keymap, send_pending_output, send_shell_state, send_theme_state,
+    OutputState, integer_output_scale, send_capture_results, send_output, send_pending_input,
+    send_pending_keymap, send_pending_output, send_shell_state, send_surface_outputs,
+    send_theme_state, send_xdg_output,
 };
 use self::globals::{GlobalOffer, announce_globals, run_security_context_listener};
 
@@ -129,6 +136,21 @@ const GLOBAL_TEARING_CONTROL: u32 = 39;
 const GLOBAL_INPUT_METHOD: u32 = 40;
 /// `zwp_virtual_keyboard_manager_v1`, offered only to `crystal-ime`.
 const GLOBAL_VIRTUAL_KEYBOARD: u32 = 41;
+const GLOBAL_FIXES: u32 = 42;
+const GLOBAL_XDG_OUTPUT: u32 = 43;
+const GLOBAL_POINTER_WARP: u32 = 44;
+const GLOBAL_FIFO: u32 = 45;
+const GLOBAL_COMMIT_TIMING: u32 = 46;
+const GLOBAL_FOREIGN_EXPORTER_V1: u32 = 47;
+const GLOBAL_FOREIGN_IMPORTER_V1: u32 = 48;
+const GLOBAL_FOREIGN_EXPORTER_V2: u32 = 49;
+const GLOBAL_FOREIGN_IMPORTER_V2: u32 = 50;
+const GLOBAL_XDG_SESSION_MANAGER: u32 = 51;
+const GLOBAL_INPUT_TIMESTAMPS: u32 = 52;
+const GLOBAL_BACKGROUND_EFFECT: u32 = 53;
+const GLOBAL_COLOR_REPRESENTATION: u32 = 54;
+const GLOBAL_POINTER_GESTURES: u32 = 55;
+const GLOBAL_TABLET_MANAGER: u32 = 56;
 
 /// `crystal_capture_v1`: the only way pixels leave the compositor, offered
 /// only to the root-owned `crystal-capture` next to the compositor.
@@ -183,7 +205,7 @@ pub struct SecurityContext {
     pub instance_id: Option<String>,
 }
 /// `zwp_linux_dmabuf_v1` version 4 adds format feedback; 3 lists formats.
-const LINUX_DMABUF_VERSION: u32 = 4;
+const LINUX_DMABUF_VERSION: u32 = 6;
 /// Client dma-bufs are capped like SHM buffers.
 const MAX_DMABUF_EXTENT: i32 = 16384;
 /// Media key presses queued for the shell before older ones are dropped.
@@ -359,6 +381,84 @@ struct Keymap {
 /// Clients repeat keys themselves; this is the default rate and delay.
 const DEFAULT_REPEAT: (i32, i32) = (25, 600);
 
+/// A routed event and when it was routed, in microseconds on the
+/// monotonic clock (the clock Wayland event times use).
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
+struct Timed {
+    usec: u64,
+    event: RoutedInput,
+}
+
+/// One client's routed events, oldest first.
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
+struct InputQueue(VecDeque<Timed>);
+
+impl InputQueue {
+    /// Queues `event`, stamped now.
+    fn push_back(&mut self, event: RoutedInput) {
+        let usec = crystal_sys::time::monotonic().as_micros() as u64;
+        self.0.push_back(Timed { usec, event });
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &RoutedInput> {
+        self.0.iter().map(|timed| &timed.event)
+    }
+
+    #[cfg(test)]
+    fn front(&self) -> Option<&RoutedInput> {
+        self.0.front().map(|timed| &timed.event)
+    }
+}
+
+#[cfg(test)]
+impl From<InputQueue> for Vec<RoutedInput> {
+    fn from(queue: InputQueue) -> Self {
+        queue.0.into_iter().map(|timed| timed.event).collect()
+    }
+}
+
+/// Shows `image` as `client`'s pointer, with `hotspot` in logical pixels.
+fn publish_cursor(hub: &mut InputHub, client: u64, image: CursorImage, hotspot: (i32, i32)) {
+    let (pixels, width, height, scale) = image;
+    hub.cursor_generation = hub.cursor_generation.wrapping_add(1);
+    hub.client_cursor = Some((
+        client,
+        ClientCursor {
+            pixels,
+            width,
+            height,
+            scale,
+            hotspot,
+            generation: hub.cursor_generation,
+        },
+    ));
+}
+
+/// Now, as a Wayland event time in milliseconds.
+fn now_msec() -> u32 {
+    crystal_sys::time::monotonic().as_millis() as u32
+}
+
+impl Timed {
+    /// The event time in milliseconds, as `wl_pointer` and `wl_keyboard`
+    /// carry it (wrapping, as the protocol allows).
+    fn msec(self) -> u32 {
+        (self.usec / 1000) as u32
+    }
+}
+
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug))]
 enum RoutedInput {
@@ -381,6 +481,12 @@ enum RoutedInput {
     PointerAxis {
         axis: u32,
         value: f64,
+        source: ScrollSource,
+        v120: i32,
+        inverted: bool,
+    },
+    PointerAxisStop {
+        axis: u32,
     },
     RelativePointerMotion {
         dx: f64,
@@ -393,6 +499,41 @@ enum RoutedInput {
     PointerUnconstrain {
         surface: u32,
     },
+    /// The compositor moved the pointer within the focused surface
+    /// (`wl_pointer.warp`, version 11), surface-local.
+    PointerWarp {
+        x: f64,
+        y: f64,
+    },
+    /// A touchpad gesture on `surface`, which had the pointer when it
+    /// began (`zwp_pointer_gestures_v1`).
+    Gesture {
+        gesture: crystal_sys::input::Gesture,
+        surface: u32,
+    },
+    /// Touchscreen contacts on this client's `surface` (`wl_touch`),
+    /// surface-local.
+    TouchDown {
+        id: i32,
+        surface: u32,
+        x: f64,
+        y: f64,
+    },
+    TouchMotion {
+        id: i32,
+        surface: u32,
+        x: f64,
+        y: f64,
+    },
+    TouchUp {
+        id: i32,
+    },
+    TouchFrame,
+    TouchCancel,
+    /// `wl_seat.capabilities` changed: a touchscreen came or went.
+    SeatCapabilities,
+    /// A drawing tablet or tool event.
+    Tablet(tablet::Routed),
     KeyboardEnter {
         surface: u32,
     },
@@ -411,6 +552,10 @@ enum RoutedInput {
     },
     Close {
         surface: u32,
+    },
+    /// `xdg_popup.popup_done`: the grab ended.
+    PopupDone {
+        popup: u32,
     },
     Configure {
         surface: u32,
@@ -446,6 +591,8 @@ struct ResizeDrag {
     edges: ResizeEdges,
     /// Minimum logical content size (`max(MIN_CONTENT_*, set_min_size)`).
     min_size: (u32, u32),
+    /// Maximum logical content size (`set_max_size`; zero: none).
+    max_size: (u32, u32),
     /// The size the pointer asks for now.
     desired: (u32, u32),
     /// The size of the last configure sent.
@@ -462,7 +609,7 @@ impl ResizeDrag {
         pointer: (f64, f64),
         start: Rect,
         edges: ResizeEdges,
-        min_size: (u32, u32),
+        (min_size, max_size): ((u32, u32), (u32, u32)),
     ) -> Self {
         Self {
             client: id.0,
@@ -475,6 +622,7 @@ impl ResizeDrag {
                 min_size.0.max(wm::MIN_CONTENT_WIDTH),
                 min_size.1.max(wm::MIN_CONTENT_HEIGHT),
             ),
+            max_size,
             desired: (start.width, start.height),
             sent: (start.width, start.height),
             in_flight: false,
@@ -499,9 +647,17 @@ impl ResizeDrag {
         } else if self.edges.bottom {
             height += dy;
         }
+        let limit = |value: i32, min: u32, max: u32| {
+            let value = if max > 0 {
+                value.min(max as i32)
+            } else {
+                value
+            };
+            value.max(min as i32) as u32
+        };
         (
-            width.max(self.min_size.0 as i32) as u32,
-            height.max(self.min_size.1 as i32) as u32,
+            limit(width, self.min_size.0, self.max_size.0),
+            limit(height, self.min_size.1, self.max_size.1),
         )
     }
 
@@ -549,7 +705,7 @@ struct MoveDrag {
 
 #[derive(Default)]
 struct InputHub {
-    queues: HashMap<u64, VecDeque<RoutedInput>>,
+    queues: HashMap<u64, InputQueue>,
     client_pids: HashMap<u64, u32>,
     pointer_focus: Option<(u64, u32)>,
     keyboard_focus: Option<(u64, u32)>,
@@ -595,6 +751,13 @@ struct InputHub {
     /// Volume, microphone, and backlight key presses for the shell.
     media_keys: VecDeque<u32>,
     window_menu_requests: VecDeque<(u64, u32, i32, i32)>,
+    /// Popups holding an `xdg_popup.grab`, bottom first: client, popup
+    /// object, popup surface. All belong to one client.
+    popup_grabs: Vec<(u64, u32, u32)>,
+    /// A button whose press dismissed the popups; its release is dropped.
+    popup_dismiss_button: Option<u32>,
+    /// Windows last told they are suspended (hidden).
+    suspended: HashSet<(u64, u32)>,
     reserved_bottom: u32,
     reserved_top: u32,
     shell_ready: bool,
@@ -640,6 +803,12 @@ struct InputHub {
     pending_group_change: Option<u32>,
     /// Client-requested cursor shape (`wp_cursor_shape_device_v1.set_shape`).
     client_cursor_shape: Option<(u64, CursorShape)>,
+    /// The surface a client set as its pointer image, with the hotspot.
+    cursor_surface: Option<(u64, u32, (i32, i32))>,
+    /// That surface's committed image.
+    client_cursor: Option<(u64, ClientCursor)>,
+    /// Bumped for every new client pointer image.
+    cursor_generation: u64,
     /// Active `zwp_idle_inhibitor_v1` objects: `(client_id, inhibitor_id, surface_id)`.
     idle_inhibitors: Vec<(u64, u32, u32)>,
     /// Active XDG portal `Inhibit` idle/suspend inhibition reported by `crystal-shell`.
@@ -683,10 +852,32 @@ struct InputHub {
     shortcut_inhibitors: HashSet<(u64, u32)>,
     /// Active pointer lock (`zwp_locked_pointer_v1`): `(client_id, surface_id)`.
     pointer_lock: Option<(u64, u32)>,
-    /// Valid `xdg_activation_v1` tokens waiting to be consumed.
-    activation_tokens: HashSet<String>,
-    /// Counter for generating unique `xdg_activation_v1` token strings.
-    next_activation_token: u64,
+    /// The surface confining the pointer, and to where.
+    pointer_confine: Option<constraints::Confinement>,
+    /// Where an ended lock's cursor position hint puts the pointer, for the
+    /// backend to move it (logical output coordinates).
+    pointer_warp: Option<(f64, f64)>,
+    /// `xdg_activation_v1` tokens issued in answer to the user's input,
+    /// with when: only these may take the focus.
+    activation_tokens: HashMap<String, Instant>,
+    /// The surface a touchpad gesture began on, until it ends.
+    gesture_target: Option<(u64, u32)>,
+    /// A touchscreen is attached: seats offer `wl_touch`.
+    touch_available: bool,
+    /// Clients holding `wl_touch` objects, with how many. Touches on
+    /// anyone else become pointer clicks.
+    touch_clients: HashMap<u64, u32>,
+    /// Contacts down on a touch client: its window and where it is.
+    touch_points: HashMap<i32, (u64, u32, i32, i32)>,
+    /// Clients whose touch points changed since the last `wl_touch.frame`.
+    touch_dirty: Vec<u64>,
+    /// Drawing tablets and the tools in range.
+    tablets: tablet::Hub,
+    /// Toplevels exported through `xdg-foreign`, by handle.
+    foreign: foreign::Exports,
+    /// Windows that asked for the focus without such a token: the taskbar
+    /// marks them until they get it.
+    attention: HashSet<(u64, u32)>,
     /// Pending maximize-button hover deadline for opening the Snap Layouts popover.
     snap_hover: Option<(wm::WindowId, Rect, Instant)>,
     /// Open Windows 11-style Snap Layouts popover.
@@ -705,8 +896,10 @@ struct InputHub {
     session_restore: bool,
     /// Persisted window session store (`xx_session_manager_v1` + fallback).
     session_store: crate::session::SessionStore,
-    /// Counter for generating unique `xx_session_v1` session IDs.
+    /// Counter for session ids when there is no randomness.
     next_session_id: u64,
+    /// The client holding each session now (bounded).
+    session_owners: HashMap<String, u64>,
     /// Active `(session_id, toplevel_name)` bindings for open windows.
     session_bindings: HashMap<wm::WindowId, (String, String)>,
     /// Restored window placement queued by `xx_session_v1.restore_toplevel` before first commit.
@@ -802,6 +995,9 @@ pub struct SubsurfaceAnchor {
     pub root: u32,
     /// From the root's `(x, y)`.
     pub offset: (i32, i32),
+    /// Its place in the tree's stack, counted from the root (negative:
+    /// below it, `wl_subsurface.place_below`).
+    pub z: i32,
 }
 
 /// Rectangles `(x, y, width, height)` a surface takes input in.
@@ -860,6 +1056,9 @@ pub struct WindowInfo {
     pub pid: u32,
     /// The toplevel's own icon, shown in the taskbar.
     pub icon: Option<Arc<WindowIcon>>,
+    /// It asked for the focus without the user's say-so
+    /// (`xdg_activation_v1` without a valid token).
+    pub attention: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowAction {
@@ -883,7 +1082,6 @@ pub struct InnerServer {
     presentation: Arc<AtomicU64>,
     /// When the latest frame was presented, in nanoseconds on
     /// `crystal_sys::time::monotonic` (the `wp_presentation` clock).
-    presented_at: Arc<AtomicU64>,
     keymap: Arc<Mutex<Option<Keymap>>>,
     /// Key repeat for keymaps set later (see `set_repeat_info`).
     repeat: Mutex<(i32, i32)>,
@@ -915,7 +1113,6 @@ impl InnerServer {
         let surfaces = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let presentation = Arc::new(AtomicU64::new(0));
-        let presented_at = Arc::new(AtomicU64::new(0));
         let keymap = Arc::new(Mutex::new(None));
         let output_size = Arc::new(AtomicU64::new((1280u64 << 32) | 720));
         let physical_output_size = Arc::new(AtomicU64::new((1280u64 << 32) | 720));
@@ -935,7 +1132,6 @@ impl InnerServer {
         let thread_surfaces = Arc::clone(&surfaces);
         let thread_stop = Arc::clone(&stop);
         let thread_presentation = Arc::clone(&presentation);
-        let thread_presented_at = Arc::clone(&presented_at);
         let thread_keymap = Arc::clone(&keymap);
         let thread_output_size = Arc::clone(&output_size);
         let thread_physical_output_size = Arc::clone(&physical_output_size);
@@ -959,7 +1155,6 @@ impl InnerServer {
                             bell: Arc::clone(&thread_bell),
                             surfaces: Arc::clone(&thread_surfaces),
                             presentation: Arc::clone(&thread_presentation),
-                            presented_at: Arc::clone(&thread_presented_at),
                             keymap: Arc::clone(&thread_keymap),
                             output_size: Arc::clone(&thread_output_size),
                             physical_output_size: Arc::clone(&thread_physical_output_size),
@@ -1004,7 +1199,6 @@ impl InnerServer {
             stop,
             thread: Some(thread),
             presentation,
-            presented_at,
             keymap,
             repeat: Mutex::new(DEFAULT_REPEAT),
             output_size,
@@ -1218,7 +1412,6 @@ impl InnerServer {
             bell: Arc::clone(&self.bell),
             surfaces: Arc::clone(&self.surfaces),
             presentation: Arc::clone(&self.presentation),
-            presented_at: Arc::clone(&self.presented_at),
             keymap: Arc::clone(&self.keymap),
             output_size: Arc::clone(&self.output_size),
             physical_output_size: Arc::clone(&self.physical_output_size),
@@ -1396,6 +1589,7 @@ impl InnerServer {
                     floating,
                     always_on_top,
                     pip,
+                    attention: input.attention.contains(&id),
                     pid: input
                         .client_pids
                         .get(&window.client_id)
@@ -1546,12 +1740,117 @@ impl InnerServer {
         }
         CursorShape::Arrow
     }
+    /// The focused client's own pointer image, when it set one and no
+    /// compositor shape (a resize arrow, a hidden pointer) takes over.
+    pub fn client_cursor(&self) -> Option<ClientCursor> {
+        let hub = self.input.locked();
+        if hub.pointer_lock.is_some() || hub.resizing.is_some() || hub.resize_hover.is_some() {
+            return None;
+        }
+        let (client, cursor) = hub.client_cursor.as_ref()?;
+        let focused = hub.pointer_focus.is_some_and(|(focus, _)| focus == *client);
+        let shaped = hub
+            .client_cursor_shape
+            .is_some_and(|(shaped, _)| shaped == *client);
+        (focused && !shaped).then(|| cursor.clone())
+    }
     /// Whether a client holds the pointer locked (`zwp_locked_pointer_v1`):
     /// the backend then keeps the pointer still and reports only deltas.
     pub fn pointer_locked(&self) -> bool {
         let hub = self.input.locked();
         hub.pointer_lock
             .is_some_and(|(client, _)| pointer_lock_allowed(&hub, client))
+    }
+    /// Where a client confines the pointer (`zwp_confined_pointer_v1`), in
+    /// logical output coordinates, while it may.
+    pub fn pointer_confinement(&self) -> Option<Arc<[Rect]>> {
+        let surfaces = self.surfaces.locked();
+        let hub = self.input.locked();
+        let confine = hub.pointer_confine.as_ref()?;
+        if !pointer_lock_allowed(&hub, confine.client) {
+            return None;
+        }
+        let window = surfaces
+            .iter()
+            .find(|s| s.client_id == confine.client && s.surface_id == confine.surface)?;
+        Some(
+            confine
+                .rects
+                .iter()
+                .map(|rect| Rect {
+                    x: window.x + rect.x,
+                    y: window.y + rect.y,
+                    ..*rect
+                })
+                .collect(),
+        )
+    }
+    /// A touchscreen came or went: seats offer `wl_touch` or stop.
+    pub fn set_touch_available(&self, available: bool) {
+        let mut hub = self.input.locked();
+        if std::mem::replace(&mut hub.touch_available, available) == available {
+            return;
+        }
+        let clients: Vec<u64> = self.bell.clients.locked().keys().copied().collect();
+        for &client in &clients {
+            queue_input(&mut hub, client, RoutedInput::SeatCapabilities);
+        }
+        drop(hub);
+        for client in clients {
+            self.bell.ring(client);
+        }
+    }
+
+    /// Whether a touch at `(x, y)` (logical) lands in the content of a
+    /// window whose client takes touch. Anywhere else (Crystal's title
+    /// bars, the shell, clients without `wl_touch`, modal shell state) the
+    /// caller turns it into pointer input.
+    pub fn wants_touch(&self, x: f64, y: f64) -> bool {
+        let surfaces = self.surfaces.locked();
+        let hub = self.input.locked();
+        if hub.active_panel.is_some()
+            || hub.switcher.is_some()
+            || hub.alt_tab.is_some()
+            || hub.overview.is_some()
+            || hub.home_swipe.is_some()
+            || !hub.popup_grabs.is_empty()
+        {
+            return false;
+        }
+        hit_window(&surfaces, &hub.wm, hub.active_workspace, x, y).is_some_and(
+            |(client, _, _, local_y)| local_y >= 0.0 && hub.touch_clients.get(&client) > Some(&0),
+        )
+    }
+
+    /// Where a lock that ended (its cursor position hint) or a
+    /// `wp_pointer_warp_v1` request put the pointer, once, in logical
+    /// output coordinates.
+    /// Whether a tablet tool at `(x, y)` (logical) is over the content of
+    /// a window whose client takes tablet input. Anywhere else the caller
+    /// makes the tool a pointer.
+    pub fn wants_tablet(&self, x: f64, y: f64) -> bool {
+        let surfaces = self.surfaces.locked();
+        let hub = self.input.locked();
+        tablet::target(&hub, &surfaces, x, y).is_some()
+    }
+
+    pub fn take_pointer_warp(&self) -> Option<(f64, f64)> {
+        let surfaces = self.surfaces.locked();
+        let mut hub = self.input.locked();
+        let warp = hub.pointer_warp.take()?;
+        hub.pointer_x = warp.0;
+        hub.pointer_y = warp.1;
+        // The client under the pointer learns where it is now.
+        if let Some((client, surface)) = hub.pointer_focus
+            && let Some(window) = surfaces
+                .iter()
+                .find(|s| s.client_id == client && s.surface_id == surface)
+        {
+            let (x, y) = (warp.0 - f64::from(window.x), warp.1 - f64::from(window.y));
+            queue_input(&mut hub, client, RoutedInput::PointerWarp { x, y });
+            self.bell.ring(client);
+        }
+        Some(warp)
     }
     /// Whether any client currently holds an active `zwp_idle_inhibitor_v1` or
     /// XDG portal `Inhibit` session.
@@ -1886,15 +2185,32 @@ impl InnerServer {
         self.bell.frame_wanted.store(false, Ordering::Release);
         std::mem::take(&mut *self.bell.frame_surfaces.locked())
     }
-    pub fn presented(&self) {
+    /// A frame was drawn (or a frame interval passed): frame callbacks
+    /// waiting for it are released. Returns its number, for
+    /// [`Self::frame_shown`].
+    pub fn presented(&self) -> u64 {
         // Every waiting callback is released below.
         self.take_frame_surfaces();
-        // Stamped before the count, so a client that sees the new count
-        // reads this frame's time (or a later one), never an older one.
-        let now = crystal_sys::time::monotonic().as_nanos() as u64;
-        self.presented_at.store(now, Ordering::Release);
-        self.presentation.fetch_add(1, Ordering::Release);
+        let frame = self.presentation.fetch_add(1, Ordering::Release) + 1;
         // Only clients holding callbacks, feedback, or buffers wake.
+        self.bell.ring_frame_waiters();
+        frame
+    }
+
+    /// The frame [`Self::presented`] numbered `frame` reached the screen:
+    /// presentation feedback for the content it showed goes out, with
+    /// when and how it was shown, and the display's refresh interval.
+    pub fn frame_shown(&self, frame: u64, shown: crate::desktop::PresentedFrame, refresh_mhz: u32) {
+        let refresh_ns = if refresh_mhz == 0 {
+            0
+        } else {
+            (1_000_000_000_000u64 / u64::from(refresh_mhz)).min(u64::from(u32::MAX)) as u32
+        };
+        *self.bell.shown.locked() = ShownFrame {
+            frame,
+            shown: Some(shown),
+            refresh_ns,
+        };
         self.bell.ring_frame_waiters();
     }
     /// Converts physical output pixels to logical desktop coordinates at
@@ -2399,8 +2715,8 @@ impl InnerServer {
                                     && surface.surface_id == icon
                             })
                         {
-                            surface.x = x as i32;
-                            surface.y = y as i32;
+                            surface.x = x as i32 + drag.icon_offset.0;
+                            surface.y = y as i32 + drag.icon_offset.1;
                         }
                         // The attached toplevel follows the pointer and is
                         // never a drop target.
@@ -2668,6 +2984,24 @@ impl InnerServer {
             InputEvent::PointerButton { button, pressed } => {
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
+                // A click outside the client holding a popup grab closes
+                // its popups and goes nowhere else (xdg_popup.grab).
+                if !pressed && hub.popup_dismiss_button == Some(button) {
+                    hub.popup_dismiss_button = None;
+                    return;
+                }
+                if pressed
+                    && let Some(&(grab_client, _, _)) = hub.popup_grabs.first()
+                    && hub
+                        .pointer_focus
+                        .is_none_or(|(client, _)| client != grab_client)
+                {
+                    end_popup_grab(&mut hub);
+                    let next = hub.wm.focused();
+                    set_keyboard_focus(&mut hub, next);
+                    hub.popup_dismiss_button = Some(button);
+                    return;
+                }
                 hub.super_tap = false;
                 hub.snap_hover = None;
                 if let Some(popup) = hub.snap_popup
@@ -3101,7 +3435,111 @@ impl InnerServer {
                     );
                 }
             }
-            InputEvent::PointerAxis { axis, value } => {
+            InputEvent::Gesture(gesture) => {
+                use crystal_sys::input::Gesture;
+                let begins = matches!(
+                    gesture,
+                    Gesture::SwipeBegin { .. }
+                        | Gesture::PinchBegin { .. }
+                        | Gesture::HoldBegin { .. }
+                );
+                if begins {
+                    hub.gesture_target = hub.pointer_focus;
+                }
+                let Some((client, surface)) = hub.gesture_target else {
+                    return;
+                };
+                if matches!(
+                    gesture,
+                    Gesture::SwipeEnd { .. } | Gesture::PinchEnd { .. } | Gesture::HoldEnd { .. }
+                ) {
+                    hub.gesture_target = None;
+                }
+                queue_input(&mut hub, client, RoutedInput::Gesture { gesture, surface });
+            }
+            InputEvent::TouchDown { id, x, y } => {
+                const MAX_TOUCH_POINTS: usize = 16;
+                let hit = hit_window(&surfaces, &hub.wm, hub.active_workspace, x, y).filter(
+                    |&(client, _, _, local_y)| {
+                        local_y >= 0.0 && hub.touch_clients.get(&client) > Some(&0)
+                    },
+                );
+                let Some((client, surface, local_x, local_y)) = hit else {
+                    return;
+                };
+                if hub.touch_points.len() >= MAX_TOUCH_POINTS {
+                    return;
+                }
+                let origin = ((x - local_x) as i32, (y - local_y) as i32);
+                hub.touch_points
+                    .insert(id, (client, surface, origin.0, origin.1));
+                // A touch raises and focuses its window, as a click does.
+                if let Some(index) = surfaces.iter().position(|window| {
+                    window.client_id == client
+                        && window.surface_id == surface
+                        && window.kind == SurfaceKind::Application
+                }) {
+                    let window = surfaces.remove(index);
+                    surfaces.push(window);
+                    hub.wm.set_focused(Some((client, surface)));
+                    set_keyboard_focus(&mut hub, Some((client, surface)));
+                }
+                mark_touch(&mut hub, client);
+                queue_input(
+                    &mut hub,
+                    client,
+                    RoutedInput::TouchDown {
+                        id,
+                        surface,
+                        x: local_x,
+                        y: local_y,
+                    },
+                );
+            }
+            InputEvent::TouchMotion { id, x, y } => {
+                if let Some(&(client, surface, origin_x, origin_y)) = hub.touch_points.get(&id) {
+                    let (x, y) = (x - f64::from(origin_x), y - f64::from(origin_y));
+                    let routed = RoutedInput::TouchMotion { id, surface, x, y };
+                    mark_touch(&mut hub, client);
+                    queue_input(&mut hub, client, routed);
+                }
+            }
+            InputEvent::TouchUp { id } => {
+                if let Some((client, ..)) = hub.touch_points.remove(&id) {
+                    mark_touch(&mut hub, client);
+                    queue_input(&mut hub, client, RoutedInput::TouchUp { id });
+                }
+            }
+            InputEvent::Tablet(event) => tablet::route(&mut hub, &mut surfaces, event),
+            InputEvent::TouchFrame | InputEvent::TouchCancel => {
+                let cancel = event == InputEvent::TouchCancel;
+                let mut clients = std::mem::take(&mut hub.touch_dirty);
+                if cancel {
+                    clients.extend(hub.touch_points.drain().map(|(_, (client, ..))| client));
+                    clients.sort_unstable();
+                    clients.dedup();
+                }
+                for client in clients {
+                    let routed = if cancel {
+                        RoutedInput::TouchCancel
+                    } else {
+                        RoutedInput::TouchFrame
+                    };
+                    queue_input(&mut hub, client, routed);
+                }
+            }
+            InputEvent::PointerAxisStop { axis } => {
+                if let Some((client, _)) = hub.pointer_focus {
+                    queue_input(&mut hub, client, RoutedInput::PointerAxisStop { axis });
+                }
+            }
+            InputEvent::PointerAxis {
+                axis,
+                value,
+                source,
+                v120,
+                inverted,
+            } => {
                 if hub.super_down && value.abs() > 0.01 {
                     let delta = if value > 0.0 { 1 } else { -1 };
                     if hub.wm.step_workspace(delta, output, reserved, now) {
@@ -3114,7 +3552,17 @@ impl InnerServer {
                     return;
                 }
                 if let Some((client, _)) = hub.pointer_focus {
-                    queue_input(&mut hub, client, RoutedInput::PointerAxis { axis, value });
+                    queue_input(
+                        &mut hub,
+                        client,
+                        RoutedInput::PointerAxis {
+                            axis,
+                            value,
+                            source,
+                            v120,
+                            inverted,
+                        },
+                    );
                 }
             }
             InputEvent::Key { key, pressed } => {
@@ -3675,6 +4123,9 @@ enum Object {
         fullscreen: bool,
         /// `set_parent`: the xdg_toplevel this one is transient for.
         parent: Option<u32>,
+        /// `zxdg_imported.set_parent_of`: another client's window this one
+        /// is transient for, with the import that set it.
+        foreign_parent: Option<(u32, wm::WindowId)>,
         /// An `xdg_dialog_v1` exists for this toplevel.
         dialog: bool,
         /// `xdg_dialog_v1.set_modal`.
@@ -3687,6 +4138,8 @@ enum Object {
         tag: String,
         /// `xdg_toplevel.set_min_size`: minimum logical content size (0 = unset).
         min_size: (u32, u32),
+        /// `xdg_toplevel.set_max_size`: maximum logical content size (0 = unset).
+        max_size: (u32, u32),
     },
     XdgPopup {
         xdg_surface: u32,
@@ -3717,6 +4170,8 @@ enum Object {
         parent: u32,
         x: i32,
         y: i32,
+        /// `set_position` waiting for the parent's commit.
+        pending_position: Option<(i32, i32)>,
         synchronized: bool,
     },
     DecorationManager,
@@ -3781,8 +4236,11 @@ enum Object {
     DmabufParams {
         planes: Vec<DmabufPlane>,
         used: bool,
+        /// The `zwp_linux_dmabuf_v1` version it came from.
+        version: u32,
     },
     DmabufFeedback {
+        version: u32,
         /// The surface the feedback is for (`get_surface_feedback`).
         surface: Option<u32>,
         /// The scan-out tranche was sent last.
@@ -3790,6 +4248,57 @@ enum Object {
     },
     DmabufBuffer(Arc<ClientBuffer>),
     Presentation,
+    /// `wl_fixes`.
+    Fixes,
+    PointerWarp,
+    FifoManager,
+    /// `surface` is `None` once the surface is destroyed.
+    Fifo {
+        surface: Option<u32>,
+    },
+    CommitTimingManager,
+    CommitTimer {
+        surface: Option<u32>,
+    },
+    InputTimestampsManager,
+    BackgroundEffectManager,
+    ColorRepresentationManager,
+    /// `surface` is `None` once the surface is destroyed.
+    ColorRepresentation {
+        surface: Option<u32>,
+    },
+    /// `surface` is `None` once the surface is destroyed.
+    BackgroundEffect {
+        surface: Option<u32>,
+    },
+    /// Stamps the events of the pointer or keyboard `target`.
+    InputTimestamps {
+        target: u32,
+    },
+    ForeignExporter {
+        v2: bool,
+    },
+    ForeignImporter {
+        v2: bool,
+    },
+    ForeignExported {
+        v2: bool,
+        /// Empty when nothing could be exported.
+        handle: String,
+    },
+    /// `window` is `None` once the export is gone (or never existed).
+    ForeignImported {
+        v2: bool,
+        window: Option<wm::WindowId>,
+    },
+    XdgOutputManager {
+        version: u32,
+    },
+    /// The logical geometry of `output`.
+    XdgOutput {
+        output: u32,
+        version: u32,
+    },
     PresentationFeedback,
     WmDialog,
     Dialog {
@@ -3810,24 +4319,51 @@ enum Object {
         /// The attached xdg_toplevel and its offset from the pointer.
         attached: Option<(u32, i32, i32)>,
     },
+    TabletManager,
+    TabletSeat,
+    Tablet,
+    TabletTool {
+        tool: u64,
+    },
     Touch {
-        _version: u32,
+        version: u32,
+    },
+    PointerGestures {
+        version: u32,
+    },
+    /// Gesture objects of the client's pointer `pointer`.
+    GestureSwipe {
+        pointer: u32,
+    },
+    GesturePinch {
+        pointer: u32,
+    },
+    GestureHold {
+        pointer: u32,
     },
     FractionalScaleManager,
     FractionalScale {
         surface: u32,
     },
-    ColorManager,
-    ColorOutput,
+    /// `version`, here and below: of the `wp_color_manager_v1` the
+    /// object came from, which picks the events it gets.
+    ColorManager {
+        version: u32,
+    },
+    ColorOutput {
+        version: u32,
+    },
     ColorSurface {
         surface: u32,
     },
     ColorFeedback {
         surface: u32,
+        version: u32,
     },
     ColorParams(Box<color_management::Params>),
     ImageDescription {
         description: Option<color_management::Description>,
+        version: u32,
     },
     SinglePixelBufferManager,
     SinglePixelBuffer {
@@ -3858,7 +4394,9 @@ enum Object {
         source: u32,
         mime_types: Vec<String>,
     },
-    TextInputManager,
+    TextInputManager {
+        version: u32,
+    },
     TextInput(Box<input_method::TextInput>),
     InputMethodManager,
     InputMethod(Box<input_method::InputMethod>),
@@ -3885,11 +4423,20 @@ enum Object {
         surface: u32,
         lifetime: u32,
         active: bool,
+        /// Surface-local; `None`: the whole surface.
+        region: Option<InputRegion>,
+        /// Where the client draws its own cursor, surface-local.
+        hint: Option<(f64, f64)>,
+        pending: constraints::ConstraintChange,
     },
     ConfinedPointer {
         surface: u32,
         lifetime: u32,
         active: bool,
+        region: Option<InputRegion>,
+        /// Unused: only locks have a cursor position hint.
+        hint: Option<(f64, f64)>,
+        pending: constraints::ConstraintChange,
     },
     KeyboardShortcutsInhibitManager,
     KeyboardShortcutsInhibitor {
@@ -3919,13 +4466,20 @@ enum Object {
     },
     ToplevelTagManager,
     SystemBell,
-    SessionManager,
+    /// `stable`: `xdg_session_manager_v1` rather than the older
+    /// `xx_session_manager_v1`, and the same for the objects it makes.
+    SessionManager {
+        stable: bool,
+    },
     Session {
+        stable: bool,
         session_id: String,
     },
     ToplevelSession {
+        stable: bool,
         session_id: String,
         name: String,
+        window: wm::WindowId,
     },
     SecurityContextManager,
     SecurityContext {
@@ -3958,6 +4512,14 @@ fn object_interface(object: &Object) -> &'static str {
         Object::Pointer { .. } => "wl_pointer",
         Object::Keyboard { .. } => "wl_keyboard",
         Object::Touch { .. } => "wl_touch",
+        Object::TabletManager => "zwp_tablet_manager_v2",
+        Object::TabletSeat => "zwp_tablet_seat_v2",
+        Object::Tablet => "zwp_tablet_v2",
+        Object::TabletTool { .. } => "zwp_tablet_tool_v2",
+        Object::PointerGestures { .. } => "zwp_pointer_gestures_v1",
+        Object::GestureSwipe { .. } => "zwp_pointer_gesture_swipe_v1",
+        Object::GesturePinch { .. } => "zwp_pointer_gesture_pinch_v1",
+        Object::GestureHold { .. } => "zwp_pointer_gesture_hold_v1",
         Object::Output { .. } => "wl_output",
         Object::Subcompositor => "wl_subcompositor",
         Object::Subsurface { .. } => "wl_subsurface",
@@ -3977,6 +4539,28 @@ fn object_interface(object: &Object) -> &'static str {
         Object::DmabufParams { .. } => "zwp_linux_buffer_params_v1",
         Object::DmabufFeedback { .. } => "zwp_linux_dmabuf_feedback_v1",
         Object::Presentation => "wp_presentation",
+        Object::Fixes => "wl_fixes",
+        Object::PointerWarp => "wp_pointer_warp_v1",
+        Object::FifoManager => "wp_fifo_manager_v1",
+        Object::Fifo { .. } => "wp_fifo_v1",
+        Object::CommitTimingManager => "wp_commit_timing_manager_v1",
+        Object::CommitTimer { .. } => "wp_commit_timer_v1",
+        Object::InputTimestampsManager => "zwp_input_timestamps_manager_v1",
+        Object::BackgroundEffectManager => "ext_background_effect_manager_v1",
+        Object::ColorRepresentationManager => "wp_color_representation_manager_v1",
+        Object::ColorRepresentation { .. } => "wp_color_representation_surface_v1",
+        Object::BackgroundEffect { .. } => "ext_background_effect_surface_v1",
+        Object::InputTimestamps { .. } => "zwp_input_timestamps_v1",
+        Object::ForeignExporter { v2: false } => "zxdg_exporter_v1",
+        Object::ForeignExporter { v2: true } => "zxdg_exporter_v2",
+        Object::ForeignImporter { v2: false } => "zxdg_importer_v1",
+        Object::ForeignImporter { v2: true } => "zxdg_importer_v2",
+        Object::ForeignExported { v2: false, .. } => "zxdg_exported_v1",
+        Object::ForeignExported { v2: true, .. } => "zxdg_exported_v2",
+        Object::ForeignImported { v2: false, .. } => "zxdg_imported_v1",
+        Object::ForeignImported { v2: true, .. } => "zxdg_imported_v2",
+        Object::XdgOutputManager { .. } => "zxdg_output_manager_v1",
+        Object::XdgOutput { .. } => "zxdg_output_v1",
         Object::PresentationFeedback => "wp_presentation_feedback",
         Object::WmDialog => "xdg_wm_dialog_v1",
         Object::Dialog { .. } => "xdg_dialog_v1",
@@ -3986,8 +4570,8 @@ fn object_interface(object: &Object) -> &'static str {
         Object::ToplevelDrag { .. } => "xdg_toplevel_drag_v1",
         Object::FractionalScaleManager => "wp_fractional_scale_manager_v1",
         Object::FractionalScale { .. } => "wp_fractional_scale_v1",
-        Object::ColorManager => "wp_color_manager_v1",
-        Object::ColorOutput => "wp_color_management_output_v1",
+        Object::ColorManager { .. } => "wp_color_manager_v1",
+        Object::ColorOutput { .. } => "wp_color_management_output_v1",
         Object::ColorSurface { .. } => "wp_color_management_surface_v1",
         Object::ColorFeedback { .. } => "wp_color_management_surface_feedback_v1",
         Object::ColorParams(_) => "wp_image_description_creator_params_v1",
@@ -4001,7 +4585,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::PrimarySelectionSource { .. } => "zwp_primary_selection_source_v1",
         Object::PrimarySelectionDevice => "zwp_primary_selection_device_v1",
         Object::PrimarySelectionOffer { .. } => "zwp_primary_selection_offer_v1",
-        Object::TextInputManager => "zwp_text_input_manager_v3",
+        Object::TextInputManager { .. } => "zwp_text_input_manager_v3",
         Object::TextInput { .. } => "zwp_text_input_v3",
         Object::InputMethodManager => "zwp_input_method_manager_v2",
         Object::InputMethod(_) => "zwp_input_method_v2",
@@ -4027,9 +4611,12 @@ fn object_interface(object: &Object) -> &'static str {
         Object::AlphaModifierSurface { .. } => "wp_alpha_modifier_surface_v1",
         Object::ToplevelTagManager => "xdg_toplevel_tag_manager_v1",
         Object::SystemBell => "xdg_system_bell_v1",
-        Object::SessionManager => "xx_session_manager_v1",
-        Object::Session { .. } => "xx_session_v1",
-        Object::ToplevelSession { .. } => "xx_toplevel_session_v1",
+        Object::SessionManager { stable: false } => "xx_session_manager_v1",
+        Object::SessionManager { stable: true } => "xdg_session_manager_v1",
+        Object::Session { stable: false, .. } => "xx_session_v1",
+        Object::Session { stable: true, .. } => "xdg_session_v1",
+        Object::ToplevelSession { stable: false, .. } => "xx_toplevel_session_v1",
+        Object::ToplevelSession { stable: true, .. } => "xdg_toplevel_session_v1",
         Object::SyncobjSurface { .. } => "wp_linux_drm_syncobj_surface_v1",
         Object::SyncobjTimeline(_) => "wp_linux_drm_syncobj_timeline_v1",
         Object::A11yProvider => "crystal_a11y_provider_v1",
@@ -4092,6 +4679,19 @@ struct Bell {
     /// they are woken by [`Self::ring_frame_waiters`], so a frame does not
     /// wake every idle client thread.
     frame_waiters: Mutex<HashSet<u64>>,
+    /// The last frame that reached the screen.
+    shown: Mutex<ShownFrame>,
+}
+
+/// The frame presentation feedback reports.
+#[derive(Clone, Copy, Default)]
+struct ShownFrame {
+    /// Its number from [`InnerServer::presented`]: feedback for commits
+    /// that frame (or an earlier one) showed is due.
+    frame: u64,
+    shown: Option<crate::desktop::PresentedFrame>,
+    /// The display's refresh interval, 0 when unknown.
+    refresh_ns: u32,
 }
 
 impl Bell {
@@ -4102,6 +4702,7 @@ impl Bell {
             frame_wanted: AtomicBool::new(false),
             frame_surfaces: Mutex::default(),
             frame_waiters: Mutex::default(),
+            shown: Mutex::default(),
         })
     }
 
@@ -4172,7 +4773,6 @@ struct ClientShared {
     bell: Arc<Bell>,
     surfaces: Arc<Mutex<Vec<SurfaceSnapshot>>>,
     presentation: Arc<AtomicU64>,
-    presented_at: Arc<AtomicU64>,
     keymap: Arc<Mutex<Option<Keymap>>>,
     output_size: Arc<AtomicU64>,
     physical_output_size: Arc<AtomicU64>,
@@ -4238,6 +4838,9 @@ struct Buffer {
     argb: bool,
 }
 
+/// A committed pointer image: pixels, width, height, buffer scale.
+type CursorImage = (Arc<[u32]>, u32, u32, u32);
+
 type SyncobjRelease = (Arc<crystal_sys::drm::SyncobjTimeline>, u64);
 
 struct ClientContext<'a> {
@@ -4245,12 +4848,30 @@ struct ClientContext<'a> {
     shared: &'a Arc<Mutex<Vec<SurfaceSnapshot>>>,
     serial: u32,
     last_pointer_button_serial: Option<u32>,
+    /// The serial of the last key press this client got, which an
+    /// `xdg_activation_token_v1` may name.
+    last_key_serial: Option<u32>,
+    /// The serial of the last `wl_pointer.enter`, which
+    /// `wp_pointer_warp_v1.warp_pointer` must name.
+    last_pointer_enter_serial: Option<u32>,
+    /// Content updates waiting for a FIFO barrier or their target time.
+    fifo: fifo::Fifo,
+    /// The client's tablet seats and what they were told.
+    tablet: tablet::Client,
+    /// `zxdg_imported` objects this client holds, and the export
+    /// generation they were last checked against.
+    imports: usize,
+    foreign_generation: u64,
+    /// `zwp_input_timestamps_v1` objects this client holds.
+    timestamp_objects: usize,
     last_output_size: u64,
     last_physical_output_size: u64,
     last_output_scale_120: u32,
     pending_callbacks: Vec<(u32, u64)>,
     presentation: &'a AtomicU64,
-    presented_at: &'a AtomicU64,
+    /// The highest `wp_presentation` version bound: feedback flags it
+    /// does not know stay out.
+    presentation_version: u32,
     /// `wp_presentation.feedback` objects per surface, waiting for its
     /// next commit.
     feedback_requests: HashMap<u32, Vec<u32>>,
@@ -4310,6 +4931,31 @@ struct ClientContext<'a> {
     held_input: events::HeldInput,
     /// The surface under the pointer, for motion coordinates.
     pointer_surface: Option<u32>,
+    /// Committed pointer images by cursor surface: pixels, width,
+    /// height, buffer scale.
+    cursor_images: HashMap<u32, CursorImage>,
+    /// `wl_surface.attach` x/y and `wl_surface.offset` waiting for commit.
+    pending_offsets: HashMap<u32, (i32, i32)>,
+    /// `wl_surface.set_buffer_transform` waiting for commit, and committed
+    /// (surfaces with the normal transform have no entry).
+    pending_transforms: HashMap<u32, u32>,
+    buffer_transforms: HashMap<u32, u32>,
+    /// `wl_surface.get_release` callbacks for each surface's next commit,
+    /// those of the dma-buf each surface shows, and those whose buffer
+    /// the GPU frees at a generation (`GpuShared::released`).
+    pending_release_callbacks: HashMap<u32, Vec<u32>>,
+    shown_release_callbacks: HashMap<u32, Vec<u32>>,
+    release_callback_queue: Vec<(u64, Vec<u32>)>,
+    /// Commits of synchronized subsurfaces their parents have not applied.
+    cached_commits: HashMap<u32, subsurface::SurfaceState>,
+    /// Each parent's subsurfaces, bottom to top, the parent among them.
+    subsurface_stacks: HashMap<u32, Vec<u32>>,
+    /// Restacking waiting for the parent's commit.
+    pending_stacks: HashMap<u32, Vec<u32>>,
+    /// Surfaces with content, which are on the output (`wl_surface.enter`).
+    on_output: HashSet<u32>,
+    /// `wl_surface.enter` (true) or `leave` (false) still to send.
+    output_changes: Vec<(u32, bool)>,
     /// `set_input_region` requests applied by the next commit, in buffer
     /// coordinates (`None` resets to infinite).
     pending_input_regions: HashMap<u32, Option<InputRegion>>,
@@ -4358,7 +5004,6 @@ fn serve_client_with_security(
         bell,
         surfaces: shared,
         presentation,
-        presented_at,
         keymap,
         output_size,
         physical_output_size,
@@ -4409,12 +5054,19 @@ fn serve_client_with_security(
         shared: &shared,
         serial: 1,
         last_pointer_button_serial: None,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: fifo::Fifo::default(),
+        tablet: tablet::Client::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
         last_output_size: output_size.load(Ordering::Acquire),
         last_physical_output_size: physical_output_size.load(Ordering::Acquire),
         last_output_scale_120: output_scale_120.load(Ordering::Acquire),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
-        presented_at: &presented_at,
+        presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
@@ -4446,6 +5098,18 @@ fn serve_client_with_security(
         spare_pixels: HashMap::new(),
         held_input: events::HeldInput::default(),
         pointer_surface: None,
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
@@ -4576,6 +5240,7 @@ fn serve_client_with_security(
             }
             .into_iter()
             .chain(secret_deadline)
+            .chain(context.fifo.deadline())
             .min()
             .map(|at| at.saturating_duration_since(Instant::now()));
             if let Err(error) = crystal_sys::poll::wait(&mut fds, timeout) {
@@ -4612,6 +5277,9 @@ fn serve_client_with_security(
         for id in removed {
             hub.wm.remove_window(id, output, reserved, now);
         }
+        if hub.foreign.client_gone(client_id) {
+            bell.ring_clients();
+        }
         if client_id == SHELL_CLIENT {
             forget_shell(&mut hub);
         }
@@ -4625,8 +5293,32 @@ fn serve_client_with_security(
         if hub.pointer_lock.is_some_and(|(c, _)| c == client_id) {
             hub.pointer_lock = None;
         }
+        if hub
+            .pointer_confine
+            .as_ref()
+            .is_some_and(|confine| confine.client == client_id)
+        {
+            hub.pointer_confine = None;
+        }
         if hub.client_cursor_shape.is_some_and(|(c, _)| c == client_id) {
             hub.client_cursor_shape = None;
+        }
+        if hub.cursor_surface.is_some_and(|(c, _, _)| c == client_id) {
+            hub.cursor_surface = None;
+        }
+        if hub
+            .client_cursor
+            .as_ref()
+            .is_some_and(|(c, _)| *c == client_id)
+        {
+            hub.client_cursor = None;
+        }
+        if hub
+            .popup_grabs
+            .first()
+            .is_some_and(|&(c, _, _)| c == client_id)
+        {
+            hub.popup_grabs.clear();
         }
         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
         hub.client_pids.remove(&client_id);
@@ -4718,6 +5410,17 @@ fn forget_input(hub: &mut InputHub, client_id: u64) {
     hub.rule_opacity.retain(|id, _| id.0 != client_id);
     hub.window_tags.retain(|id, _| id.0 != client_id);
     hub.session_bindings.retain(|id, _| id.0 != client_id);
+    hub.session_owners.retain(|_, owner| *owner != client_id);
+    hub.touch_clients.remove(&client_id);
+    hub.touch_points.retain(|_, point| point.0 != client_id);
+    hub.touch_dirty.retain(|&client| client != client_id);
+    hub.tablets.client_gone(client_id);
+    if hub
+        .gesture_target
+        .is_some_and(|(client, _)| client == client_id)
+    {
+        hub.gesture_target = None;
+    }
     hub.pending_session_restore
         .retain(|id, _| id.0 != client_id);
     hub.client_buttons
@@ -4731,6 +5434,8 @@ fn waits_for_frame(context: &ClientContext<'_>) -> bool {
     !context.pending_callbacks.is_empty()
         || !context.feedback_queue.is_empty()
         || !context.pending_releases.is_empty()
+        || !context.release_callback_queue.is_empty()
+        || context.fifo.waits_for_frame()
 }
 
 /// Something [`waits_for_frame`] covers can be released now.
@@ -4741,14 +5446,22 @@ fn frame_ready(context: &ClientContext<'_>) -> bool {
         .pending_callbacks
         .iter()
         .any(|&(_, target)| target <= presented)
-        || context
-            .feedback_queue
-            .iter()
-            .any(|&(_, _, target)| target <= presented)
+        || {
+            let shown = context.bell.shown.locked().frame;
+            context
+                .feedback_queue
+                .iter()
+                .any(|&(_, _, target)| target <= shown)
+        }
         || context
             .pending_releases
             .iter()
             .any(|&(_, generation, _)| generation <= released)
+        || context
+            .release_callback_queue
+            .iter()
+            .any(|&(generation, _)| generation <= released)
+        || context.fifo.frame_ready(presented)
 }
 
 /// Requests that only change a surface's next content, which nothing but
@@ -4832,8 +5545,11 @@ fn send_pending_state(
     keymap: &Mutex<Option<Keymap>>,
     presentation: &AtomicU64,
 ) -> io::Result<()> {
+    fifo::drain(connection, objects, context)?;
+    foreign::send_pending(connection, objects, context)?;
     send_pending_keymap(connection, objects, keymap)?;
     send_pending_output(connection, objects, context)?;
+    send_surface_outputs(connection, objects, context)?;
     send_pending_input(connection, objects, context)?;
     send_pending_clipboard(connection, objects, context)?;
     send_shell_state(connection, objects, context)?;
@@ -4856,12 +5572,23 @@ fn send_pending_state(
             index += 1;
         }
     }
+    // Release callbacks of buffers the GPU no longer reads.
+    let mut index = 0;
+    while index < context.release_callback_queue.len() {
+        if context.release_callback_queue[index].0 <= released {
+            let (_, callbacks) = context.release_callback_queue.swap_remove(index);
+            commit::fire_release_callbacks(connection, objects, callbacks)?;
+        } else {
+            index += 1;
+        }
+    }
     let presented = presentation.load(Ordering::Acquire);
     let mut callback_index = 0;
     while callback_index < context.pending_callbacks.len() {
         if context.pending_callbacks[callback_index].1 <= presented {
             let (id, _) = context.pending_callbacks.remove(callback_index);
-            connection.send(id, 0, Arguments::new().uint(presented as u32))?;
+            // `wl_callback.done` of a frame callback: the time, in ms.
+            connection.send(id, 0, Arguments::new().uint(now_msec()))?;
             connection.send(1, 1, Arguments::new().uint(id))?;
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -4869,12 +5596,25 @@ fn send_pending_state(
             callback_index += 1;
         }
     }
-    if context
-        .feedback_queue
-        .iter()
-        .any(|&(_, _, target)| target <= presented)
+    let shown = *context.bell.shown.locked();
+    if let Some(frame) = shown.shown
+        && context
+            .feedback_queue
+            .iter()
+            .any(|&(_, _, target)| target <= shown.frame)
     {
-        let nanos = context.presented_at.load(Ordering::Acquire);
+        let nanos = frame.time.as_nanos() as u64;
+        // Without the display's vblank count, the frame number counts.
+        let sequence = if frame.sequence == 0 {
+            shown.frame
+        } else {
+            frame.sequence
+        };
+        // `fixed_rate` (version 3): a display stamping its own flips at
+        // a known refresh rate runs at that rate.
+        const FIXED_RATE: u32 = 0x10;
+        let fixed = frame.hardware && shown.refresh_ns != 0 && context.presentation_version >= 3;
+        let feedback_flags = frame.flags() | if fixed { FIXED_RATE } else { 0 };
         let outputs: Vec<u32> = objects
             .iter()
             .filter(|(_, object)| matches!(object, Object::Output { .. }))
@@ -4883,7 +5623,7 @@ fn send_pending_state(
         let mut index = 0;
         while index < context.feedback_queue.len() {
             let (feedback, _, target) = context.feedback_queue[index];
-            if target > presented {
+            if target > shown.frame {
                 index += 1;
                 continue;
             }
@@ -4892,8 +5632,6 @@ fn send_pending_state(
                 connection.send(feedback, 0, Arguments::new().object(output))?;
             }
             let seconds = nanos / 1_000_000_000;
-            // Sampled in software when the frame was submitted, so no
-            // vsync or hardware-clock flags; the refresh is unknown (0).
             connection.send(
                 feedback,
                 1,
@@ -4901,10 +5639,10 @@ fn send_pending_state(
                     .uint((seconds >> 32) as u32)
                     .uint(seconds as u32)
                     .uint((nanos % 1_000_000_000) as u32)
-                    .uint(0)
-                    .uint((presented >> 32) as u32)
-                    .uint(presented as u32)
-                    .uint(0),
+                    .uint(shown.refresh_ns)
+                    .uint((sequence >> 32) as u32)
+                    .uint(sequence as u32)
+                    .uint(feedback_flags),
             )?;
             release_feedback(connection, objects, feedback)?;
         }

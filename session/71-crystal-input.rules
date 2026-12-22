@@ -1,0 +1,12 @@
+# Give the active local session's user its seat's input devices, as logind
+# already does for the display (/dev/dri/card*). crystal-comp opens
+# /dev/input/event* itself and uses no logind API, so without this only
+# members of the `input` group could type or point.
+#
+# Unlike the `input` group, the ACL is held by the foreground session only:
+# logind removes it on a VT switch or logout, so background sessions and
+# other users cannot read keystrokes. Runs before 73-seat-late.rules, which
+# applies the uaccess tag.
+ACTION=="remove", GOTO="crystal_input_end"
+SUBSYSTEM=="input", KERNEL=="event*", TAG+="uaccess"
+LABEL="crystal_input_end"

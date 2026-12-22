@@ -1,0 +1,30 @@
+#!/bin/bash
+# Leaves one Crystal Linux entry in the boot menu: the version that just
+# booted. Runs after systemd-bless-boot has marked this boot good, so a new
+# version stays as the fallback until it has booted once. Entries still
+# being tried (+N-M with tries left) are kept; failed ones (+0-M) go.
+set -euo pipefail
+var=/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+[[ -r "$var" ]] || exit 0
+# UTF-16LE; entry ids are ASCII. systemd-boot lowercases UKI entry ids.
+selected="$(tail -c +5 "$var" | tr -d '\0')"
+selected="${selected,,}"
+[[ "$selected" == crystallinux_*.efi ]] || exit 0
+esp="$(bootctl --print-esp-path 2>/dev/null)" || exit 0
+dir="$esp/EFI/Linux"
+# Only once this boot is blessed (the counter is gone from its name).
+blessed=0
+for file in "$dir"/CrystalLinux_*.efi; do
+    name="${file##*/}"
+    [[ "${name,,}" == "$selected" ]] && blessed=1
+done
+(( blessed )) || exit 0
+for file in "$dir"/CrystalLinux_*.efi; do
+    name="${file##*/}"
+    [[ "${name,,}" == "$selected" ]] && continue
+    if [[ "$name" =~ \+([0-9]+)(-[0-9]+)?\.efi$ ]] && (( BASH_REMATCH[1] > 0 )); then
+        continue
+    fi
+    rm -f -- "$file"
+    echo "removed $name from the boot menu"
+done

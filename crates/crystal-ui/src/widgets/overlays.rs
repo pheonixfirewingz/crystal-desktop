@@ -9,7 +9,7 @@ use crate::text::{FontWeight, TextAlign, TextStyle};
 use crate::theme::{ColorToken, WidgetGlass};
 use crate::tree::Node;
 use crate::widgets::menu::{control, glyph, header, text};
-use crate::widgets::{Button, Divider, Label};
+use crate::widgets::{Button, Divider, IconButton, Label};
 use std::time::{Duration, Instant};
 
 pub(super) fn glass<M>(child: Node<M>, radius: f32, padding: Insets) -> Node<M> {
@@ -291,6 +291,35 @@ fn field_box<M: Clone>(field: Node<M>, focused: bool) -> Node<M> {
     )
     .height_px(36.0)
     .fill_width()
+}
+
+/// A password field with a show/hide button at its end. `revealed` is the
+/// field's state (`!TextField::is_masked`); `toggle` flips it.
+pub fn reveal_field<M: Clone>(field: Node<M>, revealed: bool, toggle: M) -> Node<M> {
+    Node::row(
+        Row::new(vec![
+            field.grow(1.0),
+            Node::icon_button(
+                IconButton::new(
+                    IconName::Eye,
+                    if revealed {
+                        "Hide password"
+                    } else {
+                        "Show password"
+                    },
+                )
+                .active(revealed)
+                .with_size(28.0)
+                .with_icon_size(14.0)
+                .on_click(toggle),
+            ),
+        ])
+        .with_gap(4.0)
+        .with_align(Align::Center)
+        .with_padding(Insets::new(0.0, 4.0, 0.0, 0.0)),
+    )
+    .fill_width()
+    .fill_height()
 }
 
 /// A labelled text field for [`Prompt::view_with`]. Only the focused field

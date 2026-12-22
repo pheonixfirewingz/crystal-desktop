@@ -807,7 +807,7 @@ pub mod drm {
             luna_gap!("a seamless refresh-rate change")
         }
 
-        pub fn read_flip_events(&self) -> io::Result<usize> {
+        pub fn read_flip_events(&self) -> io::Result<Option<crate::drm::Flip>> {
             luna_gap!("page-flip completion as wait_events::READABLE")
         }
 
@@ -852,6 +852,10 @@ pub mod input {
 
         pub fn device_names(&self) -> Vec<String> {
             luna_gap!("input device names")
+        }
+
+        pub fn has_touch(&self) -> bool {
+            luna_gap!("touchscreen discovery")
         }
 
         pub fn configure(&mut self, _config: InputConfig) {

@@ -41,6 +41,29 @@ impl Hints {
         Some(hints)
     }
 
+    /// Takes the hints waiting for `surface`'s commit (a synchronized
+    /// subsurface caches them).
+    pub fn take_pending(&mut self, surface: u32) -> (Option<ContentType>, Option<bool>) {
+        (
+            self.pending_content.remove(&surface),
+            self.pending_tearing.remove(&surface),
+        )
+    }
+
+    /// Puts back hints [`Hints::take_pending`] took.
+    pub fn restore_pending(
+        &mut self,
+        surface: u32,
+        (content, tearing): (Option<ContentType>, Option<bool>),
+    ) {
+        if let Some(content) = content {
+            self.pending_content.insert(surface, content);
+        }
+        if let Some(tearing) = tearing {
+            self.pending_tearing.insert(surface, tearing);
+        }
+    }
+
     /// The surface was destroyed: its objects stay, without effect.
     pub fn surface_gone(&mut self, surface: u32) {
         self.content_objects.remove(&surface);

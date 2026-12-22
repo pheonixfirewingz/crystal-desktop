@@ -7,7 +7,7 @@
 //! typing, and opt-in gestures (two-finger scrolling, tap-to-click,
 //! clickfinger — all off by default).
 
-use crate::desktop::InputEvent;
+use crate::desktop::{InputEvent, ScrollSource};
 use crystal_sys::input::{
     ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID, ABS_X, ABS_Y, AbsRange,
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_TOOL_DOUBLETAP, BTN_TOOL_FINGER, BTN_TOOL_QUADTAP,
@@ -193,14 +193,16 @@ impl Device {
                 }
                 (EV_REL, REL_X) => self.rel.0 += event.value,
                 (EV_REL, REL_Y) => self.rel.1 += event.value,
-                (EV_REL, REL_WHEEL) => frame.events.push(InputEvent::PointerAxis {
-                    axis: 0,
-                    value: wheel_scroll_value(event.value, 0, self.natural_scroll),
-                }),
-                (EV_REL, REL_HWHEEL) => frame.events.push(InputEvent::PointerAxis {
-                    axis: 1,
-                    value: wheel_scroll_value(event.value, 1, self.natural_scroll),
-                }),
+                (EV_REL, REL_WHEEL) => {
+                    frame
+                        .events
+                        .push(wheel_axis(event.value, 0, self.natural_scroll))
+                }
+                (EV_REL, REL_HWHEEL) => {
+                    frame
+                        .events
+                        .push(wheel_axis(event.value, 1, self.natural_scroll));
+                }
                 _ => {}
             }
         }
@@ -219,6 +221,19 @@ impl Device {
 /// Traditional (`natural_scroll = false`): wheel down (`REL_WHEEL = -1`) maps
 /// to positive vertical scroll, wheel right (`REL_HWHEEL = +1`) to positive
 /// horizontal scroll. Natural scrolling reverses both axes.
+/// A wheel turn of `delta` clicks as a Wayland scroll on `axis`.
+fn wheel_axis(delta: i32, axis: u32, natural_scroll: bool) -> InputEvent {
+    let value = wheel_scroll_value(delta, axis, natural_scroll);
+    InputEvent::PointerAxis {
+        axis,
+        value,
+        source: ScrollSource::Wheel,
+        // One click is 120, signed like the value.
+        v120: (value.signum() * f64::from(delta.unsigned_abs()) * 120.0) as i32,
+        inverted: natural_scroll,
+    }
+}
+
 fn wheel_scroll_value(delta: i32, axis: u32, natural_scroll: bool) -> f64 {
     let base = if axis == 0 {
         -f64::from(delta)
@@ -268,6 +283,9 @@ struct Touchpad {
     pressed_button: Option<u32>,
     /// Remaining click-roll jitter suppression (mm) after a physical click edge.
     click_jitter_mm: f64,
+    /// Finger scrolling ran on the vertical and horizontal axis and has
+    /// not been stopped.
+    scrolling: [bool; 2],
     natural_scroll: bool,
     two_finger_scroll: bool,
     tap_to_click: bool,
@@ -310,6 +328,7 @@ impl Touchpad {
             tap: None,
             pressed_button: None,
             click_jitter_mm: 0.0,
+            scrolling: [false; 2],
             natural_scroll: false,
             two_finger_scroll: false,
             tap_to_click: true,
@@ -439,6 +458,7 @@ impl Touchpad {
         } else {
             self.frame_single(fingers_before, touch_change, click, frame, typing, now);
         }
+        self.end_scroll(frame);
     }
 
     fn frame_mt(
@@ -675,20 +695,38 @@ impl Touchpad {
         }
     }
 
-    fn emit_scroll(&self, dx: f64, dy: f64, frame: &mut Frame) {
+    fn emit_scroll(&mut self, dx: f64, dy: f64, frame: &mut Frame) {
         // Natural scrolling moves the content with the fingers.
         let direction = if self.natural_scroll { -1.0 } else { 1.0 };
-        if dy != 0.0 {
-            frame.events.push(InputEvent::PointerAxis {
-                axis: 0,
-                value: dy * SCROLL_SPEED * direction,
-            });
+        for (axis, delta) in [(0, dy), (1, dx)] {
+            if delta != 0.0 {
+                self.scrolling[axis as usize] = true;
+                frame.events.push(InputEvent::PointerAxis {
+                    axis,
+                    value: delta * SCROLL_SPEED * direction,
+                    source: ScrollSource::Finger,
+                    v120: 0,
+                    inverted: self.natural_scroll,
+                });
+            }
         }
-        if dx != 0.0 {
-            frame.events.push(InputEvent::PointerAxis {
-                axis: 1,
-                value: dx * SCROLL_SPEED * direction,
-            });
+    }
+
+    /// Ends finger scrolling once two fingers no longer rest on the pad,
+    /// so clients may start kinetic scrolling.
+    fn end_scroll(&mut self, frame: &mut Frame) {
+        let resting = if self.uses_mt {
+            self.slots.iter().filter(|slot| slot.active).count() == 2
+        } else {
+            self.touching && self.fingers == 2
+        };
+        if resting {
+            return;
+        }
+        for axis in 0..2u32 {
+            if std::mem::take(&mut self.scrolling[axis as usize]) {
+                frame.events.push(InputEvent::PointerAxisStop { axis });
+            }
         }
     }
 
@@ -772,6 +810,7 @@ mod tests {
             tap: None,
             pressed_button: None,
             click_jitter_mm: 0.0,
+            scrolling: [false; 2],
             natural_scroll: false,
             two_finger_scroll: false,
             tap_to_click: true,
@@ -1036,7 +1075,7 @@ mod tests {
                 false,
                 start + Duration::from_millis(16),
             );
-            let InputEvent::PointerAxis { axis: 0, value } = frame.events[0] else {
+            let InputEvent::PointerAxis { axis: 0, value, .. } = frame.events[0] else {
                 panic!("expected a vertical scroll");
             };
             assert!(value * sign > 0.0, "natural={natural} value={value}");
@@ -1083,7 +1122,10 @@ mod tests {
             frame.events,
             vec![InputEvent::PointerAxis {
                 axis: 0,
-                value: 10.0 * SCROLL_SPEED
+                value: 10.0 * SCROLL_SPEED,
+                source: ScrollSource::Finger,
+                v120: 0,
+                inverted: false,
             }]
         );
         assert_eq!(frame.motion, (0.0, 0.0));

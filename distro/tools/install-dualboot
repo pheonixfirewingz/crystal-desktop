@@ -1,0 +1,209 @@
+#!/bin/bash
+# Installs Crystal Linux next to another OS on the same disk, from that OS.
+# Run as root:
+#
+#   tools/install-dualboot IMAGE.raw DISK [--esp DIR] [--keep-boot-order]
+#                          [--signing-key DIR] [--yes]
+#
+# It never moves, resizes or formats an existing partition. It
+#   1. adds Crystal Linux's /usr slot A (three partitions, copied from the
+#      image) to the disk's free space with systemd-repart,
+#   2. copies systemd-boot and the signed UKI into the existing ESP, with a
+#      menu entry for every other boot loader it finds there,
+#   3. adds a "Crystal Linux" UEFI boot entry (first, unless
+#      --keep-boot-order),
+#   4. with --signing-key DIR (the directory holding mkosi.key), seals the
+#      image key to this machine's TPM and leaves it in the ESP as a
+#      credential, so Crystal Linux's crystal-update can sign the images it
+#      builds. Without it, crystal-update cannot run.
+# On first boot Crystal Linux makes /usr slot B and its encrypted root in
+# the rest of the free space. Make free space first (tools/shrink-btrfs-luks).
+#
+# Undo: tools/uninstall-dualboot DISK.
+set -euo pipefail
+
+die() { echo "install-dualboot: $*" >&2; exit 1; }
+[[ $# -ge 2 ]] || { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+image="$(realpath "$1")"
+disk="$2"
+shift 2
+esp=""
+keep_order=0
+yes=0
+keydir=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --esp) esp="$2"; shift 2 ;;
+        --keep-boot-order) keep_order=1; shift ;;
+        --yes) yes=1; shift ;;
+        --signing-key) keydir="$2"; shift 2 ;;
+        *) die "unknown option: $1" ;;
+    esac
+done
+
+[[ $EUID -eq 0 ]] || die "run as root"
+[[ -d /sys/firmware/efi ]] || die "this machine did not boot with UEFI"
+[[ -f "$image" ]] || die "no image: $image"
+[[ -b "$disk" ]] || die "not a block device: $disk"
+[[ "$(lsblk -dno TYPE "$disk")" == disk ]] || die "$disk is not a whole disk"
+for tool in systemd-repart sfdisk losetup efibootmgr findmnt lsblk; do
+    command -v "$tool" >/dev/null || die "needs $tool"
+done
+repart_version="$(systemd-repart --version | sed -n 's/^systemd \([0-9]*\).*/\1/p')"
+[[ "$repart_version" -ge 255 ]] || die "needs systemd-repart 255 or newer (have $repart_version)"
+
+esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+if [[ -z "$esp" ]]; then
+    for dir in /efi /boot/efi /boot; do
+        if [[ "$(findmnt -no FSTYPE "$dir" 2>/dev/null)" == vfat ]]; then esp="$dir"; break; fi
+    done
+fi
+[[ -n "$esp" ]] || die "no mounted ESP found; pass --esp DIR"
+esp_dev="$(findmnt -no SOURCE "$esp")"
+[[ "$(lsblk -no PARTTYPE "$esp_dev")" == "$esp_type" ]] || die "$esp ($esp_dev) is not an EFI System Partition"
+[[ "$(lsblk -no PKNAME "$esp_dev")" == "$(basename "$disk")" ]] || die "the ESP $esp_dev is not on $disk"
+esp_part="$(cat "/sys/class/block/$(basename "$esp_dev")/partition")"
+
+[[ -z "$keydir" || -f "$keydir/mkosi.key" ]] || die "no mkosi.key in $keydir"
+lsblk -no PARTLABEL "$disk" | grep -q '^CrystalLinux' && die "$disk already has Crystal Linux partitions (tools/uninstall-dualboot first)"
+
+# The image's own partition labels: the UKI accepts only CrystalLinux_*.
+declare -A label
+while IFS=$'\t' read -r type name; do
+    label[$type]="$name"
+done < <(sfdisk --json "$image" | python3 -c '
+import json, sys
+types = {"8484680c-9521-48c6-9c11-b0720656f69e": "usr",
+         "77ff5f63-e7b6-4633-acf4-1565b864c0e6": "usr-verity",
+         "e7bb33fb-06cf-4e81-8273-e543b413e2e2": "usr-verity-sig"}
+for p in json.load(sys.stdin)["partitiontable"]["partitions"]:
+    t = types.get(p["type"].lower())
+    if t: print(t + "\t" + p.get("name", ""))')
+for t in usr usr-verity usr-verity-sig; do
+    [[ "${label[$t]:-}" == CrystalLinux_* ]] || die "image has no CrystalLinux $t partition (is it a Crystal Linux x86-64 image?)"
+done
+version="${label[usr]#CrystalLinux_}"
+
+# Space: slot A now; slot B (5.2 GiB) and root (16 GiB minimum) at first boot.
+need=$(( (2 * (5 * 1024 + 128 + 1) + 16 * 1024) * 1024 * 1024 ))
+free="$(sfdisk -F --bytes "$disk" | awk 'NR > 1 && $NF ~ /^[0-9]+$/ { if ($NF > max) max = $NF } END { print max + 0 }')"
+(( free >= need )) || die "largest free region is $((free >> 30)) GiB; Crystal Linux needs at least $((need >> 30)) GiB (run tools/shrink-btrfs-luks)"
+
+loop="$(losetup --find --show --read-only --partscan "$image")"
+mnt="$(mktemp -d)"
+defs="$(mktemp -d)"
+cleanup() { umount -q "$mnt" 2>/dev/null || true; losetup -d "$loop" 2>/dev/null || true; rmdir "$mnt"; rm -rf "$defs"; }
+trap cleanup EXIT
+img_esp=""
+udevadm settle 2>/dev/null || true
+for p in "$loop"p*; do
+    # blkid -p reads the partition table itself; udev may not know p* yet.
+    [[ "$(blkid -p -s PART_ENTRY_TYPE -o value "$p" 2>/dev/null)" == "$esp_type" ]] && img_esp="$p"
+done
+[[ -n "$img_esp" ]] || die "image has no ESP"
+declare -A src
+for p in "$loop"p*; do
+    case "$(blkid -p -s PART_ENTRY_TYPE -o value "$p" 2>/dev/null)" in
+        8484680c-9521-48c6-9c11-b0720656f69e) src[usr]="$p" ;;
+        77ff5f63-e7b6-4633-acf4-1565b864c0e6) src[usr-verity]="$p" ;;
+        e7bb33fb-06cf-4e81-8273-e543b413e2e2) src[usr-verity-sig]="$p" ;;
+    esac
+done
+declare -A uuid
+for t in usr usr-verity usr-verity-sig; do
+    [[ -n "${src[$t]:-}" ]] || die "image has no $t partition"
+    # The UKI finds /usr by these UUIDs (usrhash= splits into the usr and
+    # usr-verity UUIDs), so the copies must keep them.
+    uuid[$t]="$(blkid -p -s PART_ENTRY_UUID -o value "${src[$t]}")"
+    [[ -n "${uuid[$t]}" ]] || die "cannot read the $t partition UUID"
+done
+mount -o ro "$img_esp" "$mnt"
+uki=( "$mnt"/EFI/Linux/CrystalLinux_*.efi )
+[[ -f "${uki[0]}" ]] || die "image ESP has no CrystalLinux UKI"
+uki_bytes=$(du -cb "${uki[@]}" "$mnt/EFI/systemd/systemd-bootx64.efi" | tail -1 | cut -f1)
+esp_free=$(( $(stat -f -c '%a * %S' "$esp") ))
+# Room for two UKIs (the A/B update keeps the previous one).
+(( esp_free > 2 * uki_bytes + 8 * 1024 * 1024 )) || die "$esp has $((esp_free >> 20)) MiB free; needs $(( (2 * uki_bytes >> 20) + 8 )) MiB"
+
+cat >"$defs/10-usr-verity-sig.conf" <<CONF
+[Partition]
+Type=usr-verity-sig
+Label=${label[usr-verity-sig]}
+UUID=${uuid[usr-verity-sig]}
+CopyBlocks=${src[usr-verity-sig]}
+CONF
+cat >"$defs/11-usr-verity.conf" <<CONF
+[Partition]
+Type=usr-verity
+Label=${label[usr-verity]}
+UUID=${uuid[usr-verity]}
+CopyBlocks=${src[usr-verity]}
+SizeMinBytes=128M
+SizeMaxBytes=128M
+CONF
+cat >"$defs/12-usr.conf" <<CONF
+[Partition]
+Type=usr
+Label=${label[usr]}
+UUID=${uuid[usr]}
+CopyBlocks=${src[usr]}
+SizeMinBytes=5G
+SizeMaxBytes=5G
+CONF
+
+others=()
+for dir in "$esp"/EFI/*/; do
+    name="$(basename "$dir")"
+    case "${name^^}" in BOOT|SYSTEMD|LINUX) continue ;; esac
+    for f in shimx64.efi grubx64.efi bootmgfw.efi "$(ls "$dir" | grep -i '\.efi$' | head -1)"; do
+        [[ -n "$f" && -f "$dir$f" ]] && { others+=("$name:$f"); break; }
+    done
+done
+
+echo "Crystal Linux $version -> $disk"
+echo "  new partitions (free space only):"
+systemd-repart --dry-run=yes --definitions="$defs" --empty=refuse --no-pager "$disk" | sed 's/^/    /'
+echo "  ESP $esp: add EFI/systemd/systemd-bootx64.efi, EFI/Linux/$(basename "${uki[0]}"), loader/"
+for o in "${others[@]}"; do echo "    menu entry: ${o%%:*} (EFI/${o%%:*}/${o#*:})"; done
+[[ -n "$keydir" ]] && echo "    loader/credentials/crystal-linux.signing-key.cred (image key, sealed to this TPM)"
+if [[ $keep_order -eq 1 ]]; then echo "  UEFI: add 'Crystal Linux' after the current boot order"
+else echo "  UEFI: add 'Crystal Linux' first (its menu lists the other systems)"; fi
+if [[ $yes -eq 0 ]]; then
+    read -r -p "Type yes to install: " answer
+    [[ "$answer" == yes ]] || die "cancelled"
+fi
+
+systemd-repart --dry-run=no --definitions="$defs" --empty=refuse --no-pager "$disk"
+
+install -d "$esp/EFI/systemd" "$esp/EFI/Linux" "$esp/loader/entries"
+install -m 644 "$mnt/EFI/systemd/systemd-bootx64.efi" "$esp/EFI/systemd/systemd-bootx64.efi"
+install -m 644 "${uki[@]}" "$esp/EFI/Linux/"
+[[ -f "$esp/loader/loader.conf" ]] || install -m 644 "$mnt/loader/loader.conf" "$esp/loader/loader.conf"
+[[ -d "$mnt/loader/keys" ]] && cp -r "$mnt/loader/keys" "$esp/loader/"
+for o in "${others[@]}"; do
+    name="${o%%:*}"
+    cat >"$esp/loader/entries/crystal-dualboot-${name,,}.conf" <<ENTRY
+title $name
+efi /EFI/$name/${o#*:}
+ENTRY
+done
+if [[ -n "$keydir" ]]; then
+    # No PCRs: firmware updates and Secure Boot changes must not lose it.
+    install -d "$esp/loader/credentials"
+    systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs= --name=crystal-linux.signing-key \
+        "$keydir/mkosi.key" "$esp/loader/credentials/crystal-linux.signing-key.cred"
+fi
+sync
+
+order="$(efibootmgr | sed -n 's/^BootOrder: //p')"
+efibootmgr --quiet --create --disk "$disk" --part "$esp_part" --label "Crystal Linux" \
+    --loader '\EFI\systemd\systemd-bootx64.efi'
+new="$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* Crystal Linux.*/\1/p' | tail -1)"
+if [[ $keep_order -eq 1 && -n "$order" ]]; then
+    efibootmgr --quiet --bootorder "$order,$new"
+fi
+echo "installed. Previous boot order: $order"
+echo "Reboot. The first boot makes and encrypts Crystal Linux's root, then"
+echo "first-run setup asks for your language and makes your account. Then run"
+echo "    run0 crystal-secure-setup"
+echo "in Onyx to add a recovery key."

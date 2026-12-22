@@ -27,7 +27,6 @@ impl Session {
             bell: Arc::new(Bell::default()),
             surfaces: Arc::default(),
             presentation: Arc::new(AtomicU64::new(0)),
-            presented_at: Arc::new(AtomicU64::new(0)),
             keymap: Arc::new(Mutex::new(None)),
             output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
             physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),

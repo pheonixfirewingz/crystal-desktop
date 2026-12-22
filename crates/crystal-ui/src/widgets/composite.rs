@@ -593,11 +593,16 @@ impl AppIcon {
 
 /// A taskbar app (`.tb-app`): a 20px glyph or 24px logo in a 26px box,
 /// centred in a 44×40 button, with the running indicator below.
-pub fn taskbar_app<Msg>(icon: &AppIcon, running: bool, focused: bool) -> Node<Msg> {
+pub fn taskbar_app<Msg>(
+    icon: &AppIcon,
+    running: bool,
+    focused: bool,
+    attention: bool,
+) -> Node<Msg> {
     let cell = Node::stack(
         Stack::new(vec![
             icon.view(20.0, 24.0, 26.0),
-            Node::indicator(Indicator::new(running, focused))
+            Node::indicator(Indicator::new(running, focused).with_attention(attention))
                 .width_px(44.0)
                 .height_px(40.0),
         ])

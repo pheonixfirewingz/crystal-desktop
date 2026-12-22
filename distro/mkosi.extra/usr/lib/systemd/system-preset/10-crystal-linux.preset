@@ -1,0 +1,26 @@
+# First match wins; systemd applies presets on first boot (empty /etc).
+enable crystal-greeter.service
+enable NetworkManager.service
+enable bluetooth.service
+enable systemd-resolved.service
+enable systemd-timesyncd.service
+enable nftables.service
+enable crystal-update.timer
+# crystal-update runs systemd-sysupdate itself after each build.
+disable systemd-sysupdate.timer
+disable systemd-sysupdate-reboot.timer
+enable systemd-boot-check-no-failures.service
+enable systemd-bless-boot.service
+enable crystal-linux-preset-global.service
+
+# NetworkManager owns the network; no one waits for it.
+disable NetworkManager-wait-online.service
+disable systemd-networkd.service
+disable systemd-networkd.socket
+disable systemd-networkd-wait-online.service
+# Classic accounts only (the login screen's first-run setup makes them).
+disable systemd-homed.service
+disable systemd-homed-activate.service
+disable systemd-userdbd.socket
+disable sshd.service
+disable sshd.socket

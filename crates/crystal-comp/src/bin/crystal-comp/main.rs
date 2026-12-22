@@ -2,12 +2,13 @@ mod apps;
 mod options;
 mod scenario;
 mod supervise;
+mod touch;
 
 use apps::{browser_command, terminal_command};
 use crystal_comp::a11y::ConsumerKind;
 use crystal_comp::desktop::{
-    Backend, DebugSnapshot, DesktopState, HeadlessBackend, InputEvent, LayerKind, SurfaceLayer,
-    render_desktop, write_ppm,
+    Backend, DebugSnapshot, DesktopState, HeadlessBackend, InputEvent, LayerKind, PresentedFrame,
+    SurfaceLayer, render_desktop, write_ppm,
 };
 use crystal_comp::drm::{DrmBackend, RendererChoice};
 use crystal_comp::inner::{InnerServer, SurfaceKind, SurfaceSnapshot};
@@ -481,6 +482,22 @@ fn apply_input_config<B: Backend>(
 /// `poll` on the backend, the inner server, config changes, and the shell;
 /// it never wakes on a timer unless a deadline (capture, shell restart,
 /// idle blank) is actually pending.
+/// Sends presentation feedback for the drawn frame once the backend
+/// shows it: at its flip, stamped by the display, or (a backend without
+/// flip events) when the frame is no longer pending.
+fn report_shown<B: Backend>(backend: &mut B, inner: &InnerServer, awaiting: &mut Option<u64>) {
+    let Some(frame) = *awaiting else {
+        return;
+    };
+    let shown = match backend.take_shown_frame() {
+        Some(shown) => shown,
+        None if !backend.frame_pending() => PresentedFrame::now(),
+        None => return,
+    };
+    *awaiting = None;
+    inner.frame_shown(frame, shown, backend.refresh_mhz());
+}
+
 fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is unset")?;
     let inner = InnerServer::start(std::path::Path::new(&runtime))?;
@@ -674,6 +691,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     // When the last frame was presented, to pace frame callbacks of commits
     // that changed nothing on screen.
     let mut last_presented = Instant::now();
+    // The drawn frame whose presentation feedback waits for the backend
+    // to show it.
+    let mut awaiting_shown = None;
+    // The pointer confinement the backend has.
+    let mut last_confinement: Option<std::sync::Arc<[crystal_renderer::Rect]>> = None;
     // A shown surface waits on frame callbacks a rendered frame did not
     // release.
     let mut frame_tick_wanted = false;
@@ -688,6 +710,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     let mut lock_shown = crystal_comp::lock::LockShown::default();
     // Where the pointer is while locked, for the lock screen's media buttons.
     let mut lock_pointer = (0.0_f64, 0.0_f64);
+    let mut touch_input = touch::TouchInput::default();
     let mut lock_keys = LockKeys::default();
     let mut bell_flash_started: Option<Instant> = None;
     let mut bell_flash_until: Option<Instant> = None;
@@ -948,11 +971,68 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         // A game holding the pointer locked keeps it still; the lock screen
         // always gets a moving pointer.
         backend.set_pointer_locked(!lock_screen.is_active() && inner.pointer_locked());
-        while let Some(event) = backend.poll_event()? {
+        // A confining client keeps the pointer in its region; the lock
+        // screen frees it.
+        let confinement = if lock_screen.is_active() {
+            None
+        } else {
+            inner.pointer_confinement()
+        };
+        if confinement != last_confinement {
+            let scale = |value: i32| value * active_scale_120 as i32 / 120;
+            let size = |value: u32| (value * active_scale_120).div_ceil(120);
+            backend.set_pointer_confinement(confinement.as_ref().map(|rects| {
+                rects
+                    .iter()
+                    .map(|rect| crystal_renderer::Rect {
+                        x: scale(rect.x),
+                        y: scale(rect.y),
+                        width: size(rect.width),
+                        height: size(rect.height),
+                    })
+                    .collect()
+            }));
+            last_confinement = confinement;
+        }
+        // A lock that ended puts the pointer where the game drew its own.
+        if let Some((x, y)) = inner.take_pointer_warp() {
+            let scale = f64::from(active_scale_120) / 120.0;
+            backend.warp_pointer(x * scale, y * scale);
+        }
+        inner.set_touch_available(backend.touch_available());
+        loop {
+            let event = match touch_input.pop() {
+                Some(event) => event,
+                None => match backend.poll_event()? {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             surfaces_changed = true;
             if options.deterministic {
                 running &= event != InputEvent::Close;
                 continue;
+            }
+            let contact = matches!(
+                event,
+                InputEvent::TouchDown { .. }
+                    | InputEvent::TouchMotion { .. }
+                    | InputEvent::Tablet(_)
+            );
+            let translated =
+                touch_input.translate(event, &inner, lock_screen.is_active(), active_scale_120);
+            // A pen over a tablet-aware window still moves the cursor.
+            if let Some((x, y)) = touch_input.take_cursor() {
+                backend.set_pointer_position(x, y);
+                desktop.handle_input(InputEvent::PointerMotion { x, y });
+            }
+            let Some(event) = translated else {
+                continue;
+            };
+            // Mouse motion carries on from where a finger or pen left
+            // the pointer.
+            if contact && let InputEvent::PointerMotion { x, y } = event {
+                backend.set_pointer_position(x, y);
             }
             if lock_screen.is_active() {
                 inner.track_locked_input(match event {
@@ -1150,6 +1230,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             println!();
             surfaces_changed = true;
         }
+        // Client pointer images change on commits as well as on input.
+        desktop.set_cursor_shape(inner.cursor_shape());
+        desktop.set_client_cursor(inner.client_cursor());
         let capture_waiting = options.capture.is_some() && scenario.capture == Capture::Waiting;
         if inner.take_wakeup() || surfaces_changed || capture_waiting {
             surfaces_changed = false;
@@ -1339,6 +1422,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             } else {
                 false
             };
+            report_shown(&mut backend, &inner, &mut awaiting_shown);
             if !render_paced && desktop.render(&mut backend)? {
                 if let Some((client, surface, commit)) =
                     desktop.release_uploaded_wallpaper(&backend)
@@ -1350,7 +1434,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 if !backend.frame_pending() {
                     inner.release_buffers(presented_generation);
                 }
-                inner.presented();
+                awaiting_shown = Some(inner.presented());
+                report_shown(&mut backend, &inner, &mut awaiting_shown);
                 lock_shown.presented(lock_screen.is_active());
                 last_presented = Instant::now();
                 frame_tick_wanted = false;
