@@ -83,8 +83,8 @@ Crystal lays out in logical pixels and scales to the panel.
 | 4K | 3840×2160 | 200% | 1920×1080 | Desktop |
 
 - The minimum desktop size is 1280×720 logical. Each screen can be up to
-  4K (3840×2160). v1 drives one screen at a time. Multiple screens come in
-  v3 (see [Multiple screens](#multiple-screens-v3)).
+  4K (3840×2160). Crystal drives one screen at a time for now; see
+  [Multiple screens](#multiple-screens).
 - **Phone mode** applies whenever the logical width is below 640px. It
   changes the layout, not the visual language (see [Phone layout](#phone-layout)).
 - Scale factors are whole or quarter steps (100, 125, 150, 200, 300%) so
@@ -263,53 +263,6 @@ wallpaper fails, the reading tint goes up, not the text weight.
 With blur off, or in power saver, all three window layers become the solid
 `window` and `window 2` colors, and nothing is blurred.
 
-## Beryl notes
-
-Beryl is a Notepad++-style tabbed text and notes editor. It uses the standard
-30px title bar, titled `file — Beryl`, with a compact glass toolbar, an
-attached multi-document tab bar (`new 1`, `new 2`, and open files with `+` and
-close buttons), a collapsible files sidebar (228px on desktop, full-width
-toggle on phones), an inline find & replace bar, a reading-layer editor with
-optional logical line numbers, and a 26px status bar showing save/scratchpad
-state, cursor line/column, line/character counts, size, and UTF-8 encoding. The
-editor uses Geist at 13.5px with 1.6 line height, soft wrapping, double-click
-word selection, and search match highlights. On phones the editor fills the app
-area without a title bar.
-
-When launched without a file argument, Beryl restores the previous session
-(open files and unsaved scratchpad buffers stored under
-`$XDG_CONFIG_HOME/crystal/beryl-session/`), or opens `~/notes.txt` if present,
-or starts with an unsaved `new 1` scratchpad tab ready to type with no file on
-disk. Closing or deleting the last tab opens a fresh `new 1` scratchpad tab.
-Shortcuts: Ctrl+N / Ctrl+T open a new scratch tab, Ctrl+O opens the native file
-chooser in a tab, Ctrl+W closes the find bar or active tab, Ctrl+Tab /
-Ctrl+Shift+Tab cycle tabs, Ctrl+S saves (or opens Save As for a scratch tab)
-and requests a “Note saved” notification, Ctrl+Shift+S saves as, Ctrl+F /
-Ctrl+H open Find and Find & Replace (F3 / Shift+F3 navigate matches), Ctrl+G
-opens Go to Line, Ctrl+D duplicates the current line or selection, Ctrl+B
-toggles the files sidebar, Ctrl+L toggles a Markdown checklist item (`- [ ]` /
-`- [x]`), Ctrl+Shift+D inserts today's date, and F2 renames the active file.
-Edits autosave silently a second after the last editing keystroke (5 seconds in
-power saver). Closing the window flushes dirty files and snapshots unsaved
-scratch tabs. One Beryl process owns the session, through an exclusive lock
-on `beryl-session/lock`. A second window opened without a file keeps its
-drafts only in memory and says so. A scratch buffer counts as saved only once
-the session index listing it is written. If that write fails, Beryl shows the
-error and retries every 30 seconds. It quits only on a second close while that
-warning is still shown and no tab's text has changed. Each new scratch tab
-reserves its backup file exclusively. A tab that cannot reserve one is never
-written or listed until a later write reserves it. A closed tab's backup is
-removed once an index without it is written, or on the next launch. The one
-exception is overflow: past 256 pending removals while writes keep failing,
-the oldest backup is removed at once, even though the last written index may
-still list it. The web demo simulates files in memory and uses a browser prompt
-for opening a named note.
-
-Notes are limited to 1 MiB. Undo and redo share up to 100 edit deltas and
-2 MiB of payload, so repeated whole-document replacements cannot exhaust
-the memory budget. A focused caret stops blinking after 10 seconds without
-input and stays steady while motion is disabled or power saver is on.
-
 ## Icons
 
 Icons are simple solid glyphs in the style of **Font Awesome**. They are
@@ -416,10 +369,11 @@ There is no top bar. Removing it frees 32px of screen and removes a whole
 surface to draw and keep in memory. The clock and status live in the
 taskbar, and notifications use the top edge.
 
-## Multiple screens (v3)
+## Multiple screens
 
-Not part of v1. This section records the intended design so that v1
-choices don't block it.
+Planned for 1.0 (`roadmap_1_0.md`, Multi-Monitor & Display). This is the
+intended design, recorded so that today's single-screen code does not
+block it.
 
 - Each screen has its own scale, wallpaper buffer, glass cache, and
   taskbar. Each taskbar shows that screen's workspaces and the clock. The
@@ -771,8 +725,9 @@ and `Super+Ctrl+1…4` snap quarters.
 - **Window rules** (`config.json` and Refract › Desktop & Windows) match
   `app_id` and/or `xdg_toplevel_tag_v1` to set initial workspace, floating,
   size, position, always-on-top, PiP, and content opacity.
-- **Session restore** (`xx_session_manager_v1` / `xdg-session-management`,
-  plus fallback matching by `app_id` and tag) saves open windows on logout
+- **Session restore** (`xdg_session_manager_v1`, or the older
+  `xx_session_manager_v1`, plus fallback matching by `app_id` and tag)
+  saves open windows on logout
   and restores their positions, sizes, workspaces, and flags on the next
   login.
 - **Hot corners** trigger configurable actions (Overview, Start, Quick
@@ -885,9 +840,7 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+Ctrl+1…4 | Snap to top-left, top-right, bottom-left, bottom-right quarter | Crystal |
 | Esc | Close the open panel | — |
 
-Right Alt also acts as Super on keyboards without a logo key. In the web
-demo, either Alt key acts as
-Super, because the host desktop usually keeps the Super key.
+Right Alt also acts as Super on keyboards without a logo key.
 
 Locking takes the keyboard and pointer from every window and releases what
 they hold. Unlocking gives them back with the current modifiers. A key still
@@ -1177,10 +1130,9 @@ Right opens a submenu, Left or Backspace returns, and Escape dismisses.
 | Taskbar app | New window · Pin to taskbar / Unpin from taskbar · Close window(s) |
 
 Lattice supplies these desktop actions on its desktop layer. If that
-process is unavailable, the shell menu leaves file actions disabled. The
-web demo uses a simulated desktop filesystem.
-Change wallpaper and Personalize share Refract's Personalization page
-until Refract gets its separate Wallpaper and Appearance pages.
+process is unavailable, the shell menu leaves file actions disabled.
+Change wallpaper opens Refract › Wallpaper and Personalize opens Refract ›
+Appearance.
 
 Paste shows the clipboard item's name ("Paste “notes.txt”") and is
 disabled when the clipboard is empty. A cut item is drawn at 50% opacity
@@ -1269,21 +1221,21 @@ never on the public inner socket.
   preferred mode. Page flips are event driven.
 - The display powers down after `--idle-blank SECONDS` (default 300, `0`
   disables, Refract › Displays › Turn off screen).
-- Input comes straight from evdev, with hotplug through inotify on
-  `/dev/input`. Touchpads get gentle acceleration, two-finger scrolling,
-  tap-to-click (one finger left, two right, three middle), clickfinger
-  buttons on clickpads, and disable-while-typing.
-- With libinput (the default when it loads), apps also get touchpad
-  swipe, pinch, and hold gestures (`zwp_pointer_gestures_v1`, sent to the
-  window under the pointer when the gesture starts), touchscreens
-  (`wl_touch`), and drawing tablet tools (`zwp_tablet_manager_v2`:
-  pressure, tilt, distance, rotation, slider, wheel, and barrel buttons;
-  pads are not offered). A touch or pen on anything that does not take
-  it (Crystal's title bars and shell, the lock screen, apps without
-  `wl_touch` or a tablet seat, an open menu or switcher) is the pointer:
-  the first finger or the pen tip is the left button, the pen's barrel
-  buttons are right and middle. A pen over an app that takes it still
-  moves the cursor.
+- Input comes from libinput, loaded at run time. Without it, Crystal reads
+  evdev itself, with hotplug through inotify on `/dev/input`. Either way,
+  touchpads get gentle acceleration, two-finger scrolling, tap-to-click
+  (one finger left, two right, three middle), clickfinger buttons on
+  clickpads, and disable-while-typing.
+- With libinput, apps also get touchpad swipe, pinch, and hold gestures
+  (`zwp_pointer_gestures_v1`, sent to the window under the pointer when the
+  gesture starts), touchscreens (`wl_touch`), and drawing tablet tools
+  (`zwp_tablet_manager_v2`: pressure, tilt, distance, rotation, slider,
+  wheel, and barrel buttons; pads are not offered).
+- A touch or pen on anything that does not take it (Crystal's title bars
+  and shell, the lock screen, apps without `wl_touch` or a tablet seat, an
+  open menu or switcher) is the pointer. The first finger or the pen tip
+  is the left button, and the pen's barrel buttons are right and middle. A
+  pen over an app that takes it still moves the cursor.
 - Clients get a full XKB keymap compiled by runtime-loaded
   `libxkbcommon.so.0` (`crystal_sys::xkb`): international layouts,
   variants, dead keys, Compose, AltGr, and per-window layout switching
@@ -1388,75 +1340,98 @@ Only the DRM backend does any of this.
 
 ### Wayland protocols
 
-Clients may use `wl_shm` or, with Vulkan, `zwp_linux_dmabuf_v1`. Beyond the
-core and `xdg_shell` roles (validated positioners, configure
-acknowledgement, frame callbacks released only after Crystal presents):
+Clients draw into `wl_shm` buffers or, with Vulkan, `zwp_linux_dmabuf_v1`
+buffers. Configures must be acknowledged, positioners are validated, and
+frame callbacks fire only after Crystal presents. An app that stops
+reading for a while keeps its connection: up to 1 MiB of events waits for
+it, with pointer motion reduced to the latest position. Only an app that
+falls further behind is disconnected.
 
-- `wl_subcompositor`, `zxdg_decoration_manager_v1` (server-side only),
-  `wp_viewporter`.
-- `wl_data_device_manager`: clipboard and drag-and-drop. Transfer
-  descriptors go straight to the source over `SCM_RIGHTS`, so Crystal never
-  reads clipboard data. Drags need the compositor-issued grab serial.
-  The drop target is the surface under the pointer, never the drag icon
-  (an icon committed before the drag is an overlay from its start).
-  While Ctrl is held the compositor settles a drag on copy wherever both
-  sides allow one, since the target has no keyboard focus to see it.
-- `wp_presentation`: when each update reached the screen: the page
-  flip's kernel vblank time and sequence, with the vsync, hardware-clock,
-  and hardware-completion flags (nested and headless sessions sample the
-  clock at submission and set no flags).
-- `wp_fifo_v1` and `wp_commit_timing_v1`: updates wait in a queue of at
-  most four for the frame (or the time) they name. Nothing polls: a queue
-  only moves when Crystal draws a frame, and a commit-timing deadline is
-  a real timer. A hidden surface's queue waits for a real frame.
-- `zxdg_output_manager_v1` (version 3), `xdg_activation_v1` (random
-  tokens; a window that did not get the user's input asks for attention
-  instead), `zxdg_exporter_v1`/`v2` and `zxdg_importer_v1`/`v2`
-  (unguessable handles; at most 32 exports per app),
-  `xdg_session_manager_v1` (random session ids, one holder each),
-  `wp_pointer_warp_v1` (only within the surface under the pointer, with
-  the latest enter serial, and never while the pointer is locked),
-  `zwp_input_timestamps_v1`, `wp_color_representation_manager_v1`
-  (premultiplied RGB only), and `ext_background_effect_manager_v1`: an
-  app's blur region becomes frosted glass behind it, like Crystal's own
-  (up to 64 rectangles, more become their bounding box).
-- `xdg_wm_dialog_v1` and `xdg_toplevel.set_parent`: see
-  [Dialogs](#dialogs).
-- `xdg_toplevel_icon_manager_v1`: the best-fitting SHM icon is read once
-  and kept at 48px plus a 16px title-bar copy.
-- `xdg_toplevel_drag_manager_v1`: see [Dragging a window with a
-  drop](#dragging-a-window-with-a-drop-xdg_toplevel_drag_v1).
-- `wp_alpha_modifier_v1`: fades the content only, never Crystal's frame; a
-  faded surface is never scanned out directly.
-- `xdg_toplevel_tag_manager_v1`: tags up to 256 bytes for window rules.
-- `xdg_system_bell_v1`: one `system_bell` per shell update, which plays the
-  alert sound unless Do not disturb is on. With **Flash the screen for
-  alerts** on, the compositor also tints the screen with `accent` for
-  150 ms, at most twice a second (also unless Do not disturb is on). It
-  does not fade, so it works with animations off.
-- `wp_color_management_v1`: see above.
-- `wp_content_type_v1`, `wp_tearing_control_v1`: see
-  [Fullscreen games and video](#fullscreen-games-and-video).
+**Surfaces and windows**
 
-On Linux, X11 apps run through `xwayland-satellite`, which Crystal starts when the
-first X11 client connects to the display it holds (`DISPLAY`, Refract ›
-Desktop & Windows › X11 apps); their windows arrive as ordinary
-`xdg_toplevel`s and popups and get Crystal's frame. Crystal offers none of `ext_session_lock_v1`,
-`ext_idle_notify_v1`, `ext_foreign_toplevel_list_v1`, or
-`ext_data_control_v1`: the lock screen, idle handling, and window switcher
-are Crystal's own. `zwp_xwayland_keyboard_grab_manager_v1` is not offered
-either: it would let any X11 app take every key, Crystal's shortcuts
-included. `wp_drm_lease_device_v1` (VR headsets) waits for non-desktop
-outputs.
+| Protocol | Version | Notes |
+|---|---|---|
+| `wl_compositor`, `wl_subcompositor` | 7, 1 | Synchronized subsurfaces keep their state until the parent commits. SHM buffers honour `set_buffer_transform`; dma-bufs do not yet. Buffer release events (`get_release`) say when a buffer is free. |
+| `wl_shm`, `wl_output`, `wl_fixes` | 3, 4, 2 | |
+| `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1` | 1 | |
+| `xdg_wm_base` | 7 | Suspended and constrained states, the window manager's capabilities, `show_window_menu`, and popup grabs, which a click outside or a focus change ends. |
+| `zxdg_decoration_manager_v1` | 2 | See [Window frame](#window-frame). |
+| `xdg_wm_dialog_v1` | 1 | See [Dialogs](#dialogs). |
+| `xdg_toplevel_drag_manager_v1` | 1 | See [Dragging a window with a drop](#dragging-a-window-with-a-drop-xdg_toplevel_drag_v1). |
+| `xdg_toplevel_icon_manager_v1` | 1 | The best-fitting SHM icon is read once and kept at 48px, plus a 16px title-bar copy. |
+| `xdg_toplevel_tag_manager_v1` | 1 | Tags up to 256 bytes, for window rules. |
+| `xdg_activation_v1` | 1 | Random tokens. A window without a token from the user's input asks for attention instead of taking the focus. |
+| `zxdg_exporter_v1`, `zxdg_exporter_v2`, `zxdg_importer_v1`, `zxdg_importer_v2` | 1 | One app's toplevel can parent another's. Handles are unguessable, at most 32 per app. |
+| `xdg_session_manager_v1`, `xx_session_manager_v1` | 1 | Random session ids, one holder each. |
+| `zxdg_output_manager_v1` | 3 | The output's logical position and size. |
+| `wp_alpha_modifier_v1` | 1 | Fades the content only, never Crystal's frame. A faded surface is never scanned out directly. |
+| `xdg_system_bell_v1` | 1 | One `system_bell` per shell update plays the alert sound unless Do not disturb is on. With **Flash the screen for alerts** on, the compositor also tints the screen with `accent` for 150 ms, at most twice a second (also not in Do not disturb). It does not fade, so it works with animations off. |
 
-An app that stops reading for a while keeps its connection. Up to 1 MiB of
-events waits for it, with pointer motion reduced to the latest position.
-Only an app that falls further behind is disconnected.
+**Timing and buffers**
+
+| Protocol | Version | Notes |
+|---|---|---|
+| `wp_presentation` | 3 | When each update reached the screen: the page flip's kernel vblank time and sequence, with the vsync, hardware-clock, and hardware-completion flags. Nested and headless sessions sample the clock at submission and set no flags. |
+| `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1` | 1 | Updates wait, at most four deep, for the frame or the time they name. A queue moves only when Crystal draws a frame, and a commit-timing deadline is a real timer, so nothing polls. A hidden surface's queue waits for a real frame. |
+| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. See [Rendering](#rendering). |
+| `wp_linux_drm_syncobj_manager_v1` | 1 | Explicit sync, where the driver supports it. |
+| `wp_content_type_manager_v1`, `wp_tearing_control_manager_v1` | 1 | See [Fullscreen games and video](#fullscreen-games-and-video). |
+
+**Input**
+
+| Protocol | Version | Notes |
+|---|---|---|
+| `wl_seat` | 11 | Pointer (the app's own cursor images, scroll sources and wheel clicks, warps), keyboard (a full XKB keymap), and touch while a touchscreen is attached. |
+| `wp_cursor_shape_manager_v1` | 2 | |
+| `zwp_pointer_gestures_v1` | 3 | Swipe, pinch, and hold. |
+| `zwp_tablet_manager_v2` | 2 | Tablets and tools. No pads. |
+| `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1` | 1 | Locks and confinement within a region. When a lock ends, its cursor position hint places the pointer. |
+| `wp_pointer_warp_v1` | 1 | Only within the surface under the pointer, with the latest enter serial, and never while the pointer is locked. |
+| `zwp_input_timestamps_manager_v1` | 1 | |
+| `zwp_keyboard_shortcuts_inhibit_manager_v1`, `zwp_idle_inhibit_manager_v1` | 1 | |
+| `zwp_text_input_manager_v3` | 2 | See [Input methods and the emoji picker](#input-methods-and-the-emoji-picker). |
+| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | 4, 1 | The clipboard and drag-and-drop. Transfer descriptors go straight to the source over `SCM_RIGHTS`, so Crystal never reads clipboard data. Drags need the compositor-issued grab serial. The drop target is the surface under the pointer, never the drag icon (an icon committed before the drag is an overlay from its start). While Ctrl is held, a drag settles on copy wherever both sides allow it, since the target has no keyboard focus to see Ctrl. |
+
+**Colour and effects**
+
+| Protocol | Version | Notes |
+|---|---|---|
+| `wp_color_manager_v1` | 3 | See [Colour, Night Light, and HDR](#colour-night-light-and-hdr). |
+| `wp_color_representation_manager_v1` | 1 | Premultiplied RGB only. |
+| `ext_background_effect_manager_v1` | 1 | An app's blur region becomes frosted glass behind it, like Crystal's own: up to 64 rectangles, more become their bounding box. |
+
+**Sandboxes and Crystal's own**
+
+- `wp_security_context_manager_v1` is offered to every app except those
+  already inside a sandbox (Flatpak attaches their connections through
+  it).
+- `crystal_theme_v1`, `crystal_glass_v1`, and `crystal_a11y_provider_v1`
+  go to every app. `crystal_shell_v1` goes only to the shell, over an
+  inherited socket. `crystal_capture_v1` goes only to the root-owned
+  `crystal-capture`, `zwp_input_method_manager_v2` and
+  `zwp_virtual_keyboard_manager_v1` only to `crystal-ime`, and
+  `crystal_a11y_consumer_v1` only to the accessibility consumers.
+
+**Not offered**
+
+- `ext_session_lock_v1`, `ext_idle_notify_v1`,
+  `ext_foreign_toplevel_list_v1`, and `ext_data_control_v1`: the lock
+  screen, idle handling, and window switcher are Crystal's own.
+- `zwp_xwayland_keyboard_grab_manager_v1`: it would let any X11 app take
+  every key, Crystal's shortcuts included.
+- `wp_drm_lease_device_v1` (VR headsets) waits for non-desktop outputs.
+- Screen pixels go out only through `crystal-capture` (see
+  [Screen capture](#screen-capture)).
+
+On Linux, X11 apps run through `xwayland-satellite`, which Crystal starts
+when the first X11 client connects to the display it holds (`DISPLAY`,
+Refract › Desktop & Windows › X11 apps). Their windows arrive as ordinary
+`xdg_toplevel`s and popups and get Crystal's frame.
 
 ## Efficiency budget
 
-These are design targets. The acceptance runner should measure them once
-the shell implements this spec.
+These are design targets. `crystal-acceptance` checks idle wakeups and
+memory over ten seconds with every app open, and damage during a drag.
 
 ### CPU and wakeups
 
@@ -1504,17 +1479,18 @@ which renderer runs them (`crystal-comp/src/paint.rs`).
   use SHM.
 
 Measured on an i7-1255U with Iris Xe at 1920×1080, blur 28 (`cargo run
---release -p crystal-comp --example frame_profile [-- --gpu]`). For Vulkan
+--release -p crystal-comp --example frame_profile [-- --gpu]`; the example
+is not kept in the tree, so restore it from git history to measure again). For Vulkan
 the first figure is the end-to-end time, including GPU work; the second is
 CPU time.
 
-| Frame | Before | Software now | Vulkan (end-to-end / CPU) |
-|---|---|---|---|
-| Drag a 1152×781 window over the wallpaper | 32.6 ms | 12.7 ms | 3.0 / 0.4 ms |
-| Drag over another window (live blur) | 81.8 ms | 37.9 ms | 4.9 / 0.7 ms |
-| Pointer over stacked glass | 47.4 ms | 28.1 ms | 3.8 / 0.4 ms |
-| Full redraw (accent change) | 34.0 ms | 14.8 ms | 2.4 / 0.4 ms |
-| Terminal full-window scroll | 27.9 ms | 11.6 ms | 3.6 / 2.0 ms |
+| Frame | Software | Vulkan (end-to-end / CPU) |
+|---|---|---|
+| Drag a 1152×781 window over the wallpaper | 12.7 ms | 3.0 / 0.4 ms |
+| Drag over another window (live blur) | 37.9 ms | 4.9 / 0.7 ms |
+| Pointer over stacked glass | 28.1 ms | 3.8 / 0.4 ms |
+| Full redraw (accent change) | 14.8 ms | 2.4 / 0.4 ms |
+| Terminal full-window scroll | 11.6 ms | 3.6 / 2.0 ms |
 
 ### Memory
 
@@ -1523,8 +1499,8 @@ daemon, with every buffer and cache they own, including scanout. Apps and
 their client buffers are not included.
 
 **Ceiling: 128 MB for one screen at about 1080p.** Bigger screens need more
-buffers, so the ceiling grows with total screen pixels. The same rule
-covers extra screens in v3:
+buffers, so the ceiling grows with total screen pixels. The same rule will
+cover extra screens:
 
 ```
 ceiling = 64 MB fixed + 64 MB × (total screen pixels ÷ 1920×1080)
@@ -1556,11 +1532,11 @@ depend on the screen). The other half scales with pixels.
 |---|---|---|
 | 1 × 720p | 34 MB | 92 MB |
 | **1 × 1080p** | **53 MB** | **128 MB** |
-| 2 × 1080p (v3) | 91 MB | 192 MB |
+| 2 × 1080p (planned) | 91 MB | 192 MB |
 | 1 × 1440p | 82 MB | 178 MB |
 | Phone, 1170×2532 | 95 MB | 155 MB |
 | 1 × 4K | 167 MB | 320 MB |
-| 2 × 4K (v3) | 319 MB | 576 MB |
+| 2 × 4K (planned) | 319 MB | 576 MB |
 
 The estimate is for SDR. HDR adds its composition buffer (16.6 MB at
 1080p, 66 MB at 4K), which still fits the ceiling; it is the price of
@@ -1578,24 +1554,19 @@ For scale, Windows XP's minimum was 128 MB of RAM for the entire system.
 A classic arrow: white fill, a 1px dark outline, and a soft 1px-offset
 shadow, 12×19 logical px.
 
-## After v1
+## Later optimizations
 
-These optimizations are not part of v1. The v1 budget above already
-includes the memory they would save.
+The memory budget above already includes what these would save.
 
-- **Drop the shadow framebuffer.** Done for the Vulkan renderer, which
-  repaints straight into the back buffer using buffer age. The software
-  renderer keeps it: scan-out memory is write-combined, so reading it back
-  (for live blur and blending) costs about 52 ms per 1080p frame against
-  0.7 ms to write it.
+- **Drop the software renderer's shadow framebuffer.** The Vulkan renderer
+  already repaints straight into the back buffer using buffer age. The
+  software renderer keeps the shadow copy because scan-out memory is
+  write-combined: reading it back (for live blur and blending) costs about
+  52 ms per 1080p frame against 0.7 ms to write it.
 - **Draw procedural wallpapers on demand** into damaged regions instead of
   keeping a full wallpaper buffer. Saves another frame per screen.
 - **Release buffers on screens that are off.** Free the shadow framebuffer
   and glass cache while a screen is blanked or the lid is closed.
-- **Hardware cursor plane.** Done: the DRM backend uses the cursor plane
-  where the device has one.
-- **Direct scan-out.** Done for the DRM backend (see [Fullscreen games and
-  video](#fullscreen-games-and-video)).
 - **One poll set in the inner server.** Clients are still served by one
   thread each. They sleep in `poll`, so an idle desktop stays at zero
-  wakeups, but every presented frame wakes every client thread.
+  wakeups, and a presented frame wakes only the clients waiting for one.

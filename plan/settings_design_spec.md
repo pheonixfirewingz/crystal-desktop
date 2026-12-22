@@ -208,7 +208,8 @@ and where it matters, how the setting saves energy.
   offers no GPU buffers, so the whole desktop renders in software: Crystal
   apps draw into SHM and GL apps get `LIBGL_ALWAYS_SOFTWARE=1`. Footnote:
   applies the next time you sign in.
-- **Screens** (v3), **Scanout memory**, **Memory ceiling**.
+- **Screens** (one until multiple screens arrive), **Scanout memory**,
+  **Memory ceiling**.
 
 ### Accessibility
 - **Text size** (Default, Large, Larger), **Bold text**, **Increase
@@ -423,9 +424,8 @@ Settings, and the window layout with the taskbar button.
 
 ## Native backend coverage
 
-The web demo uses representative data to show each layout. In a native session,
-Refract displays live data from available services and marks missing values as
-unavailable. Telemetry such as app battery use, permission history, and update
+Refract shows live data from the services that are available and marks
+missing values as unavailable. Telemetry such as app battery use, permission history, and update
 progress has no native provider yet.
 
 Wi-Fi talks to NetworkManager over the system bus: it switches the radio

@@ -71,10 +71,10 @@ items are removed; history lives in git.
 - [ ] **Disk recovery key in first-run setup**
   - Offer `crystal-secure-setup` (recovery key, optional TPM2 + PIN) in the
     login screen's first-run setup instead of leaving it to a terminal.
-- [ ] **Verify on hardware and in a VM**
-  - Boot `mkosi -C distro vm` (swtpm), then a dual boot next to an existing
-    install: first-boot repart, TPM unlock, A/B update, rollback after three
-    failed boots.
+- [ ] **Verify rollback**
+  - First-boot repart, TPM unlock, and A/B updates are verified in a VM and
+    in a dual boot. Still untested: falling back to the previous version
+    after three failed boots.
 
 ---
 

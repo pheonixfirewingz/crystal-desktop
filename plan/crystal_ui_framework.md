@@ -1,6 +1,6 @@
 # crystal-ui — Application Framework Design
 
-Crystal's apps (Onyx, Lattice, Refract, Beryl) and the shell need a shared
+Crystal's apps (Onyx, Lattice, Refract, Beryl, Opal, Quartz) and the shell need a shared
 UI framework. There is no GUI toolkit, layout engine, icon library, or
 widget crate to borrow: `crystal-ui` is written from scratch in this
 workspace, on top of its own `client` module (Wayland client) and
@@ -32,20 +32,36 @@ memory rules come from `CLAUDE.md` and override everything here.
 
 ```
 crates/crystal-ui/
-  src/lib.rs        App trait, run loop, window
-  src/client.rs     Wayland client foundation (was crystal-client)
-  src/dbus.rs       session- and system-bus wire support (notifications, NetworkManager, BlueZ, logind, timedated)
-  src/theme.rs      crystal_theme_v1 → adaptive tokens (the derivation
-                    itself lives in crystal-renderer, shared with the
-                    compositor's window frames)
-  src/geom.rs       Rect, Size, Insets, logical/physical scale
-  src/tree.rs       retained widget tree, ids, dirty flags
-  src/layout.rs     row/column/grid/stack, measure + arrange
-  src/event.rs      pointer, keyboard, focus, long-press, gestures
-  src/text.rs       text layout: shaping-lite, wrap, ellipsis, selection
-  src/icon.rs       Font Awesome SVG subset → cached alpha masks
-  src/anim.rs       short, deadline-driven animations
-  src/widgets/      one file per widget family
+  src/lib.rs         App trait, run loop, window
+  src/client.rs      Wayland client: one connection, many surfaces
+  src/geom.rs        Rect, Size, Insets, logical/physical scale
+  src/tree.rs        retained widget tree, stable ids, dirty flags
+  src/layout.rs      row/column/grid/stack, measure + arrange
+  src/event.rs       pointer, keyboard, focus, long-press, double-click
+  src/text.rs        text layout: wrapping, ellipsis, selection
+  src/icon.rs        Font Awesome SVG subset → cached alpha masks
+  src/anim.rs        short, deadline-driven animations
+  src/theme.rs       crystal_theme_v1 → adaptive tokens (the derivation
+                     itself lives in crystal-renderer, shared with the
+                     compositor's window frames)
+  src/a11y.rs        semantics and accessibility export
+  src/widgets/       one file per widget family
+  src/dnd.rs         drag-and-drop (text/uri-list)
+  src/gpu.rs         GPU-drawn surfaces for apps that need them
+  src/task.rs        background jobs on short-lived threads
+  src/apps.rs        installed apps (desktop entries)
+  src/appicon.rs     app logos from icon themes
+  src/autostart.rs   XDG autostart
+  src/runner.rs      how program files start
+  src/userdirs.rs    XDG user directories
+  src/wallpaper.rs   the built-in wallpapers
+  src/sound.rs       event sounds
+  src/dbus.rs, dbus/ D-Bus wire support and clients (BlueZ,
+                     NetworkManager, power modes, logind and other
+                     system services)
+  src/pulse.rs       PulseAudio native-protocol client
+  src/pipewire.rs    PipeWire native-protocol client
+  src/ipp.rs         IPP client for CUPS
 ```
 
 `crystal-renderer` gains only drawing primitives (anti-aliased paths,

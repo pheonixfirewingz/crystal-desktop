@@ -54,9 +54,12 @@ The higher priority wins a trade-off. Say so in the change description.
 | `crystal-ui` | App framework: Wayland client, D-Bus, widgets |
 | `crystal-config` | Shared configuration |
 | `crystal-shell` | Taskbar, Start, Quick Settings, notifications |
+| `crystal-greeter` | Login manager: root daemon, login screen, first-run setup |
+| `crystal-admin` | Root-owned helper behind Refract's administrator actions (`pkexec`) |
 | `xdg-desktop-portal-crystal` | XDG Desktop Portal backend hosted in-process by `crystal-shell` (Settings, FileChooser, AppChooser, Print, Access, Notification, Inhibit, GlobalShortcuts, Background, Account, Wallpaper, Email, DynamicLauncher, Lockdown, Secret, OpenURI) |
 | `crystal-onyx`, `crystal-lattice`, `crystal-refract`, `crystal-beryl` | Terminal, files, settings, notes |
 | `crystal-opal` | Image viewer (PNG, JPEG, BMP, WebP, JPEG XL, SVG) |
+| `crystal-quartz` | Task manager: processes, performance, startup apps, services |
 | `crystal-reader` | Screen reader: the `crystal_a11y_consumer_v1` screen reader consumer, speech through speech-dispatcher or espeak-ng |
 | `crystal-ime` | Input method (the only `zwp_input_method_v2` client): Fcitx5/IBus bridge, candidate popup, emoji and symbol picker |
 | `crystal-capture` | The only program given screen pixels (`crystal_capture_v1`): prompt, screenshots, colour pick, recording, Screenshot/ScreenCast portal |
@@ -80,9 +83,13 @@ The specs in `plan/` are the source of truth. Keep code and spec in step.
   layout, menus, budgets
 - `plan/settings_design_spec.md`, `lattice_design_spec.md`,
   `tray_widgets_design_spec.md`, `onyx_design_spec.md`,
-  `opal_design_spec.md`: the apps
+  `beryl_design_spec.md`, `opal_design_spec.md`: the apps
 - `plan/crystal_ui_framework.md`: the app framework
-- `plan/linux_distro.md`: host packages and services Crystal needs or replaces
+- `plan/accessibility_agent_spec.md`: the accessibility tree, screen
+  reader, and agent
+- `plan/linux_distro.md`: host packages and services Crystal needs or
+  replaces, installing, the login manager, and Crystal Linux
+- `plan/roadmap_1_0.md`: open work for 1.0 (finished items are deleted)
 
 ## Verify
 

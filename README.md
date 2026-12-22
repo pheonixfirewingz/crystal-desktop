@@ -32,11 +32,13 @@ All design specs live in `plan/`:
 
 | Document | Covers |
 |---|---|
-| [`ui_design_spec.md`](plan/ui_design_spec.md) | Look, adaptive colour, shell, windows, notifications, phone layout, sessions and backends, Wayland protocols, efficiency budget |
+| [`ui_design_spec.md`](plan/ui_design_spec.md) | Look, adaptive colour, shell, windows, notifications, phone layout, sessions and backends, input, Wayland protocols, efficiency budget |
 | [`crystal_ui_framework.md`](plan/crystal_ui_framework.md) | `crystal-ui`, the app framework, and configuration |
 | [`settings_design_spec.md`](plan/settings_design_spec.md) | Refract |
 | [`lattice_design_spec.md`](plan/lattice_design_spec.md) | Lattice |
 | [`onyx_design_spec.md`](plan/onyx_design_spec.md) | Onyx |
+| [`beryl_design_spec.md`](plan/beryl_design_spec.md) | Beryl |
+| [`opal_design_spec.md`](plan/opal_design_spec.md) | Opal |
 | [`tray_widgets_design_spec.md`](plan/tray_widgets_design_spec.md) | Quick Settings |
 | [`accessibility_agent_spec.md`](plan/accessibility_agent_spec.md) | Accessibility tree, screen reader, and agent |
 | [`linux_distro.md`](plan/linux_distro.md) | Host packages, services, installing, the login manager, and Crystal Linux |
@@ -52,7 +54,7 @@ Needs Linux x86_64 and Rust 1.97.1 stable (Edition 2024).
 ```sh
 cargo build --release --workspace
 cargo run --release -p crystal-comp                    # DRM from a VT, or nested under Wayland
-cargo run --release -p crystal-comp -- --backend drm   # requires the video and input groups
+cargo run --release -p crystal-comp -- --backend drm   # needs the seat's DRM and input devices
 ```
 
 Common flags:
@@ -77,7 +79,7 @@ with `echo software > ~/.local/state/crystal/renderer` (or set
 ## Install as a login session
 
 ```sh
-session/install.sh             # user install for greetd or another login manager
+session/install.sh             # personal install, for any login manager
 session/install.sh --greeter   # system install with crystal-greeter
 ```
 

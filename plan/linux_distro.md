@@ -82,7 +82,7 @@ So the smallest working non-systemd base is elogind, eudev, a
 
 | Package | Used for |
 |---|---|
-| Geist and Geist Mono | UI and terminal faces (SIL OFL). Not in the Arch repos: the ISO ships them in `/usr/share/fonts/geist` |
+| Geist and Geist Mono | UI and terminal faces (SIL OFL). Not in the Arch repos: Crystal Linux ships them in `/usr/share/fonts/geist` |
 | `adwaita-fonts` | First UI fallback (Adwaita Sans) |
 | `noto-fonts`, `noto-fonts-cjk`, `noto-fonts-emoji` | Fallback for other scripts and emoji (the picker draws Noto Color Emoji) |
 | `adwaita-cursors` | The pointer theme Crystal sets for apps |
@@ -146,8 +146,8 @@ System:
 systemctl enable crystal-greeter.service      # display-manager.service
 systemctl enable NetworkManager.service
 systemctl enable bluetooth.service
-systemctl enable avahi-daemon.socket
-systemctl enable cups.socket
+systemctl enable avahi-daemon.socket          # with printing or network shares
+systemctl enable cups.socket                  # with printing
 ```
 
 Per user (global enable): `pipewire.socket`, `pipewire-pulse.socket`,
@@ -160,7 +160,8 @@ Do not enable `NetworkManager-wait-online.service`.
 
 ## Files the installer adds
 
-`session/install.sh --greeter` installs these; the ISO must do the same:
+`session/install.sh --greeter` installs these, and so does Crystal Linux
+(`distro/stage-crystal.sh`, at vendor paths):
 
 - `/usr/lib/crystal/` (root-owned binaries), `/usr/bin/crystal-session`,
   `/usr/share/wayland-sessions/crystal.desktop`
@@ -174,6 +175,8 @@ Do not enable `NetworkManager-wait-online.service`.
 - `/var/lib/crystal-greeter/setup-done`: written once first-run setup has
   made the first account (the greeter offers setup only while no person's
   account exists and this file is missing)
+- `/etc/udev/rules.d/71-crystal-input.rules`: adds input devices to the
+  seat ACL, so only the foreground session reads them
 - `/etc/udev/rules.d/90-crystal-power.rules`: lets the `video` group write
   backlight, charge limit, suspend, and the power mode (the ACPI
   `platform_profile` and each CPU's `energy_performance_preference`), which

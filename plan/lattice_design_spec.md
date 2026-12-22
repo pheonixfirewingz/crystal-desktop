@@ -16,7 +16,7 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 ### Toolbar
 - **Height**: 44px, with no divider line. The bar sits on the frosted page.
 - **Breadcrumb Trail**: For navigation, replacing the traditional text path input with clickable segment pills, all inside one 32px `window panel` bubble.
-- **Right-aligned Actions**: A floating New folder button. Grid and List are in the background menu, as in the web demo.
+- **Right-aligned Actions**: A floating New folder button. Grid and List are in the background menu.
 
 ### Left Sidebar
 - **Style**: Flush Left Panel (attached to the left edge of the window, sitting underneath the toolbar).
