@@ -29,7 +29,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub(super) const TEXT_INPUT_VERSION: u32 = 1;
+pub(super) const TEXT_INPUT_VERSION: u32 = 2;
 pub(super) const INPUT_METHOD_VERSION: u32 = 1;
 pub(super) const VIRTUAL_KEYBOARD_VERSION: u32 = 1;
 
@@ -112,6 +112,8 @@ pub(super) struct TextInput {
     serial: u32,
     /// The surface this text input was last told it entered.
     focus: Option<u32>,
+    /// The version of the manager that made it.
+    version: u32,
 }
 
 #[derive(Debug, Default)]
@@ -466,8 +468,8 @@ pub(super) fn dispatch(
     let mut reader = Reader::new(&message.body);
     match (objects.get(&id), message.opcode) {
         // zwp_text_input_manager_v3
-        (Some(Object::TextInputManager), 0) => destroy(connection, objects, id),
-        (Some(Object::TextInputManager), 1) => {
+        (Some(Object::TextInputManager { .. }), 0) => destroy(connection, objects, id),
+        (Some(&Object::TextInputManager { version }), 1) => {
             let new_id = reader.uint()?;
             let seat = reader.uint()?;
             ensure_new_id(objects, new_id)?;
@@ -484,6 +486,7 @@ pub(super) fn dispatch(
                 new_id,
                 Object::TextInput(Box::new(TextInput {
                     focus: focused,
+                    version,
                     ..TextInput::default()
                 })),
             );
@@ -546,6 +549,26 @@ pub(super) fn dispatch(
             }
         }
         (Some(Object::TextInput(_)), 7) => commit_text_input(objects, id, context),
+        // set_available_actions (version 2). The input method protocol has
+        // no actions to offer, so they are checked and go no further.
+        (Some(Object::TextInput(text_input)), 8) if text_input.version >= 2 => {
+            let actions = reader.array()?;
+            if !actions.len().is_multiple_of(4) {
+                return Err(protocol_error("invalid_action: malformed action array"));
+            }
+            let mut seen = Vec::new();
+            for action in actions.chunks_exact(4) {
+                let action = u32::from_ne_bytes([action[0], action[1], action[2], action[3]]);
+                // Only `submit` (1) exists; `none` (0) may not be listed.
+                if action != 1 || seen.contains(&action) {
+                    return Err(protocol_error("invalid_action: unknown or repeated action"));
+                }
+                seen.push(action);
+            }
+        }
+        // show_input_panel and hide_input_panel (version 2): hints for an
+        // on-screen keyboard, which Crystal does not have.
+        (Some(Object::TextInput(text_input)), 9 | 10) if text_input.version >= 2 => {}
 
         // zwp_input_method_manager_v2
         (Some(Object::InputMethodManager), 0) => {
@@ -1084,7 +1107,7 @@ pub(super) fn send_pending(
                     1,
                     Arguments::new()
                         .uint(serial)
-                        .uint(0)
+                        .uint(super::now_msec())
                         .uint(key)
                         .uint(u32::from(pressed)),
                 )?;

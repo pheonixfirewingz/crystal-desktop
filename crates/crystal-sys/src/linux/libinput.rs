@@ -5,7 +5,10 @@
 //! workspace needs no C link dependencies.
 
 use super::ffi;
-use crate::input::{InputConfig, KeyboardLeds, SeatEvent};
+use crate::input::{
+    Gesture, InputConfig, KeyboardLeds, ScrollSource, SeatEvent, TabletAxes, TabletEvent,
+    TabletTool, TabletToolKind, tablet_axis,
+};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -23,6 +26,30 @@ const LIBINPUT_EVENT_POINTER_BUTTON: u32 = 402;
 const LIBINPUT_EVENT_POINTER_SCROLL_WHEEL: u32 = 404;
 const LIBINPUT_EVENT_POINTER_SCROLL_FINGER: u32 = 405;
 const LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS: u32 = 406;
+const LIBINPUT_EVENT_TOUCH_DOWN: u32 = 500;
+const LIBINPUT_EVENT_TOUCH_UP: u32 = 501;
+const LIBINPUT_EVENT_TOUCH_MOTION: u32 = 502;
+const LIBINPUT_EVENT_TOUCH_CANCEL: u32 = 503;
+const LIBINPUT_EVENT_TOUCH_FRAME: u32 = 504;
+const LIBINPUT_EVENT_TABLET_TOOL_AXIS: u32 = 600;
+const LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY: u32 = 601;
+const LIBINPUT_EVENT_TABLET_TOOL_TIP: u32 = 602;
+const LIBINPUT_EVENT_TABLET_TOOL_BUTTON: u32 = 603;
+const LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN: u32 = 800;
+const LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE: u32 = 801;
+const LIBINPUT_EVENT_GESTURE_SWIPE_END: u32 = 802;
+const LIBINPUT_EVENT_GESTURE_PINCH_BEGIN: u32 = 803;
+const LIBINPUT_EVENT_GESTURE_PINCH_UPDATE: u32 = 804;
+const LIBINPUT_EVENT_GESTURE_PINCH_END: u32 = 805;
+const LIBINPUT_EVENT_GESTURE_HOLD_BEGIN: u32 = 806;
+const LIBINPUT_EVENT_GESTURE_HOLD_END: u32 = 807;
+
+/// Touch and tablet positions are asked for on this grid, then made
+/// fractions.
+const TOUCH_GRID: u32 = 1 << 16;
+/// Tablets and tools the session tells apart at once.
+const MAX_TABLETS: usize = 16;
+const MAX_TOOLS: usize = 32;
 
 // `enum libinput_key_state` / `enum libinput_button_state`
 const LIBINPUT_STATE_PRESSED: u32 = 1;
@@ -49,6 +76,8 @@ const LIBINPUT_CONFIG_DWT_ENABLED: u32 = 1;
 
 // `enum libinput_device_capability`
 const LIBINPUT_DEVICE_CAP_KEYBOARD: u32 = 0;
+const LIBINPUT_DEVICE_CAP_TOUCH: u32 = 2;
+const LIBINPUT_DEVICE_CAP_TABLET_TOOL: u32 = 3;
 
 // `enum libinput_led`
 const LIBINPUT_LED_NUM_LOCK: u32 = 1 << 0;
@@ -124,6 +153,53 @@ struct Api {
     event_pointer_has_axis: unsafe extern "C" fn(*mut c_void, u32) -> c_int,
     event_pointer_get_scroll_value: unsafe extern "C" fn(*mut c_void, u32) -> f64,
     event_pointer_get_scroll_value_v120: unsafe extern "C" fn(*mut c_void, u32) -> f64,
+    event_get_gesture_event: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    event_gesture_get_finger_count: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_gesture_get_cancelled: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_gesture_get_dx: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_gesture_get_dy: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_gesture_get_scale: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_gesture_get_angle_delta: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_get_touch_event: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    event_touch_get_seat_slot: unsafe extern "C" fn(*mut c_void) -> i32,
+    event_touch_get_x_transformed: unsafe extern "C" fn(*mut c_void, u32) -> f64,
+    event_touch_get_y_transformed: unsafe extern "C" fn(*mut c_void, u32) -> f64,
+    event_get_tablet_tool_event: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    event_tablet_tool_get_tool: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    event_tablet_tool_get_x_transformed: unsafe extern "C" fn(*mut c_void, u32) -> f64,
+    event_tablet_tool_get_y_transformed: unsafe extern "C" fn(*mut c_void, u32) -> f64,
+    event_tablet_tool_get_pressure: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_tablet_tool_get_distance: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_tablet_tool_get_tilt_x: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_tablet_tool_get_tilt_y: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_tablet_tool_get_rotation: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_tablet_tool_get_slider_position: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_tablet_tool_get_wheel_delta: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_tablet_tool_get_wheel_delta_discrete: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_tablet_tool_pressure_has_changed: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_tablet_tool_distance_has_changed: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_tablet_tool_tilt_x_has_changed: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_tablet_tool_tilt_y_has_changed: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_tablet_tool_rotation_has_changed: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_tablet_tool_slider_has_changed: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_tablet_tool_wheel_has_changed: unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_tablet_tool_get_proximity_state: unsafe extern "C" fn(*mut c_void) -> u32,
+    event_tablet_tool_get_tip_state: unsafe extern "C" fn(*mut c_void) -> u32,
+    event_tablet_tool_get_button: unsafe extern "C" fn(*mut c_void) -> u32,
+    event_tablet_tool_get_button_state: unsafe extern "C" fn(*mut c_void) -> u32,
+    tablet_tool_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    tablet_tool_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    tablet_tool_get_type: unsafe extern "C" fn(*mut c_void) -> u32,
+    tablet_tool_get_serial: unsafe extern "C" fn(*mut c_void) -> u64,
+    tablet_tool_get_tool_id: unsafe extern "C" fn(*mut c_void) -> u64,
+    tablet_tool_has_pressure: unsafe extern "C" fn(*mut c_void) -> c_int,
+    tablet_tool_has_distance: unsafe extern "C" fn(*mut c_void) -> c_int,
+    tablet_tool_has_tilt: unsafe extern "C" fn(*mut c_void) -> c_int,
+    tablet_tool_has_rotation: unsafe extern "C" fn(*mut c_void) -> c_int,
+    tablet_tool_has_slider: unsafe extern "C" fn(*mut c_void) -> c_int,
+    tablet_tool_has_wheel: unsafe extern "C" fn(*mut c_void) -> c_int,
+    device_get_id_vendor: unsafe extern "C" fn(*mut c_void) -> u32,
+    device_get_id_product: unsafe extern "C" fn(*mut c_void) -> u32,
     device_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     device_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     device_get_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
@@ -210,6 +286,140 @@ fn load_api() -> io::Result<&'static Api> {
                     libinput,
                     c"libinput_event_pointer_get_scroll_value_v120",
                 )?,
+                event_get_gesture_event: load_sym(libinput, c"libinput_event_get_gesture_event")?,
+                event_gesture_get_finger_count: load_sym(
+                    libinput,
+                    c"libinput_event_gesture_get_finger_count",
+                )?,
+                event_gesture_get_cancelled: load_sym(
+                    libinput,
+                    c"libinput_event_gesture_get_cancelled",
+                )?,
+                event_gesture_get_dx: load_sym(libinput, c"libinput_event_gesture_get_dx")?,
+                event_gesture_get_dy: load_sym(libinput, c"libinput_event_gesture_get_dy")?,
+                event_gesture_get_scale: load_sym(libinput, c"libinput_event_gesture_get_scale")?,
+                event_gesture_get_angle_delta: load_sym(
+                    libinput,
+                    c"libinput_event_gesture_get_angle_delta",
+                )?,
+                event_get_touch_event: load_sym(libinput, c"libinput_event_get_touch_event")?,
+                event_touch_get_seat_slot: load_sym(
+                    libinput,
+                    c"libinput_event_touch_get_seat_slot",
+                )?,
+                event_touch_get_x_transformed: load_sym(
+                    libinput,
+                    c"libinput_event_touch_get_x_transformed",
+                )?,
+                event_touch_get_y_transformed: load_sym(
+                    libinput,
+                    c"libinput_event_touch_get_y_transformed",
+                )?,
+                event_get_tablet_tool_event: load_sym(
+                    libinput,
+                    c"libinput_event_get_tablet_tool_event",
+                )?,
+                event_tablet_tool_get_tool: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_tool",
+                )?,
+                event_tablet_tool_get_x_transformed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_x_transformed",
+                )?,
+                event_tablet_tool_get_y_transformed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_y_transformed",
+                )?,
+                event_tablet_tool_get_pressure: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_pressure",
+                )?,
+                event_tablet_tool_get_distance: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_distance",
+                )?,
+                event_tablet_tool_get_tilt_x: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_tilt_x",
+                )?,
+                event_tablet_tool_get_tilt_y: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_tilt_y",
+                )?,
+                event_tablet_tool_get_rotation: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_rotation",
+                )?,
+                event_tablet_tool_get_slider_position: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_slider_position",
+                )?,
+                event_tablet_tool_get_wheel_delta: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_wheel_delta",
+                )?,
+                event_tablet_tool_get_wheel_delta_discrete: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_wheel_delta_discrete",
+                )?,
+                event_tablet_tool_pressure_has_changed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_pressure_has_changed",
+                )?,
+                event_tablet_tool_distance_has_changed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_distance_has_changed",
+                )?,
+                event_tablet_tool_tilt_x_has_changed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_tilt_x_has_changed",
+                )?,
+                event_tablet_tool_tilt_y_has_changed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_tilt_y_has_changed",
+                )?,
+                event_tablet_tool_rotation_has_changed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_rotation_has_changed",
+                )?,
+                event_tablet_tool_slider_has_changed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_slider_has_changed",
+                )?,
+                event_tablet_tool_wheel_has_changed: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_wheel_has_changed",
+                )?,
+                event_tablet_tool_get_proximity_state: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_proximity_state",
+                )?,
+                event_tablet_tool_get_tip_state: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_tip_state",
+                )?,
+                event_tablet_tool_get_button: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_button",
+                )?,
+                event_tablet_tool_get_button_state: load_sym(
+                    libinput,
+                    c"libinput_event_tablet_tool_get_button_state",
+                )?,
+                tablet_tool_ref: load_sym(libinput, c"libinput_tablet_tool_ref")?,
+                tablet_tool_unref: load_sym(libinput, c"libinput_tablet_tool_unref")?,
+                tablet_tool_get_type: load_sym(libinput, c"libinput_tablet_tool_get_type")?,
+                tablet_tool_get_serial: load_sym(libinput, c"libinput_tablet_tool_get_serial")?,
+                tablet_tool_get_tool_id: load_sym(libinput, c"libinput_tablet_tool_get_tool_id")?,
+                tablet_tool_has_pressure: load_sym(libinput, c"libinput_tablet_tool_has_pressure")?,
+                tablet_tool_has_distance: load_sym(libinput, c"libinput_tablet_tool_has_distance")?,
+                tablet_tool_has_tilt: load_sym(libinput, c"libinput_tablet_tool_has_tilt")?,
+                tablet_tool_has_rotation: load_sym(libinput, c"libinput_tablet_tool_has_rotation")?,
+                tablet_tool_has_slider: load_sym(libinput, c"libinput_tablet_tool_has_slider")?,
+                tablet_tool_has_wheel: load_sym(libinput, c"libinput_tablet_tool_has_wheel")?,
+                device_get_id_vendor: load_sym(libinput, c"libinput_device_get_id_vendor")?,
+                device_get_id_product: load_sym(libinput, c"libinput_device_get_id_product")?,
                 device_ref: load_sym(libinput, c"libinput_device_ref")?,
                 device_unref: load_sym(libinput, c"libinput_device_unref")?,
                 device_get_name: load_sym(libinput, c"libinput_device_get_name")?,
@@ -267,8 +477,8 @@ fn load_api() -> io::Result<&'static Api> {
 ///
 /// Discovers keyboards, mice, and touchpads via udev (including hotplug),
 /// applies Crystal's touchpad/pointer preferences, and translates events into
-/// [`SeatEvent`]s. Touchpad gestures (swipe, pinch, hold) are ignored, and
-/// clickpads use software button areas (bottom-left = left click,
+/// [`SeatEvent`]s, touchpad gestures (swipe, pinch, hold), touchscreens,
+/// and drawing tablet tools included. Clickpads use software button areas (bottom-left = left click,
 /// bottom-right = right click) unless clickfinger is explicitly enabled.
 pub struct InputSession {
     api: &'static Api,
@@ -277,6 +487,15 @@ pub struct InputSession {
     devices: Vec<*mut c_void>,
     config: InputConfig,
     leds: Option<KeyboardLeds>,
+    /// Attached tablets, numbered for the session.
+    tablets: Vec<(*mut c_void, u32)>,
+    next_tablet: u32,
+    /// Retained tools, numbered for the session (a tool without a serial
+    /// is only told apart by its `libinput_tablet_tool`).
+    tools: Vec<(*mut c_void, TabletTool)>,
+    next_tool: u64,
+    /// Tablet arrivals and departures read while events were discarded.
+    pending: Vec<SeatEvent>,
 }
 
 impl InputSession {
@@ -315,17 +534,29 @@ impl InputSession {
             devices: Vec::new(),
             config,
             leds: None,
+            tablets: Vec::new(),
+            next_tablet: 0,
+            tools: Vec::new(),
+            next_tool: 0,
+            pending: Vec::new(),
         };
         // Drain initial DEVICE_ADDED events so every device is configured
         // before the first input arrives.
-        let mut discard = Vec::new();
-        session.read(&mut discard)?;
+        session.discard()?;
         Ok(session)
     }
 
     /// Number of input devices currently attached to the seat.
     pub fn device_count(&self) -> usize {
         self.devices.len()
+    }
+
+    /// Whether a touchscreen is attached.
+    pub fn has_touch(&self) -> bool {
+        self.devices.iter().any(|&dev| {
+            // SAFETY: every pointer in `self.devices` is a live retained `libinput_device`.
+            unsafe { (self.api.device_has_capability)(dev, LIBINPUT_DEVICE_CAP_TOUCH) != 0 }
+        })
     }
 
     /// Human-readable names of currently attached input devices.
@@ -382,16 +613,29 @@ impl InputSession {
         if rc != 0 {
             return Err(io::Error::other("libinput_resume failed"));
         }
-        let mut discard = Vec::new();
-        self.read(&mut discard)?;
+        self.discard()?;
         for &dev in &self.devices {
             self.apply_leds_device(dev);
         }
         Ok(())
     }
 
+    /// Reads and drops queued input, keeping tablets coming and going.
+    fn discard(&mut self) -> io::Result<()> {
+        let mut discard = Vec::new();
+        self.read(&mut discard)?;
+        self.pending.extend(discard.into_iter().filter(|event| {
+            matches!(
+                event,
+                SeatEvent::Tablet(TabletEvent::Added { .. } | TabletEvent::Removed { .. })
+            )
+        }));
+        Ok(())
+    }
+
     /// Dispatches pending kernel input and appends translated events to `out`.
     pub fn read(&mut self, out: &mut Vec<SeatEvent>) -> io::Result<()> {
+        out.append(&mut self.pending);
         // SAFETY: `self.ctx` is a valid libinput context.
         let rc = unsafe { (self.api.dispatch)(self.ctx) };
         if rc < 0 {
@@ -429,11 +673,16 @@ impl InputSession {
                     }
                     self.configure_device(dev);
                     self.apply_leds_device(dev);
+                    self.add_tablet(dev, out);
                 }
             }
             LIBINPUT_EVENT_DEVICE_REMOVED => {
                 // SAFETY: `event` is a device event.
                 let dev = unsafe { (self.api.event_get_device)(event) };
+                if let Some(index) = self.tablets.iter().position(|&(d, _)| d == dev) {
+                    let (_, device) = self.tablets.swap_remove(index);
+                    out.push(SeatEvent::Tablet(TabletEvent::Removed { device }));
+                }
                 if let Some(index) = self.devices.iter().position(|&d| d == dev) {
                     let removed = self.devices.swap_remove(index);
                     // SAFETY: releasing the reference acquired on `DEVICE_ADDED`.
@@ -491,24 +740,276 @@ impl InputSession {
                             unsafe { (self.api.event_pointer_get_scroll_value_v120)(ptr, axis) };
                         let value = (v120 / 120.0) * WHEEL_STEP;
                         if value != 0.0 {
-                            out.push(SeatEvent::PointerAxis { axis, value });
+                            out.push(SeatEvent::PointerAxis {
+                                axis,
+                                value,
+                                source: ScrollSource::Wheel,
+                                v120,
+                            });
                         }
                     }
                 }
             }
             LIBINPUT_EVENT_POINTER_SCROLL_FINGER if self.config.two_finger_scroll => {
-                self.push_scroll_axes(event, out);
+                self.push_scroll_axes(event, ScrollSource::Finger, out);
             }
             LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS => {
-                self.push_scroll_axes(event, out);
+                self.push_scroll_axes(event, ScrollSource::Continuous, out);
             }
-            // Gestures (swipe, pinch, hold), touch, deprecated legacy POINTER_AXIS,
-            // and switches are ignored.
+            LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN..=LIBINPUT_EVENT_GESTURE_HOLD_END => {
+                if let Some(gesture) = self.gesture(kind, event) {
+                    out.push(SeatEvent::Gesture(gesture));
+                }
+            }
+            LIBINPUT_EVENT_TOUCH_DOWN..=LIBINPUT_EVENT_TOUCH_FRAME => {
+                out.push(self.touch(kind, event));
+            }
+            LIBINPUT_EVENT_TABLET_TOOL_AXIS..=LIBINPUT_EVENT_TABLET_TOOL_BUTTON => {
+                if let Some(tablet) = self.tablet(kind, event) {
+                    out.push(SeatEvent::Tablet(tablet));
+                }
+            }
+            // The deprecated legacy POINTER_AXIS, tablet pads, and switches
+            // are ignored.
             _ => {}
         }
     }
 
-    fn push_scroll_axes(&self, event: *mut c_void, out: &mut Vec<SeatEvent>) {
+    fn add_tablet(&mut self, dev: *mut c_void, out: &mut Vec<SeatEvent>) {
+        // SAFETY: `dev` is a live retained `libinput_device`.
+        let tablet =
+            unsafe { (self.api.device_has_capability)(dev, LIBINPUT_DEVICE_CAP_TABLET_TOOL) };
+        if tablet == 0
+            || self.tablets.len() >= MAX_TABLETS
+            || self.tablets.iter().any(|&(d, _)| d == dev)
+        {
+            return;
+        }
+        let device = self.next_tablet;
+        self.next_tablet = self.next_tablet.wrapping_add(1);
+        self.tablets.push((dev, device));
+        // SAFETY: as above.
+        let (vendor, product) = unsafe {
+            (
+                (self.api.device_get_id_vendor)(dev),
+                (self.api.device_get_id_product)(dev),
+            )
+        };
+        out.push(SeatEvent::Tablet(TabletEvent::Added {
+            device,
+            vendor,
+            product,
+        }));
+    }
+
+    /// The session's description of `tool`, retained the first time.
+    fn tool(&mut self, tool: *mut c_void) -> Option<TabletTool> {
+        if let Some(&(_, known)) = self.tools.iter().find(|&&(t, _)| t == tool) {
+            return Some(known);
+        }
+        // SAFETY: `tool` is the live tool of the current tablet event; every
+        // getter is valid on it.
+        unsafe {
+            let kind = match (self.api.tablet_tool_get_type)(tool) {
+                1 => TabletToolKind::Pen,
+                2 => TabletToolKind::Eraser,
+                3 => TabletToolKind::Brush,
+                4 => TabletToolKind::Pencil,
+                5 => TabletToolKind::Airbrush,
+                6 => TabletToolKind::Mouse,
+                7 => TabletToolKind::Lens,
+                // Totems have no Wayland tool type.
+                _ => return None,
+            };
+            let mut axes = 0;
+            for (has, bit) in [
+                (self.api.tablet_tool_has_pressure, tablet_axis::PRESSURE),
+                (self.api.tablet_tool_has_distance, tablet_axis::DISTANCE),
+                (self.api.tablet_tool_has_tilt, tablet_axis::TILT),
+                (self.api.tablet_tool_has_rotation, tablet_axis::ROTATION),
+                (self.api.tablet_tool_has_slider, tablet_axis::SLIDER),
+                (self.api.tablet_tool_has_wheel, tablet_axis::WHEEL),
+            ] {
+                if has(tool) != 0 {
+                    axes |= bit;
+                }
+            }
+            let known = TabletTool {
+                id: self.next_tool,
+                kind,
+                serial: (self.api.tablet_tool_get_serial)(tool),
+                hardware_id: (self.api.tablet_tool_get_tool_id)(tool),
+                axes,
+            };
+            if self.tools.len() >= MAX_TOOLS {
+                let (old, _) = self.tools.remove(0);
+                (self.api.tablet_tool_unref)(old);
+            }
+            (self.api.tablet_tool_ref)(tool);
+            self.tools.push((tool, known));
+            self.next_tool += 1;
+            Some(known)
+        }
+    }
+
+    fn tablet(&mut self, kind: u32, event: *mut c_void) -> Option<TabletEvent> {
+        // SAFETY: `event` is a live device event.
+        let dev = unsafe { (self.api.event_get_device)(event) };
+        let device = self.tablets.iter().find(|&&(d, _)| d == dev)?.1;
+        // SAFETY: `kind` is a tablet tool type, so `event` has a tablet tool
+        // view, and every getter below is valid on it for that type.
+        unsafe {
+            let ev = (self.api.event_get_tablet_tool_event)(event);
+            if ev.is_null() {
+                return None;
+            }
+            let tool = self.tool((self.api.event_tablet_tool_get_tool)(ev))?;
+            let api = self.api;
+            let grid = f64::from(TOUCH_GRID);
+            let changed = |has: unsafe extern "C" fn(*mut c_void) -> c_int, bit: u8| {
+                if has(ev) != 0 { bit } else { 0 }
+            };
+            let axes = TabletAxes {
+                x: ((api.event_tablet_tool_get_x_transformed)(ev, TOUCH_GRID) / grid)
+                    .clamp(0.0, 1.0),
+                y: ((api.event_tablet_tool_get_y_transformed)(ev, TOUCH_GRID) / grid)
+                    .clamp(0.0, 1.0),
+                pressure: (api.event_tablet_tool_get_pressure)(ev),
+                distance: (api.event_tablet_tool_get_distance)(ev),
+                tilt: (
+                    (api.event_tablet_tool_get_tilt_x)(ev),
+                    (api.event_tablet_tool_get_tilt_y)(ev),
+                ),
+                rotation: (api.event_tablet_tool_get_rotation)(ev),
+                slider: (api.event_tablet_tool_get_slider_position)(ev),
+                wheel: (
+                    (api.event_tablet_tool_get_wheel_delta)(ev),
+                    (api.event_tablet_tool_get_wheel_delta_discrete)(ev),
+                ),
+                changed: changed(
+                    api.event_tablet_tool_pressure_has_changed,
+                    tablet_axis::PRESSURE,
+                ) | changed(
+                    api.event_tablet_tool_distance_has_changed,
+                    tablet_axis::DISTANCE,
+                ) | changed(api.event_tablet_tool_tilt_x_has_changed, tablet_axis::TILT)
+                    | changed(api.event_tablet_tool_tilt_y_has_changed, tablet_axis::TILT)
+                    | changed(
+                        api.event_tablet_tool_rotation_has_changed,
+                        tablet_axis::ROTATION,
+                    )
+                    | changed(
+                        api.event_tablet_tool_slider_has_changed,
+                        tablet_axis::SLIDER,
+                    )
+                    | changed(api.event_tablet_tool_wheel_has_changed, tablet_axis::WHEEL),
+            };
+            Some(match kind {
+                LIBINPUT_EVENT_TABLET_TOOL_AXIS => TabletEvent::Axis { device, tool, axes },
+                LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY => TabletEvent::Proximity {
+                    device,
+                    tool,
+                    entered: (api.event_tablet_tool_get_proximity_state)(ev) != 0,
+                    axes,
+                },
+                LIBINPUT_EVENT_TABLET_TOOL_TIP => TabletEvent::Tip {
+                    device,
+                    tool,
+                    down: (api.event_tablet_tool_get_tip_state)(ev) != 0,
+                    axes,
+                },
+                LIBINPUT_EVENT_TABLET_TOOL_BUTTON => TabletEvent::Button {
+                    device,
+                    tool,
+                    button: (api.event_tablet_tool_get_button)(ev),
+                    pressed: (api.event_tablet_tool_get_button_state)(ev) == LIBINPUT_STATE_PRESSED,
+                },
+                _ => return None,
+            })
+        }
+    }
+
+    fn gesture(&self, kind: u32, event: *mut c_void) -> Option<Gesture> {
+        // SAFETY: `kind` is a gesture type, so `event` has a gesture view,
+        // and every getter below is valid on it for that type.
+        unsafe {
+            let gesture = (self.api.event_get_gesture_event)(event);
+            if gesture.is_null() {
+                return None;
+            }
+            let fingers = || (self.api.event_gesture_get_finger_count)(gesture).max(0) as u32;
+            let cancelled = || (self.api.event_gesture_get_cancelled)(gesture) != 0;
+            let delta = || {
+                (
+                    (self.api.event_gesture_get_dx)(gesture),
+                    (self.api.event_gesture_get_dy)(gesture),
+                )
+            };
+            Some(match kind {
+                LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN => Gesture::SwipeBegin { fingers: fingers() },
+                LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE => {
+                    let (dx, dy) = delta();
+                    Gesture::SwipeUpdate { dx, dy }
+                }
+                LIBINPUT_EVENT_GESTURE_SWIPE_END => Gesture::SwipeEnd {
+                    cancelled: cancelled(),
+                },
+                LIBINPUT_EVENT_GESTURE_PINCH_BEGIN => Gesture::PinchBegin { fingers: fingers() },
+                LIBINPUT_EVENT_GESTURE_PINCH_UPDATE => {
+                    let (dx, dy) = delta();
+                    Gesture::PinchUpdate {
+                        dx,
+                        dy,
+                        scale: (self.api.event_gesture_get_scale)(gesture),
+                        rotation: (self.api.event_gesture_get_angle_delta)(gesture),
+                    }
+                }
+                LIBINPUT_EVENT_GESTURE_PINCH_END => Gesture::PinchEnd {
+                    cancelled: cancelled(),
+                },
+                LIBINPUT_EVENT_GESTURE_HOLD_BEGIN => Gesture::HoldBegin { fingers: fingers() },
+                LIBINPUT_EVENT_GESTURE_HOLD_END => Gesture::HoldEnd {
+                    cancelled: cancelled(),
+                },
+                _ => return None,
+            })
+        }
+    }
+
+    fn touch(&self, kind: u32, event: *mut c_void) -> SeatEvent {
+        // SAFETY: `kind` is a touch type, so `event` has a touch view; slot
+        // and position are only read for the types that carry them.
+        unsafe {
+            let touch = (self.api.event_get_touch_event)(event);
+            let slot = || (self.api.event_touch_get_seat_slot)(touch);
+            let position = || {
+                let grid = f64::from(TOUCH_GRID);
+                (
+                    ((self.api.event_touch_get_x_transformed)(touch, TOUCH_GRID) / grid)
+                        .clamp(0.0, 1.0),
+                    ((self.api.event_touch_get_y_transformed)(touch, TOUCH_GRID) / grid)
+                        .clamp(0.0, 1.0),
+                )
+            };
+            match kind {
+                _ if touch.is_null() => SeatEvent::TouchCancel,
+                LIBINPUT_EVENT_TOUCH_DOWN => {
+                    let (x, y) = position();
+                    SeatEvent::TouchDown { slot: slot(), x, y }
+                }
+                LIBINPUT_EVENT_TOUCH_MOTION => {
+                    let (x, y) = position();
+                    SeatEvent::TouchMotion { slot: slot(), x, y }
+                }
+                LIBINPUT_EVENT_TOUCH_UP => SeatEvent::TouchUp { slot: slot() },
+                LIBINPUT_EVENT_TOUCH_FRAME => SeatEvent::TouchFrame,
+                LIBINPUT_EVENT_TOUCH_CANCEL => SeatEvent::TouchCancel,
+                _ => SeatEvent::TouchCancel,
+            }
+        }
+    }
+
+    fn push_scroll_axes(&self, event: *mut c_void, source: ScrollSource, out: &mut Vec<SeatEvent>) {
         // SAFETY: caller only invokes this on pointer scroll events.
         let ptr = unsafe { (self.api.event_get_pointer_event)(event) };
         for axis in [
@@ -519,9 +1020,18 @@ impl InputSession {
             if unsafe { (self.api.event_pointer_has_axis)(ptr, axis) } != 0 {
                 // SAFETY: `ptr` is live and reports this axis.
                 let value = unsafe { (self.api.event_pointer_get_scroll_value)(ptr, axis) };
-                if value != 0.0 {
-                    out.push(SeatEvent::PointerAxis { axis, value });
-                }
+                // libinput ends finger and continuous scrolling with a
+                // zero value on the axis.
+                out.push(if value == 0.0 {
+                    SeatEvent::PointerAxisStop { axis, source }
+                } else {
+                    SeatEvent::PointerAxis {
+                        axis,
+                        value,
+                        source,
+                        v120: 0.0,
+                    }
+                });
             }
         }
     }
@@ -604,6 +1114,9 @@ impl Drop for InputSession {
         // SAFETY: release all retained device references before tearing down
         // the libinput and udev contexts.
         unsafe {
+            for (tool, _) in self.tools.drain(..) {
+                (self.api.tablet_tool_unref)(tool);
+            }
             for dev in self.devices.drain(..) {
                 (self.api.device_unref)(dev);
             }

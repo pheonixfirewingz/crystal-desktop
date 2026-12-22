@@ -5,7 +5,7 @@ use super::input_method_tests::{bind, globals};
 use super::tests::{shell_surface, test_server};
 use super::*;
 use crystal_sys::pipe::nonblocking_read_pipe;
-use std::io::Read;
+use std::io::{Read, Write};
 
 const APP: u64 = 7;
 const SEAT: u32 = 10;
@@ -24,7 +24,6 @@ fn connect(server: &InnerServer, client_id: u64) -> (Connection, Served) {
         bell: Arc::clone(&server.bell),
         surfaces: Arc::clone(&server.surfaces),
         presentation: Arc::clone(&server.presentation),
-        presented_at: Arc::clone(&server.presented_at),
         keymap: Arc::clone(&server.keymap),
         output_size: Arc::clone(&server.output_size),
         physical_output_size: Arc::clone(&server.physical_output_size),
@@ -224,6 +223,7 @@ fn late_answers_to_an_offer_the_drag_left_are_ignored() {
         origin_client: 9,
         origin_surface: 1,
         icon_surface: None,
+        icon_offset: (0, 0),
         target: Some((APP, SURFACE)),
         dropped: false,
         copy: false,
@@ -561,4 +561,1584 @@ fn keys_held_across_the_unlock_keep_their_release_to_themselves() {
     }
     key(&server, ENTER, true);
     assert_eq!(server.input.locked().queues[&APP].len(), 1);
+}
+
+/// Queues `events` for `APP` and returns what its pointer received.
+fn pointer_events(
+    server: &InnerServer,
+    client: &mut Connection,
+    events: &[RoutedInput],
+) -> Vec<Message> {
+    {
+        let mut hub = server.input.locked();
+        for event in events {
+            queue_input(&mut hub, APP, *event);
+        }
+    }
+    server.bell.ring(APP);
+    sync(client, 42)
+        .into_iter()
+        .filter(|event| event.sender_id == POINTER)
+        .collect()
+}
+
+#[test]
+fn input_events_carry_the_time_they_happened() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    let before = crystal_sys::time::monotonic().as_millis() as u32;
+    let events = pointer_events(
+        &server,
+        &mut client,
+        &[
+            RoutedInput::PointerMotion { x: 3.0, y: 4.0 },
+            RoutedInput::PointerButton {
+                button: 0x110,
+                pressed: true,
+            },
+        ],
+    );
+    let after = crystal_sys::time::monotonic().as_millis() as u32;
+    let times: Vec<u32> = events
+        .iter()
+        .filter_map(|event| {
+            let mut reader = Reader::new(&event.body);
+            match event.opcode {
+                2 => Some(reader.uint().unwrap()),
+                3 => {
+                    reader.uint().unwrap();
+                    Some(reader.uint().unwrap())
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(times.len(), 2);
+    for time in times {
+        assert!(
+            (before..=after).contains(&time),
+            "{before} <= {time} <= {after}"
+        );
+    }
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn touchpad_scrolling_is_finger_scrolling_that_stops() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    let events = pointer_events(
+        &server,
+        &mut client,
+        &[
+            RoutedInput::PointerAxis {
+                axis: 0,
+                value: 6.0,
+                source: ScrollSource::Finger,
+                v120: 0,
+                inverted: true,
+            },
+            RoutedInput::PointerAxisStop { axis: 0 },
+            RoutedInput::PointerAxis {
+                axis: 0,
+                value: 15.0,
+                source: ScrollSource::Wheel,
+                v120: 120,
+                inverted: false,
+            },
+        ],
+    );
+    let opcodes: Vec<(u16, u32)> = events
+        .iter()
+        .map(|event| {
+            let first = Reader::new(&event.body).uint().unwrap_or(u32::MAX);
+            (event.opcode, first)
+        })
+        .collect();
+    // v7 pointer: source, axis, frame; stop, frame; source, discrete,
+    // axis, frame.
+    assert_eq!(
+        opcodes
+            .iter()
+            .map(|(opcode, _)| *opcode)
+            .collect::<Vec<_>>(),
+        [6, 4, 5, 7, 5, 6, 8, 4, 5]
+    );
+    assert_eq!(opcodes[0].1, 1, "finger source");
+    assert_eq!(opcodes[5].1, 0, "wheel source");
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn a_cursor_surface_shows_its_own_image_at_its_hotspot() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    // `app` bound its registry as object 2.
+    client.send(1, 1, Arguments::new().new_id(60)).unwrap();
+    let shm = sync(&mut client, 61)
+        .into_iter()
+        .find_map(|event| {
+            let mut reader = Reader::new(&event.body);
+            let name = reader.uint().ok()?;
+            (event.sender_id == 60 && reader.string().ok()? == "wl_shm").then_some(name)
+        })
+        .unwrap();
+    let args = Arguments::new()
+        .uint(shm)
+        .string("wl_shm")
+        .uint(1)
+        .new_id(50);
+    client.send(60, 0, args).unwrap();
+    let mut file = super::tests::memfd().unwrap();
+    let pixels: Vec<u8> = (0..16u32)
+        .flat_map(|i| (0xff00_0000 | i).to_ne_bytes())
+        .collect();
+    file.write_all(&pixels).unwrap();
+    client
+        .send_fd(50, 0, Arguments::new().new_id(51).int(64), file.as_fd())
+        .unwrap();
+    let args = Arguments::new()
+        .new_id(52)
+        .int(0)
+        .int(4)
+        .int(4)
+        .int(16)
+        .uint(0);
+    client.send(51, 0, args).unwrap();
+    client
+        .send(COMPOSITOR, 0, Arguments::new().new_id(53))
+        .unwrap();
+    server.input.locked().pointer_focus = Some((APP, SURFACE));
+    let set_cursor = Arguments::new().uint(0).object(53).int(1).int(2);
+    client.send(POINTER, 0, set_cursor).unwrap();
+    // Nothing committed yet: the arrow stays.
+    sync(&mut client, 43);
+    assert_eq!(server.client_cursor(), None);
+    client
+        .send(53, 1, Arguments::new().object(52).int(0).int(0))
+        .unwrap();
+    client.send(53, 6, Arguments::new()).unwrap();
+    let events = sync(&mut client, 44);
+    assert!(events.iter().any(|e| e.sender_id == 52 && e.opcode == 0));
+    let cursor = server.client_cursor().expect("the client's image");
+    assert_eq!(
+        (cursor.width, cursor.height, cursor.hotspot),
+        (4, 4, (1, 2))
+    );
+    assert_eq!(cursor.pixels[5], 0xff00_0005);
+    // Attaching with an offset moves the image, so the hotspot follows.
+    client
+        .send(53, 1, Arguments::new().object(52).int(1).int(1))
+        .unwrap();
+    client.send(53, 6, Arguments::new()).unwrap();
+    sync(&mut client, 45);
+    assert_eq!(server.client_cursor().unwrap().hotspot, (0, 1));
+    // Another client under the pointer does not show it.
+    server.input.locked().pointer_focus = Some((APP + 1, 1));
+    assert_eq!(server.client_cursor(), None);
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+/// Binds the globals `names` through a second registry (object 60).
+fn bind_more(client: &mut Connection, names: &[(&str, u32, u32)]) {
+    bind_through(client, 60, names);
+}
+
+/// Binds the globals `names` through a new registry `registry` (the
+/// sync after it is `registry + 1`).
+fn bind_through(client: &mut Connection, registry: u32, names: &[(&str, u32, u32)]) {
+    client
+        .send(1, 1, Arguments::new().new_id(registry))
+        .unwrap();
+    let globals: Vec<(u32, String)> = sync(client, registry + 1)
+        .into_iter()
+        .filter(|event| event.sender_id == registry)
+        .filter_map(|event| {
+            let mut reader = Reader::new(&event.body);
+            Some((reader.uint().ok()?, reader.string().ok()?.to_owned()))
+        })
+        .collect();
+    for &(interface, version, id) in names {
+        let name = globals.iter().find(|(_, i)| i == interface).unwrap().0;
+        let args = Arguments::new()
+            .uint(name)
+            .string(interface)
+            .uint(version)
+            .new_id(id);
+        client.send(registry, 0, args).unwrap();
+    }
+}
+
+#[test]
+fn a_synchronized_subsurface_shows_its_commits_with_its_parents() {
+    const SHM: u32 = 50;
+    const SUBCOMPOSITOR: u32 = 62;
+    const CHILD: u32 = 70;
+    const SUBSURFACE: u32 = 71;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    bind_more(
+        &mut client,
+        &[("wl_shm", 1, SHM), ("wl_subcompositor", 1, SUBCOMPOSITOR)],
+    );
+    let mut file = super::tests::memfd().unwrap();
+    file.write_all(&[0xff; 64]).unwrap();
+    client
+        .send_fd(SHM, 0, Arguments::new().new_id(51).int(64), file.as_fd())
+        .unwrap();
+    // Buffers 52..=55: 2x2, 1x1, 2x1, 1x2.
+    for (id, (width, height)) in [(52, (2, 2)), (53, (1, 1)), (54, (2, 1)), (55, (1, 2))] {
+        let args = Arguments::new()
+            .new_id(id)
+            .int(0)
+            .int(width)
+            .int(height)
+            .int(8)
+            .uint(0);
+        client.send(51, 0, args).unwrap();
+    }
+    let attach = |client: &mut Connection, surface: u32, buffer: u32| {
+        client
+            .send(surface, 1, Arguments::new().object(buffer).int(0).int(0))
+            .unwrap();
+        client.send(surface, 6, Arguments::new()).unwrap();
+    };
+    let shown = |surface: u32| {
+        server
+            .surfaces
+            .locked()
+            .iter()
+            .find(|s| s.client_id == APP && s.surface_id == surface)
+            .map(|s| (s.x, s.y, s.width, s.height, s.anchor.map(|a| a.z)))
+    };
+    attach(&mut client, SURFACE, 52);
+    client
+        .send(COMPOSITOR, 0, Arguments::new().new_id(CHILD))
+        .unwrap();
+    let args = Arguments::new()
+        .new_id(SUBSURFACE)
+        .object(CHILD)
+        .object(SURFACE);
+    client.send(SUBCOMPOSITOR, 1, args).unwrap();
+    client
+        .send(SUBSURFACE, 1, Arguments::new().int(10).int(20))
+        .unwrap();
+    sync(&mut client, 80);
+    let (parent_x, parent_y, ..) = shown(SURFACE).unwrap();
+
+    // The child's commits wait for its parent's; the buffer a later one
+    // replaces goes straight back.
+    attach(&mut client, CHILD, 53);
+    attach(&mut client, CHILD, 54);
+    let events = sync(&mut client, 81);
+    assert_eq!(shown(CHILD), None);
+    assert!(events.iter().any(|e| (e.sender_id, e.opcode) == (53, 0)));
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    let events = sync(&mut client, 82);
+    assert!(events.iter().any(|e| (e.sender_id, e.opcode) == (54, 0)));
+    assert_eq!(
+        shown(CHILD),
+        Some((parent_x + 10, parent_y + 20, 2, 1, Some(1)))
+    );
+
+    // Position and stacking also wait for the parent.
+    client
+        .send(SUBSURFACE, 1, Arguments::new().int(4).int(5))
+        .unwrap();
+    client
+        .send(SUBSURFACE, 3, Arguments::new().object(SURFACE))
+        .unwrap();
+    sync(&mut client, 83);
+    assert_eq!(shown(CHILD).unwrap().4, Some(1));
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    sync(&mut client, 84);
+    assert_eq!(
+        shown(CHILD),
+        Some((parent_x + 4, parent_y + 5, 2, 1, Some(-1)))
+    );
+    let shown_order = server.surfaces();
+    let order: Vec<u32> = shown_order
+        .iter()
+        .filter(|s| s.client_id == APP)
+        .map(|s| s.surface_id)
+        .collect();
+    assert_eq!(order, [CHILD, SURFACE]);
+
+    // Desynchronized, its commits show at once.
+    client.send(SUBSURFACE, 5, Arguments::new()).unwrap();
+    attach(&mut client, CHILD, 55);
+    sync(&mut client, 85);
+    assert_eq!(shown(CHILD).unwrap().2, 1);
+    // Destroying the subsurface unmaps the surface.
+    client.send(SUBSURFACE, 0, Arguments::new()).unwrap();
+    sync(&mut client, 86);
+    assert_eq!(shown(CHILD), None);
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+/// Shows `SURFACE` with a 4x4 SHM buffer (binding `wl_shm` as 50).
+fn map_app_surface(client: &mut Connection) {
+    bind_more(client, &[("wl_shm", 1, 50)]);
+    let file = super::tests::memfd().unwrap();
+    file.set_len(64).unwrap();
+    client
+        .send_fd(50, 0, Arguments::new().new_id(51).int(64), file.as_fd())
+        .unwrap();
+    let args = Arguments::new()
+        .new_id(52)
+        .int(0)
+        .int(4)
+        .int(4)
+        .int(16)
+        .uint(0);
+    client.send(51, 0, args).unwrap();
+    client
+        .send(SURFACE, 1, Arguments::new().object(52).int(0).int(0))
+        .unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    sync(client, 63);
+}
+
+#[test]
+fn only_the_users_input_lets_a_window_take_the_focus() {
+    const ACTIVATION: u32 = 64;
+    const KEYBOARD: u32 = 65;
+    let server = test_server(Vec::new());
+    let (mut first, first_thread) = app(&server, APP);
+    map_app_surface(&mut first);
+    let (mut second, second_thread) = app(&server, APP + 1);
+    map_app_surface(&mut second);
+    assert_eq!(
+        server.input.locked().keyboard_focus,
+        Some((APP + 1, SURFACE))
+    );
+    // Role-less surfaces stand in for toplevels: the window manager gets
+    // them by hand.
+    for client in [APP, APP + 1] {
+        let rect = crystal_renderer::Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let now = Instant::now();
+        server
+            .input
+            .locked()
+            .wm
+            .insert_window((client, SURFACE), rect, (800, 600), (0, 0), now);
+    }
+    bind_more_activation(&mut first, ACTIVATION);
+    let token = |client: &mut Connection, id: u32, serial: Option<u32>| {
+        client
+            .send(ACTIVATION, 1, Arguments::new().new_id(id))
+            .unwrap();
+        if let Some(serial) = serial {
+            client
+                .send(id, 0, Arguments::new().uint(serial).object(SEAT))
+                .unwrap();
+        }
+        client.send(id, 3, Arguments::new()).unwrap();
+        let done = sync(client, id + 1)
+            .into_iter()
+            .find(|event| (event.sender_id, event.opcode) == (id, 0))
+            .unwrap();
+        Reader::new(&done.body).string().unwrap().to_owned()
+    };
+    let activate = |client: &mut Connection, token: &str| {
+        client
+            .send(
+                ACTIVATION,
+                2,
+                Arguments::new().string(token).object(SURFACE),
+            )
+            .unwrap();
+        sync(client, 90);
+    };
+    let attention = |server: &InnerServer| {
+        server
+            .windows()
+            .iter()
+            .find(|window| (window.client_id, window.surface_id) == (APP, SURFACE))
+            .unwrap()
+            .attention
+    };
+
+    // A token asked for without the user's input only marks the window.
+    let unearned = token(&mut first, 70, None);
+    activate(&mut first, &unearned);
+    assert_eq!(
+        server.input.locked().keyboard_focus,
+        Some((APP + 1, SURFACE))
+    );
+    assert!(attention(&server));
+    // Nor does a made-up one do more.
+    activate(&mut first, "crystal-act-7-1");
+    assert_eq!(
+        server.input.locked().keyboard_focus,
+        Some((APP + 1, SURFACE))
+    );
+
+    // One asked for in answer to a key press it got, while it had the
+    // keyboard, raises the window later.
+    first
+        .send(SEAT, 1, Arguments::new().new_id(KEYBOARD))
+        .unwrap();
+    first.register_fd_event(KEYBOARD, 0, 1);
+    sync(&mut first, 72);
+    set_keyboard_focus(&mut server.input.locked(), Some((APP, SURFACE)));
+    assert!(!attention(&server));
+    server.forward_input(InputEvent::Key {
+        key: 30,
+        pressed: true,
+    });
+    let press = sync(&mut first, 74)
+        .into_iter()
+        .find(|event| (event.sender_id, event.opcode) == (KEYBOARD, 3))
+        .unwrap();
+    let serial = Reader::new(&press.body).uint().unwrap();
+    let earned = token(&mut first, 76, Some(serial));
+    set_keyboard_focus(&mut server.input.locked(), Some((APP + 1, SURFACE)));
+    activate(&mut first, &earned);
+    assert_eq!(server.input.locked().keyboard_focus, Some((APP, SURFACE)));
+    // A token works once.
+    set_keyboard_focus(&mut server.input.locked(), Some((APP + 1, SURFACE)));
+    activate(&mut first, &earned);
+    assert_eq!(
+        server.input.locked().keyboard_focus,
+        Some((APP + 1, SURFACE))
+    );
+    drop(first);
+    drop(second);
+    let _ = first_thread.join().unwrap();
+    let _ = second_thread.join().unwrap();
+}
+
+/// Binds `xdg_activation_v1` as `id` through a third registry (object 66).
+fn bind_more_activation(client: &mut Connection, id: u32) {
+    client.send(1, 1, Arguments::new().new_id(66)).unwrap();
+    let name = sync(client, 67)
+        .into_iter()
+        .filter(|event| event.sender_id == 66)
+        .find_map(|event| {
+            let mut reader = Reader::new(&event.body);
+            let name = reader.uint().ok()?;
+            (reader.string().ok()? == "xdg_activation_v1").then_some(name)
+        })
+        .unwrap();
+    let args = Arguments::new()
+        .uint(name)
+        .string("xdg_activation_v1")
+        .uint(1)
+        .new_id(id);
+    client.send(66, 0, args).unwrap();
+}
+
+#[test]
+fn constraints_keep_the_pointer_in_their_region_and_hand_it_back() {
+    const CONSTRAINTS: u32 = 68;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    bind_through(
+        &mut client,
+        66,
+        &[("zwp_pointer_constraints_v1", 1, CONSTRAINTS)],
+    );
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (s.x, s.y))
+        .unwrap();
+    let (fx, fy) = (f64::from(x), f64::from(y));
+    // The pointer over the window's top-left pixel.
+    server.forward_input(InputEvent::PointerMotion { x: fx, y: fy });
+    sync(&mut client, 90);
+    let events = |client: &mut Connection, id: u32, callback: u32| -> Vec<u16> {
+        sync(client, callback)
+            .into_iter()
+            .filter(|event| event.sender_id == id)
+            .map(|event| event.opcode)
+            .collect()
+    };
+
+    // A confinement to the window's right half waits until the pointer
+    // gets there, then holds it there.
+    client
+        .send(COMPOSITOR, 1, Arguments::new().new_id(80))
+        .unwrap();
+    client
+        .send(80, 1, Arguments::new().int(2).int(0).int(2).int(4))
+        .unwrap();
+    let args = Arguments::new()
+        .new_id(81)
+        .object(SURFACE)
+        .object(POINTER)
+        .object(80)
+        .uint(2);
+    client.send(CONSTRAINTS, 2, args).unwrap();
+    assert!(events(&mut client, 81, 91).is_empty());
+    assert_eq!(server.pointer_confinement(), None);
+    server.forward_input(InputEvent::PointerMotion {
+        x: fx + 3.0,
+        y: fy + 1.0,
+    });
+    assert_eq!(events(&mut client, 81, 92), [0]);
+    let right_half = Rect {
+        x: x + 2,
+        y,
+        width: 2,
+        height: 4,
+    };
+    assert_eq!(
+        server.pointer_confinement().as_deref(),
+        Some(&[right_half][..])
+    );
+    client.send(81, 0, Arguments::new()).unwrap();
+    sync(&mut client, 93);
+    assert_eq!(server.pointer_confinement(), None);
+
+    // A lock that ends puts the pointer at its cursor position hint.
+    let args = Arguments::new()
+        .new_id(82)
+        .object(SURFACE)
+        .object(POINTER)
+        .object(0)
+        .uint(1);
+    client.send(CONSTRAINTS, 1, args).unwrap();
+    assert_eq!(events(&mut client, 82, 94), [0]);
+    assert!(server.pointer_locked());
+    client
+        .send(82, 1, Arguments::new().int(256).int(512))
+        .unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    client.send(82, 0, Arguments::new()).unwrap();
+    sync(&mut client, 95);
+    assert!(!server.pointer_locked());
+    assert_eq!(server.take_pointer_warp(), Some((fx + 1.0, fy + 2.0)));
+    assert_eq!(server.take_pointer_warp(), None);
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn a_rotated_buffer_shows_the_right_way_round() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    bind_more(&mut client, &[("wl_shm", 1, 50)]);
+    let mut file = super::tests::memfd().unwrap();
+    let (a, b) = (0xff00_00aa_u32, 0xff00_00bb_u32);
+    file.write_all(&[a.to_ne_bytes(), b.to_ne_bytes()].concat())
+        .unwrap();
+    client
+        .send_fd(50, 0, Arguments::new().new_id(51).int(8), file.as_fd())
+        .unwrap();
+    let args = Arguments::new()
+        .new_id(52)
+        .int(0)
+        .int(2)
+        .int(1)
+        .int(8)
+        .uint(0);
+    client.send(51, 0, args).unwrap();
+    let shown = |server: &InnerServer| {
+        server
+            .surfaces
+            .locked()
+            .iter()
+            .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+            .map(|s| (s.width, s.height, s.pixels.to_vec()))
+            .unwrap()
+    };
+    let commit = |client: &mut Connection, transform: i32, callback: u32| {
+        client
+            .send(SURFACE, 7, Arguments::new().int(transform))
+            .unwrap();
+        client
+            .send(SURFACE, 1, Arguments::new().object(52).int(0).int(0))
+            .unwrap();
+        client.send(SURFACE, 6, Arguments::new()).unwrap();
+        sync(client, callback);
+    };
+    // Drawn turned 90° counter-clockwise: shown upright, one wide.
+    commit(&mut client, 1, 70);
+    assert_eq!(shown(&server), (1, 2, vec![a, b]));
+    // Flipped: mirrored back.
+    commit(&mut client, 4, 71);
+    assert_eq!(shown(&server), (2, 1, vec![b, a]));
+    commit(&mut client, 0, 72);
+    assert_eq!(shown(&server), (2, 1, vec![a, b]));
+    // Not a transform.
+    client.send(SURFACE, 7, Arguments::new().int(8)).unwrap();
+    assert!(thread.join().unwrap().is_err());
+}
+
+#[test]
+fn a_release_callback_says_when_the_buffer_is_free_and_wl_fixes_frees_registries() {
+    const COMPOSITOR_V7: u32 = 53;
+    const FIXES: u32 = 54;
+    const RELEASED: u32 = 56;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    bind_more(
+        &mut client,
+        &[
+            ("wl_shm", 1, 50),
+            ("wl_compositor", 7, COMPOSITOR_V7),
+            ("wl_fixes", 2, FIXES),
+        ],
+    );
+    let file = super::tests::memfd().unwrap();
+    file.set_len(64).unwrap();
+    client
+        .send_fd(50, 0, Arguments::new().new_id(51).int(64), file.as_fd())
+        .unwrap();
+    let args = Arguments::new()
+        .new_id(52)
+        .int(0)
+        .int(4)
+        .int(4)
+        .int(16)
+        .uint(0);
+    client.send(51, 0, args).unwrap();
+    client
+        .send(COMPOSITOR_V7, 0, Arguments::new().new_id(55))
+        .unwrap();
+    client
+        .send(55, 1, Arguments::new().object(52).int(0).int(0))
+        .unwrap();
+    client
+        .send(55, 11, Arguments::new().new_id(RELEASED))
+        .unwrap();
+    client.send(55, 6, Arguments::new()).unwrap();
+    // An SHM buffer is copied at commit, so it is free at once.
+    let events = sync(&mut client, 57);
+    assert!(
+        events
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (RELEASED, 0))
+    );
+    assert!(events.iter().any(|e| (e.sender_id, e.opcode) == (52, 0)));
+
+    // wl_fixes.destroy_registry lets the server forget a registry.
+    client.send(FIXES, 1, Arguments::new().object(60)).unwrap();
+    let deleted: Vec<u32> = sync(&mut client, 58)
+        .into_iter()
+        .filter(|e| (e.sender_id, e.opcode) == (1, 1))
+        .map(|e| Reader::new(&e.body).uint().unwrap())
+        .collect();
+    assert!(deleted.contains(&60));
+
+    // A release callback on a commit without a buffer is a protocol error.
+    client.send(55, 11, Arguments::new().new_id(59)).unwrap();
+    client.send(55, 6, Arguments::new()).unwrap();
+    assert!(thread.join().unwrap().is_err());
+}
+
+#[test]
+fn a_warped_pointer_tells_version_11_pointers_where_it_went() {
+    const SEAT_V11: u32 = 68;
+    const POINTER_V11: u32 = 69;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    bind_through(&mut client, 66, &[("wl_seat", 11, SEAT_V11)]);
+    client
+        .send(SEAT_V11, 0, Arguments::new().new_id(POINTER_V11))
+        .unwrap();
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    server.forward_input(InputEvent::PointerMotion { x, y });
+    sync(&mut client, 90);
+    assert_eq!(server.input.locked().pointer_focus, Some((APP, SURFACE)));
+
+    server.input.locked().pointer_warp = Some((x + 2.0, y + 3.0));
+    assert_eq!(server.take_pointer_warp(), Some((x + 2.0, y + 3.0)));
+    let events = sync(&mut client, 91);
+    let warp: Vec<&Message> = events
+        .iter()
+        .filter(|e| e.opcode == 11 && [POINTER, POINTER_V11].contains(&e.sender_id))
+        .collect();
+    assert_eq!(warp.len(), 1);
+    assert_eq!(warp[0].sender_id, POINTER_V11);
+    let mut reader = Reader::new(&warp[0].body);
+    assert_eq!((reader.int().unwrap(), reader.int().unwrap()), (512, 768));
+    assert!(
+        events
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (POINTER_V11, 5))
+    );
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn a_client_may_warp_the_pointer_only_within_the_surface_under_it() {
+    const WARP: u32 = 68;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    bind_through(&mut client, 66, &[("wp_pointer_warp_v1", 1, WARP)]);
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    server.forward_input(InputEvent::PointerMotion { x, y });
+    let enter = sync(&mut client, 90)
+        .into_iter()
+        .find(|e| (e.sender_id, e.opcode) == (POINTER, 0))
+        .unwrap();
+    let serial = Reader::new(&enter.body).uint().unwrap();
+    let warp = |client: &mut Connection, px: i32, py: i32, serial: u32, callback: u32| {
+        let args = Arguments::new()
+            .object(SURFACE)
+            .object(POINTER)
+            .int(px * 256)
+            .int(py * 256)
+            .uint(serial);
+        client.send(WARP, 1, args).unwrap();
+        sync(client, callback);
+    };
+    // A stale serial, or a point outside the 4x4 surface, is ignored.
+    warp(&mut client, 1, 1, serial + 1, 91);
+    warp(&mut client, 9, 1, serial, 92);
+    assert_eq!(server.take_pointer_warp(), None);
+    warp(&mut client, 3, 2, serial, 93);
+    assert_eq!(server.take_pointer_warp(), Some((x + 3.0, y + 2.0)));
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn touchpad_gestures_go_to_the_surface_under_the_pointer_without_pointer_frames() {
+    use crystal_sys::input::Gesture;
+    const GESTURES: u32 = 68;
+    const SWIPE: u32 = 69;
+    const HOLD: u32 = 70;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    bind_through(&mut client, 66, &[("zwp_pointer_gestures_v1", 3, GESTURES)]);
+    client
+        .send(GESTURES, 0, Arguments::new().new_id(SWIPE).object(POINTER))
+        .unwrap();
+    client
+        .send(GESTURES, 3, Arguments::new().new_id(HOLD).object(POINTER))
+        .unwrap();
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    server.forward_input(InputEvent::PointerMotion {
+        x: x + 1.0,
+        y: y + 1.0,
+    });
+    sync(&mut client, 90);
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 3 },
+        Gesture::SwipeUpdate { dx: 1.5, dy: -2.0 },
+        Gesture::SwipeEnd { cancelled: false },
+        // Nobody asked for pinches.
+        Gesture::PinchBegin { fingers: 2 },
+        Gesture::PinchEnd { cancelled: false },
+        Gesture::HoldBegin { fingers: 2 },
+        Gesture::HoldEnd { cancelled: true },
+    ] {
+        server.forward_input(InputEvent::Gesture(gesture));
+    }
+    let events = sync(&mut client, 91);
+    let of = |id: u32| -> Vec<&Message> { events.iter().filter(|e| e.sender_id == id).collect() };
+    let swipe = of(SWIPE);
+    assert_eq!(
+        swipe.iter().map(|e| e.opcode).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    let mut begin = Reader::new(&swipe[0].body);
+    let _serial = begin.uint().unwrap();
+    let _time = begin.uint().unwrap();
+    assert_eq!((begin.uint().unwrap(), begin.uint().unwrap()), (SURFACE, 3));
+    let mut update = Reader::new(&swipe[1].body);
+    let _time = update.uint().unwrap();
+    assert_eq!((update.int().unwrap(), update.int().unwrap()), (384, -512));
+    let hold = of(HOLD);
+    assert_eq!(hold.iter().map(|e| e.opcode).collect::<Vec<_>>(), [0, 1]);
+    let mut end = Reader::new(&hold[1].body);
+    let (_serial, _time) = (end.uint().unwrap(), end.uint().unwrap());
+    assert_eq!(end.int().unwrap(), 1);
+    assert!(of(POINTER).is_empty());
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn touch_reaches_only_clients_with_wl_touch_and_each_change_ends_in_a_frame() {
+    const SEAT_V9: u32 = 68;
+    const TOUCH: u32 = 69;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    bind_through(&mut client, 66, &[("wl_seat", 9, SEAT_V9)]);
+    let capabilities = |events: &[Message]| -> Vec<u32> {
+        events
+            .iter()
+            .filter(|e| (e.sender_id, e.opcode) == (SEAT_V9, 0))
+            .map(|e| Reader::new(&e.body).uint().unwrap())
+            .collect()
+    };
+    // A pointer and a keyboard, no touchscreen yet.
+    assert_eq!(capabilities(&sync(&mut client, 89)), [3]);
+    assert!(!server.wants_touch(x + 1.0, y + 1.0));
+
+    server.set_touch_available(true);
+    assert_eq!(capabilities(&sync(&mut client, 90)), [7]);
+
+    client
+        .send(SEAT_V9, 2, Arguments::new().new_id(TOUCH))
+        .unwrap();
+    sync(&mut client, 91);
+    assert!(server.wants_touch(x + 1.0, y + 1.0));
+    assert!(!server.wants_touch(x + 9.0, y + 1.0));
+    for event in [
+        InputEvent::TouchDown {
+            id: 5,
+            x: x + 1.0,
+            y: y + 2.0,
+        },
+        InputEvent::TouchMotion {
+            id: 5,
+            x: x + 2.0,
+            y: y + 2.0,
+        },
+        InputEvent::TouchFrame,
+        InputEvent::TouchUp { id: 5 },
+        InputEvent::TouchFrame,
+        // Nothing changed: no frame.
+        InputEvent::TouchFrame,
+    ] {
+        server.forward_input(event);
+    }
+    let events = sync(&mut client, 92);
+    let touch: Vec<&Message> = events.iter().filter(|e| e.sender_id == TOUCH).collect();
+    assert_eq!(
+        touch.iter().map(|e| e.opcode).collect::<Vec<_>>(),
+        [0, 2, 3, 1, 3]
+    );
+    let mut down = Reader::new(&touch[0].body);
+    let (_serial, _time) = (down.uint().unwrap(), down.uint().unwrap());
+    assert_eq!(down.uint().unwrap(), SURFACE);
+    assert_eq!(
+        (
+            down.int().unwrap(),
+            down.int().unwrap(),
+            down.int().unwrap()
+        ),
+        (5, 256, 512)
+    );
+
+    // Released, the client gets clicks instead.
+    client.send(TOUCH, 0, Arguments::new()).unwrap();
+    sync(&mut client, 93);
+    assert!(!server.wants_touch(x + 1.0, y + 1.0));
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn a_tablet_tool_announces_itself_and_draws_on_the_window_under_it() {
+    use crystal_sys::input::{TabletAxes, TabletEvent, TabletTool, TabletToolKind, tablet_axis};
+    const MANAGER: u32 = 68;
+    const TABLET_SEAT: u32 = 69;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    // Plugged in before anyone asked: told with the seat.
+    server.forward_input(InputEvent::Tablet(TabletEvent::Added {
+        device: 3,
+        vendor: 0x056a,
+        product: 0x0357,
+    }));
+    assert!(!server.wants_tablet(x + 1.0, y + 1.0));
+    bind_through(&mut client, 66, &[("zwp_tablet_manager_v2", 2, MANAGER)]);
+    client
+        .send(
+            MANAGER,
+            0,
+            Arguments::new().new_id(TABLET_SEAT).object(SEAT),
+        )
+        .unwrap();
+    let events = sync(&mut client, 90);
+    let added = events
+        .iter()
+        .find(|e| (e.sender_id, e.opcode) == (TABLET_SEAT, 0))
+        .unwrap();
+    let tablet = Reader::new(&added.body).uint().unwrap();
+    let mut id = Reader::new(
+        &events
+            .iter()
+            .find(|e| (e.sender_id, e.opcode) == (tablet, 1))
+            .unwrap()
+            .body,
+    );
+    assert_eq!((id.uint().unwrap(), id.uint().unwrap()), (0x056a, 0x0357));
+    assert!(
+        events
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (tablet, 3))
+    );
+    assert!(server.wants_tablet(x + 1.0, y + 1.0));
+
+    let tool = TabletTool {
+        id: 1,
+        kind: TabletToolKind::Pen,
+        serial: 0x1234,
+        hardware_id: 0,
+        axes: tablet_axis::PRESSURE | tablet_axis::TILT,
+    };
+    let at = |dx: f64, pressure: f64, changed: u8| TabletAxes {
+        x: x + dx,
+        y: y + 2.0,
+        pressure,
+        changed,
+        ..TabletAxes::default()
+    };
+    for event in [
+        TabletEvent::Proximity {
+            device: 3,
+            tool,
+            entered: true,
+            axes: at(1.0, 0.0, 0),
+        },
+        TabletEvent::Tip {
+            device: 3,
+            tool,
+            down: true,
+            axes: at(1.0, 0.5, tablet_axis::PRESSURE),
+        },
+        TabletEvent::Proximity {
+            device: 3,
+            tool,
+            entered: false,
+            axes: at(1.0, 0.0, 0),
+        },
+    ] {
+        server.forward_input(InputEvent::Tablet(event));
+    }
+    let events = sync(&mut client, 91);
+    let tool_added = events
+        .iter()
+        .find(|e| (e.sender_id, e.opcode) == (TABLET_SEAT, 1))
+        .unwrap();
+    let pen = Reader::new(&tool_added.body).uint().unwrap();
+    let opcodes: Vec<u16> = events
+        .iter()
+        .filter(|e| e.sender_id == pen)
+        .map(|e| e.opcode)
+        .collect();
+    // type, serial, capabilities (tilt, pressure), done; proximity_in,
+    // motion, pressure, tilt, frame; motion, pressure, down, frame;
+    // proximity_out, frame.
+    assert_eq!(
+        opcodes,
+        [0, 1, 3, 3, 4, 6, 10, 11, 13, 18, 10, 11, 8, 18, 7, 18]
+    );
+    let of = |opcode: u16| {
+        events
+            .iter()
+            .filter(|e| (e.sender_id, e.opcode) == (pen, opcode))
+            .collect::<Vec<_>>()
+    };
+    let mut kind = Reader::new(&of(0)[0].body);
+    assert_eq!(kind.uint().unwrap(), 0x140);
+    let mut proximity = Reader::new(&of(6)[0].body);
+    let _serial = proximity.uint().unwrap();
+    assert_eq!(
+        (proximity.uint().unwrap(), proximity.uint().unwrap()),
+        (tablet, SURFACE)
+    );
+    let mut motion = Reader::new(&of(10)[0].body);
+    assert_eq!((motion.int().unwrap(), motion.int().unwrap()), (256, 512));
+    let mut pressure = Reader::new(&of(11)[1].body);
+    assert_eq!(pressure.uint().unwrap(), 32768);
+
+    // Unplugged: the tablet object is told.
+    server.forward_input(InputEvent::Tablet(TabletEvent::Removed { device: 3 }));
+    let events = sync(&mut client, 92);
+    assert!(
+        events
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (tablet, 4))
+    );
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn xdg_output_reports_the_logical_geometry_and_ends_with_wl_output_done() {
+    const OUTPUT: u32 = 50;
+    const XDG_OUTPUT_MANAGER: u32 = 51;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    bind_more(
+        &mut client,
+        &[
+            ("wl_output", 4, OUTPUT),
+            ("zxdg_output_manager_v1", 3, XDG_OUTPUT_MANAGER),
+        ],
+    );
+    sync(&mut client, 62);
+    client
+        .send(
+            XDG_OUTPUT_MANAGER,
+            1,
+            Arguments::new().new_id(52).object(OUTPUT),
+        )
+        .unwrap();
+    let events: Vec<Message> = sync(&mut client, 63)
+        .into_iter()
+        .filter(|e| e.sender_id != 1)
+        .collect();
+    let kinds: Vec<(u32, u16)> = events.iter().map(|e| (e.sender_id, e.opcode)).collect();
+    assert_eq!(kinds, [(52, 0), (52, 1), (52, 3), (52, 4), (OUTPUT, 2)]);
+    let (width, height) = unpack_size(server.output_size.load(Ordering::Acquire));
+    let mut size = Reader::new(&events[1].body);
+    assert_eq!(
+        (size.int().unwrap(), size.int().unwrap()),
+        (width as i32, height as i32)
+    );
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn fifo_and_commit_timing_hold_updates_until_their_frame_or_time() {
+    const FIFO_MANAGER: u32 = 53;
+    const TIMING_MANAGER: u32 = 54;
+    const FIFO: u32 = 70;
+    const TIMER: u32 = 71;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    bind_more(
+        &mut client,
+        &[
+            ("wl_shm", 1, 50),
+            ("wp_fifo_manager_v1", 1, FIFO_MANAGER),
+            ("wp_commit_timing_manager_v1", 1, TIMING_MANAGER),
+        ],
+    );
+    // Buffers 80, 81, 82: one pixel each, coloured 1, 2, 3.
+    let mut file = super::tests::memfd().unwrap();
+    for colour in [1u32, 2, 3] {
+        file.write_all(&(0xff00_0000 | colour).to_ne_bytes())
+            .unwrap();
+    }
+    client
+        .send_fd(50, 0, Arguments::new().new_id(51).int(12), file.as_fd())
+        .unwrap();
+    for (index, id) in [80, 81, 82].into_iter().enumerate() {
+        let args = Arguments::new()
+            .new_id(id)
+            .int(index as i32 * 4)
+            .int(1)
+            .int(1)
+            .int(4)
+            .uint(0);
+        client.send(51, 0, args).unwrap();
+    }
+    let args = |id: u32| Arguments::new().new_id(id).object(SURFACE);
+    client.send(FIFO_MANAGER, 1, args(FIFO)).unwrap();
+    client.send(TIMING_MANAGER, 1, args(TIMER)).unwrap();
+    let shown = |server: &InnerServer| {
+        server
+            .surfaces
+            .locked()
+            .iter()
+            .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+            .map(|s| s.pixels[0] & 0xff)
+    };
+    let fifo_commit = |client: &mut Connection, buffer: u32| {
+        client
+            .send(SURFACE, 1, Arguments::new().object(buffer).int(0).int(0))
+            .unwrap();
+        client
+            .send(SURFACE, 9, Arguments::new().int(0).int(0).int(1).int(1))
+            .unwrap();
+        client.send(FIFO, 0, Arguments::new()).unwrap();
+        client.send(FIFO, 1, Arguments::new()).unwrap();
+        client.send(SURFACE, 6, Arguments::new()).unwrap();
+    };
+
+    // The first update sets a barrier; the next waits until a frame is
+    // drawn, holding its buffer meanwhile.
+    fifo_commit(&mut client, 80);
+    fifo_commit(&mut client, 81);
+    let events = sync(&mut client, 90);
+    assert_eq!(shown(&server), Some(1));
+    assert!(!events.iter().any(|e| (e.sender_id, e.opcode) == (81, 0)));
+    server.presented();
+    wait_until(|| shown(&server) == Some(2));
+    let events = sync(&mut client, 91);
+    assert!(events.iter().any(|e| (e.sender_id, e.opcode) == (81, 0)));
+
+    // A target time holds the update until then.
+    server.presented();
+    let at = crystal_sys::time::monotonic() + Duration::from_millis(80);
+    let timestamp = Arguments::new()
+        .uint((at.as_secs() >> 32) as u32)
+        .uint(at.as_secs() as u32)
+        .uint(at.subsec_nanos());
+    client.send(TIMER, 0, timestamp).unwrap();
+    client
+        .send(SURFACE, 1, Arguments::new().object(82).int(0).int(0))
+        .unwrap();
+    client
+        .send(SURFACE, 9, Arguments::new().int(0).int(0).int(1).int(1))
+        .unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    sync(&mut client, 92);
+    if crystal_sys::time::monotonic() < at {
+        assert_eq!(shown(&server), Some(2));
+    }
+    wait_until(|| shown(&server) == Some(3));
+    assert!(crystal_sys::time::monotonic() >= at);
+
+    // A second fifo for the surface is a protocol error.
+    client.send(FIFO_MANAGER, 1, args(72)).unwrap();
+    assert!(thread.join().unwrap().is_err());
+}
+
+/// Makes `SURFACE` a mapped 4x4 toplevel, binding `xdg_wm_base` (50),
+/// `wl_shm` (51), and `extra` (56) through registry 60.
+fn map_toplevel(client: &mut Connection, extra: &str) {
+    bind_more(
+        client,
+        &[("xdg_wm_base", 1, 50), ("wl_shm", 1, 51), (extra, 1, 56)],
+    );
+    client
+        .send(50, 2, Arguments::new().new_id(54).object(SURFACE))
+        .unwrap();
+    client.send(54, 1, Arguments::new().new_id(55)).unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    let configure = sync(client, 62)
+        .into_iter()
+        .find(|e| (e.sender_id, e.opcode) == (54, 0))
+        .unwrap();
+    let serial = Reader::new(&configure.body).uint().unwrap();
+    client.send(54, 4, Arguments::new().uint(serial)).unwrap();
+    let file = super::tests::memfd().unwrap();
+    file.set_len(64).unwrap();
+    client
+        .send_fd(51, 0, Arguments::new().new_id(52).int(64), file.as_fd())
+        .unwrap();
+    let args = Arguments::new()
+        .new_id(53)
+        .int(0)
+        .int(4)
+        .int(4)
+        .int(16)
+        .uint(0);
+    client.send(52, 0, args).unwrap();
+    client
+        .send(SURFACE, 1, Arguments::new().object(53).int(0).int(0))
+        .unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    sync(client, 63);
+}
+
+#[test]
+fn a_popup_grab_needs_a_real_serial_takes_the_keyboard_and_a_click_outside_ends_it() {
+    const POSITIONER: u32 = 70;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_toplevel(&mut client, "wl_output");
+    assert_eq!(server.input.locked().keyboard_focus, Some((APP, SURFACE)));
+    client
+        .send(50, 1, Arguments::new().new_id(POSITIONER))
+        .unwrap();
+    client
+        .send(POSITIONER, 1, Arguments::new().int(4).int(4))
+        .unwrap();
+    let rect = Arguments::new().int(0).int(0).int(1).int(1);
+    client.send(POSITIONER, 2, rect).unwrap();
+    // A popup with surface `base`, xdg_surface `base + 1`, popup `base + 2`.
+    let popup = |client: &mut Connection, base: u32, serial: u32| {
+        client
+            .send(COMPOSITOR, 0, Arguments::new().new_id(base))
+            .unwrap();
+        client
+            .send(50, 2, Arguments::new().new_id(base + 1).object(base))
+            .unwrap();
+        let args = Arguments::new()
+            .new_id(base + 2)
+            .object(54)
+            .object(POSITIONER);
+        client.send(base + 1, 2, args).unwrap();
+        let args = Arguments::new().object(SEAT).uint(serial);
+        client.send(base + 2, 1, args).unwrap();
+        client.send(base, 6, Arguments::new()).unwrap();
+        sync(client, base + 10)
+    };
+    let done = |events: &[Message], popup: u32| {
+        events.iter().any(|e| (e.sender_id, e.opcode) == (popup, 1))
+    };
+
+    // Serial 0 was never sent: dismissed at once.
+    assert!(done(&popup(&mut client, 71, 0), 73));
+    assert!(server.input.locked().popup_grabs.is_empty());
+
+    let events = popup(&mut client, 81, 1);
+    assert!(!done(&events, 83));
+    let configure = events
+        .iter()
+        .find(|e| (e.sender_id, e.opcode) == (82, 0))
+        .unwrap();
+    let serial = Reader::new(&configure.body).uint().unwrap();
+    client.send(82, 4, Arguments::new().uint(serial)).unwrap();
+    client
+        .send(81, 1, Arguments::new().object(53).int(0).int(0))
+        .unwrap();
+    client.send(81, 6, Arguments::new()).unwrap();
+    sync(&mut client, 95);
+    assert_eq!(server.input.locked().keyboard_focus, Some((APP, 81)));
+
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    server.forward_input(InputEvent::PointerMotion {
+        x: x + 200.0,
+        y: y + 200.0,
+    });
+    for pressed in [true, false] {
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed,
+        });
+    }
+    let events = sync(&mut client, 96);
+    assert!(done(&events, 83));
+    assert!(
+        !events
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (POINTER, 3))
+    );
+    assert_eq!(server.input.locked().keyboard_focus, Some((APP, SURFACE)));
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn a_fixed_size_toplevel_floats_in_tiling_mode_at_its_own_size() {
+    let server = test_server(Vec::new());
+    server.set_layout_mode(LayoutMode::Tiling);
+    let (mut client, thread) = app(&server, APP);
+    bind_more(&mut client, &[("xdg_wm_base", 1, 50)]);
+    client
+        .send(50, 2, Arguments::new().new_id(54).object(SURFACE))
+        .unwrap();
+    client.send(54, 1, Arguments::new().new_id(55)).unwrap();
+    // set_max_size, set_min_size: a dialog that cannot be resized.
+    client
+        .send(55, 7, Arguments::new().int(40).int(30))
+        .unwrap();
+    client
+        .send(55, 8, Arguments::new().int(40).int(30))
+        .unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    let events = sync(&mut client, 62);
+    let configure = events
+        .iter()
+        .find(|e| (e.sender_id, e.opcode) == (55, 0))
+        .unwrap();
+    let mut reader = Reader::new(&configure.body);
+    // Its own size, not a tile.
+    assert_eq!((reader.int().unwrap(), reader.int().unwrap()), (40, 30));
+    let states: Vec<u32> = reader
+        .array()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|state| u32::from_ne_bytes(state.try_into().unwrap()))
+        .collect();
+    assert!(
+        states.iter().all(|state| !(5..=8).contains(state)),
+        "{states:?}"
+    );
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn an_imported_toplevel_parents_another_clients_window_until_unexported() {
+    let server = test_server(Vec::new());
+    let (mut exporter, exporter_thread) = app(&server, APP);
+    map_toplevel(&mut exporter, "zxdg_exporter_v2");
+    let (mut importer, importer_thread) = app(&server, APP + 1);
+    map_toplevel(&mut importer, "zxdg_importer_v2");
+    let parent = |server: &InnerServer| {
+        server
+            .input
+            .locked()
+            .wm
+            .window((APP + 1, SURFACE))
+            .unwrap()
+            .parent
+    };
+
+    exporter
+        .send(56, 1, Arguments::new().new_id(57).object(SURFACE))
+        .unwrap();
+    let handle = sync(&mut exporter, 70)
+        .into_iter()
+        .find(|e| (e.sender_id, e.opcode) == (57, 0))
+        .unwrap();
+    let handle = Reader::new(&handle.body).string().unwrap().to_owned();
+    assert_eq!(handle.len(), 32);
+    importer
+        .send(56, 1, Arguments::new().new_id(57).string(&handle))
+        .unwrap();
+    importer
+        .send(57, 1, Arguments::new().object(SURFACE))
+        .unwrap();
+    let events = sync(&mut importer, 70);
+    assert!(!events.iter().any(|e| e.sender_id == 57));
+    assert_eq!(parent(&server), Some((APP, SURFACE)));
+
+    // A made-up handle is destroyed at once.
+    importer
+        .send(56, 1, Arguments::new().new_id(58).string("nope"))
+        .unwrap();
+    let events = sync(&mut importer, 71);
+    assert!(events.iter().any(|e| (e.sender_id, e.opcode) == (58, 0)));
+
+    // Unexporting ends the relation.
+    exporter.send(57, 0, Arguments::new()).unwrap();
+    sync(&mut exporter, 71);
+    let mut destroyed = false;
+    wait_until(|| {
+        destroyed |= sync(&mut importer, 72)
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (57, 0));
+        destroyed
+    });
+    assert_eq!(parent(&server), None);
+    drop(exporter);
+    drop(importer);
+    let _ = exporter_thread.join().unwrap();
+    let _ = importer_thread.join().unwrap();
+}
+
+#[test]
+fn an_xdg_session_has_an_unguessable_id_and_one_holder() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_toplevel(&mut client, "xdg_session_manager_v1");
+    let args = Arguments::new().new_id(57).uint(1).optional_string(None);
+    client.send(56, 1, args).unwrap();
+    let created = sync(&mut client, 70)
+        .into_iter()
+        .find(|e| (e.sender_id, e.opcode) == (57, 0))
+        .unwrap();
+    let session = Reader::new(&created.body).string().unwrap().to_owned();
+    assert_eq!(session.len(), "crystal-".len() + 32);
+    let args = Arguments::new().new_id(58).object(55).string("main");
+    client.send(57, 2, args).unwrap();
+    client
+        .send(58, 1, Arguments::new().string("editor"))
+        .unwrap();
+    sync(&mut client, 71);
+    let binding = |server: &InnerServer| {
+        server
+            .input
+            .locked()
+            .session_bindings
+            .get(&(APP, SURFACE))
+            .cloned()
+    };
+    assert_eq!(binding(&server), Some((session.clone(), "editor".into())));
+    // remove_toplevel forgets it.
+    client
+        .send(57, 4, Arguments::new().string("editor"))
+        .unwrap();
+    sync(&mut client, 72);
+    assert_eq!(binding(&server), None);
+
+    // Another app may not take the session while this one holds it.
+    let (mut other, other_thread) = app(&server, APP + 1);
+    bind_more(&mut other, &[("xdg_session_manager_v1", 1, 50)]);
+    let args = Arguments::new().new_id(51).uint(2).string(&session);
+    other.send(50, 1, args).unwrap();
+    assert!(other_thread.join().unwrap().is_err());
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn input_timestamps_come_just_before_the_events_they_stamp() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    bind_through(
+        &mut client,
+        66,
+        &[("zwp_input_timestamps_manager_v1", 1, 68)],
+    );
+    client
+        .send(68, 2, Arguments::new().new_id(69).object(POINTER))
+        .unwrap();
+    sync(&mut client, 90);
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    server.forward_input(InputEvent::PointerMotion { x, y });
+    server.forward_input(InputEvent::PointerMotion { x: x + 1.0, y });
+    let events = sync(&mut client, 91);
+    let motion = events
+        .iter()
+        .position(|e| (e.sender_id, e.opcode) == (POINTER, 2))
+        .unwrap();
+    let stamp = &events[motion - 1];
+    assert_eq!((stamp.sender_id, stamp.opcode), (69, 0));
+    let mut reader = Reader::new(&stamp.body);
+    let seconds = (u64::from(reader.uint().unwrap()) << 32) | u64::from(reader.uint().unwrap());
+    let nanos = u64::from(reader.uint().unwrap());
+    let msec = Reader::new(&events[motion].body).uint().unwrap();
+    assert_eq!(
+        ((seconds * 1000 + nanos / 1_000_000) & 0xffff_ffff) as u32,
+        msec
+    );
+    // One stamp per event with a time: the enter and frames have none.
+    let timed = events
+        .iter()
+        .filter(|e| e.sender_id == POINTER && e.opcode == 2)
+        .count();
+    assert_eq!(events.iter().filter(|e| e.sender_id == 69).count(), timed);
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn a_blur_region_becomes_glass_behind_the_surface_on_commit() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    bind_through(
+        &mut client,
+        66,
+        &[("ext_background_effect_manager_v1", 1, 68)],
+    );
+    let capabilities = sync(&mut client, 90)
+        .into_iter()
+        .find(|e| e.sender_id == 68)
+        .unwrap();
+    assert_eq!(Reader::new(&capabilities.body).uint().unwrap(), 1);
+    client
+        .send(68, 1, Arguments::new().new_id(69).object(SURFACE))
+        .unwrap();
+    client
+        .send(COMPOSITOR, 1, Arguments::new().new_id(80))
+        .unwrap();
+    client
+        .send(80, 1, Arguments::new().int(1).int(1).int(2).int(3))
+        .unwrap();
+    client.send(69, 1, Arguments::new().object(80)).unwrap();
+    let glass = |server: &InnerServer| {
+        server
+            .surfaces
+            .locked()
+            .iter()
+            .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+            .map(|s| s.glass_regions.iter().map(|g| g.rect).collect::<Vec<_>>())
+            .unwrap()
+    };
+    sync(&mut client, 91);
+    assert!(glass(&server).is_empty());
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    sync(&mut client, 92);
+    let rect = Rect {
+        x: 1,
+        y: 1,
+        width: 2,
+        height: 3,
+    };
+    assert_eq!(glass(&server), [rect]);
+    // Destroying the object takes the blur away with the next commit.
+    client.send(69, 0, Arguments::new()).unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    sync(&mut client, 93);
+    assert!(glass(&server).is_empty());
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn color_representation_offers_premultiplied_rgb_only() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    bind_more(
+        &mut client,
+        &[("wp_color_representation_manager_v1", 1, 50)],
+    );
+    let offered: Vec<(u16, Vec<u8>)> = sync(&mut client, 62)
+        .into_iter()
+        .filter(|e| e.sender_id == 50)
+        .map(|e| (e.opcode, e.body))
+        .collect();
+    let one = 1u32.to_ne_bytes();
+    assert_eq!(
+        offered,
+        [
+            (0, 0u32.to_ne_bytes().to_vec()),
+            (1, [one, one].concat()),
+            (2, Vec::new()),
+        ]
+    );
+    client
+        .send(50, 1, Arguments::new().new_id(51).object(SURFACE))
+        .unwrap();
+    client.send(51, 1, Arguments::new().uint(0)).unwrap();
+    client
+        .send(51, 2, Arguments::new().uint(1).uint(1))
+        .unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    sync(&mut client, 63);
+    // Straight alpha was not offered.
+    client.send(51, 1, Arguments::new().uint(2)).unwrap();
+    assert!(thread.join().unwrap().is_err());
 }

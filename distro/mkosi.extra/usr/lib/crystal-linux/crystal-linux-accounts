@@ -1,0 +1,12 @@
+#!/bin/bash
+# Adds each person (UID 1000-59999 with a login shell) to `video`.
+set -euo pipefail
+getent group video >/dev/null || exit 0
+members=",$(getent group video | cut -d: -f4),"
+while IFS=: read -r user _ uid _ _ _ shell; do
+    (( uid >= 1000 && uid < 60000 )) || continue
+    case "$shell" in */nologin|*/false|"") continue ;; esac
+    [[ "$members" == *",$user,"* ]] && continue
+    gpasswd -a "$user" video >/dev/null
+    echo "added $user to video"
+done < <(getent passwd)

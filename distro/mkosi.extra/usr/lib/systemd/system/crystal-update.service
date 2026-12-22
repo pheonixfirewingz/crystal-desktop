@@ -1,0 +1,15 @@
+[Unit]
+Description=Build and stage the next Crystal Linux image
+Documentation=file:///usr/share/crystal-linux/mkosi/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The image signing key, sealed to this machine's TPM (install-dualboot puts
+# it in the ESP's loader/credentials; or /etc/credstore.encrypted).
+LoadCredentialEncrypted=crystal-linux.signing-key
+ExecStart=/usr/lib/crystal-linux/crystal-update-run
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=3h

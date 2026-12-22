@@ -1,0 +1,33 @@
+#!/bin/bash
+# Hands a new Crystal build to an installed Crystal Linux on this machine
+# (run as root from the other OS of a dual boot):
+#
+#   tools/push-crystal [--esp DIR]
+#
+# Builds Crystal, packs its files into ESP/crystal-linux/crystal-tree.tar.zst
+# and signs it with distro/mkosi.key. Crystal Linux's next crystal-update
+# checks the signature against its image certificate and builds the new
+# image with this Crystal instead of the one it is running.
+set -euo pipefail
+die() { echo "push-crystal: $*" >&2; exit 1; }
+here="$(cd "$(dirname "$0")/.." && pwd)"
+esp=""
+[[ "${1:-}" == --esp ]] && esp="$2"
+[[ $EUID -eq 0 ]] || die "run as root (it writes the ESP)"
+if [[ -z "$esp" ]]; then
+    for dir in /efi /boot/efi /boot; do
+        [[ "$(findmnt -no FSTYPE "$dir" 2>/dev/null)" == vfat ]] && { esp="$dir"; break; }
+    done
+fi
+[[ -n "$esp" ]] || die "no mounted ESP found; pass --esp DIR"
+owner="$(stat -c %U "$here")"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+chown "$owner" "$tmp"
+# Build as the source tree's owner, not as root.
+runuser -u "$owner" -- env MKOSI="${MKOSI:-mkosi}" "$here/build.sh" --tree-only "$tmp/tree"
+tar --zstd --owner=0 --group=0 -cf "$tmp/crystal-tree.tar.zst" -C "$tmp/tree" .
+openssl dgst -sha256 -sign "$here/mkosi.key" -out "$tmp/crystal-tree.tar.zst.sig" "$tmp/crystal-tree.tar.zst"
+install -d "$esp/crystal-linux"
+install -m 644 "$tmp/crystal-tree.tar.zst" "$tmp/crystal-tree.tar.zst.sig" "$esp/crystal-linux/"
+echo "pushed $(du -h "$esp/crystal-linux/crystal-tree.tar.zst" | cut -f1) to $esp/crystal-linux; in Crystal Linux run: run0 crystal-update"

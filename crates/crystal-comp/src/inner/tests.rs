@@ -1,6 +1,6 @@
 use crate::sync::Locked;
 /// Globals every client sees (the shell and dma-buf add one each).
-const PUBLIC_GLOBALS: usize = 34;
+const PUBLIC_GLOBALS: usize = 49;
 use super::clipboard::{CLIP_FILES, CLIP_IMAGE, descends_from, files_entry, image_entry};
 use super::input::surface_stack_key;
 use super::*;
@@ -99,6 +99,31 @@ fn shared_memory_after_a_dma_buf_is_read_whole() {
     assert_eq!((pixels[0], pixels[1], pixels[40 * 30 - 1]), (1, 0, 1200));
 }
 
+/// A GPU backend frees the wallpaper's pixels once uploaded. The next
+/// wallpaper is read whole, and its history must move on, or the desktop
+/// treats it as the same picture and keeps showing the old one.
+#[test]
+fn history_moves_on_when_freed_pixels_are_read_whole() {
+    let full = rect(0, 0, 40, 30);
+    let shape = (40, (0, 0));
+    let first = trim_buffer(&[(1, 1)]);
+    let (_, history, _) = read_whole(Some(&first), shape, full, None, None, None).unwrap();
+    let freed: Arc<[u32]> = Arc::from([]);
+    let second = trim_buffer(&[(2, 2)]);
+    let (pixels, next, _) = read_whole(
+        Some(&second),
+        shape,
+        full,
+        Some(full),
+        Some((freed, history.clone())),
+        None,
+    )
+    .unwrap();
+    assert_eq!(pixels.len(), 40 * 30);
+    assert!(next.commit > history.commit);
+    assert_eq!(next.since(&history), Some(full));
+}
+
 #[test]
 fn shm_buffer_width_cannot_wrap_past_the_stride_check() {
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
@@ -111,7 +136,6 @@ fn shm_buffer_width_cannot_wrap_past_the_stride_check() {
                 bell: Arc::default(),
                 surfaces: Arc::default(),
                 presentation: Arc::default(),
-                presented_at: Arc::default(),
                 keymap: Arc::default(),
                 output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
                 physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -175,7 +199,8 @@ fn shm_client_commits_owned_surface_copy() {
         generation: 1,
     })));
     let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
-    let input = Arc::new(Mutex::new(InputHub::default()));
+    // Floating: a maximized window fills the screen (a tile would not).
+    let input = Arc::new(Mutex::new(floating_hub()));
     let test_input = Arc::clone(&input);
     let thread = std::thread::spawn(move || {
         serve_client(
@@ -186,7 +211,6 @@ fn shm_client_commits_owned_surface_copy() {
                 bell: Arc::default(),
                 surfaces: server_shared,
                 presentation: server_presentation,
-                presented_at: Arc::new(AtomicU64::new(0)),
                 keymap,
                 physical_output_size: Arc::clone(&output_size),
                 output_scale_120: Arc::new(AtomicU32::new(120)),
@@ -302,8 +326,14 @@ fn shm_client_commits_owned_surface_copy() {
     client
         .send(11, 2, Arguments::new().string("Test Window"))
         .unwrap();
-    // The first configure answers the initial (bufferless) commit.
+    // A version 5+ toplevel learns the window-manager capabilities at
+    // once. The first configure answers the initial (bufferless) commit,
+    // after the bounds a version 4+ toplevel gets.
+    let capabilities = client.receive().unwrap();
+    assert_eq!((capabilities.sender_id, capabilities.opcode), (11, 3));
     client.send(9, 6, Arguments::new()).unwrap();
+    let bounds = client.receive().unwrap();
+    assert_eq!((bounds.sender_id, bounds.opcode), (11, 2));
     assert_eq!(client.receive().unwrap().sender_id, 11);
     let configure = client.receive().unwrap();
     assert_eq!(configure.sender_id, 10);
@@ -311,6 +341,7 @@ fn shm_client_commits_owned_surface_copy() {
     let serial = configure_reader.uint().unwrap();
     client.send(10, 4, Arguments::new().uint(serial)).unwrap();
     client.send(11, 9, Arguments::new()).unwrap();
+    assert_eq!(client.receive().unwrap().opcode, 2);
     let maximized = client.receive().unwrap();
     assert_eq!(maximized.sender_id, 11);
     let mut maximized_reader = Reader::new(&maximized.body);
@@ -349,7 +380,27 @@ fn shm_client_commits_owned_surface_copy() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(shared.locked()[1].minimized);
-    assert_eq!(client.receive().unwrap().sender_id, 7);
+    // The buffer is released, and the minimized window is told it is
+    // suspended (bounds, configure with state 9, xdg_surface serial).
+    let mut released = false;
+    let mut suspended = false;
+    let mut serial = false;
+    while !(released && suspended && serial) {
+        let event = client.receive().unwrap();
+        match (event.sender_id, event.opcode) {
+            (7, 0) => released = true,
+            (11, 2) => {}
+            (11, 0) => {
+                let mut reader = Reader::new(&event.body);
+                reader.int().unwrap();
+                reader.int().unwrap();
+                let states = reader.array().unwrap();
+                suspended = states.chunks(4).any(|state| state == 9u32.to_ne_bytes());
+            }
+            (10, 0) => serial = true,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
     client
         .send(
             2,
@@ -383,6 +434,12 @@ fn shm_client_commits_owned_surface_copy() {
         .unwrap();
     for _ in 0..6 {
         assert_eq!(client.receive().unwrap().sender_id, 15);
+    }
+    // The surfaces already shown enter the new output.
+    for surface in [4, 9] {
+        let entered = client.receive().unwrap();
+        assert_eq!((entered.sender_id, entered.opcode), (surface, 0));
+        assert_eq!(Reader::new(&entered.body).uint().unwrap(), 15);
     }
     {
         let mut hub = test_input.locked();
@@ -441,6 +498,9 @@ fn shm_client_commits_owned_surface_copy() {
     let decoration = client.receive().unwrap();
     assert_eq!(decoration.sender_id, 18);
     assert_eq!(Reader::new(&decoration.body).uint().unwrap(), 2);
+    // A decoration configure is always followed by an xdg_surface one.
+    let configure = client.receive().unwrap();
+    assert_eq!((configure.sender_id, configure.opcode), (10, 0));
     client
         .send(
             2,
@@ -581,7 +641,6 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         presentation: Arc::new(AtomicU64::new(0)),
-        presented_at: Arc::new(AtomicU64::new(0)),
         keymap: Arc::new(Mutex::new(None)),
         repeat: Mutex::new(DEFAULT_REPEAT),
         output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -847,7 +906,6 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         presentation: Arc::new(AtomicU64::new(0)),
-        presented_at: Arc::new(AtomicU64::new(0)),
         keymap: Arc::new(Mutex::new(None)),
         repeat: Mutex::new(DEFAULT_REPEAT),
         output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -1008,7 +1066,6 @@ fn clipboard_forwards_transfer_fd_without_copying_payload() {
             bell: Arc::clone(&bell),
             surfaces: Arc::clone(&surfaces),
             presentation: Arc::clone(&presentation),
-            presented_at: Arc::new(AtomicU64::new(0)),
             keymap: Arc::clone(&keymap),
             output_size: Arc::clone(&output_size),
             physical_output_size: Arc::clone(&output_size),
@@ -1133,7 +1190,6 @@ fn malformed_client_isolated_from_following_valid_client() {
             bell: Arc::clone(&bell),
             surfaces: Arc::clone(&surfaces),
             presentation: Arc::clone(&presentation),
-            presented_at: Arc::new(AtomicU64::new(0)),
             keymap: Arc::clone(&keymap),
             output_size: Arc::clone(&output_size),
             physical_output_size: Arc::clone(&output_size),
@@ -1268,7 +1324,6 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             bell: Arc::clone(&bell),
             surfaces: Arc::clone(&surfaces),
             presentation: Arc::clone(&presentation),
-            presented_at: Arc::new(AtomicU64::new(0)),
             keymap: Arc::clone(&keymap),
             output_size: Arc::clone(&output_size),
             physical_output_size: Arc::clone(&output_size),
@@ -1328,6 +1383,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             )
             .unwrap();
         client.send(6, 0, Arguments::new().new_id(7)).unwrap();
+        roundtrip(client, 98);
     }
 
     let (mut source, source_thread) = spawn_client(81);
@@ -1343,7 +1399,6 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         presentation,
-        presented_at: Arc::new(AtomicU64::new(0)),
         keymap,
         repeat: Mutex::new(DEFAULT_REPEAT),
         physical_output_size: Arc::clone(&output_size),
@@ -1508,6 +1563,7 @@ fn drag_leave_resets_target_mime_and_action_feedback() {
             origin_client: 91,
             origin_surface: 7,
             icon_surface: None,
+            icon_offset: (0, 0),
             toplevel: None,
             copy: false,
             target: None,
@@ -1592,13 +1648,15 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
                 icon: None,
                 tag: String::new(),
                 min_size: (0, 0),
+                max_size: (0, 0),
+                foreign_parent: None,
             },
         ),
     ]);
     let surfaces = Arc::new(Mutex::new(Vec::new()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
-    let input = Mutex::new(InputHub::default());
+    let input = Mutex::new(floating_hub());
     let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
     let bell = Arc::new(Bell::default());
     let theme = Mutex::new(ThemeHub::default());
@@ -1608,12 +1666,19 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
         last_output_size: (640u64 << 32) | 480,
         last_physical_output_size: (640u64 << 32) | 480,
         last_output_scale_120: 120,
         pending_callbacks: Vec::new(),
         presentation: &presentation,
-        presented_at: &AtomicU64::new(0),
+        presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
@@ -1649,6 +1714,18 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         spare_pixels: HashMap::new(),
         held_input: Default::default(),
         pointer_surface: None,
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         // Crystal draws its frame, so the configure leaves room for it.
@@ -1672,6 +1749,8 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         assert_eq!(client_connection.receive().unwrap().opcode, 5);
         assert_eq!(client_connection.receive().unwrap().opcode, 2);
 
+        let bounds = client_connection.receive().unwrap();
+        assert_eq!((bounds.sender_id, bounds.opcode), (8, 2));
         let toplevel = client_connection.receive().unwrap();
         assert_eq!((toplevel.sender_id, toplevel.opcode), (8, 0));
         let mut configure = Reader::new(&toplevel.body);
@@ -1738,7 +1817,6 @@ fn private_shell_global_streams_state_and_routes_actions() {
                 bell: Arc::default(),
                 surfaces: server_shared,
                 presentation: Arc::new(AtomicU64::new(0)),
-                presented_at: Arc::new(AtomicU64::new(0)),
                 keymap: Arc::new(Mutex::new(None)),
                 output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
                 physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -1861,6 +1939,16 @@ fn private_shell_global_streams_state_and_routes_actions() {
     let _ = thread.join();
 }
 
+/// Waits until the server handled everything `client` sent
+/// (`wl_display.sync` as `callback`), skipping the events before.
+fn roundtrip(client: &mut Connection, callback: u32) {
+    client
+        .send(1, 0, Arguments::new().new_id(callback))
+        .unwrap();
+    expect_event(client, callback, 0);
+    expect_event(client, 1, 1);
+}
+
 /// Reads events until `sender` sends `opcode`, skipping unrelated ones
 /// (buffer releases, configures from layout changes).
 fn expect_event(client: &mut Connection, sender: u32, opcode: u16) -> Message {
@@ -1886,16 +1974,15 @@ fn wait_for(mut done: impl FnMut() -> bool) {
 #[test]
 fn presentation_dialog_and_toplevel_icon_protocols() {
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let bell = Arc::new(Bell::default());
     let shared = Arc::new(Mutex::new(Vec::<SurfaceSnapshot>::new()));
     let presentation = Arc::new(AtomicU64::new(0));
-    let presented_at = Arc::new(AtomicU64::new(0));
     let input = Arc::new(Mutex::new(InputHub::default()));
     let thread = {
         let shared = ClientShared {
-            bell: Arc::default(),
+            bell: Arc::clone(&bell),
             surfaces: Arc::clone(&shared),
             presentation: Arc::clone(&presentation),
-            presented_at: Arc::clone(&presented_at),
             keymap: Arc::new(Mutex::new(None)),
             output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
             physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -2054,15 +2141,26 @@ fn presentation_dialog_and_toplevel_icon_protocols() {
     expect_event(&mut client, 50, 2);
     let deleted = expect_event(&mut client, 1, 1);
     assert_eq!(Reader::new(&deleted.body).uint().unwrap(), 50);
-    presented_at.store(5_000_000_123, Ordering::Release);
+    // Drawn, then shown: the flip's time, the refresh, the vblank count,
+    // and vsync | hw_clock | hw_completion.
     presentation.fetch_add(1, Ordering::Release);
+    *bell.shown.locked() = ShownFrame {
+        frame: 1,
+        shown: Some(crate::desktop::PresentedFrame {
+            time: Duration::new(5, 123),
+            sequence: 77,
+            hardware: true,
+            vsync: true,
+        }),
+        refresh_ns: 16_666_666,
+    };
     client.send(1, 0, Arguments::new().new_id(52)).unwrap();
     let sync = expect_event(&mut client, 51, 0);
     assert_eq!(Reader::new(&sync.body).uint().unwrap(), 6);
     let presented = expect_event(&mut client, 51, 1);
     let mut reader = Reader::new(&presented.body);
     let fields: Vec<u32> = (0..7).map(|_| reader.uint().unwrap()).collect();
-    assert_eq!(fields, [0, 5, 123, 0, 0, 1, 0]);
+    assert_eq!(fields, [0, 5, 123, 16_666_666, 0, 77, 7]);
     let deleted = expect_event(&mut client, 1, 1);
     assert_eq!(Reader::new(&deleted.body).uint().unwrap(), 51);
 
@@ -2157,7 +2255,6 @@ fn drag_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         presentation: Arc::new(AtomicU64::new(0)),
-        presented_at: Arc::new(AtomicU64::new(0)),
         keymap: Arc::new(Mutex::new(None)),
         repeat: Mutex::new(DEFAULT_REPEAT),
         output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -2224,6 +2321,9 @@ fn connect_drag_client(
         .send(4, 1, Arguments::new().new_id(5).object(3))
         .unwrap();
     client.send(6, 0, Arguments::new().new_id(7)).unwrap();
+    // Input forwarded before the server made the pointer would be
+    // dropped: wait for it to handle all of the above.
+    roundtrip(&mut client, 98);
     (client, thread)
 }
 
@@ -2423,7 +2523,7 @@ fn drag_icon_committed_before_the_drag_is_never_the_drop_target() {
     target_thread.join().unwrap().ok();
 }
 
-fn memfd() -> io::Result<File> {
+pub(super) fn memfd() -> io::Result<File> {
     crystal_sys::shm::memfd("crystal-inner-test")
 }
 
@@ -2633,6 +2733,14 @@ fn only_content_requests_skip_waking_peers() {
     }
 }
 
+/// An input hub in floating layout mode.
+fn floating_hub() -> InputHub {
+    let mut hub = InputHub::default();
+    hub.wm
+        .set_layout_mode(LayoutMode::Floating, (800, 600), (0, 0), Instant::now());
+    hub
+}
+
 pub(super) fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
     InnerServer {
         bell: Arc::default(),
@@ -2643,7 +2751,6 @@ pub(super) fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         presentation: Arc::new(AtomicU64::new(0)),
-        presented_at: Arc::new(AtomicU64::new(0)),
         keymap: Arc::new(Mutex::new(None)),
         repeat: Mutex::new(DEFAULT_REPEAT),
         output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -2806,6 +2913,7 @@ fn subsurfaces_stack_move_and_hide_with_their_window() {
         anchor: Some(SubsurfaceAnchor {
             root: 1,
             offset: (0, 40),
+            z: 1,
         }),
         ..shell_surface(2, SurfaceKind::Subsurface, rect(100), vec![0; 0])
     };
@@ -3819,6 +3927,21 @@ fn resize_configures_keep_the_fullscreen_and_maximized_states() {
                 assert_eq!(*size, seen[0].0);
                 assert!(states.contains(&MAXIMIZED), "{states:?}");
             }
+        } else {
+            // A tiled window keeps its tile: maximizing is remembered for
+            // floating mode, never shown here.
+            const TILED_LEFT: u32 = 5;
+            let tile = seen.last().unwrap().0;
+            client.send(8, 9, Arguments::new()).unwrap();
+            client.send(8, 8, Arguments::new().int(70).int(70)).unwrap();
+            let mut seen = configures(&mut client);
+            seen.extend(configures(&mut client));
+            assert!(!seen.is_empty());
+            for (size, states) in &seen {
+                assert_eq!(*size, tile);
+                assert!(!states.contains(&MAXIMIZED), "{states:?}");
+                assert!(states.contains(&TILED_LEFT), "{states:?}");
+            }
         }
         drop(client);
         let _ = thread.join().unwrap();
@@ -4061,7 +4184,6 @@ fn ordinary_clients_never_see_or_bind_the_capture_global() {
                 bell: Arc::default(),
                 surfaces: Arc::default(),
                 presentation: Arc::new(AtomicU64::new(0)),
-                presented_at: Arc::new(AtomicU64::new(0)),
                 keymap: Arc::new(Mutex::new(None)),
                 output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
                 physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -4188,7 +4310,6 @@ fn crystal_theme_sends_on_bind_and_on_change_only() {
                 bell: server_bell,
                 surfaces: Arc::default(),
                 presentation: Arc::new(AtomicU64::new(0)),
-                presented_at: Arc::new(AtomicU64::new(0)),
                 keymap: Arc::new(Mutex::new(None)),
                 output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
                 physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -4323,7 +4444,6 @@ fn crystal_glass_sets_and_validates_regions() {
                 bell: Arc::default(),
                 surfaces: server_surfaces,
                 presentation: Arc::new(AtomicU64::new(0)),
-                presented_at: Arc::new(AtomicU64::new(0)),
                 keymap: Arc::new(Mutex::new(None)),
                 output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
                 physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
@@ -4770,6 +4890,9 @@ fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
     server.forward_input(InputEvent::PointerAxis {
         axis: 0,
         value: -10.0,
+        source: crate::desktop::ScrollSource::Wheel,
+        v120: -120,
+        inverted: false,
     });
     assert_eq!(server.debug_state().workspace, 7);
     server.forward_input(InputEvent::Key {
@@ -5275,12 +5398,19 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
         pending_callbacks: Vec::new(),
         presentation: &presentation,
-        presented_at: &AtomicU64::new(0),
+        presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
@@ -5316,6 +5446,18 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         spare_pixels: HashMap::new(),
         held_input: Default::default(),
         pointer_surface: None,
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
@@ -5370,12 +5512,19 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
         pending_callbacks: Vec::new(),
         presentation: &presentation,
-        presented_at: &AtomicU64::new(0),
+        presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
@@ -5411,6 +5560,18 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         spare_pixels: HashMap::new(),
         held_input: Default::default(),
         pointer_surface: None,
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
@@ -5456,15 +5617,15 @@ fn core_v6_v9_and_modern_desktop_protocols_work_end_to_end() {
         globals.insert(iface, (name, ver));
     }
     // Check upgraded core versions and all new globals are advertised.
-    assert_eq!(globals["wl_compositor"].1, 6);
-    assert_eq!(globals["wl_shm"].1, 2);
-    assert_eq!(globals["wl_seat"].1, 9);
+    assert_eq!(globals["wl_compositor"].1, 7);
+    assert_eq!(globals["wl_shm"].1, 3);
+    assert_eq!(globals["wl_seat"].1, 11);
     assert_eq!(globals["wp_fractional_scale_manager_v1"].1, 1);
     assert_eq!(globals["wp_single_pixel_buffer_manager_v1"].1, 1);
     assert_eq!(globals["wp_cursor_shape_manager_v1"].1, 2);
     assert_eq!(globals["xdg_activation_v1"].1, 1);
     assert_eq!(globals["zwp_primary_selection_device_manager_v1"].1, 1);
-    assert_eq!(globals["zwp_text_input_manager_v3"].1, 1);
+    assert_eq!(globals["zwp_text_input_manager_v3"].1, 2);
     assert_eq!(globals["zwp_idle_inhibit_manager_v1"].1, 1);
     assert_eq!(globals["zwp_relative_pointer_manager_v1"].1, 1);
     assert_eq!(globals["zwp_pointer_constraints_v1"].1, 1);
@@ -5600,7 +5761,9 @@ fn core_v6_v9_and_modern_desktop_protocols_work_end_to_end() {
     let token_ev = client.receive().unwrap();
     assert_eq!((token_ev.sender_id, token_ev.opcode), (21, 0));
     let token = Reader::new(&token_ev.body).string().unwrap().to_owned();
-    assert!(token.starts_with("crystal-act-"));
+    // 128 random bits, in hex.
+    assert_eq!(token.len(), 32);
+    assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
     client
         .send(20, 2, Arguments::new().string(&token).object(4))
         .unwrap();
@@ -5942,7 +6105,6 @@ fn fractional_scale_and_hidpi_buffers_preserve_physical_resolution_and_update_li
         bell: Arc::clone(&bell),
         surfaces: Arc::clone(&surfaces),
         presentation: Arc::new(AtomicU64::new(0)),
-        presented_at: Arc::new(AtomicU64::new(0)),
         keymap: Arc::new(Mutex::new(None)),
         output_size: Arc::clone(&output_size),
         physical_output_size: Arc::clone(&physical_output_size),
@@ -6126,7 +6288,6 @@ fn color_client(gpu_renderer: bool) -> ColorClient {
         bell: Arc::clone(&bell),
         surfaces: Arc::clone(&surfaces),
         presentation: Arc::new(AtomicU64::new(0)),
-        presented_at: Arc::new(AtomicU64::new(0)),
         keymap: Arc::new(Mutex::new(None)),
         output_size: Arc::new(AtomicU64::new((64u64 << 32) | 64)),
         physical_output_size: Arc::new(AtomicU64::new((64u64 << 32) | 64)),
@@ -6386,12 +6547,19 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
         pending_callbacks: Vec::new(),
         presentation: &presentation,
-        presented_at: &AtomicU64::new(0),
+        presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
@@ -6427,6 +6595,18 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         spare_pixels: HashMap::new(),
         held_input: Default::default(),
         pointer_surface: None,
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
@@ -6616,7 +6796,14 @@ fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
         last_output_scale_120: 120,
         pending_callbacks: Vec::new(),
         presentation: &presentation,
-        presented_at: &AtomicU64::new(0),
+        presentation_version: 0,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
@@ -6655,6 +6842,18 @@ fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
     };
     let set_selection = || Message {
         sender_id: 6,
@@ -6779,7 +6978,14 @@ fn primary_selection_accepts_reasserting_same_source_with_added_targets() {
         last_output_scale_120: 120,
         pending_callbacks: Vec::new(),
         presentation: &presentation,
-        presented_at: &AtomicU64::new(0),
+        presentation_version: 0,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
@@ -6818,6 +7024,18 @@ fn primary_selection_accepts_reasserting_same_source_with_added_targets() {
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
     };
     let set_primary = || Message {
         sender_id: 6,
@@ -6899,7 +7117,14 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         last_output_scale_120: 120,
         pending_callbacks: Vec::new(),
         presentation: &presentation,
-        presented_at: &AtomicU64::new(0),
+        presentation_version: 0,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
@@ -6938,6 +7163,18 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
     };
     let (mut reader, writer) = crystal_sys::pipe::nonblocking_read_pipe().unwrap();
     let receive = Message {
@@ -6949,4 +7186,109 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
     dispatch(&mut connection, &mut objects, receive, &mut context).unwrap();
     let mut buf = [0u8; 8];
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
+}
+
+#[test]
+fn region_subtraction_cuts_holes_and_edges() {
+    use super::dispatch::subtract_rectangle;
+    let area = |rects: &[(i32, i32, u32, u32)]| -> u64 {
+        rects.iter().map(|r| u64::from(r.2) * u64::from(r.3)).sum()
+    };
+    // A hole in the middle leaves a frame of four pieces.
+    let framed = subtract_rectangle(&[(0, 0, 100, 100)], (25, 25, 50, 50));
+    assert_eq!(framed.len(), 4);
+    assert_eq!(area(&framed), 100 * 100 - 50 * 50);
+    // A shadow trimmed off the right and bottom edges.
+    let trimmed = subtract_rectangle(&[(0, 0, 100, 100)], (90, 0, 10, 100));
+    assert_eq!(trimmed, [(0, 0, 90, 100)]);
+    // Disjoint cuts change nothing; a covering cut removes everything.
+    assert_eq!(
+        subtract_rectangle(&[(0, 0, 10, 10)], (20, 20, 5, 5)),
+        [(0, 0, 10, 10)]
+    );
+    assert!(subtract_rectangle(&[(5, 5, 10, 10)], (0, 0, 50, 50)).is_empty());
+}
+
+#[test]
+fn linux_dmabuf_v6_feedback_has_no_main_device_and_flags_sampling() {
+    let server = test_server(Vec::new());
+    let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
+    let device = (226u64 << 8) | 128;
+    server.enable_dmabuf(device, &[(argb, 0)], &[]).unwrap();
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let shared = server.client_shared();
+    let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));
+    let mut client = Connection::from_stream(client_stream).unwrap();
+    client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+    let mut globals = HashMap::new();
+    let extra = 1 + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
+    for _ in 0..PUBLIC_GLOBALS + extra {
+        let message = client.receive().unwrap();
+        let mut reader = Reader::new(&message.body);
+        let name = reader.uint().unwrap();
+        let interface = reader.string().unwrap().to_owned();
+        globals.insert(interface, (name, reader.uint().unwrap()));
+    }
+    assert_eq!(globals["zwp_linux_dmabuf_v1"].1, 6);
+    let args = Arguments::new()
+        .uint(globals["zwp_linux_dmabuf_v1"].0)
+        .string("zwp_linux_dmabuf_v1")
+        .uint(6)
+        .new_id(4);
+    client.send(2, 0, args).unwrap();
+    client.register_fd_event(5, 1, 1);
+    client.send(4, 2, Arguments::new().new_id(5)).unwrap();
+    let events: Vec<Message> = (0..6).map(|_| client.receive().unwrap()).collect();
+    let opcodes: Vec<u16> = events.iter().map(|event| event.opcode).collect();
+    assert_eq!(opcodes, [1, 4, 5, 6, 3, 0]);
+    assert_eq!(Reader::new(&events[3].body).uint().unwrap(), 2);
+    // A sampling device that is not a dev_t is a protocol error.
+    client.send(4, 1, Arguments::new().new_id(6)).unwrap();
+    client
+        .send(6, 4, Arguments::new().array(&device.to_ne_bytes()))
+        .unwrap();
+    client
+        .send(6, 4, Arguments::new().array(&[1, 2, 3]))
+        .unwrap();
+    assert!(thread.join().unwrap().is_err());
+}
+
+#[test]
+fn color_management_v3_names_gamma_22_and_makes_windows_bt2100() {
+    let (mut client, globals, _, _, _, thread) = color_client(true);
+    color_bind(&mut client, &globals, "wp_color_manager_v1", 3, 3);
+    let (features, tfs, _) = color_capabilities(&mut client, 3);
+    assert_eq!(features, vec![1, 4, 5, 8]);
+    // The ambiguous sRGB transfer function is gone from version 2.
+    assert_eq!(tfs, vec![2, 1, 5, 11]);
+    color_bind(&mut client, &globals, "wl_output", 4, 5);
+    // The output's description: ready2, and gamma 2.2 in its information.
+    client
+        .send(3, 1, Arguments::new().new_id(8).object(5))
+        .unwrap();
+    client.send(8, 1, Arguments::new().new_id(9)).unwrap();
+    let events = color_sync(&mut client, 101);
+    let ready = events.iter().find(|m| m.sender_id == 9).unwrap();
+    assert_eq!(ready.opcode, 2);
+    let mut identity = Reader::new(&ready.body);
+    assert_eq!(identity.uint().unwrap(), 0);
+    assert_ne!(identity.uint().unwrap(), 0);
+    client.send(9, 1, Arguments::new().new_id(10)).unwrap();
+    let info = color_sync(&mut client, 102);
+    let tf = info
+        .iter()
+        .find(|m| m.sender_id == 10 && m.opcode == 5)
+        .unwrap();
+    assert_eq!(Reader::new(&tf.body).uint().unwrap(), 2);
+    // Windows-BT.2100.
+    client.send(3, 8, Arguments::new().new_id(11)).unwrap();
+    let events = color_sync(&mut client, 103);
+    assert!(events.iter().any(|m| (m.sender_id, m.opcode) == (11, 2)));
+    // No object is an image description reference.
+    client
+        .send(3, 7, Arguments::new().new_id(12).object(11))
+        .unwrap();
+    color_disconnected(&mut client, 104);
+    drop(client);
+    let _ = thread.join();
 }

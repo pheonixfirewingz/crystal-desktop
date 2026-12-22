@@ -2,16 +2,20 @@
 
 use super::{
     ClientShared, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER,
-    GLOBAL_COLOR_MANAGER, GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE,
+    GLOBAL_BACKGROUND_EFFECT, GLOBAL_COLOR_MANAGER, GLOBAL_COLOR_REPRESENTATION,
+    GLOBAL_COMMIT_TIMING, GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE,
     GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL, GLOBAL_CRYSTAL_THEME, GLOBAL_CURSOR_SHAPE,
-    GLOBAL_DATA_DEVICE_MANAGER, GLOBAL_DECORATION_MANAGER, GLOBAL_FRACTIONAL_SCALE,
-    GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD, GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT,
-    GLOBAL_LINUX_DMABUF, GLOBAL_LINUX_DRM_SYNCOBJ, GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS,
-    GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION, GLOBAL_RELATIVE_POINTER, GLOBAL_SEAT,
-    GLOBAL_SECURITY_CONTEXT, GLOBAL_SESSION_MANAGER, GLOBAL_SHM, GLOBAL_SINGLE_PIXEL_BUFFER,
-    GLOBAL_SUBCOMPOSITOR, GLOBAL_SYSTEM_BELL, GLOBAL_TEARING_CONTROL, GLOBAL_TEXT_INPUT,
-    GLOBAL_TOPLEVEL_DRAG, GLOBAL_TOPLEVEL_ICON, GLOBAL_TOPLEVEL_TAG, GLOBAL_VIEWPORTER,
-    GLOBAL_VIRTUAL_KEYBOARD, GLOBAL_WM_DIALOG, GLOBAL_XDG_ACTIVATION, GLOBAL_XDG_WM_BASE,
+    GLOBAL_DATA_DEVICE_MANAGER, GLOBAL_DECORATION_MANAGER, GLOBAL_FIFO, GLOBAL_FIXES,
+    GLOBAL_FOREIGN_EXPORTER_V1, GLOBAL_FOREIGN_EXPORTER_V2, GLOBAL_FOREIGN_IMPORTER_V1,
+    GLOBAL_FOREIGN_IMPORTER_V2, GLOBAL_FRACTIONAL_SCALE, GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD,
+    GLOBAL_INPUT_TIMESTAMPS, GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT, GLOBAL_LINUX_DMABUF,
+    GLOBAL_LINUX_DRM_SYNCOBJ, GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS, GLOBAL_POINTER_GESTURES,
+    GLOBAL_POINTER_WARP, GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION, GLOBAL_RELATIVE_POINTER,
+    GLOBAL_SEAT, GLOBAL_SECURITY_CONTEXT, GLOBAL_SESSION_MANAGER, GLOBAL_SHM,
+    GLOBAL_SINGLE_PIXEL_BUFFER, GLOBAL_SUBCOMPOSITOR, GLOBAL_SYSTEM_BELL, GLOBAL_TABLET_MANAGER,
+    GLOBAL_TEARING_CONTROL, GLOBAL_TEXT_INPUT, GLOBAL_TOPLEVEL_DRAG, GLOBAL_TOPLEVEL_ICON,
+    GLOBAL_TOPLEVEL_TAG, GLOBAL_VIEWPORTER, GLOBAL_VIRTUAL_KEYBOARD, GLOBAL_WM_DIALOG,
+    GLOBAL_XDG_ACTIVATION, GLOBAL_XDG_OUTPUT, GLOBAL_XDG_SESSION_MANAGER, GLOBAL_XDG_WM_BASE,
     LINUX_DMABUF_VERSION, NEXT_SANDBOX_CLIENT_ID, SecurityContext, capture_wire, color_management,
     input_method, peer_shutdown, protocol, serve_client_with_security,
 };
@@ -125,7 +129,7 @@ pub(super) fn announce_globals(
         Arguments::new()
             .uint(GLOBAL_COMPOSITOR)
             .string("wl_compositor")
-            .uint(6),
+            .uint(7),
     )?;
     connection.send(
         registry,
@@ -141,7 +145,7 @@ pub(super) fn announce_globals(
         Arguments::new()
             .uint(GLOBAL_DATA_DEVICE_MANAGER)
             .string("wl_data_device_manager")
-            .uint(3),
+            .uint(4),
     )?;
     connection.send(
         registry,
@@ -149,7 +153,7 @@ pub(super) fn announce_globals(
         Arguments::new()
             .uint(GLOBAL_DECORATION_MANAGER)
             .string("zxdg_decoration_manager_v1")
-            .uint(1),
+            .uint(2),
     )?;
     connection.send(
         registry,
@@ -160,7 +164,16 @@ pub(super) fn announce_globals(
             .uint(1),
     )?;
     for (name, interface, version) in [
-        (GLOBAL_PRESENTATION, "wp_presentation", 1),
+        (GLOBAL_PRESENTATION, "wp_presentation", 3),
+        (GLOBAL_FIXES, "wl_fixes", 2),
+        (GLOBAL_XDG_OUTPUT, "zxdg_output_manager_v1", 3),
+        (GLOBAL_POINTER_WARP, "wp_pointer_warp_v1", 1),
+        (GLOBAL_FIFO, "wp_fifo_manager_v1", 1),
+        (GLOBAL_COMMIT_TIMING, "wp_commit_timing_manager_v1", 1),
+        (GLOBAL_FOREIGN_EXPORTER_V1, "zxdg_exporter_v1", 1),
+        (GLOBAL_FOREIGN_IMPORTER_V1, "zxdg_importer_v1", 1),
+        (GLOBAL_FOREIGN_EXPORTER_V2, "zxdg_exporter_v2", 1),
+        (GLOBAL_FOREIGN_IMPORTER_V2, "zxdg_importer_v2", 1),
         (GLOBAL_WM_DIALOG, "xdg_wm_dialog_v1", 1),
         (GLOBAL_CONTENT_TYPE, "wp_content_type_manager_v1", 1),
         (GLOBAL_TEARING_CONTROL, "wp_tearing_control_manager_v1", 1),
@@ -168,6 +181,28 @@ pub(super) fn announce_globals(
         (GLOBAL_TOPLEVEL_TAG, "xdg_toplevel_tag_manager_v1", 1),
         (GLOBAL_SYSTEM_BELL, "xdg_system_bell_v1", 1),
         (GLOBAL_SESSION_MANAGER, "xx_session_manager_v1", 1),
+        (GLOBAL_XDG_SESSION_MANAGER, "xdg_session_manager_v1", 1),
+        (
+            GLOBAL_INPUT_TIMESTAMPS,
+            "zwp_input_timestamps_manager_v1",
+            1,
+        ),
+        (
+            GLOBAL_BACKGROUND_EFFECT,
+            "ext_background_effect_manager_v1",
+            1,
+        ),
+        (
+            GLOBAL_COLOR_REPRESENTATION,
+            "wp_color_representation_manager_v1",
+            1,
+        ),
+        (GLOBAL_POINTER_GESTURES, "zwp_pointer_gestures_v1", 3),
+        (
+            GLOBAL_TABLET_MANAGER,
+            "zwp_tablet_manager_v2",
+            super::tablet::VERSION,
+        ),
         (GLOBAL_TOPLEVEL_ICON, "xdg_toplevel_icon_manager_v1", 1),
         (GLOBAL_TOPLEVEL_DRAG, "xdg_toplevel_drag_manager_v1", 1),
         (GLOBAL_FRACTIONAL_SCALE, "wp_fractional_scale_manager_v1", 1),
@@ -225,7 +260,7 @@ pub(super) fn announce_globals(
     connection.send(
         registry,
         0,
-        Arguments::new().uint(GLOBAL_SHM).string("wl_shm").uint(2),
+        Arguments::new().uint(GLOBAL_SHM).string("wl_shm").uint(3),
     )?;
     connection.send(
         registry,
@@ -233,12 +268,15 @@ pub(super) fn announce_globals(
         Arguments::new()
             .uint(GLOBAL_XDG_WM_BASE)
             .string("xdg_wm_base")
-            .uint(6),
+            .uint(7),
     )?;
     connection.send(
         registry,
         0,
-        Arguments::new().uint(GLOBAL_SEAT).string("wl_seat").uint(9),
+        Arguments::new()
+            .uint(GLOBAL_SEAT)
+            .string("wl_seat")
+            .uint(11),
     )?;
     connection.send(
         registry,

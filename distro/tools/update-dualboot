@@ -1,0 +1,192 @@
+#!/bin/bash
+# Installs a new Crystal Linux image into the other /usr slot from the OS
+# next to it, the way systemd-sysupdate does from inside Crystal Linux.
+# Use it when Crystal Linux cannot update itself. Run as root:
+#
+#   tools/update-dualboot IMAGE.raw DISK [--esp DIR] [--yes]
+#
+# It
+#   1. copies the image's usr, usr-verity and usr-verity-sig partitions into
+#      the slot that is empty (labelled _empty) or holds the older version,
+#      keeping the image's partition UUIDs, labels and flags (the UKI finds
+#      /usr by them),
+#   2. copies the image's signed UKI into the ESP with three boot tries, so
+#      systemd-boot starts the new version and falls back to the old one if
+#      it fails three times,
+#   3. removes the UKI of the version it overwrote.
+# The running version's slot is never touched. Crystal Linux must have
+# booted once (that makes slot B).
+set -euo pipefail
+trap 'echo "update-dualboot: failed at line $LINENO" >&2' ERR
+
+die() { echo "update-dualboot: $*" >&2; exit 1; }
+[[ $# -ge 2 ]] || { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+image="$(realpath "$1")"
+disk="$2"
+shift 2
+esp=""
+yes=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --esp) esp="$2"; shift 2 ;;
+        --yes) yes=1; shift ;;
+        *) die "unknown option: $1" ;;
+    esac
+done
+
+[[ $EUID -eq 0 ]] || die "run as root"
+[[ -f "$image" ]] || die "no image: $image"
+[[ -b "$disk" ]] || die "not a block device: $disk"
+[[ "$(lsblk -dno TYPE "$disk")" == @(disk|loop) ]] || die "$disk is not a whole disk"
+for tool in sfdisk losetup partx findmnt lsblk blkid; do
+    command -v "$tool" >/dev/null || die "needs $tool"
+done
+
+esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+if [[ -z "$esp" ]]; then
+    for dir in /efi /boot/efi /boot; do
+        if [[ "$(findmnt -no FSTYPE "$dir" 2>/dev/null)" == vfat ]]; then esp="$dir"; break; fi
+    done
+fi
+[[ -n "$esp" ]] || die "no mounted ESP found; pass --esp DIR"
+esp_dev="$(findmnt -no SOURCE "$esp")"
+[[ "$(lsblk -no PARTTYPE "$esp_dev")" == "$esp_type" ]] || die "$esp ($esp_dev) is not an EFI System Partition"
+[[ -d "$esp/EFI/Linux" ]] || die "$esp has no EFI/Linux (is Crystal Linux installed?)"
+
+declare -A type_uuid=(
+    [usr]=8484680c-9521-48c6-9c11-b0720656f69e
+    [usr-verity]=77ff5f63-e7b6-4633-acf4-1565b864c0e6
+    [usr-verity-sig]=e7bb33fb-06cf-4e81-8273-e543b413e2e2
+)
+declare -A suffix=([usr]="" [usr-verity]=_verity [usr-verity-sig]=_verity_sig)
+
+loop="$(losetup --find --show --read-only --partscan "$image")"
+mnt="$(mktemp -d)"
+cleanup() { umount -q "$mnt" 2>/dev/null || true; losetup -d "$loop" 2>/dev/null || true; rmdir "$mnt"; }
+trap cleanup EXIT
+udevadm settle 2>/dev/null || true
+
+# The image's partitions, labels, UUIDs and flags.
+declare -A src src_label src_uuid src_attrs
+img_esp=""
+for p in "$loop"p*; do
+    t="$(blkid -p -s PART_ENTRY_TYPE -o value "$p" 2>/dev/null || true)"
+    [[ "$t" == "$esp_type" ]] && img_esp="$p"
+    for name in "${!type_uuid[@]}"; do
+        if [[ "$t" == "${type_uuid[$name]}" ]]; then
+            src[$name]="$p"
+            src_label[$name]="$(blkid -p -s PART_ENTRY_NAME -o value "$p")"
+            src_uuid[$name]="$(blkid -p -s PART_ENTRY_UUID -o value "$p")"
+        fi
+    done
+done
+[[ -n "$img_esp" ]] || die "image has no ESP"
+for name in usr usr-verity usr-verity-sig; do
+    [[ -n "${src[$name]:-}" ]] || die "image has no $name partition"
+done
+# Flags as the image has them (read-only). Slot B is made with no-auto, so
+# an empty slot is never used; systemd-sysupdate clears it the same way, and
+# with it set the initrd does not find the encrypted root.
+while IFS=$'\t' read -r type attrs; do
+    for name in "${!type_uuid[@]}"; do
+        [[ "$type" == "${type_uuid[$name]}" ]] && src_attrs[$name]="$attrs"
+    done
+done < <(sfdisk --json "$image" | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)["partitiontable"]["partitions"]:
+    print(p["type"].lower(), p.get("attrs", ""), sep="\t")')
+[[ "${src_label[usr]}" == CrystalLinux_* ]] || die "image /usr is not labelled CrystalLinux_* (is it a Crystal Linux image?)"
+version="${src_label[usr]#CrystalLinux_}"
+for name in usr-verity usr-verity-sig; do
+    [[ "${src_label[$name]}" == "CrystalLinux_${version}${suffix[$name]}" ]] || die "image $name label ${src_label[$name]} does not match version $version"
+done
+
+# The disk's slots: for each type, the _empty partition, else the one with
+# the older version. The newest installed version is never overwritten.
+declare -A target target_dev old_version
+installed=()
+while read -r dev type label; do
+    [[ "$type" == "${type_uuid[usr]}" && "$label" == CrystalLinux_* ]] && installed+=("${label#CrystalLinux_}")
+done < <(lsblk -rno PATH,PARTTYPE,PARTLABEL "$disk")
+(( ${#installed[@]} >= 1 )) || die "$disk has no Crystal Linux (tools/install-dualboot first)"
+newest="$(printf '%s\n' "${installed[@]}" | sort -V | tail -1)"
+for name in usr usr-verity usr-verity-sig; do
+    empty="" older="" older_version=""
+    while read -r dev type label uuid; do
+        [[ "$type" == "${type_uuid[$name]}" ]] || continue
+        [[ "${uuid,,}" == "${src_uuid[$name],,}" ]] && die "Crystal Linux $version is already installed"
+        if [[ "$label" == _empty ]]; then
+            empty="$dev"
+        elif [[ "$label" == CrystalLinux_*"${suffix[$name]}" ]]; then
+            v="${label#CrystalLinux_}"
+            v="${v%"${suffix[$name]}"}"
+            [[ "$v" == "$newest" ]] && continue
+            older="$dev" older_version="$v"
+        fi
+    done < <(lsblk -rno PATH,PARTTYPE,PARTLABEL,PARTUUID "$disk")
+    if [[ -n "$empty" ]]; then
+        target_dev[$name]="$empty"
+    elif [[ -n "$older" ]]; then
+        target_dev[$name]="$older"
+        old_version[$name]="$older_version"
+    else
+        die "no free $name slot (boot Crystal Linux once so it makes slot B)"
+    fi
+    target[$name]="$(cat "/sys/class/block/$(basename "${target_dev[$name]}")/partition")"
+done
+
+echo "Image: Crystal Linux $version"
+echo "Installed: ${installed[*]}"
+for name in usr usr-verity usr-verity-sig; do
+    dev="${target_dev[$name]}"
+    findmnt -rno SOURCE | grep -qx "$dev" && die "$dev is mounted"
+    need=$(blockdev --getsize64 "${src[$name]}")
+    have=$(blockdev --getsize64 "$dev")
+    (( need <= have )) || die "$name needs $need bytes; $dev has $have"
+    echo "  $name -> $dev (was ${old_version[$name]:-empty})"
+done
+mount -o ro "$img_esp" "$mnt"
+uki="$mnt/EFI/Linux/CrystalLinux_${version}.efi"
+[[ -f "$uki" ]] || die "image ESP has no CrystalLinux_${version}.efi"
+# Room for the new UKI, counting the one this update replaces.
+# (crystal-linux-prune-boot may already have removed it.)
+freed=0
+if [[ -n "${old_version[usr]:-}" ]]; then
+    for file in "$esp/EFI/Linux/CrystalLinux_${old_version[usr]}".efi "$esp/EFI/Linux/CrystalLinux_${old_version[usr]}"+*.efi; do
+        [[ -f "$file" ]] && freed=$(( freed + $(stat -c %s "$file") ))
+    done
+fi
+esp_free=$(( $(stat -f -c '%a * %S' "$esp") + freed ))
+uki_bytes=$(stat -c %s "$uki")
+(( esp_free > uki_bytes + 1024 * 1024 )) || die "$esp has $((esp_free >> 20)) MiB free; the UKI needs $((uki_bytes >> 20)) MiB"
+echo "  UKI -> $esp/EFI/Linux/CrystalLinux_${version}+3-0.efi"
+if (( ! yes )); then
+    read -r -p "Write these partitions? [y/N] " answer
+    [[ "$answer" == [yY]* ]] || die "cancelled"
+fi
+
+# sfdisk edits one partition field; the kernel re-reads the table at the end.
+gpt() { sfdisk --no-reread "$1" "$disk" "$2" "$3" 2>&1 >/dev/null | { grep -v 'Re-reading the partition table failed' >&2 || true; }; }
+for name in usr-verity-sig usr-verity usr; do
+    n="${target[$name]}"
+    dev="${target_dev[$name]}"
+    # Unlabel first: a half-written slot must never look like a version.
+    gpt --part-label "$n" _empty
+    dd if="${src[$name]}" of="$dev" bs=4M conv=fsync status=none
+    gpt --part-uuid "$n" "${src_uuid[$name]}"
+    gpt --part-attrs "$n" "${src_attrs[$name]:-}"
+    gpt --part-label "$n" "${src_label[$name]}"
+done
+partx -u "$disk"
+udevadm settle 2>/dev/null || true
+
+if [[ -n "${old_version[usr]:-}" ]]; then
+    rm -f "$esp/EFI/Linux/CrystalLinux_${old_version[usr]}".efi "$esp/EFI/Linux/CrystalLinux_${old_version[usr]}"+*.efi
+fi
+install -m 644 "$uki" "$esp/EFI/Linux/CrystalLinux_${version}+3-0.efi.tmp" || {
+    rm -f "$esp/EFI/Linux/CrystalLinux_${version}+3-0.efi.tmp"
+    die "cannot copy the UKI into $esp"
+}
+mv "$esp/EFI/Linux/CrystalLinux_${version}+3-0.efi.tmp" "$esp/EFI/Linux/CrystalLinux_${version}+3-0.efi"
+sync -f "$esp"
+echo "Crystal Linux $version installed. systemd-boot starts it next; the previous version stays in the menu."

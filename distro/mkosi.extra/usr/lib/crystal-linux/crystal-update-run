@@ -1,0 +1,54 @@
+#!/bin/bash
+# crystal-update.service: build, then hand the result to systemd-sysupdate.
+set -euo pipefail
+cfg=/usr/share/crystal-linux/mkosi
+state=/var/lib/crystal-linux
+work="$state/build"
+updates="$state/updates"
+key="${CREDENTIALS_DIRECTORY:?no credentials}/crystal-linux.signing-key"
+crt="$cfg/mkosi.crt"
+[[ -s "$key" ]] || { echo "no signing key (crystal-linux.signing-key credential)" >&2; exit 1; }
+
+rm -rf "$work"
+mkdir -p "$work/tree" "$work/out"
+trap 'rm -rf "$work"' EXIT
+
+# Crystal itself: a newer tree pushed by distro/tools/push-crystal (signed
+# with the same key), or the one this system is running.
+esp="$(bootctl --print-esp-path 2>/dev/null || true)"
+pushed="$esp/crystal-linux/crystal-tree.tar.zst"
+if [[ -n "$esp" && -f "$pushed" && -f "$pushed.sig" ]]; then
+    openssl x509 -in "$crt" -pubkey -noout >"$work/pub.pem"
+    openssl dgst -sha256 -verify "$work/pub.pem" -signature "$pushed.sig" "$pushed" >/dev/null ||
+        { echo "$pushed: bad signature, not using it" >&2; exit 1; }
+    tar --zstd -xf "$pushed" -C "$work/tree"
+    echo "Crystal from $pushed"
+else
+    while IFS= read -r path; do
+        cp -a --parents "/$path" "$work/tree/"
+    done </usr/share/crystal-linux/crystal-tree.list
+    echo "Crystal from the running system"
+fi
+
+version="$(date -u +%y%m%d.%H%M)"
+mapfile -t profiles </usr/share/crystal-linux/profiles
+profile_args=()
+[[ ${#profiles[@]} -gt 0 && -n "${profiles[0]}" ]] && profile_args=(--profile "$(IFS=,; echo "${profiles[*]}")")
+mkosi --directory "$cfg" \
+    --tools-tree=no \
+    --output-directory "$work/out" \
+    --cache-directory /var/cache/crystal-linux \
+    --workspace-directory /var/tmp \
+    --extra-tree "$work/tree" \
+    --image-version "$version" \
+    --secure-boot-key "$key" --secure-boot-certificate "$crt" \
+    --verity-key "$key" --verity-certificate "$crt" \
+    --sign-expected-pcr-key "$key" --sign-expected-pcr-certificate "$crt" \
+    "${profile_args[@]}" \
+    --force build
+
+# Keep only this version's files (sysupdate reads them in place).
+find "$updates" -mindepth 1 -delete
+mv "$work/out/CrystalLinux_$version.efi" "$work/out"/CrystalLinux_"$version".usr-x86-64*.raw "$updates/"
+/usr/lib/systemd/systemd-sysupdate update
+echo "Crystal Linux $version is installed; it starts at the next reboot."

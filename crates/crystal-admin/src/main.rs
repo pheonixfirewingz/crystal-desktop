@@ -52,6 +52,10 @@ const MAX_AVATAR: usize = 4 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// Longest password read from stdin.
 const MAX_SECRET: usize = 1024;
+/// Present on Crystal Linux, whose `/usr` is a read-only image: the system
+/// updates by rebuilding that image (`crystal-update.service`), and there
+/// are no packages to upgrade or remove in place.
+const IMAGE_UPDATER: &str = "/usr/lib/crystal-linux/crystal-update-run";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -155,10 +159,21 @@ fn add_user(user: &str, full_name: &str, is_admin: bool) -> Result {
         return Err(Error::Failed(format!("{user} already exists")));
     }
     let password = read_secret()?;
-    let mut useradd = vec!["-m", "-c", full_name];
+    // `video` lets the session drive backlight, power modes and sleep
+    // (session/90-crystal-power.rules). Input devices come from logind's
+    // seat ACL for the active session instead of the `input` group, which
+    // would let background sessions read keystrokes.
+    let mut groups: Vec<&str> = group_exists("video")
+        .then_some("video")
+        .into_iter()
+        .collect();
     if is_admin {
-        let group = admin_group().ok_or_else(no_admin_group)?;
-        useradd.extend(["-G", group]);
+        groups.push(admin_group().ok_or_else(no_admin_group)?);
+    }
+    let groups = groups.join(",");
+    let mut useradd = vec!["-m", "-c", full_name];
+    if !groups.is_empty() {
+        useradd.extend(["-G", &groups]);
     }
     useradd.extend(["--", user]);
     tool("useradd", &useradd, None)?;
@@ -201,6 +216,11 @@ fn disk_password(device: &str) -> Result {
 }
 
 fn system_upgrade() -> Result {
+    if Path::new(IMAGE_UPDATER).is_file() {
+        return status(
+            Command::new(trusted("systemctl")?).args(["start", "crystal-update.service"]),
+        );
+    }
     let pm = PackageManager::detect()?;
     status(
         Command::new(trusted(pm.program())?)
@@ -212,6 +232,11 @@ fn system_upgrade() -> Result {
 fn remove_package(name: &str) -> Result {
     if !valid_package_name(name) {
         return Err(Error::Usage);
+    }
+    if Path::new(IMAGE_UPDATER).is_file() {
+        return Err(Error::Failed(
+            "System packages are part of the read-only system image".into(),
+        ));
     }
     let pm = PackageManager::detect()?;
     status(
@@ -446,11 +471,14 @@ fn uid_range(login_defs: &str) -> (u32, u32) {
 }
 
 fn admin_group() -> Option<&'static str> {
-    let group = std::fs::read_to_string("/etc/group").ok()?;
-    ADMIN_GROUPS.into_iter().find(|name| {
+    ADMIN_GROUPS.into_iter().find(|name| group_exists(name))
+}
+
+fn group_exists(name: &str) -> bool {
+    std::fs::read_to_string("/etc/group").is_ok_and(|group| {
         group
             .lines()
-            .any(|line| line.split(':').next() == Some(*name))
+            .any(|line| line.split(':').next() == Some(name))
     })
 }
 

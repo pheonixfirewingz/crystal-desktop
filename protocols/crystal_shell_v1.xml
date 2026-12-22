@@ -273,7 +273,9 @@
     </event>
     <event name="window_flags">
       <description summary="extra per-window placement flags">
-        Sent after window when always_on_top (bit 0) or pip (bit 1) is set.
+        Sent after window when always_on_top (bit 0), pip (bit 1), or
+        attention (bit 2: the window asked for the focus through
+        xdg_activation_v1 without a token from the user's input) is set.
       </description>
       <arg name="client_lo" type="uint"/>
       <arg name="client_hi" type="uint"/>

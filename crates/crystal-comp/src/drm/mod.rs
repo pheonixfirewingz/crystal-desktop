@@ -1,9 +1,10 @@
 //! Direct DRM/KMS + evdev backend: Crystal as the session on a Linux VT.
 //!
 //! Start `crystal-comp --backend drm` from a text-console login. The user
-//! needs access to `/dev/dri/card*` (the `video` group or a logind seat ACL)
-//! and `/dev/input/event*` (the `input` group). No root, seatd, or logind
-//! API is used.
+//! needs access to `/dev/dri/card*` and `/dev/input/event*`: logind's seat
+//! ACLs for the active session (`session/71-crystal-input.rules` adds input
+//! devices to them), or the `video` and `input` groups. No root, seatd, or
+//! logind API is used.
 //!
 //! Energy rules this backend follows:
 //! - it sleeps in `poll` on the DRM, evdev, signal, and hotplug descriptors;
@@ -147,6 +148,8 @@ struct Pacing {
     refused_rates: Vec<u32>,
     /// (fourcc, modifier) pairs a client buffer may be scanned out in.
     formats: Vec<(u32, u64)>,
+    /// The last flip was immediate: it tore instead of waiting for vblank.
+    torn: bool,
 }
 
 impl Pacing {
@@ -166,6 +169,7 @@ impl Pacing {
             wanted: output.refresh_mhz(),
             refused_rates: Vec::new(),
             formats,
+            torn: false,
         }
     }
 
@@ -179,10 +183,12 @@ impl Pacing {
                 }
                 result => {
                     self.async_refusals = 0;
+                    self.torn = result.is_ok();
                     return result;
                 }
             }
         }
+        self.torn = false;
         card.page_flip(output, framebuffer)
     }
 }
@@ -268,6 +274,8 @@ pub struct DrmBackend {
     /// still holds that frame and must catch up on it.
     previous_damage: Vec<Rect>,
     flip_pending: bool,
+    /// The flip that completed last, until the main loop takes it.
+    shown: Option<crate::desktop::PresentedFrame>,
     pixels: Vec<u32>,
     /// The cursor plane image, when the device has one.
     cursor: Option<Cursor>,
@@ -287,6 +295,8 @@ pub struct DrmBackend {
     /// A client locked the pointer: motion moves nothing and is reported
     /// only as [`InputEvent::PointerDelta`].
     pointer_locked: bool,
+    /// A client confined the pointer to these output rectangles.
+    pointer_confinement: Option<Arc<[Rect]>>,
     last_typing: Option<Instant>,
     /// The last media-key repeat passed on, to pace the kernel's 30 Hz.
     last_media_repeat: Option<Instant>,
@@ -498,6 +508,7 @@ impl DrmBackend {
                 f64::from(output.height) / 2.0,
             ),
             pointer_locked: false,
+            pointer_confinement: None,
             card,
             output,
             saved_crtc,
@@ -516,6 +527,7 @@ impl DrmBackend {
             front: 0,
             previous_damage: Vec::new(),
             flip_pending: false,
+            shown: None,
             console,
             signals,
             input,
@@ -931,6 +943,14 @@ impl DrmBackend {
         }
     }
 
+    /// A touch position (fractions of the screen) in output pixels.
+    fn output_point(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            x * f64::from(self.output.width.saturating_sub(1)),
+            y * f64::from(self.output.height.saturating_sub(1)),
+        )
+    }
+
     fn read_input(&mut self) {
         let now = Instant::now();
         let mut keys = Vec::new();
@@ -953,9 +973,53 @@ impl DrmBackend {
                                 .events
                                 .push(InputEvent::PointerButton { button, pressed });
                         }
-                        SeatEvent::PointerAxis { axis, value } => {
-                            frame.events.push(InputEvent::PointerAxis { axis, value });
+                        SeatEvent::PointerAxis {
+                            axis,
+                            value,
+                            source,
+                            v120,
+                        } => {
+                            frame.events.push(InputEvent::PointerAxis {
+                                axis,
+                                value,
+                                source,
+                                v120: v120.round() as i32,
+                                inverted: self.input_settings.natural_scroll,
+                            });
                         }
+                        SeatEvent::PointerAxisStop { axis, .. } => {
+                            frame.events.push(InputEvent::PointerAxisStop { axis });
+                        }
+                        SeatEvent::Gesture(gesture) => {
+                            frame.events.push(InputEvent::Gesture(gesture));
+                        }
+                        // The touchscreen covers the one output.
+                        SeatEvent::TouchDown { slot, x, y } => {
+                            let (x, y) = self.output_point(x, y);
+                            frame.events.push(InputEvent::TouchDown { id: slot, x, y });
+                        }
+                        SeatEvent::TouchMotion { slot, x, y } => {
+                            let (x, y) = self.output_point(x, y);
+                            frame
+                                .events
+                                .push(InputEvent::TouchMotion { id: slot, x, y });
+                        }
+                        SeatEvent::TouchUp { slot } => {
+                            frame.events.push(InputEvent::TouchUp { id: slot });
+                        }
+                        SeatEvent::TouchFrame => frame.events.push(InputEvent::TouchFrame),
+                        // The tablet covers the one output too.
+                        SeatEvent::Tablet(mut tablet) => {
+                            use crystal_sys::input::TabletEvent;
+                            if let TabletEvent::Proximity { axes, .. }
+                            | TabletEvent::Axis { axes, .. }
+                            | TabletEvent::Tip { axes, .. } = &mut tablet
+                            {
+                                (axes.x, axes.y) = self.output_point(axes.x, axes.y);
+                            }
+                            frame.events.push(InputEvent::Tablet(tablet));
+                        }
+                        SeatEvent::TouchCancel => frame.events.push(InputEvent::TouchCancel),
                     }
                 }
             }
@@ -1060,10 +1124,14 @@ impl DrmBackend {
         }
         let max_x = f64::from(self.output.width.saturating_sub(1));
         let max_y = f64::from(self.output.height.saturating_sub(1));
-        self.pointer = (
+        let mut next = (
             (self.pointer.0 + dx * speed).clamp(0.0, max_x),
             (self.pointer.1 + dy * speed).clamp(0.0, max_y),
         );
+        if let Some(region) = self.pointer_confinement.as_deref() {
+            next = crate::desktop::confine_point(region, self.pointer, next);
+        }
+        self.pointer = next;
         self.events.push_back(InputEvent::PointerMotion {
             x: self.pointer.0,
             y: self.pointer.1,
@@ -1188,6 +1256,8 @@ impl DrmBackend {
         match self.pacing.flip(&self.card, &self.output, framebuffer) {
             Ok(()) => {
                 self.flip_pending = true;
+                // Only this flip's completion reports the frame.
+                self.shown = None;
                 self.direct_pending = None;
                 self.composed_stale = false;
                 self.front = back;
@@ -1368,6 +1438,10 @@ impl Backend for DrmBackend {
         (self.output.width, self.output.height)
     }
 
+    fn touch_available(&self) -> bool {
+        matches!(&self.input, InputSource::Session(session) if session.has_touch())
+    }
+
     fn resize(&mut self, _: u32, _: u32) -> io::Result<()> {
         // The mode is fixed for the session.
         Ok(())
@@ -1516,6 +1590,8 @@ impl Backend for DrmBackend {
         match self.pacing.flip(&self.card, &self.output, fb) {
             Ok(()) => {
                 self.flip_pending = true;
+                // Only this flip's completion reports the frame.
+                self.shown = None;
                 self.composed_stale = true;
                 self.direct_pending = Some(Arc::clone(buffer));
                 self.gpu_time = None;
@@ -1584,7 +1660,13 @@ impl Backend for DrmBackend {
     fn poll_event(&mut self) -> io::Result<Option<InputEvent>> {
         if self.events.is_empty() {
             self.handle_signals()?;
-            if self.card.read_flip_events()? > 0 {
+            if let Some(flip) = self.card.read_flip_events()? {
+                self.shown = Some(crate::desktop::PresentedFrame {
+                    time: flip.time,
+                    sequence: u64::from(flip.sequence),
+                    hardware: true,
+                    vsync: !self.pacing.torn,
+                });
                 self.flip_pending = false;
                 self.direct_front = self.direct_pending.take();
                 self.prune_direct_fbs();
@@ -1651,6 +1733,10 @@ impl Backend for DrmBackend {
 
     fn frame_pending(&self) -> bool {
         self.flip_pending || self.render_fence.is_some()
+    }
+
+    fn take_shown_frame(&mut self) -> Option<crate::desktop::PresentedFrame> {
+        self.shown.take()
     }
 
     fn output_active(&self) -> bool {
@@ -1830,6 +1916,33 @@ impl Backend for DrmBackend {
 
     fn set_pointer_locked(&mut self, locked: bool) {
         self.pointer_locked = locked;
+    }
+
+    fn set_pointer_confinement(&mut self, region: Option<Arc<[Rect]>>) {
+        if let Some(region) = region.as_deref() {
+            // A pointer outside the region is brought in at once.
+            let inside = crate::desktop::confine_point(region, self.pointer, self.pointer);
+            if inside != self.pointer {
+                self.warp_pointer(inside.0, inside.1);
+            }
+        }
+        self.pointer_confinement = region;
+    }
+
+    fn set_pointer_position(&mut self, x: f64, y: f64) {
+        let max_x = f64::from(self.output.width.saturating_sub(1));
+        let max_y = f64::from(self.output.height.saturating_sub(1));
+        self.pointer = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+    }
+
+    fn warp_pointer(&mut self, x: f64, y: f64) {
+        let max_x = f64::from(self.output.width.saturating_sub(1));
+        let max_y = f64::from(self.output.height.saturating_sub(1));
+        self.pointer = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+        self.events.push_back(InputEvent::PointerMotion {
+            x: self.pointer.0,
+            y: self.pointer.1,
+        });
     }
 
     fn buffer_age(&self) -> u32 {

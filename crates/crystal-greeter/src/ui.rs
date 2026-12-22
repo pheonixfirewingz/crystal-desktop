@@ -17,7 +17,7 @@ use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
     Avatar, Button, Divider, EditorPointer, Icon, IconButton, Label, TextField, Thumbnail,
-    prompt_field,
+    prompt_field, reveal_field,
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
 use std::path::Path;
@@ -45,12 +45,13 @@ pub enum Msg {
     FieldDrag(Point),
     Noop,
     /// First-run setup: a row of the current step's list, Next, Back,
-    /// a privacy switch, a press in field `n`, Wi-Fi.
+    /// a privacy switch, a press in field `n`, show/hide field `n`, Wi-Fi.
     SetupPick(usize),
     SetupNext,
     SetupBack,
     SetupPrivacy(&'static str),
     SetupPress(usize, Point),
+    SetupReveal(usize),
     SetupJoin,
     SetupScan,
 }
@@ -649,31 +650,7 @@ impl Greeter {
                 .glass(WidgetGlass::None)
                 .fill_height();
             let field_inner = if is_secret {
-                let revealed = !self.field.is_masked();
-                Node::row(
-                    Row::new(vec![
-                        input_node.grow(1.0),
-                        Node::icon_button(
-                            IconButton::new(
-                                IconName::Eye,
-                                if revealed {
-                                    "Hide password"
-                                } else {
-                                    "Show password"
-                                },
-                            )
-                            .active(revealed)
-                            .with_size(28.0)
-                            .with_icon_size(14.0)
-                            .on_click(Msg::ToggleReveal),
-                        ),
-                    ])
-                    .with_gap(4.0)
-                    .with_align(Align::Center)
-                    .with_padding(Insets::new(0.0, 4.0, 0.0, 0.0)),
-                )
-                .fill_width()
-                .fill_height()
+                reveal_field(input_node, !self.field.is_masked(), Msg::ToggleReveal)
             } else {
                 input_node
             };
@@ -945,6 +922,7 @@ impl App for Greeter {
                     | Msg::SetupBack
                     | Msg::SetupPrivacy(_)
                     | Msg::SetupPress(..)
+                    | Msg::SetupReveal(_)
                     | Msg::SetupJoin
                     | Msg::SetupScan
             )
@@ -1011,6 +989,7 @@ impl App for Greeter {
             | Msg::SetupBack
             | Msg::SetupPrivacy(_)
             | Msg::SetupPress(..)
+            | Msg::SetupReveal(_)
             | Msg::SetupJoin
             | Msg::SetupScan => return Redraw::None,
         }

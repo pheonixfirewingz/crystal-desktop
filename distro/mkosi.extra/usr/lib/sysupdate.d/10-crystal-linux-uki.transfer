@@ -1,0 +1,21 @@
+# Images come from crystal-update, which builds them on this machine from
+# Arch Linux's repositories and signs them with the machine's key.
+[Transfer]
+ProtectVersion=%A
+
+[Source]
+Type=regular-file
+Path=/var/lib/crystal-linux/updates
+MatchPattern=CrystalLinux_@v.efi
+
+[Target]
+Type=regular-file
+Path=/EFI/Linux
+PathRelativeTo=boot
+MatchPattern=CrystalLinux_@v+@l-@d.efi \
+             CrystalLinux_@v+@l.efi \
+             CrystalLinux_@v.efi
+Mode=0644
+TriesLeft=3
+TriesDone=0
+InstancesMax=2

@@ -814,6 +814,15 @@ pub mod drm {
         Card, CrtcState, Cursor, Framebuffer, Output, SyncobjDevice, SyncobjTimeline,
     };
 
+    /// A completed page flip: when the new frame began to scan out
+    /// (`CLOCK_MONOTONIC`, stamped by the kernel at vblank) and the
+    /// display's vblank count then.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Flip {
+        pub time: std::time::Duration,
+        pub sequence: u32,
+    }
+
     /// HDR static metadata sent to the display with an HDR signal
     /// (`HDR_OUTPUT_METADATA`); the primaries are always BT.2020.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1016,6 +1025,32 @@ pub mod input {
         }
     }
 
+    /// What produced a scroll (`wl_pointer.axis_source`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum ScrollSource {
+        /// A mouse wheel, in clicks.
+        #[default]
+        Wheel,
+        /// Fingers on a touchpad; ends with a stop.
+        Finger,
+        /// A continuous device such as a trackpoint's button scrolling.
+        Continuous,
+        /// A tilting wheel (sideways click).
+        WheelTilt,
+    }
+
+    impl ScrollSource {
+        /// The `wl_pointer.axis_source` value.
+        pub fn wayland(self) -> u32 {
+            match self {
+                Self::Wheel => 0,
+                Self::Finger => 1,
+                Self::Continuous => 2,
+                Self::WheelTilt => 3,
+            }
+        }
+    }
+
     /// One translated event from an [`InputSession`].
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum SeatEvent {
@@ -1035,6 +1070,172 @@ pub mod input {
         PointerAxis {
             axis: u32,
             value: f64,
+            source: ScrollSource,
+            /// Wheel clicks in 120ths (`wl_pointer.axis_value120`); 0 for
+            /// finger and continuous scrolling.
+            v120: f64,
+        },
+        /// Finger or continuous scrolling on `axis` stopped (the fingers
+        /// lifted), so a client may start kinetic scrolling.
+        PointerAxisStop {
+            axis: u32,
+            source: ScrollSource,
+        },
+        /// A touchpad gesture.
+        Gesture(Gesture),
+        /// A touchscreen contact `slot` went down, moved, or lifted. `x` and
+        /// `y` are fractions (0 to 1) of the screen it covers.
+        TouchDown {
+            slot: i32,
+            x: f64,
+            y: f64,
+        },
+        TouchMotion {
+            slot: i32,
+            x: f64,
+            y: f64,
+        },
+        TouchUp {
+            slot: i32,
+        },
+        /// Every contact was cancelled (a palm, or the device went away).
+        TouchCancel,
+        /// The touch events since the last frame belong together.
+        TouchFrame,
+        /// A drawing tablet or one of its tools.
+        Tablet(TabletEvent),
+    }
+
+    /// A drawing tablet (`device` numbers it for the session) or a tool
+    /// on one. Positions are fractions (0 to 1) of the screen it covers.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum TabletEvent {
+        Added {
+            device: u32,
+            vendor: u32,
+            product: u32,
+        },
+        Removed {
+            device: u32,
+        },
+        /// A tool came into range of the tablet, or left it.
+        Proximity {
+            device: u32,
+            tool: TabletTool,
+            entered: bool,
+            axes: TabletAxes,
+        },
+        Axis {
+            device: u32,
+            tool: TabletTool,
+            axes: TabletAxes,
+        },
+        /// The tip touched the surface, or lifted.
+        Tip {
+            device: u32,
+            tool: TabletTool,
+            down: bool,
+            axes: TabletAxes,
+        },
+        /// A button on the tool (`BTN_STYLUS`, `BTN_STYLUS2`, ...).
+        Button {
+            device: u32,
+            tool: TabletTool,
+            button: u32,
+            pressed: bool,
+        },
+    }
+
+    /// One physical tool: a pen, its eraser end, an airbrush, a puck.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TabletTool {
+        /// Unique in the session, whether or not the tool reports a serial.
+        pub id: u64,
+        pub kind: TabletToolKind,
+        /// The tool's serial number, or 0.
+        pub serial: u64,
+        /// The vendor's tool type id (Wacom's), or 0.
+        pub hardware_id: u64,
+        /// Which [`tablet_axis`] values the tool reports.
+        pub axes: u8,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TabletToolKind {
+        Pen,
+        Eraser,
+        Brush,
+        Pencil,
+        Airbrush,
+        Mouse,
+        Lens,
+    }
+
+    /// Optional tablet axes, as bits of [`TabletTool::axes`] and
+    /// [`TabletAxes::changed`].
+    pub mod tablet_axis {
+        pub const PRESSURE: u8 = 1 << 0;
+        pub const DISTANCE: u8 = 1 << 1;
+        pub const TILT: u8 = 1 << 2;
+        pub const ROTATION: u8 = 1 << 3;
+        pub const SLIDER: u8 = 1 << 4;
+        pub const WHEEL: u8 = 1 << 5;
+    }
+
+    /// A tool's state with an event. `changed` holds the [`tablet_axis`]
+    /// bits that moved; the position is always current.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct TabletAxes {
+        pub x: f64,
+        pub y: f64,
+        /// 0 to 1.
+        pub pressure: f64,
+        /// 0 to 1.
+        pub distance: f64,
+        /// Degrees from the vertical, (x, y).
+        pub tilt: (f64, f64),
+        /// Degrees clockwise.
+        pub rotation: f64,
+        /// -1 to 1.
+        pub slider: f64,
+        /// Degrees turned, and wheel clicks.
+        pub wheel: (f64, i32),
+        pub changed: u8,
+    }
+
+    /// A touchpad gesture, in pointer-motion units. `Update`s carry the
+    /// change since the last one; `cancelled` ends lifted fingers early.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Gesture {
+        SwipeBegin {
+            fingers: u32,
+        },
+        SwipeUpdate {
+            dx: f64,
+            dy: f64,
+        },
+        SwipeEnd {
+            cancelled: bool,
+        },
+        /// `scale` is relative to the start (1 = unchanged); `rotation` is
+        /// in degrees clockwise since the last update.
+        PinchBegin {
+            fingers: u32,
+        },
+        PinchUpdate {
+            dx: f64,
+            dy: f64,
+            scale: f64,
+            rotation: f64,
+        },
+        PinchEnd {
+            cancelled: bool,
+        },
+        HoldBegin {
+            fingers: u32,
+        },
+        HoldEnd {
+            cancelled: bool,
         },
     }
 
@@ -2587,7 +2788,8 @@ mod parity {
                 b::drm::Card::set_refresh;
             let _: fn(&b::drm::Output) -> u32 = b::drm::Output::refresh_mhz;
             let _: fn(&b::drm::Output) -> Vec<u32> = b::drm::Output::refresh_rates;
-            let _: fn(&b::drm::Card) -> io::Result<usize> = b::drm::Card::read_flip_events;
+            let _: fn(&b::drm::Card) -> io::Result<Option<crate::drm::Flip>> =
+                b::drm::Card::read_flip_events;
             let _: fn(&b::drm::Card, bool) -> io::Result<()> = b::drm::Card::set_master;
             let _: fn(&b::drm::Card, &b::drm::Output) -> io::Result<b::drm::CrtcState> =
                 b::drm::Card::save_crtc;
@@ -2670,6 +2872,7 @@ mod parity {
                 &mut b::input::InputSession,
                 &mut Vec<crate::input::SeatEvent>,
             ) -> io::Result<()> = b::input::InputSession::read;
+            let _: fn(&b::input::InputSession) -> bool = b::input::InputSession::has_touch;
             let _: fn(&Path) -> io::Result<b::input::InputDevice> = b::input::InputDevice::open;
             let _: fn(&b::input::InputDevice) -> String = b::input::InputDevice::name;
             let _: fn(&b::input::InputDevice, u16, u16) -> bool =

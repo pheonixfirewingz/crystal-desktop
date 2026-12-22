@@ -37,15 +37,18 @@ items are removed; history lives in git.
 ## App Compatibility & Input
 
 - [ ] **Touch, stylus & gestures**
-  - Finish `wl_touch` routing (`inner.rs` rejects unsupported touch requests)
-    for touchscreens and the phone layout.
-  - `zwp_tablet_v2` for drawing tablets (pressure, tilt, proximity, pad
-    buttons) with mapping to one output.
-  - Three- and four-finger touchpad gestures: workspace swipe, overview, and
-    `zwp_pointer_gestures_v1` for apps (pinch zoom in image viewers and
-    browsers).
+  - Tablet pads (`zwp_tablet_pad_v2`: express keys, rings, strips, dials)
+    and mapping a tablet to one output once there are several.
+  - Three- and four-finger touchpad gestures for Crystal itself: workspace
+    swipe and overview.
+  - Touch gestures for the phone layout's home bar (today a touch there is
+    the pointer).
   - An on-screen keyboard for touch, 2-in-1, and phone sessions
     (`zwp_virtual_keyboard_v1` / input-method).
+  - `wp_drm_lease_device_v1` for VR headsets, once non-desktop outputs are
+    driven.
+  - Transforms (`wl_surface.set_buffer_transform`) for dma-buf buffers;
+    SHM buffers already honour them.
 
 ---
 
@@ -55,6 +58,23 @@ items are removed; history lives in git.
   - `crystal-session` forces `NO_AT_BRIDGE=1`. Bridge to or run beside
     AT-SPI2 so Orca and other screen readers work with GTK, Qt, Firefox,
     Chromium, and Electron apps alongside `crystal_a11y_v1`.
+
+---
+
+## Crystal Linux
+
+- [ ] **Updates on an image-based system**
+  - Refract › Updates checks with `checkupdates` and lists packages. On
+    Crystal Linux (`/usr/lib/crystal-linux/crystal-update-run`) show the
+    installed and pending image versions (`/usr/lib/systemd/systemd-sysupdate list`), the
+    last `crystal-update` run, and offer a restart. Hide package removal.
+- [ ] **Disk recovery key in first-run setup**
+  - Offer `crystal-secure-setup` (recovery key, optional TPM2 + PIN) in the
+    login screen's first-run setup instead of leaving it to a terminal.
+- [ ] **Verify on hardware and in a VM**
+  - Boot `mkosi -C distro vm` (swtpm), then a dual boot next to an existing
+    install: first-boot repart, TPM unlock, A/B update, rollback after three
+    failed boots.
 
 ---
 

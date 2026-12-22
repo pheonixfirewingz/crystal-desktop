@@ -1,0 +1,2 @@
+enable cups.socket
+enable avahi-daemon.socket

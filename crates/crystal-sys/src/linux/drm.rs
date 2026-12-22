@@ -1408,10 +1408,11 @@ impl Card {
         Ok(())
     }
 
-    /// Drains pending DRM events and returns how many flips completed.
-    pub fn read_flip_events(&self) -> io::Result<usize> {
+    /// Drains pending DRM events and returns the last flip that completed,
+    /// if any did.
+    pub fn read_flip_events(&self) -> io::Result<Option<crate::drm::Flip>> {
         let mut buffer = [0u8; 1024];
-        let mut completed = 0;
+        let mut completed = None;
         loop {
             let count = match (&self.file).read(&mut buffer) {
                 Ok(count) => count,
@@ -1433,7 +1434,22 @@ impl Card {
                     break;
                 }
                 if kind == EVENT_FLIP_COMPLETE {
-                    completed += 1;
+                    // `drm_event_vblank`: user data, then the vblank's
+                    // `tv_sec`, `tv_usec` (CLOCK_MONOTONIC), and sequence.
+                    let field = |at: usize| super::bytes::u32_at(events, offset + at);
+                    completed = Some(match (field(16), field(20), field(24)) {
+                        (Some(seconds), Some(micros), Some(sequence)) => crate::drm::Flip {
+                            time: std::time::Duration::new(
+                                u64::from(seconds),
+                                micros.min(999_999) * 1000,
+                            ),
+                            sequence,
+                        },
+                        _ => crate::drm::Flip {
+                            time: crate::time::monotonic(),
+                            sequence: 0,
+                        },
+                    });
                 }
                 offset += length;
             }

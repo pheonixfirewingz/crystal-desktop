@@ -1,0 +1,84 @@
+#!/bin/bash
+# Runs inside the image after packages and extra trees are installed.
+set -euo pipefail
+
+# Arch's tmpfiles copy passwd, shadow, group and friends into /etc from the
+# factory copy; systemd-sysusers makes them instead, from /usr/lib/sysusers.d.
+rm -f /usr/lib/tmpfiles.d/arch.conf /usr/lib/tmpfiles.d/openssh.conf
+
+# PAM services from /usr/lib/pam.d, so they update with /usr and nothing in
+# the writable /etc can change how logins are checked.
+if [[ -d /etc/pam.d ]]; then
+    mkdir -p /usr/lib/pam.d
+    find /etc/pam.d -mindepth 1 -maxdepth 1 -exec mv -f {} /usr/lib/pam.d/ \;
+    rmdir /etc/pam.d
+fi
+# /etc/shells is a link into the image; nothing adds shells at run time.
+find /usr/lib/pam.d -type f -exec sed -i '/pam_shells\.so/d; /pam_securetty\.so/d' {} +
+
+# Precompiled locales for first-run setup's language list. Arch's glibc ships
+# only C.UTF-8; all of glibc-locales would be ~200 MB.
+cat >/etc/locale.gen <<'LOCALES'
+ar_EG.UTF-8 UTF-8
+cs_CZ.UTF-8 UTF-8
+da_DK.UTF-8 UTF-8
+de_DE.UTF-8 UTF-8
+el_GR.UTF-8 UTF-8
+en_AU.UTF-8 UTF-8
+en_CA.UTF-8 UTF-8
+en_GB.UTF-8 UTF-8
+en_US.UTF-8 UTF-8
+es_ES.UTF-8 UTF-8
+es_MX.UTF-8 UTF-8
+fi_FI.UTF-8 UTF-8
+fr_CA.UTF-8 UTF-8
+fr_FR.UTF-8 UTF-8
+he_IL.UTF-8 UTF-8
+hi_IN UTF-8
+hu_HU.UTF-8 UTF-8
+id_ID.UTF-8 UTF-8
+it_IT.UTF-8 UTF-8
+ja_JP.UTF-8 UTF-8
+ko_KR.UTF-8 UTF-8
+nb_NO.UTF-8 UTF-8
+nl_NL.UTF-8 UTF-8
+pl_PL.UTF-8 UTF-8
+pt_BR.UTF-8 UTF-8
+pt_PT.UTF-8 UTF-8
+ro_RO.UTF-8 UTF-8
+ru_RU.UTF-8 UTF-8
+sv_SE.UTF-8 UTF-8
+th_TH.UTF-8 UTF-8
+tr_TR.UTF-8 UTF-8
+uk_UA.UTF-8 UTF-8
+vi_VN UTF-8
+zh_CN.UTF-8 UTF-8
+zh_TW.UTF-8 UTF-8
+LOCALES
+locale-gen
+rm /etc/locale.gen
+
+# The kernel and initrd only live inside the UKI.
+rm -f /boot/vmlinuz-* /boot/initramfs-*.img
+
+# Identity. ID_LIKE keeps tools that check for Arch working.
+version="${IMAGE_VERSION:-0}"
+cat >/usr/lib/os-release <<OSREL
+NAME="Crystal Linux"
+PRETTY_NAME="Crystal Linux $version"
+ID=crystal-linux
+ID_LIKE=arch
+VERSION="$version"
+VERSION_ID="$version"
+IMAGE_ID=CrystalLinux
+IMAGE_VERSION=$version
+BUILD_ID=rolling
+ANSI_COLOR="38;2;120;190;255"
+DEFAULT_HOSTNAME=crystal
+HOME_URL="https://github.com/pheonixfirewingz/crystal-desktop"
+LOGO=crystal-linux
+OSREL
+cat >/usr/lib/issue <<ISSUE
+Crystal Linux $version \r (\l)
+
+ISSUE

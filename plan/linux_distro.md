@@ -1,8 +1,8 @@
 # Crystal on a Linux distro
 
 The exact host package set for a fully working Crystal desktop: nothing
-more, nothing less. It is the package list for a future installer ISO.
-Package names are Arch's.
+more, nothing less. Package names are Arch's. Crystal Linux, the immutable
+image in `distro/`, ships this list (see "Crystal Linux" at the end).
 
 Every entry is here because a Crystal feature uses it. Anything not listed
 is not needed. Crystal provides its own login manager, shell, notifications,
@@ -23,7 +23,9 @@ reports; disk password changes; GPU names; file types.
 ## systemd
 
 The compositor, shell, and apps run without systemd. They open DRM and
-input through the `video` and `input` groups, switch VTs with their own
+input through logind's seat ACLs for the active session
+(`71-crystal-input.rules` adds input devices to them) or the `video` and
+`input` groups, switch VTs with their own
 ioctls, and suspend by writing `/sys/power/state` (then `zzz`, then
 `systemctl suspend`), with `reboot` and `poweroff` before `systemctl`.
 Everything else Crystal takes from systemd is below.
@@ -93,6 +95,12 @@ So the smallest working non-systemd base is elogind, eudev, a
 | Package | Used for |
 |---|---|
 | `pipewire`, `pipewire-pulse`, `wireplumber` | Sound. The shell and Refract speak the PulseAudio protocol |
+
+### Accessibility
+
+| Package | Used for |
+|---|---|
+| `espeak-ng` | Speech for `crystal-reader`, the screen reader. `speech-dispatcher` is used instead when it is installed (its own voices and audio) |
 
 ### Security and accounts
 
@@ -177,7 +185,12 @@ Do not enable `NetworkManager-wait-online.service`.
   `/usr/share/polkit-1/rules.d/50-crystal-timezone.rules`
 - `/etc/geoclue/conf.d/90-crystal.conf`
 
-Users get the `video` and `input` groups.
+Accounts get the `video` group (backlight, power modes, sleep through
+`90-crystal-power.rules`): `crystal-admin add-user` adds it, and on Crystal
+Linux `crystal-linux-accounts.service` adds it to older accounts at boot.
+They do not get `input`: keyboards and mice come from the seat ACL, which
+only the foreground session holds, so background sessions cannot read
+keystrokes.
 
 ## Installing from the source tree
 
@@ -243,3 +256,35 @@ session.
 - Installing an update does not restart the daemon: it starts its workers
   and the login screen from the path it was started from, so logging out
   shows the new login screen.
+
+## Crystal Linux
+
+`distro/` builds Crystal Linux: an immutable, image-based Arch with mkosi
+(`distro/README.md`). It takes the packages above, minus the optional
+rows, which become mkosi profiles (`cjk`, `input-method`, `printing`,
+`security-keys`, `network-shares`, `calendar`, and `nvidia` for
+`vulkan-nouveau` with its firmware). On top of the list it adds
+only what an image-based system needs: `linux`, `linux-firmware` (without
+`-nvidia`),
+microcode, `sof-firmware`, `cryptsetup`, `tpm2-tss`, `btrfs-progs`,
+`zram-generator`, `nftables`, `mesa` with `vulkan-intel` and
+`vulkan-radeon`, and the tools `crystal-update` uses to rebuild the image
+from Arch's repositories (`mkosi`, `pacman`, `erofs-utils`, `systemd-ukify`,
+`dosfstools`, `mtools`, `cpio`, `zstd`, `openssl`). It has no `sudo`
+(`run0`) and no `sshd`.
+
+- `/usr` is read-only erofs under signed dm-verity, in A/B slots.
+  `crystal-update` rebuilds the image on the machine from Arch's own mirror,
+  signs it with the TPM-sealed image key, and systemd-sysupdate installs
+  it. `crystal-admin system-upgrade` starts it, and `remove-package`
+  refuses. `/etc`, `/var` and `/home` share one LUKS2
+  root partition, made on first boot and sealed to the TPM by the UKI's
+  signed PCR 11 policy.
+- `distro/stage-crystal.sh` installs the files from "Files the installer
+  adds" at vendor paths: PAM in `/usr/lib/pam.d`, udev rules in
+  `/usr/lib/udev/rules.d`. Keep it in step with `session/install-common.sh`.
+- `/etc` starts empty. Image configuration is linked from
+  `/usr/share/factory/etc`. Only `/etc/crystal/greeter.conf` is copied,
+  because `crystal-admin` edits it.
+- First-run setup happens at the login screen (`systemd.firstboot=no`).
+  Root has no password.

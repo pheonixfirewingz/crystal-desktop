@@ -55,7 +55,7 @@ pub use notification::{
     notification_card, notification_card_with, notification_stack, pill_button, text_button,
 };
 pub use overlays::{
-    Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip, prompt_field,
+    Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip, prompt_field, reveal_field,
 };
 pub use picture::{MAX_ZOOM, MIN_ZOOM, PictureView, Zoom};
 pub use qr::{QrCode, QrView, wifi_join_text};

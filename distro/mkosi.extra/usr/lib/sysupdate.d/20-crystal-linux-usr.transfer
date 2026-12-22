@@ -1,0 +1,15 @@
+[Transfer]
+ProtectVersion=%A
+
+[Source]
+Type=regular-file
+Path=/var/lib/crystal-linux/updates
+MatchPattern=CrystalLinux_@v.usr-x86-64.@u.raw
+
+[Target]
+Type=partition
+Path=auto
+MatchPattern=CrystalLinux_@v
+MatchPartitionType=usr
+PartitionFlags=0
+ReadOnly=1

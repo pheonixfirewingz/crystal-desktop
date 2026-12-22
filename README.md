@@ -4,9 +4,9 @@ Crystal is a portable, self-contained Wayland desktop environment built so
 hobbyist and custom operating systems can ship a modern, user-friendly GUI
 from a single codebase — instead of rebuilding a desktop stack from scratch or
 leaving users in a terminal. Linux is its development and testing ground (with
-an Arch-based distro planned to showcase Crystal, much like KDE and GNOME ship
-their own), while all OS-specific code lives behind `crystal-sys` so porting
-to another OS only means implementing that boundary (see
+Crystal Linux, an immutable Arch-based image in [`distro/`](distro/README.md),
+to showcase it, much like KDE and GNOME ship their own), while all
+OS-specific code lives behind `crystal-sys` so porting to another OS only means implementing that boundary (see
 [`PORTING.md`](crates/crystal-sys/PORTING.md)).
 
 It is designed around battery life and low memory use: when nothing is
@@ -39,7 +39,7 @@ All design specs live in `plan/`:
 | [`onyx_design_spec.md`](plan/onyx_design_spec.md) | Onyx |
 | [`tray_widgets_design_spec.md`](plan/tray_widgets_design_spec.md) | Quick Settings |
 | [`accessibility_agent_spec.md`](plan/accessibility_agent_spec.md) | Accessibility tree, screen reader, and agent |
-| [`linux_distro.md`](plan/linux_distro.md) | Host packages, services, installing, and the login manager |
+| [`linux_distro.md`](plan/linux_distro.md) | Host packages, services, installing, the login manager, and Crystal Linux |
 | [`roadmap_1_0.md`](plan/roadmap_1_0.md) | Remaining work for 1.0 |
 | [`PORTING.md`](crates/crystal-sys/PORTING.md) | The OS boundary and porting to another OS |
 

@@ -1,0 +1,14 @@
+# Puts every person's account in `video` (backlight, power modes, sleep:
+# 90-crystal-power.rules). crystal-admin does this for accounts it creates;
+# this covers accounts made before it did, or by other tools.
+[Unit]
+Description=Give accounts the groups Crystal needs
+DefaultDependencies=no
+After=systemd-sysusers.service
+Before=display-manager.service
+ConditionPathIsReadWrite=/etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/crystal-linux/crystal-linux-accounts

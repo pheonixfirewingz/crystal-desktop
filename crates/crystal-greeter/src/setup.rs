@@ -21,7 +21,9 @@ use crystal_ui::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scro
 use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{Avatar, Button, Icon, Label, TextField, Thumbnail, prompt_field};
+use crystal_ui::widgets::{
+    Avatar, Button, Icon, Label, TextField, Thumbnail, prompt_field, reveal_field,
+};
 use crystal_ui::{Redraw, UpdateCx};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -346,6 +348,8 @@ const USER: usize = 1;
 const PASSWORD: usize = 2;
 const CONFIRM: usize = 3;
 const WIFI_PASSWORD: usize = 4;
+/// Fields that mask their text until shown.
+const SECRET: [usize; 3] = [PASSWORD, CONFIRM, WIFI_PASSWORD];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
@@ -691,6 +695,11 @@ impl Setup {
                 }
             }
             Msg::SetupNext => self.next(send),
+            Msg::SetupReveal(index) => {
+                if let Some(field) = self.fields.get(*index) {
+                    field.set_masked(!field.is_masked());
+                }
+            }
             Msg::SetupPress(index, point) => {
                 self.set_focus(*index);
                 return self.fields[*index]
@@ -848,15 +857,17 @@ impl Setup {
     }
 
     fn field(&self, index: usize, label: &str) -> Node<Msg> {
-        prompt_field(
-            label,
-            self.fields[index]
-                .node(PRESS[index], PRESS[index], Msg::Noop, Msg::Noop)
-                .glass(WidgetGlass::None)
-                .fill_height(),
-            self.focus == index,
-        )
-        .fill_width()
+        let field = &self.fields[index];
+        let input = field
+            .node(PRESS[index], PRESS[index], Msg::Noop, Msg::Noop)
+            .glass(WidgetGlass::None)
+            .fill_height();
+        let input = if SECRET.contains(&index) {
+            reveal_field(input, !field.is_masked(), Msg::SetupReveal(index))
+        } else {
+            input
+        };
+        prompt_field(label, input, self.focus == index).fill_width()
     }
 
     pub fn view(&self) -> Node<Msg> {

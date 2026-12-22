@@ -28,6 +28,8 @@ const PADDING: f32 = 6.0;
 const STEP: f32 = CELL + GAP;
 /// Travel before a press on a pin becomes a reorder drag instead of a click.
 const DRAG_SLOP: f32 = 8.0;
+/// `crystal_shell_v1.window_flags` bit: the window wants attention.
+const WINDOW_ATTENTION: u32 = 1 << 2;
 
 /// One app in the centre group: the pins from `config.json`
 /// (`taskbar_pins`) first, then running apps that are not pinned.
@@ -735,9 +737,13 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     let mut centre = Vec::with_capacity(items.len() + 1);
     let pinned = &shell.config.current().taskbar_pins;
     for item in &items {
-        let running = !shell.taskbar_windows(&item.key).is_empty();
+        let windows = shell.taskbar_windows(&item.key);
+        let running = !windows.is_empty();
         let focused = focused_key.as_deref() == Some(item.key.as_str());
-        let mut button = taskbar_app(&item.icon, running, focused)
+        let attention = windows.iter().any(|window| {
+            shell.window_flags.get(&window.id()).copied().unwrap_or(0) & WINDOW_ATTENTION != 0
+        });
+        let mut button = taskbar_app(&item.icon, running, focused, attention)
             .on_click(Msg::TaskbarApp(item.key.clone()))
             .on_middle(Msg::TaskbarNew(item.key.clone()))
             .on_secondary(Msg::TaskbarMenu(item.key.clone()));

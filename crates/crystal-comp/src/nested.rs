@@ -1,5 +1,5 @@
 //! Outer Wayland client backend used to nest Crystal in a host compositor.
-use crate::desktop::{Backend, InputEvent, Keymap};
+use crate::desktop::{Backend, InputEvent, Keymap, ScrollSource};
 use crystal_renderer::Rect;
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::shm::{Mapping, memfd};
@@ -69,6 +69,9 @@ pub struct NestedBackend {
     /// The host pointer's last position, to report motion as
     /// [`InputEvent::PointerDelta`] too.
     host_pointer: (f64, f64),
+    /// The host's `axis_source`, `axis_value120` (vertical, horizontal),
+    /// and `axis_relative_direction` for the scroll in this frame.
+    host_axis: (ScrollSource, (i32, i32), bool),
 }
 
 impl Drop for NestedBackend {
@@ -201,7 +204,7 @@ impl NestedBackend {
         connection.send(XDG_SURFACE, 1, Arguments::new().new_id(TOPLEVEL))?;
         connection.register_interface(TOPLEVEL, "xdg_toplevel");
         if has_seat {
-            bind(&mut connection, &globals, "wl_seat", 7, SEAT)?;
+            bind(&mut connection, &globals, "wl_seat", 9, SEAT)?;
             connection.register_interface(SEAT, "wl_seat");
         }
         if has_inhibit {
@@ -274,6 +277,7 @@ impl NestedBackend {
             damage_history: VecDeque::new(),
             last_buffer_age: 0,
             host_pointer: (0.0, 0.0),
+            host_axis: (ScrollSource::Wheel, (0, 0), false),
         };
         while !backend.configured {
             let message = backend.connection.receive()?;
@@ -512,10 +516,50 @@ impl NestedBackend {
                 }
                 4 => {
                     let _time = reader.uint()?;
+                    let axis = reader.uint()?;
+                    let value = fixed(reader.int()?);
+                    let (source, v120, inverted) = self.host_axis;
+                    let v120 = if axis == 0 { v120.0 } else { v120.1 };
                     self.events.push_back(InputEvent::PointerAxis {
-                        axis: reader.uint()?,
-                        value: fixed(reader.int()?),
+                        axis,
+                        value,
+                        source,
+                        // A host older than value120 sends whole clicks.
+                        v120: if v120 == 0 && source == ScrollSource::Wheel {
+                            (value.signum() * 120.0) as i32
+                        } else {
+                            v120
+                        },
+                        inverted,
                     });
+                }
+                // frame: the axis details describe only this frame.
+                5 => self.host_axis = (ScrollSource::Wheel, (0, 0), false),
+                6 => {
+                    self.host_axis.0 = match reader.uint()? {
+                        1 => ScrollSource::Finger,
+                        2 => ScrollSource::Continuous,
+                        3 => ScrollSource::WheelTilt,
+                        _ => ScrollSource::Wheel,
+                    };
+                }
+                7 => {
+                    let _time = reader.uint()?;
+                    let axis = reader.uint()?;
+                    self.events.push_back(InputEvent::PointerAxisStop { axis });
+                }
+                9 => {
+                    let axis = reader.uint()?;
+                    let v120 = reader.int()?;
+                    if axis == 0 {
+                        self.host_axis.1.0 = v120;
+                    } else {
+                        self.host_axis.1.1 = v120;
+                    }
+                }
+                10 => {
+                    let _axis = reader.uint()?;
+                    self.host_axis.2 = reader.uint()? == 1;
                 }
                 _ => {}
             }

@@ -473,16 +473,28 @@ impl Logo {
 }
 
 /// A taskbar app's running indicator: a 6×3 `text 3` pill 3px above the
-/// bottom edge of its rect, growing to 16×3 `accent` for the focused app.
+/// bottom edge of its rect, growing to 16×3 `accent` for the focused app,
+/// or 16×3 `warn` for an app whose window wants attention.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Indicator {
     pub running: bool,
     pub focused: bool,
+    pub attention: bool,
 }
 
 impl Indicator {
     pub fn new(running: bool, focused: bool) -> Self {
-        Self { running, focused }
+        Self {
+            running,
+            focused,
+            attention: false,
+        }
+    }
+
+    /// One of the app's windows asked for the focus and did not get it.
+    pub fn with_attention(mut self, attention: bool) -> Self {
+        self.attention = attention;
+        self
     }
 
     pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
@@ -509,6 +521,8 @@ impl Indicator {
         let tokens = theme.tokens();
         let (width, color) = if self.focused {
             (16.0, tokens.accent)
+        } else if self.attention {
+            (16.0, tokens.warn)
         } else {
             (6.0, tokens.text_3)
         };

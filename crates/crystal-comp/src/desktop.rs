@@ -12,6 +12,7 @@ use crystal_renderer::{
     ThemeWire, Tokens, WindowState, icon,
 };
 use crystal_sys::fd::{BorrowedFd, OwnedFd};
+pub use crystal_sys::input::ScrollSource;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -200,6 +201,102 @@ pub struct Presentation {
     /// Frames may tear.
     pub tearing: bool,
     pub refresh: RefreshPolicy,
+}
+
+/// Moves the pointer from `from` toward `to` without leaving `region`:
+/// `to` when a rectangle holds it, else the point nearest to `to` in the
+/// rectangle that holds `from` (the nearest rectangle, when none does).
+pub fn confine_point(region: &[Rect], from: (f64, f64), to: (f64, f64)) -> (f64, f64) {
+    let inside = |rect: &Rect, (x, y): (f64, f64)| {
+        x >= f64::from(rect.x)
+            && y >= f64::from(rect.y)
+            && x < f64::from(rect.x) + f64::from(rect.width)
+            && y < f64::from(rect.y) + f64::from(rect.height)
+    };
+    // The point of `rect` nearest to `point` (its last pixel at most).
+    let clamp = |rect: &Rect, (x, y): (f64, f64)| {
+        let right = f64::from(rect.x) + f64::from(rect.width.max(1)) - 1.0;
+        let bottom = f64::from(rect.y) + f64::from(rect.height.max(1)) - 1.0;
+        (
+            x.clamp(f64::from(rect.x), right),
+            y.clamp(f64::from(rect.y), bottom),
+        )
+    };
+    if region.is_empty() || region.iter().any(|rect| inside(rect, to)) {
+        return to;
+    }
+    let distance = |(ax, ay): (f64, f64), (bx, by): (f64, f64)| (ax - bx).hypot(ay - by);
+    let home = region.iter().find(|rect| inside(rect, from)).or_else(|| {
+        region
+            .iter()
+            .min_by(|a, b| distance(clamp(a, to), to).total_cmp(&distance(clamp(b, to), to)))
+    });
+    home.map_or(to, |rect| clamp(rect, to))
+}
+
+#[cfg(test)]
+#[test]
+fn a_confined_pointer_slides_along_its_region() {
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let region = [rect(0, 0, 10, 10), rect(10, 4, 10, 2)];
+    // Inside: free movement, also into the joined rectangle.
+    assert_eq!(confine_point(&region, (5.0, 5.0), (12.0, 5.0)), (12.0, 5.0));
+    // Out of a side: the nearest point of the rectangle it was in.
+    assert_eq!(confine_point(&region, (5.0, 5.0), (5.0, 30.0)), (5.0, 9.0));
+    assert_eq!(
+        confine_point(&region, (12.0, 5.0), (15.0, 0.0)),
+        (15.0, 4.0)
+    );
+    // From outside every rectangle: the nearest one.
+    assert_eq!(
+        confine_point(&region, (50.0, 5.0), (40.0, 5.0)),
+        (19.0, 5.0)
+    );
+    assert_eq!(confine_point(&[], (1.0, 1.0), (2.0, 2.0)), (2.0, 2.0));
+}
+
+/// When a frame reached the screen (`wp_presentation_feedback.presented`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentedFrame {
+    /// `CLOCK_MONOTONIC`.
+    pub time: Duration,
+    /// The display's vblank count, 0 when unknown.
+    pub sequence: u64,
+    /// Stamped by the display hardware as scan-out began, not sampled in
+    /// software.
+    pub hardware: bool,
+    /// It waited for vblank (did not tear).
+    pub vsync: bool,
+}
+
+impl PresentedFrame {
+    /// A frame stamped now, in software: a backend without flip events.
+    pub fn now() -> Self {
+        Self {
+            time: crystal_sys::time::monotonic(),
+            sequence: 0,
+            hardware: false,
+            vsync: false,
+        }
+    }
+
+    /// The `wp_presentation_feedback.kind` flags.
+    pub fn flags(&self) -> u32 {
+        const VSYNC: u32 = 0x1;
+        const HW_CLOCK: u32 = 0x2;
+        const HW_COMPLETION: u32 = 0x4;
+        let hardware = if self.hardware {
+            HW_CLOCK | HW_COMPLETION
+        } else {
+            0
+        };
+        hardware | if self.vsync { VSYNC } else { 0 }
+    }
 }
 
 /// Measures a fullscreen video's frame rate from the frames it commits, so
@@ -466,6 +563,9 @@ pub struct DesktopState {
     cursor_moved: bool,
     /// The pointer image (a resize arrow over a window border).
     cursor_shape: CursorShape,
+    /// The focused client's own pointer image, shown instead of
+    /// `cursor_shape` (`wl_pointer.set_cursor` with a surface).
+    client_cursor: Option<ClientCursor>,
     /// `cursor_shape` changed since the cursor plane image was drawn.
     cursor_shape_changed: bool,
     /// The user's pointer size, relative to the normal one.
@@ -620,6 +720,7 @@ impl DesktopState {
             hardware_cursor: None,
             cursor_moved: true,
             cursor_shape: CursorShape::Arrow,
+            client_cursor: None,
             cursor_shape_changed: false,
             pointer_scale: 1.0,
             magnifier: Magnifier::default(),
@@ -1085,6 +1186,26 @@ impl DesktopState {
         }
         self.debug = debug;
     }
+    /// Shows a client's pointer image from the next frame, or the shape
+    /// again when `None`.
+    pub fn set_client_cursor(&mut self, cursor: Option<ClientCursor>) {
+        let same = match (&self.client_cursor, &cursor) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.generation == b.generation,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.cursor_shape_changed = true;
+        if self.hardware_cursor == Some(true) {
+            self.client_cursor = cursor;
+        } else {
+            self.damage_cursor();
+            self.client_cursor = cursor;
+            self.damage_cursor();
+        }
+    }
     /// Shows `shape` as the pointer from the next frame.
     pub fn set_cursor_shape(&mut self, shape: CursorShape) {
         if self.cursor_shape == shape {
@@ -1101,12 +1222,24 @@ impl DesktopState {
     }
     /// Damages the software cursor where it is drawn now.
     fn damage_cursor(&mut self) {
-        self.pending_damage.push(icon::pointer_bounds(
-            self.pointer_x as i32,
-            self.pointer_y as i32,
-            self.cursor_scale(),
-            self.cursor_shape,
-        ));
+        let bounds = self.cursor_bounds();
+        self.pending_damage.push(bounds);
+    }
+    /// Where the software cursor is drawn.
+    fn cursor_bounds(&self) -> Rect {
+        let (x, y) = (self.pointer_x as i32, self.pointer_y as i32);
+        match &self.client_cursor {
+            Some(cursor) => {
+                let (size, hotspot) = cursor.placed(self.cursor_scale());
+                Rect {
+                    x: x - hotspot.0,
+                    y: y - hotspot.1,
+                    width: size.0,
+                    height: size.1,
+                }
+            }
+            None => icon::pointer_bounds(x, y, self.cursor_scale(), self.cursor_shape),
+        }
     }
     pub fn set_snap_preview(&mut self, preview: Option<Rect>) {
         if self.snap_preview != preview {
@@ -1580,7 +1713,10 @@ impl DesktopState {
             // The plane lies over the view, so its image is enlarged and
             // filtered here.
             let scale = self.cursor_scale() * self.magnifier.zoom() as f32;
-            let plane = upload_cursor_image(backend, self.cursor_shape, scale, self.filter);
+            let plane = match &self.client_cursor {
+                Some(cursor) => upload_client_cursor(backend, cursor, scale, self.filter),
+                None => upload_cursor_image(backend, self.cursor_shape, scale, self.filter),
+            };
             if self.hardware_cursor != Some(plane) {
                 // Frames may contain the software cursor, or lack it now.
                 self.damage_cursor();
@@ -2447,6 +2583,26 @@ impl DesktopState {
         let (x, y) = (self.pointer_x as i32, self.pointer_y as i32);
         let shape = self.cursor_shape;
         let scale = self.cursor_scale();
+        if let Some(cursor) = &self.client_cursor {
+            let bounds = self.cursor_bounds();
+            let (size, _) = cursor.placed(scale);
+            painter.patch(
+                bounds,
+                hash(&("client cursor", cursor.generation, scale.to_bits())),
+                &mut |canvas, dx, dy| {
+                    canvas.blit_resampled_argb(
+                        bounds.x + dx,
+                        bounds.y + dy,
+                        size.0,
+                        size.1,
+                        cursor.width,
+                        cursor.height,
+                        &cursor.pixels,
+                    );
+                },
+            );
+            return;
+        }
         let bounds = icon::pointer_bounds(x, y, scale, shape);
         painter.patch(
             bounds,
@@ -2489,6 +2645,40 @@ fn upload_cursor_image<B: Backend>(
     );
     filter.apply(&mut image);
     backend.set_cursor_image(&image, (hx, hy)).is_ok()
+}
+
+/// Draws a client's pointer image into the backend's cursor plane.
+/// `false` when the backend has no plane or the image does not fit it.
+fn upload_client_cursor<B: Backend>(
+    backend: &mut B,
+    cursor: &ClientCursor,
+    scale: f32,
+    filter: ColorFilter,
+) -> bool {
+    let Some((width, height)) = backend.cursor_plane() else {
+        return false;
+    };
+    let (size, hotspot) = cursor.placed(scale);
+    if size.0 > width || size.1 > height {
+        return false;
+    }
+    let mut image = vec![0u32; width as usize * height as usize];
+    Canvas::new(&mut image, width, height).blit_resampled_argb(
+        0,
+        0,
+        size.0,
+        size.1,
+        cursor.width,
+        cursor.height,
+        &cursor.pixels,
+    );
+    filter.apply(&mut image);
+    // A hotspot outside the image is clamped onto it, as the plane needs.
+    let hotspot = (
+        hotspot.0.clamp(0, size.0 as i32 - 1),
+        hotspot.1.clamp(0, size.1 as i32 - 1),
+    );
+    backend.set_cursor_image(&image, hotspot).is_ok()
 }
 
 fn hide_cursor_plane<B: Backend>(backend: &mut B) {
@@ -3727,7 +3917,42 @@ pub enum InputEvent {
     PointerAxis {
         axis: u32,
         value: f64,
+        source: ScrollSource,
+        /// Wheel clicks in 120ths (`wl_pointer.axis_value120`); 0 when the
+        /// source is not a wheel.
+        v120: i32,
+        /// Natural scrolling: content follows the fingers, so the value is
+        /// the opposite of the physical direction.
+        inverted: bool,
     },
+    /// Finger or continuous scrolling on `axis` ended (`wl_pointer.axis_stop`).
+    PointerAxisStop {
+        axis: u32,
+    },
+    /// A touchpad gesture (`zwp_pointer_gestures_v1`), its deltas in
+    /// output pixels like [`Self::PointerDelta`].
+    Gesture(crystal_sys::input::Gesture),
+    /// A touchscreen contact, in output pixels like [`Self::PointerMotion`].
+    TouchDown {
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    TouchMotion {
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    TouchUp {
+        id: i32,
+    },
+    /// The touch events since the last frame belong together.
+    TouchFrame,
+    /// A drawing tablet or tool (`zwp_tablet_manager_v2`), its position in
+    /// output pixels like [`Self::PointerMotion`].
+    Tablet(crystal_sys::input::TabletEvent),
+    /// Every contact was cancelled.
+    TouchCancel,
     Key {
         key: u32,
         pressed: bool,
@@ -3744,6 +3969,38 @@ pub enum InputEvent {
     },
     Focus(bool),
     Close,
+}
+
+/// A client's own pointer image (`wl_pointer.set_cursor` with a surface).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientCursor {
+    /// Premultiplied ARGB, `width` × `height` buffer pixels.
+    pub pixels: Arc<[u32]>,
+    pub width: u32,
+    pub height: u32,
+    /// Buffer pixels per logical pixel (`wl_surface.set_buffer_scale`).
+    pub scale: u32,
+    /// The hotspot in logical pixels from the image's top left.
+    pub hotspot: (i32, i32),
+    /// Bumped on every new image or hotspot.
+    pub generation: u64,
+}
+
+impl ClientCursor {
+    /// The image size and hotspot in output pixels at `scale` (output
+    /// pixels per logical pixel).
+    pub fn placed(&self, scale: f32) -> ((u32, u32), (i32, i32)) {
+        let factor = scale / self.scale.max(1) as f32;
+        let size = (
+            ((self.width as f32 * factor).round() as u32).max(1),
+            ((self.height as f32 * factor).round() as u32).max(1),
+        );
+        let hotspot = (
+            (self.hotspot.0 as f32 * scale).round() as i32,
+            (self.hotspot.1 as f32 * scale).round() as i32,
+        );
+        (size, hotspot)
+    }
 }
 
 /// What the Caps Lock key does (Refract › Keyboard).
@@ -3891,6 +4148,13 @@ pub trait Backend {
     }
     /// The last presented frame has not reached the screen yet. Rendering
     /// waits for it, pacing the compositor to the display.
+    /// The frame `present` queued last, once it reached the screen; taken
+    /// once. `None` from a backend without flip events: the caller stamps
+    /// the frame itself when [`Self::frame_pending`] ends.
+    fn take_shown_frame(&mut self) -> Option<PresentedFrame> {
+        None
+    }
+
     fn frame_pending(&self) -> bool {
         false
     }
@@ -3966,6 +4230,21 @@ pub trait Backend {
     /// stays where it is and device motion arrives only as
     /// [`InputEvent::PointerDelta`]. Backends fed by a host ignore it.
     fn set_pointer_locked(&mut self, _locked: bool) {}
+    /// A client confined the pointer (`zwp_confined_pointer_v1`): device
+    /// motion keeps it inside these rectangles, in output pixels
+    /// ([`confine_point`]). `None` frees it. Backends fed by a host ignore it.
+    fn set_pointer_confinement(&mut self, _region: Option<Arc<[Rect]>>) {}
+    /// Moves the pointer to `(x, y)` output pixels: where a client that
+    /// locked it said its own cursor was (`set_cursor_position_hint`) when
+    /// the lock ends. Backends fed by a host ignore it.
+    fn warp_pointer(&mut self, _x: f64, _y: f64) {}
+    /// A touchscreen or tablet tool moved the pointer to `(x, y)`
+    /// (output pixels): the next relative motion starts there.
+    fn set_pointer_position(&mut self, _x: f64, _y: f64) {}
+    /// A touchscreen is attached (`wl_seat` offers `wl_touch`).
+    fn touch_available(&self) -> bool {
+        false
+    }
     /// The device (`dev_t`) and (fourcc, modifier) pairs of client dma-bufs
     /// the painter can draw, while it can. `None`: clients use SHM.
     fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {

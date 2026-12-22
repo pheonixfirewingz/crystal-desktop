@@ -1,0 +1,15 @@
+#!/bin/bash
+# run0 crystal-update [--reboot]
+#
+# Builds the next Crystal Linux image from Arch Linux's repositories (its own
+# mirror, geo.mirror.pkgbuild.com), signs it with this machine's key, and
+# writes it to the inactive /usr slot. The new version starts at the next
+# boot; if it fails to boot three times, the previous one comes back.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "crystal-update: run as root: run0 crystal-update" >&2; exit 1; }
+systemctl start crystal-update.service || {
+    journalctl -u crystal-update.service -n 40 --no-pager
+    exit 1
+}
+journalctl -u crystal-update.service -n 3 --no-pager -o cat
+if [[ "${1:-}" == --reboot ]]; then systemctl reboot; fi

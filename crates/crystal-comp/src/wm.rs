@@ -727,10 +727,32 @@ pub fn clamp_floating_frame(area: Rect, frame: Rect) -> Rect {
 /// Clamps a floating window's frame to at least `min_frame` (bounded by `area`)
 /// and keeps it reachable inside `area`.
 pub fn clamp_floating_frame_with_min(area: Rect, frame: Rect, min_frame: (u32, u32)) -> Rect {
+    clamp_floating_frame_with_limits(area, frame, min_frame, (0, 0))
+}
+
+/// Clamps a floating window's frame between `min_frame` and `max_frame`
+/// (zero: no maximum on that axis), bounded by `area`, and keeps it
+/// reachable inside `area`.
+pub fn clamp_floating_frame_with_limits(
+    area: Rect,
+    frame: Rect,
+    min_frame: (u32, u32),
+    max_frame: (u32, u32),
+) -> Rect {
     let min_w = min_frame.0.max(MIN_FRAME_WIDTH).min(area.width);
     let min_h = min_frame.1.max(MIN_FRAME_HEIGHT).min(area.height);
-    let width = frame.width.clamp(min_w, area.width).max(1);
-    let height = frame.height.clamp(min_h, area.height).max(1);
+    let max_w = if max_frame.0 > 0 {
+        max_frame.0.clamp(min_w, area.width)
+    } else {
+        area.width
+    };
+    let max_h = if max_frame.1 > 0 {
+        max_frame.1.clamp(min_h, area.height)
+    } else {
+        area.height
+    };
+    let width = frame.width.clamp(min_w, max_w).max(1);
+    let height = frame.height.clamp(min_h, max_h).max(1);
     let min_x = area.x - width as i32 + 120.min(width as i32);
     let max_x = (area.x + area.width as i32 - 120.min(width as i32)).max(min_x);
     let min_y = area.y;
@@ -843,9 +865,34 @@ pub struct ManagedWindow {
     /// Client-requested minimum logical content size (`xdg_toplevel.set_min_size`).
     /// Zero in either axis means no client-specified minimum on that axis.
     pub min_content_size: (u32, u32),
+    /// Client-requested maximum logical content size (`xdg_toplevel.set_max_size`).
+    /// Zero in either axis means no maximum on that axis.
+    pub max_content_size: (u32, u32),
 }
 
 impl ManagedWindow {
+    /// The client asked for one size only (minimum and maximum equal): such
+    /// a window floats even in tiling mode, since a tile would not fit it.
+    pub const fn is_fixed_size(&self) -> bool {
+        let (min, max) = (self.min_content_size, self.max_content_size);
+        min.0 > 0 && min.1 > 0 && min.0 == max.0 && min.1 == max.1
+    }
+
+    /// Maximum frame size (including server chrome when present); zero on
+    /// an axis without a maximum.
+    pub fn max_frame_size(&self) -> (u32, u32) {
+        let chrome = if self.client_decorated {
+            (0, 0)
+        } else {
+            (2, Theme::TITLEBAR_HEIGHT + 2)
+        };
+        let axis = |max: u32, chrome: u32| if max > 0 { max + chrome } else { 0 };
+        (
+            axis(self.max_content_size.0, chrome.0),
+            axis(self.max_content_size.1, chrome.1),
+        )
+    }
+
     pub const fn is_floating(&self, mode: LayoutMode) -> bool {
         matches!(mode, LayoutMode::Floating) || self.floating
     }
@@ -1104,6 +1151,34 @@ impl WindowManager {
         target
     }
 
+    /// Records the client's size limits for `id` (`set_min_size`,
+    /// `set_max_size`; zero: none). A fixed-size window floats, and a
+    /// floating frame is kept within the limits. Returns whether the
+    /// window's workspace needs a new layout.
+    pub fn set_size_limits(
+        &mut self,
+        id: WindowId,
+        min: (u32, u32),
+        max: (u32, u32),
+        area: Rect,
+    ) -> bool {
+        let Some(win) = self.window_mut(id) else {
+            return false;
+        };
+        if win.min_content_size == min && win.max_content_size == max {
+            return false;
+        }
+        win.min_content_size = min;
+        win.max_content_size = max;
+        if win.is_fixed_size() {
+            win.floating = true;
+        }
+        let (min_frame, max_frame) = (win.min_frame_size(), win.max_frame_size());
+        win.float_frame =
+            clamp_floating_frame_with_limits(area, win.float_frame, min_frame, max_frame);
+        true
+    }
+
     /// Records that `id` is transient for `parent` (a dialog when
     /// `modal`). Transient windows float. Returns whether anything changed.
     pub fn set_transient(&mut self, id: WindowId, parent: Option<WindowId>, modal: bool) -> bool {
@@ -1338,6 +1413,7 @@ impl WindowManager {
             pre_pip_frame: None,
             pre_pip_floating: false,
             min_content_size: (0, 0),
+            max_content_size: (0, 0),
         });
         self.focused = Some(id);
         self.relayout_workspace(ws, output, reserved, now, false);
@@ -1385,6 +1461,7 @@ impl WindowManager {
             pre_pip_frame: None,
             pre_pip_floating: false,
             min_content_size: (0, 0),
+            max_content_size: (0, 0),
         });
         if self.focused.is_none() && !minimized && workspace == self.active_workspace {
             self.focused = Some(id);

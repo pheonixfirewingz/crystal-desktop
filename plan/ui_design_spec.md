@@ -461,7 +461,10 @@ choices don't block it.
   in Lattice (`crystal-lattice --run`), which asks.
   Each item is a 44×40 cell around a 26px icon tile.
   - Running indicator: a 6×3 pill 3px above the bottom edge, in `text 3`.
-    The focused app's indicator grows to 16×3 and turns `accent`.
+    The focused app's indicator grows to 16×3 and turns `accent`. An app
+    with a window that asked for the focus without the user's say-so
+    (`xdg_activation_v1` without a token from the user's input) shows a
+    16×3 `warn` indicator until that window gets the focus.
   - Click: launch the app, focus its window, or move to the workspace that
     has its window. If the app is already focused, clicking cycles through
     its windows. In floating mode, clicking an app with one focused window
@@ -540,8 +543,8 @@ the chosen person's 72px avatar and name ("Logged in" under someone with a
 session), a **Password** field (or whatever PAM asks next: a code, a new
 password), messages in `text 2` or `error`, the session to start when
 more than one is installed, and **Log in**. Bottom right: Sleep, Restart,
-and Shut down; bottom left: **Back** while switching users. Enter logs in,
-Escape clears. The screen never sees anyone's session; the root daemon
+and Shut down; bottom left: **Back** while switching users. Secret fields end in an eye button that shows
+or hides the text. Enter logs in, Escape clears. The screen never sees anyone's session; the root daemon
 checks passwords through PAM and starts the session.
 
 **First-run setup.** While no person's account exists (the distro
@@ -549,7 +552,7 @@ installer made none) and setup has not finished, the card is an
 assistant instead (460px): Welcome (language, from `localectl`),
 Keyboard, Wi-Fi (networks from `nmcli`, a password field for secured
 ones, skippable), Time zone, Your account (full name, user name suggested
-from it, password twice, a picture from `/usr/share/pixmaps/faces`), and
+from it, password twice; every password field has the eye button, a picture from `/usr/share/pixmaps/faces`), and
 Privacy (Location services and Weather, both off). Back and Next (or
 Enter, Escape) move between steps; "N of 6" shows where. Finish makes the
 account an administrator through `crystal-admin add-user`, writes the
@@ -683,7 +686,11 @@ A short on-screen pill ("Tiling" or "Floating windows") confirms the
 switch for 1.1s.
 
 In tiling mode, the window title bar menu floats or re-tiles one window.
-Floating windows sit above the tiles.
+Floating windows sit above the tiles. A tiled window that asks to be
+maximized (`xdg_toplevel.set_maximized`) keeps its tile: it is never told
+it is maximized there, and the request is remembered for floating mode. A
+window whose minimum and maximum sizes are equal cannot be resized, so it
+floats in both modes at that size.
 
 ### Dialogs
 
@@ -1255,9 +1262,9 @@ never on the public inner socket.
 
 ### Direct session (DRM/KMS)
 
-- The user needs `/dev/dri/card*` (the `video` group or a logind seat ACL)
-  and `/dev/input/event*` (the `input` group). No root, seatd, or logind
-  API.
+- The user needs `/dev/dri/card*` and `/dev/input/event*`: logind's seat
+  ACL for the active session (`71-crystal-input.rules` adds input devices)
+  or the `video` and `input` groups. No root, seatd, or logind API.
 - Crystal prefers the built-in panel (eDP, LVDS, or DSI) and drives its
   preferred mode. Page flips are event driven.
 - The display powers down after `--idle-blank SECONDS` (default 300, `0`
@@ -1266,6 +1273,17 @@ never on the public inner socket.
   `/dev/input`. Touchpads get gentle acceleration, two-finger scrolling,
   tap-to-click (one finger left, two right, three middle), clickfinger
   buttons on clickpads, and disable-while-typing.
+- With libinput (the default when it loads), apps also get touchpad
+  swipe, pinch, and hold gestures (`zwp_pointer_gestures_v1`, sent to the
+  window under the pointer when the gesture starts), touchscreens
+  (`wl_touch`), and drawing tablet tools (`zwp_tablet_manager_v2`:
+  pressure, tilt, distance, rotation, slider, wheel, and barrel buttons;
+  pads are not offered). A touch or pen on anything that does not take
+  it (Crystal's title bars and shell, the lock screen, apps without
+  `wl_touch` or a tablet seat, an open menu or switcher) is the pointer:
+  the first finger or the pen tip is the left button, the pen's barrel
+  buttons are right and middle. A pen over an app that takes it still
+  moves the cursor.
 - Clients get a full XKB keymap compiled by runtime-loaded
   `libxkbcommon.so.0` (`crystal_sys::xkb`): international layouts,
   variants, dead keys, Compose, AltGr, and per-window layout switching
@@ -1383,9 +1401,25 @@ acknowledgement, frame callbacks released only after Crystal presents):
   (an icon committed before the drag is an overlay from its start).
   While Ctrl is held the compositor settles a drag on copy wherever both
   sides allow one, since the target has no keyboard focus to see it.
-- `wp_presentation`: when each update reached the screen, on
-  `CLOCK_MONOTONIC`, sampled at submission (no vsync or hardware-clock
-  flags).
+- `wp_presentation`: when each update reached the screen: the page
+  flip's kernel vblank time and sequence, with the vsync, hardware-clock,
+  and hardware-completion flags (nested and headless sessions sample the
+  clock at submission and set no flags).
+- `wp_fifo_v1` and `wp_commit_timing_v1`: updates wait in a queue of at
+  most four for the frame (or the time) they name. Nothing polls: a queue
+  only moves when Crystal draws a frame, and a commit-timing deadline is
+  a real timer. A hidden surface's queue waits for a real frame.
+- `zxdg_output_manager_v1` (version 3), `xdg_activation_v1` (random
+  tokens; a window that did not get the user's input asks for attention
+  instead), `zxdg_exporter_v1`/`v2` and `zxdg_importer_v1`/`v2`
+  (unguessable handles; at most 32 exports per app),
+  `xdg_session_manager_v1` (random session ids, one holder each),
+  `wp_pointer_warp_v1` (only within the surface under the pointer, with
+  the latest enter serial, and never while the pointer is locked),
+  `zwp_input_timestamps_v1`, `wp_color_representation_manager_v1`
+  (premultiplied RGB only), and `ext_background_effect_manager_v1`: an
+  app's blur region becomes frosted glass behind it, like Crystal's own
+  (up to 64 rectangles, more become their bounding box).
 - `xdg_wm_dialog_v1` and `xdg_toplevel.set_parent`: see
   [Dialogs](#dialogs).
 - `xdg_toplevel_icon_manager_v1`: the best-fitting SHM icon is read once
@@ -1410,7 +1444,10 @@ Desktop & Windows › X11 apps); their windows arrive as ordinary
 `xdg_toplevel`s and popups and get Crystal's frame. Crystal offers none of `ext_session_lock_v1`,
 `ext_idle_notify_v1`, `ext_foreign_toplevel_list_v1`, or
 `ext_data_control_v1`: the lock screen, idle handling, and window switcher
-are Crystal's own.
+are Crystal's own. `zwp_xwayland_keyboard_grab_manager_v1` is not offered
+either: it would let any X11 app take every key, Crystal's shortcuts
+included. `wp_drm_lease_device_v1` (VR headsets) waits for non-desktop
+outputs.
 
 An app that stops reading for a while keeps its connection. Up to 1 MiB of
 events waits for it, with pointer motion reduced to the latest position.
@@ -1459,8 +1496,8 @@ which renderer runs them (`crystal-comp/src/paint.rs`).
   desktop submits nothing.
 - **Pointer.** The DRM cursor plane shows the pointer, so motion alone
   redraws nothing (with the magnifier on, only its last pass).
-- **Client GPU buffers.** With Vulkan, `zwp_linux_dmabuf_v1` (version 4
-  feedback) is offered. Client dma-bufs are imported once per buffer and
+- **Client GPU buffers.** With Vulkan, `zwp_linux_dmabuf_v1` (version 6
+  feedback, single-plane buffers) is offered. Client dma-bufs are imported once per buffer and
   sampled in place. The compositor's GPU waits on the client's fence, so
   neither process blocks. A buffer goes back to its client once no frame
   that read it is still rendering. With the software renderer, clients

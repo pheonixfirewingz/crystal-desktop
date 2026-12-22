@@ -1,12 +1,16 @@
 //! Outbound Wayland events: shell state, captures, theme, outputs, keymap, and input.
 
+use super::commit::{
+    STATE_ACTIVATED, STATE_FULLSCREEN, STATE_MAXIMIZED, STATE_RESIZING, STATES_TILED,
+    send_toplevel_configure, unpack_size,
+};
 use super::{
     ClientContext, DEFAULT_REFRESH_MHZ, DESKTOP_CLIENT, Keymap, MAX_CLIPBOARD_WIRE_BYTES, Object,
-    RoutedInput, SHELL_CLIENT, ShellState, SurfaceKind, WindowInfo, capture_wire, color_management,
-    configure_window, input_method, next_serial, protocol, send_primary_selection_offer,
-    send_selection_offer, sync_surfaces_into_wm, to_buffer_space, to_fixed, truncate_utf8,
+    RoutedInput, SHELL_CLIENT, ShellState, SurfaceKind, Timed, WindowInfo, capture_wire,
+    color_management, configure_window, input_method, next_serial, protocol,
+    send_primary_selection_offer, send_selection_offer, sync_surfaces_into_wm, to_buffer_space,
+    to_fixed, truncate_utf8,
 };
-use super::{ONESHOT, ONESHOT_SPENT, pointer_lock_allowed};
 use crate::sync::Locked;
 use crate::wm;
 use crystal_sys::fd::AsFd;
@@ -115,6 +119,7 @@ pub(super) fn send_shell_state(
                 floating,
                 always_on_top,
                 pip,
+                attention: input.attention.contains(&id),
                 pid: input
                     .client_pids
                     .get(&window.client_id)
@@ -214,7 +219,9 @@ pub(super) fn send_shell_state(
                         .uint(u32::from(window.floating))
                         .uint(window.pid),
                 )?;
-                let flags = u32::from(window.always_on_top) | (u32::from(window.pip) << 1);
+                let flags = u32::from(window.always_on_top)
+                    | (u32::from(window.pip) << 1)
+                    | (u32::from(window.attention) << 2);
                 if flags != 0 {
                     connection.send(
                         *id,
@@ -434,14 +441,52 @@ pub(super) fn integer_output_scale(scale_120: u32) -> i32 {
     scale_120.max(120).div_ceil(120) as i32
 }
 
-pub(super) fn send_output(
+/// What a `wl_output` and its `zxdg_output_v1` objects describe.
+#[derive(Clone, Copy)]
+pub(super) struct OutputState {
+    /// Logical size, packed as `width << 32 | height`.
+    pub logical_size: u64,
+    /// Mode size in pixels, packed the same way.
+    pub physical_size: u64,
+    pub scale_120: u32,
+    pub refresh_mhz: u32,
+}
+
+/// Sends `zxdg_output_v1`'s geometry; `first` adds the name and
+/// description it gets once. Before version 3 it ends with its own `done`.
+pub(super) fn send_xdg_output(
     connection: &mut Connection,
     id: u32,
-    physical_size: u64,
-    scale_120: u32,
-    refresh_mhz: u32,
+    version: u32,
+    logical_size: u64,
+    first: bool,
+) -> io::Result<()> {
+    let (width, height) = unpack_size(logical_size);
+    connection.send(id, 0, Arguments::new().int(0).int(0))?;
+    connection.send(id, 1, Arguments::new().int(width as i32).int(height as i32))?;
+    if first && version >= 2 {
+        connection.send(id, 3, Arguments::new().string("Crystal-0"))?;
+        connection.send(id, 4, Arguments::new().string("Crystal Virtual Output"))?;
+    }
+    if version < 3 {
+        connection.send(id, 2, Arguments::new())?;
+    }
+    Ok(())
+}
+
+pub(super) fn send_output(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    id: u32,
+    state: OutputState,
     version: u32,
 ) -> io::Result<()> {
+    let OutputState {
+        logical_size,
+        physical_size,
+        scale_120,
+        refresh_mhz,
+    } = state;
     let refresh_mhz = match refresh_mhz {
         0 => DEFAULT_REFRESH_MHZ,
         refresh => refresh,
@@ -478,8 +523,50 @@ pub(super) fn send_output(
         connection.send(id, 4, Arguments::new().string("Crystal-0"))?;
         connection.send(id, 5, Arguments::new().string("Crystal Virtual Output"))?;
     }
+    let mut xdg_outputs: Vec<(u32, u32)> = objects
+        .iter()
+        .filter_map(|(&xdg, object)| match *object {
+            Object::XdgOutput { output, version } if output == id => Some((xdg, version)),
+            _ => None,
+        })
+        .collect();
+    xdg_outputs.sort_unstable();
+    for (xdg, xdg_version) in xdg_outputs {
+        send_xdg_output(connection, xdg, xdg_version, logical_size, false)?;
+    }
     if version >= 2 {
         connection.send(id, 2, Arguments::new())?;
+    }
+    Ok(())
+}
+
+/// Sends `wl_surface.enter` for surfaces that got content and `leave` for
+/// surfaces that lost it. There is one output, so a surface with content
+/// is on it.
+pub(super) fn send_surface_outputs(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    if context.output_changes.is_empty() {
+        return Ok(());
+    }
+    let mut outputs: Vec<u32> = objects
+        .iter()
+        .filter_map(|(&id, object)| matches!(object, Object::Output { .. }).then_some(id))
+        .collect();
+    outputs.sort_unstable();
+    for (surface, entered) in std::mem::take(&mut context.output_changes) {
+        if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+            continue;
+        }
+        for &output in &outputs {
+            connection.send(
+                surface,
+                if entered { 0 } else { 1 },
+                Arguments::new().object(output),
+            )?;
+        }
     }
     Ok(())
 }
@@ -513,7 +600,13 @@ pub(super) fn send_pending_output(
         })
         .collect::<Vec<_>>();
     for (id, version) in outputs {
-        send_output(connection, id, phys_size, scale_120, refresh, version)?;
+        let state = OutputState {
+            logical_size: size,
+            physical_size: phys_size,
+            scale_120,
+            refresh_mhz: refresh,
+        };
+        send_output(connection, objects, id, state, version)?;
     }
     if scale_changed {
         let fractional_ids: Vec<u32> = objects
@@ -619,28 +712,30 @@ pub(super) fn send_pending_keymap(
 /// read everything.
 #[derive(Default)]
 pub(super) struct HeldInput {
-    pointer: Option<(f64, f64)>,
-    /// Summed `(dx, dy, unaccelerated dx, dy)`.
-    relative: Option<[f64; 4]>,
+    /// Position and time of the latest motion.
+    pointer: Option<(f64, f64, u64)>,
+    /// Summed `(dx, dy, unaccelerated dx, dy)` and the latest time.
+    relative: Option<([f64; 4], u64)>,
     /// `wl_data_device.motion`.
     pub(super) drag: Option<(f64, f64)>,
 }
 
 impl HeldInput {
     /// Keeps `event` back when it is motion.
-    fn hold(&mut self, event: &RoutedInput) -> bool {
-        match *event {
-            RoutedInput::PointerMotion { x, y } => self.pointer = Some((x, y)),
+    fn hold(&mut self, timed: &Timed) -> bool {
+        match timed.event {
+            RoutedInput::PointerMotion { x, y } => self.pointer = Some((x, y, timed.usec)),
             RoutedInput::RelativePointerMotion {
                 dx,
                 dy,
                 unaccel_dx,
                 unaccel_dy,
             } => {
-                let sum = self.relative.get_or_insert_default();
+                let (sum, usec) = self.relative.get_or_insert_default();
                 for (sum, step) in sum.iter_mut().zip([dx, dy, unaccel_dx, unaccel_dy]) {
                     *sum += step;
                 }
+                *usec = timed.usec;
             }
             _ => return false,
         }
@@ -648,27 +743,161 @@ impl HeldInput {
     }
 
     /// The motion kept back, one event at a time.
-    fn release(&mut self) -> Option<RoutedInput> {
-        if let Some([dx, dy, unaccel_dx, unaccel_dy]) = self.relative.take() {
-            return Some(RoutedInput::RelativePointerMotion {
-                dx,
-                dy,
-                unaccel_dx,
-                unaccel_dy,
+    fn release(&mut self) -> Option<Timed> {
+        if let Some(([dx, dy, unaccel_dx, unaccel_dy], usec)) = self.relative.take() {
+            return Some(Timed {
+                usec,
+                event: RoutedInput::RelativePointerMotion {
+                    dx,
+                    dy,
+                    unaccel_dx,
+                    unaccel_dy,
+                },
             });
         }
-        let (x, y) = self.pointer.take()?;
-        Some(RoutedInput::PointerMotion { x, y })
+        let (x, y, usec) = self.pointer.take()?;
+        Some(Timed {
+            usec,
+            event: RoutedInput::PointerMotion { x, y },
+        })
     }
 
     /// The next event to send from `events`, or `None` when the rest can
     /// wait. `behind`: the client has not read what it was sent before.
-    fn next(&mut self, events: &mut VecDeque<RoutedInput>, behind: bool) -> Option<RoutedInput> {
+    fn next(&mut self, events: &mut VecDeque<Timed>, behind: bool) -> Option<Timed> {
         while behind && self.hold(events.front()?) {
             events.pop_front();
         }
         self.release().or_else(|| events.pop_front())
     }
+}
+
+/// The client's `wl_touch` objects, in id order.
+fn touches(objects: &HashMap<u32, Object>) -> Vec<u32> {
+    let mut touches: Vec<u32> = objects
+        .iter()
+        .filter_map(|(&id, object)| matches!(object, Object::Touch { .. }).then_some(id))
+        .collect();
+    touches.sort_unstable();
+    touches
+}
+
+/// A touchpad gesture, to the client's gesture objects of that kind.
+fn send_gesture(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+    pointers: &[u32],
+    gesture: crystal_sys::input::Gesture,
+    surface: u32,
+    time: u32,
+) -> io::Result<()> {
+    use crystal_sys::input::Gesture;
+    #[derive(PartialEq)]
+    enum Kind {
+        Swipe,
+        Pinch,
+        Hold,
+    }
+    let kind = match gesture {
+        Gesture::SwipeBegin { .. } | Gesture::SwipeUpdate { .. } | Gesture::SwipeEnd { .. } => {
+            Kind::Swipe
+        }
+        Gesture::PinchBegin { .. } | Gesture::PinchUpdate { .. } | Gesture::PinchEnd { .. } => {
+            Kind::Pinch
+        }
+        Gesture::HoldBegin { .. } | Gesture::HoldEnd { .. } => Kind::Hold,
+    };
+    let mut targets: Vec<u32> = objects
+        .iter()
+        .filter_map(|(&id, object)| {
+            let (pointer, of) = match *object {
+                Object::GestureSwipe { pointer } => (pointer, Kind::Swipe),
+                Object::GesturePinch { pointer } => (pointer, Kind::Pinch),
+                Object::GestureHold { pointer } => (pointer, Kind::Hold),
+                _ => return None,
+            };
+            (of == kind && pointers.contains(&pointer)).then_some(id)
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    targets.sort_unstable();
+    let fixed = |value: f64| to_fixed(value);
+    let args = match gesture {
+        Gesture::SwipeBegin { fingers }
+        | Gesture::PinchBegin { fingers }
+        | Gesture::HoldBegin { fingers } => (
+            0,
+            Arguments::new()
+                .uint(next_serial(context))
+                .uint(time)
+                .object(surface)
+                .uint(fingers),
+        ),
+        Gesture::SwipeUpdate { dx, dy } => {
+            (1, Arguments::new().uint(time).int(fixed(dx)).int(fixed(dy)))
+        }
+        Gesture::PinchUpdate {
+            dx,
+            dy,
+            scale,
+            rotation,
+        } => (
+            1,
+            Arguments::new()
+                .uint(time)
+                .int(fixed(dx))
+                .int(fixed(dy))
+                .int(fixed(scale))
+                .int(fixed(rotation)),
+        ),
+        Gesture::SwipeEnd { cancelled } | Gesture::PinchEnd { cancelled } => (
+            2,
+            Arguments::new()
+                .uint(next_serial(context))
+                .uint(time)
+                .int(i32::from(cancelled)),
+        ),
+        Gesture::HoldEnd { cancelled } => (
+            1,
+            Arguments::new()
+                .uint(next_serial(context))
+                .uint(time)
+                .int(i32::from(cancelled)),
+        ),
+    };
+    let (opcode, args) = args;
+    for id in targets {
+        connection.send(id, opcode, args.clone())?;
+    }
+    Ok(())
+}
+
+/// `zwp_input_timestamps_v1.timestamp`, in nanoseconds, before an event
+/// with a time on `target`.
+fn stamp(
+    connection: &mut Connection,
+    stamps: &[(u32, u32)],
+    target: u32,
+    usec: u64,
+) -> io::Result<()> {
+    for &(id, of) in stamps {
+        if of == target {
+            let seconds = usec / 1_000_000;
+            let nanos = (usec % 1_000_000) as u32 * 1000;
+            connection.send(
+                id,
+                0,
+                Arguments::new()
+                    .uint((seconds >> 32) as u32)
+                    .uint(seconds as u32)
+                    .uint(nanos),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn send_pending_input(
@@ -700,18 +929,37 @@ pub(super) fn send_pending_input(
         .locked()
         .queues
         .remove(&context.client_id)
-        .unwrap_or_default();
-    while let Some(event) = context
+        .unwrap_or_default()
+        .0;
+    // `zwp_input_timestamps_v1` objects and the pointer or keyboard each
+    // stamps; most clients have none.
+    let stamps: Vec<(u32, u32)> = if context.timestamp_objects == 0 || events.is_empty() {
+        Vec::new()
+    } else {
+        objects
+            .iter()
+            .filter_map(|(&id, object)| match *object {
+                Object::InputTimestamps { target } => Some((id, target)),
+                _ => None,
+            })
+            .collect()
+    };
+    while let Some(timed) = context
         .held_input
         .next(&mut events, connection.has_queued_output())
     {
+        let time = timed.msec();
+        let usec = timed.usec;
+        let event = timed.event;
         let mut pointer_event = matches!(
             event,
             RoutedInput::PointerEnter { .. }
                 | RoutedInput::PointerLeave { .. }
                 | RoutedInput::PointerMotion { .. }
+                | RoutedInput::PointerWarp { .. }
                 | RoutedInput::PointerButton { .. }
                 | RoutedInput::PointerAxis { .. }
+                | RoutedInput::PointerAxisStop { .. }
                 | RoutedInput::RelativePointerMotion { .. }
         );
         match event {
@@ -723,6 +971,7 @@ pub(super) fn send_pending_input(
                 let (x, y) = to_buffer_space(context, Some(surface), x, y);
                 if !pointers.is_empty() {
                     let serial = next_serial(context);
+                    context.last_pointer_enter_serial = Some(serial);
                     for &id in &pointers {
                         connection.send(
                             id,
@@ -736,38 +985,9 @@ pub(super) fn send_pending_input(
                     }
                 }
                 // A waiting constraint (persistent, or one-shot never
-                // yet active) takes effect once the pointer is over its
-                // surface and the client has the keyboard.
-                let mut hub = context.input.locked();
-                if pointer_lock_allowed(&hub, context.client_id) {
-                    let mut activated = Vec::new();
-                    for (&obj_id, obj) in objects.iter_mut() {
-                        match obj {
-                            Object::LockedPointer {
-                                surface: s,
-                                lifetime,
-                                active,
-                            } if *s == surface && !*active && *lifetime != ONESHOT_SPENT => {
-                                *active = true;
-                                hub.pointer_lock = Some((context.client_id, surface));
-                                activated.push(obj_id);
-                            }
-                            Object::ConfinedPointer {
-                                surface: s,
-                                lifetime,
-                                active,
-                            } if *s == surface && !*active && *lifetime != ONESHOT_SPENT => {
-                                *active = true;
-                                activated.push(obj_id);
-                            }
-                            _ => {}
-                        }
-                    }
-                    drop(hub);
-                    for obj_id in activated {
-                        connection.send(obj_id, 0, Arguments::new())?;
-                    }
-                }
+                // yet active) takes effect once the pointer is in its
+                // region over its surface and the client has the keyboard.
+                super::constraints::activate(connection, objects, context, surface, (x, y))?;
             }
             RoutedInput::PointerLeave { surface } => {
                 if objects.contains_key(&surface) {
@@ -784,20 +1004,114 @@ pub(super) fn send_pending_input(
                 } else {
                     pointer_event = false;
                 }
-                deactivate_constraints(connection, objects, context, surface)?;
+                super::constraints::deactivate(connection, objects, context, surface)?;
             }
             RoutedInput::PointerUnconstrain { surface } => {
                 pointer_event = false;
-                deactivate_constraints(connection, objects, context, surface)?;
+                super::constraints::deactivate(connection, objects, context, surface)?;
+            }
+            RoutedInput::Gesture { gesture, surface } => {
+                if objects.contains_key(&surface) {
+                    send_gesture(
+                        connection, objects, context, &pointers, gesture, surface, time,
+                    )?;
+                }
+            }
+            RoutedInput::TouchDown { id, surface, x, y } => {
+                if !objects.contains_key(&surface) {
+                    continue;
+                }
+                let (x, y) = to_buffer_space(context, Some(surface), x, y);
+                let serial = next_serial(context);
+                for touch in touches(objects) {
+                    connection.send(
+                        touch,
+                        0,
+                        Arguments::new()
+                            .uint(serial)
+                            .uint(time)
+                            .object(surface)
+                            .int(id)
+                            .int(to_fixed(x))
+                            .int(to_fixed(y)),
+                    )?;
+                }
+            }
+            RoutedInput::TouchMotion { id, surface, x, y } => {
+                let (x, y) = to_buffer_space(context, Some(surface), x, y);
+                for touch in touches(objects) {
+                    connection.send(
+                        touch,
+                        2,
+                        Arguments::new()
+                            .uint(time)
+                            .int(id)
+                            .int(to_fixed(x))
+                            .int(to_fixed(y)),
+                    )?;
+                }
+            }
+            RoutedInput::TouchUp { id } => {
+                let serial = next_serial(context);
+                for touch in touches(objects) {
+                    connection.send(touch, 1, Arguments::new().uint(serial).uint(time).int(id))?;
+                }
+            }
+            RoutedInput::TouchFrame | RoutedInput::TouchCancel => {
+                let opcode = if matches!(event, RoutedInput::TouchFrame) {
+                    3
+                } else {
+                    4
+                };
+                for touch in touches(objects) {
+                    connection.send(touch, opcode, Arguments::new())?;
+                }
+            }
+            RoutedInput::Tablet(routed) => {
+                super::tablet::send(connection, objects, context, routed, time)?;
+            }
+            RoutedInput::SeatCapabilities => {
+                let capabilities = super::dispatch::seat_capabilities(context);
+                let mut seats: Vec<u32> = objects
+                    .iter()
+                    .filter_map(|(&id, object)| matches!(object, Object::Seat { .. }).then_some(id))
+                    .collect();
+                seats.sort_unstable();
+                for seat in seats {
+                    connection.send(seat, 0, Arguments::new().uint(capabilities))?;
+                }
+            }
+            RoutedInput::PointerWarp { x, y } => {
+                let (x, y) = to_buffer_space(context, context.pointer_surface, x, y);
+                for &id in &pointers {
+                    if matches!(objects.get(&id), Some(Object::Pointer { version }) if *version >= 11)
+                    {
+                        connection.send(
+                            id,
+                            11,
+                            Arguments::new().int(to_fixed(x)).int(to_fixed(y)),
+                        )?;
+                    }
+                }
             }
             RoutedInput::PointerMotion { x, y } => {
                 let (x, y) = to_buffer_space(context, context.pointer_surface, x, y);
                 for &id in &pointers {
+                    stamp(connection, &stamps, id, usec)?;
                     connection.send(
                         id,
                         2,
-                        Arguments::new().uint(0).int(to_fixed(x)).int(to_fixed(y)),
+                        Arguments::new()
+                            .uint(time)
+                            .int(to_fixed(x))
+                            .int(to_fixed(y)),
                     )?;
+                }
+                // A constraint waiting for the pointer to reach its region.
+                if let Some(surface) = context.pointer_surface
+                    && super::constraints::waiting(objects, surface)
+                {
+                    super::constraints::activate(connection, objects, context, surface, (x, y))?;
                 }
             }
             RoutedInput::PointerButton { button, pressed } => {
@@ -807,39 +1121,67 @@ pub(super) fn send_pending_input(
                         context.last_pointer_button_serial = Some(serial);
                     }
                     for &id in &pointers {
+                        stamp(connection, &stamps, id, usec)?;
                         connection.send(
                             id,
                             3,
                             Arguments::new()
                                 .uint(serial)
-                                .uint(0)
+                                .uint(time)
                                 .uint(button)
                                 .uint(u32::from(pressed)),
                         )?;
                     }
                 }
             }
-            RoutedInput::PointerAxis { axis, value } => {
+            RoutedInput::PointerAxis {
+                axis,
+                value,
+                source,
+                v120,
+                inverted,
+            } => {
                 for &id in &pointers {
                     let version = match objects.get(&id) {
                         Some(Object::Pointer { version }) => *version,
                         _ => 1,
                     };
                     if version >= 5 {
-                        connection.send(id, 6, Arguments::new().uint(0))?;
+                        connection.send(id, 6, Arguments::new().uint(source.wayland()))?;
                     }
-                    if version >= 8 {
-                        let v120 = (value * 12.0).round() as i32;
+                    // Only wheels click; finger and continuous scrolling
+                    // have no discrete steps.
+                    if version >= 8 && v120 != 0 {
                         connection.send(id, 9, Arguments::new().uint(axis).int(v120))?;
+                    } else if (5..8).contains(&version) && v120 != 0 {
+                        // axis_discrete: whole clicks.
+                        let clicks = v120 / 120;
+                        if clicks != 0 {
+                            connection.send(id, 8, Arguments::new().uint(axis).int(clicks))?;
+                        }
                     }
                     if version >= 9 {
-                        connection.send(id, 10, Arguments::new().uint(axis).uint(0))?;
+                        connection.send(
+                            id,
+                            10,
+                            Arguments::new().uint(axis).uint(u32::from(inverted)),
+                        )?;
                     }
+                    stamp(connection, &stamps, id, usec)?;
                     connection.send(
                         id,
                         4,
-                        Arguments::new().uint(0).uint(axis).int(to_fixed(value)),
+                        Arguments::new().uint(time).uint(axis).int(to_fixed(value)),
                     )?;
+                }
+            }
+            RoutedInput::PointerAxisStop { axis } => {
+                for &id in &pointers {
+                    if matches!(objects.get(&id), Some(Object::Pointer { version }) if *version >= 5)
+                    {
+                        stamp(connection, &stamps, id, usec)?;
+                        connection.send(id, 7, Arguments::new().uint(time).uint(axis))?;
+                    }
                 }
             }
             RoutedInput::RelativePointerMotion {
@@ -861,8 +1203,8 @@ pub(super) fn send_pending_input(
                         id,
                         0,
                         Arguments::new()
-                            .uint(0)
-                            .uint(0)
+                            .uint((timed.usec >> 32) as u32)
+                            .uint(timed.usec as u32)
                             .int(to_fixed(dx))
                             .int(to_fixed(dy))
                             .int(to_fixed(unaccel_dx))
@@ -892,11 +1234,12 @@ pub(super) fn send_pending_input(
                 }
                 if !keyboards.is_empty() {
                     let serial = next_serial(context);
+                    let keys = held_keyboard_keys(&context.input.locked());
                     for &id in &keyboards {
                         connection.send(
                             id,
                             1,
-                            Arguments::new().uint(serial).object(surface).array(&[]),
+                            Arguments::new().uint(serial).object(surface).array(&keys),
                         )?;
                     }
                 }
@@ -917,13 +1260,17 @@ pub(super) fn send_pending_input(
             RoutedInput::Key { key, pressed } => {
                 if !keyboards.is_empty() {
                     let serial = next_serial(context);
+                    if pressed {
+                        context.last_key_serial = Some(serial);
+                    }
                     for &id in &keyboards {
+                        stamp(connection, &stamps, id, usec)?;
                         connection.send(
                             id,
                             3,
                             Arguments::new()
                                 .uint(serial)
-                                .uint(0)
+                                .uint(time)
                                 .uint(key)
                                 .uint(u32::from(pressed)),
                         )?;
@@ -963,6 +1310,11 @@ pub(super) fn send_pending_input(
                 });
                 if let Some(top) = top {
                     connection.send(top, 1, Arguments::new())?;
+                }
+            }
+            RoutedInput::PopupDone { popup } => {
+                if matches!(objects.get(&popup), Some(Object::XdgPopup { .. })) {
+                    connection.send(popup, 1, Arguments::new())?;
                 }
             }
             RoutedInput::Configure {
@@ -1010,32 +1362,26 @@ pub(super) fn send_pending_input(
                             size,
                         )
                     };
-                    let toplevel_version = match objects.get(&top) {
-                        Some(Object::XdgToplevel { version, .. }) => *version,
-                        _ => 1,
-                    };
-                    let mut states = 4u32.to_ne_bytes().to_vec();
+                    let mut states = vec![STATE_ACTIVATED];
                     if maximized {
-                        states.extend(1u32.to_ne_bytes());
+                        states.push(STATE_MAXIMIZED);
                     }
                     if fullscreen {
-                        states.extend(2u32.to_ne_bytes());
+                        states.push(STATE_FULLSCREEN);
                     }
                     if resizing {
-                        states.extend(3u32.to_ne_bytes());
+                        states.push(STATE_RESIZING);
                     }
-                    if tiled && toplevel_version >= 2 {
-                        for state in 5u32..=8 {
-                            states.extend(state.to_ne_bytes());
-                        }
+                    if tiled {
+                        states.extend(STATES_TILED);
                     }
-                    connection.send(
-                        top,
-                        0,
-                        Arguments::new()
-                            .int(size.0 as i32)
-                            .int(size.1 as i32)
-                            .array(&states),
+                    send_toplevel_configure(
+                        connection,
+                        objects,
+                        context,
+                        (top, surface),
+                        (size.0 as i32, size.1 as i32),
+                        states,
                     )?;
                     let serial = next_serial(context);
                     if let Some(Object::XdgSurface {
@@ -1093,43 +1439,18 @@ pub(super) fn send_pending_input(
     Ok(())
 }
 
-/// Ends the active pointer constraints on `surface`: a one-shot one is
-/// spent, a persistent one waits for the pointer to come back.
-fn deactivate_constraints(
-    connection: &mut Connection,
-    objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
-    surface: u32,
-) -> io::Result<()> {
-    let mut deactivated = Vec::new();
-    for (&obj_id, obj) in objects.iter_mut() {
-        match obj {
-            Object::LockedPointer {
-                surface: s,
-                lifetime,
-                active,
-            }
-            | Object::ConfinedPointer {
-                surface: s,
-                lifetime,
-                active,
-            } if *s == surface && *active => {
-                *active = false;
-                if *lifetime == ONESHOT {
-                    *lifetime = ONESHOT_SPENT;
-                }
-                deactivated.push(obj_id);
-            }
-            _ => {}
-        }
-    }
-    let mut hub = context.input.locked();
-    if hub.pointer_lock == Some((context.client_id, surface)) {
-        hub.pointer_lock = None;
-    }
-    drop(hub);
-    for obj_id in deactivated {
-        connection.send(obj_id, 1, Arguments::new())?;
-    }
-    Ok(())
+/// The keys down as the keyboard enters a surface, for `wl_keyboard.enter`:
+/// keyboard keys only (not mouse or other buttons), and not those whose
+/// press went to the lock screen, whose release nobody hears.
+fn held_keyboard_keys(hub: &super::InputHub) -> Vec<u8> {
+    /// `BTN_MISC` up to `KEY_OK`: buttons, which share the code space.
+    const BUTTONS: std::ops::Range<u32> = 0x100..0x160;
+    let mut keys: Vec<u32> = hub
+        .held_keys
+        .iter()
+        .copied()
+        .filter(|key| !BUTTONS.contains(key) && !hub.stale_keys.contains(key))
+        .collect();
+    keys.sort_unstable();
+    keys.iter().flat_map(|key| key.to_ne_bytes()).collect()
 }
