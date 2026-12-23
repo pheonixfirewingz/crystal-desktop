@@ -7190,7 +7190,7 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
 
 #[test]
 fn region_subtraction_cuts_holes_and_edges() {
-    use super::dispatch::subtract_rectangle;
+    use super::surface::subtract_rectangle;
     let area = |rects: &[(i32, i32, u32, u32)]| -> u64 {
         rects.iter().map(|r| u64::from(r.2) * u64::from(r.3)).sum()
     };
@@ -7291,4 +7291,161 @@ fn color_management_v3_names_gamma_22_and_makes_windows_bt2100() {
     color_disconnected(&mut client, 104);
     drop(client);
     let _ = thread.join();
+}
+
+/// The shell and the Lattice desktop live all session and never reuse
+/// object ids, so what is kept per surface must go with the surface.
+#[test]
+fn destroying_a_surface_forgets_its_offset_and_shell_position() {
+    let (server_stream, _client_stream) = UnixStream::pair().unwrap();
+    let mut connection = Connection::from_stream(server_stream).unwrap();
+    let mut objects = HashMap::from([
+        (1, Object::Display),
+        (
+            5,
+            Object::Surface {
+                attached: None,
+                role: None,
+                frame_callbacks: Vec::new(),
+                glass_regions: Vec::new(),
+                glass_dirty: false,
+                buffer_scale: 1,
+                pending_buffer_scale: 1,
+                damage: None,
+                surface_damage: None,
+            },
+        ),
+    ]);
+    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let presentation = AtomicU64::new(0);
+    let output_size = AtomicU64::new((800u64 << 32) | 600);
+    let input = Mutex::new(InputHub::default());
+    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+    let bell = Arc::new(Bell::default());
+    let theme = Mutex::new(ThemeHub::default());
+    let gpu = GpuShared::default();
+    let mut context = ClientContext {
+        client_id: 10,
+        shared: &surfaces,
+        serial: 1,
+        last_pointer_button_serial: None,
+        last_key_serial: None,
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
+        last_output_size: (800u64 << 32) | 600,
+        last_physical_output_size: (800u64 << 32) | 600,
+        last_output_scale_120: 120,
+        pending_callbacks: Vec::new(),
+        presentation: &presentation,
+        presentation_version: 0,
+        feedback_requests: HashMap::new(),
+        feedback_queue: Vec::new(),
+        toplevel_icons: HashMap::new(),
+        surface_colors: HashMap::new(),
+        pending_surface_colors: HashMap::new(),
+        alpha_modifiers: HashMap::new(),
+        surface_alpha: HashMap::new(),
+        pending_alpha: HashMap::new(),
+        hints: Default::default(),
+        last_refresh: 0,
+        last_color_generation: 0,
+        output_size: &output_size,
+        physical_output_size: &output_size,
+        output_scale_120: &AtomicU32::new(120),
+        input: &input,
+        clipboard: &clipboard,
+        bell: &bell,
+        theme: &theme,
+        next_server_id: 0xff00_0000,
+        trusted_shell: false,
+        capture_client: false,
+        shell_positions: HashMap::new(),
+        gpu: &gpu,
+        a11y: A11yConn::new(Arc::default()),
+        security_context: None,
+        shared_state: None,
+        wake_peers: false,
+        current_dmabufs: HashMap::new(),
+        pending_releases: Vec::new(),
+        initial_configures: HashMap::new(),
+        window_geometry: HashMap::new(),
+        surface_offsets: HashMap::new(),
+        spare_pixels: HashMap::new(),
+        held_input: Default::default(),
+        pointer_surface: None,
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
+        pending_input_regions: HashMap::new(),
+        input_regions: HashMap::new(),
+        server_decorated: HashSet::new(),
+    };
+    context.surface_offsets.insert(5, (4, 8));
+    context.surface_offsets.insert(6, (1, 2));
+    context.shell_positions.insert(5, (10, 20));
+    context.shell_positions.insert(6, (30, 40));
+    let destroy = Message {
+        sender_id: 5,
+        opcode: 0,
+        body: Vec::new(),
+        fds: Default::default(),
+    };
+    dispatch(&mut connection, &mut objects, destroy, &mut context).unwrap();
+    assert!(!objects.contains_key(&5));
+    assert_eq!(context.surface_offsets, HashMap::from([(6, (1, 2))]));
+    assert_eq!(context.shell_positions, HashMap::from([(6, (30, 40))]));
+}
+
+/// A client that leaves while asking for attention or holding a capture
+/// leaves nothing behind: attention is capped, so stale entries would
+/// crowd out every later request.
+#[test]
+fn a_disconnected_client_leaves_no_attention_or_captures() {
+    let mut hub = InputHub::default();
+    hub.attention.extend([(7, 3), (7, 4), (8, 3)]);
+    for client in [7, 8] {
+        hub.capture_requests.push_back(CaptureRequest {
+            client,
+            id: 1,
+            flags: 0,
+            fd: memfd().unwrap().into(),
+        });
+        hub.capture_results.push_back((client, 2, 0, 0, 0));
+    }
+    forget_input(&mut hub, 7);
+    assert_eq!(hub.attention, HashSet::from([(8, 3)]));
+    assert_eq!(
+        hub.capture_requests
+            .iter()
+            .map(|request| request.client)
+            .collect::<Vec<_>>(),
+        [8]
+    );
+    assert_eq!(hub.capture_results, VecDeque::from([(8, 2, 0, 0, 0)]));
+}
+
+#[test]
+fn shell_request_queues_are_capped() {
+    let mut hub = InputHub::default();
+    for index in 0..100 {
+        hub.request_panel(protocol::PANEL_CLOSE);
+        hub.request_window_menu((1, 2, index, 0));
+    }
+    assert_eq!(hub.panel_requests.len(), MAX_PANEL_REQUESTS);
+    assert_eq!(hub.window_menu_requests.len(), MAX_WINDOW_MENU_REQUESTS);
+    // The first requests are kept, as for the other queues.
+    assert_eq!(hub.window_menu_requests.front(), Some(&(1, 2, 0, 0)));
 }

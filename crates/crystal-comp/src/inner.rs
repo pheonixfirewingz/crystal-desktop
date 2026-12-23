@@ -25,12 +25,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod a11y_dispatch;
+mod alpha_modifier;
+mod background_effect;
 mod buffer;
 mod clipboard;
 mod clipboard_send;
 mod color_management;
 mod commit;
 mod constraints;
+mod crystal_capture;
+mod crystal_shell;
+mod data_device;
+mod decoration;
 mod dispatch;
 mod events;
 mod fifo;
@@ -39,8 +45,18 @@ mod globals;
 mod input;
 mod input_method;
 mod presentation_hints;
+mod registry;
+mod seat;
+mod session_manager;
+mod shm;
 mod subsurface;
+mod surface;
 mod tablet;
+mod toplevel_drag;
+mod toplevel_icon;
+mod viewporter;
+mod wm_dialog;
+mod xdg_shell;
 pub use clipboard::WindowIcon;
 pub use color_management::OutputDescription;
 pub use commit::initial_window_size;
@@ -908,6 +924,34 @@ struct InputHub {
     window_tags: HashMap<wm::WindowId, String>,
     /// Text inputs and `crystal-ime` (see [`input_method`]).
     ime: input_method::ImeHub,
+}
+
+/// Panel requests queued for the shell before newer ones are dropped. The
+/// shell drains them on every pass, so this is only reached while it hangs.
+const MAX_PANEL_REQUESTS: usize = 16;
+/// Window menu requests queued for the shell before newer ones are dropped.
+/// They come from `xdg_toplevel.show_window_menu`, which a client sends.
+const MAX_WINDOW_MENU_REQUESTS: usize = 4;
+/// Capture results held for `crystal-capture` clients. Live clients take
+/// theirs at once, so only results for a client that left can pile up.
+const MAX_CAPTURE_RESULTS: usize = 16;
+
+impl InputHub {
+    /// Queues a panel for the shell to open or close, up to
+    /// [`MAX_PANEL_REQUESTS`].
+    fn request_panel(&mut self, panel: u32) {
+        if self.panel_requests.len() < MAX_PANEL_REQUESTS {
+            self.panel_requests.push_back(panel);
+        }
+    }
+
+    /// Queues a window menu `(client, surface, x, y)` for the shell, up to
+    /// [`MAX_WINDOW_MENU_REQUESTS`].
+    fn request_window_menu(&mut self, request: (u64, u32, i32, i32)) {
+        if self.window_menu_requests.len() < MAX_WINDOW_MENU_REQUESTS {
+            self.window_menu_requests.push_back(request);
+        }
+    }
 }
 
 const MAX_CLIPBOARD_HISTORY: usize = 25;
@@ -1888,11 +1932,17 @@ impl InnerServer {
         self.input.locked().capture_requests.drain(..).collect()
     }
     /// Queues a `done` event for the `crystal-capture` that asked and wakes it.
+    /// A capture that was already taken when its client went away still
+    /// completes; the oldest results go first past [`MAX_CAPTURE_RESULTS`].
     pub fn complete_capture(&self, client: u64, id: u32, width: u32, height: u32, status: u32) {
-        self.input
-            .locked()
+        let mut input = self.input.locked();
+        if input.capture_results.len() >= MAX_CAPTURE_RESULTS {
+            input.capture_results.pop_front();
+        }
+        input
             .capture_results
             .push_back((client, id, width, height, status));
+        drop(input);
         self.bell.ring_clients();
     }
     pub fn osd_pill(&self) -> Option<(OsdKind, String)> {
@@ -2886,7 +2936,7 @@ impl InnerServer {
                                         != Some(protocol::PANEL_QUICK_SETTINGS))
                                     .then_some(protocol::PANEL_QUICK_SETTINGS);
                                     let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                    hub.panel_requests.push_back(panel);
+                                    hub.request_panel(panel);
                                     return;
                                 }
                                 crystal_config::HotCornerAction::Notifications => {
@@ -2894,7 +2944,7 @@ impl InnerServer {
                                         != Some(protocol::PANEL_NOTIFICATION_CENTRE))
                                     .then_some(protocol::PANEL_NOTIFICATION_CENTRE);
                                     let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                    hub.panel_requests.push_back(panel);
+                                    hub.request_panel(panel);
                                     return;
                                 }
                                 crystal_config::HotCornerAction::ShowDesktop => {
@@ -3162,8 +3212,7 @@ impl InnerServer {
                             if layout.draggable_at(px as i32, py as i32)
                                 || layout.control_at(px as i32, py as i32).is_some()
                             {
-                                hub.window_menu_requests
-                                    .push_back((client, surface, px as i32, py as i32));
+                                hub.request_window_menu((client, surface, px as i32, py as i32));
                                 update_pointer_focus(&mut hub, None);
                                 return;
                             }
@@ -3720,7 +3769,7 @@ impl InnerServer {
                                         != Some(protocol::PANEL_CLIPBOARD))
                                     .then_some(protocol::PANEL_CLIPBOARD);
                                     let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                    hub.panel_requests.push_back(panel);
+                                    hub.request_panel(panel);
                                 }
                             }
                             ShortcutAction::FlipSplit => {
@@ -3805,14 +3854,14 @@ impl InnerServer {
                                     != Some(protocol::PANEL_QUICK_SETTINGS))
                                 .then_some(protocol::PANEL_QUICK_SETTINGS);
                                 let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                hub.panel_requests.push_back(panel);
+                                hub.request_panel(panel);
                             }
                             ShortcutAction::Notifications => {
                                 hub.active_panel = (hub.active_panel
                                     != Some(protocol::PANEL_NOTIFICATION_CENTRE))
                                 .then_some(protocol::PANEL_NOTIFICATION_CENTRE);
                                 let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                hub.panel_requests.push_back(panel);
+                                hub.request_panel(panel);
                             }
                             ShortcutAction::Overview => {
                                 if hub.wm.is_phone() {
@@ -5426,6 +5475,12 @@ fn forget_input(hub: &mut InputHub, client_id: u64) {
     hub.client_buttons
         .retain(|&(client, _)| client != client_id);
     hub.queues.remove(&client_id);
+    // Attention is capped, so dead entries would crowd out live ones.
+    hub.attention.retain(|&(client, _)| client != client_id);
+    hub.capture_requests
+        .retain(|request| request.client != client_id);
+    hub.capture_results
+        .retain(|&(client, ..)| client != client_id);
 }
 
 /// The client holds frame callbacks, presentation feedback, or dma-bufs the
