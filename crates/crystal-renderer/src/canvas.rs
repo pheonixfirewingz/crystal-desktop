@@ -111,6 +111,17 @@ impl<'a> Canvas<'a> {
     pub fn clip(&self) -> Rect {
         self.clip
     }
+    /// The part of the `width × height` rectangle at `(x, y)` inside the
+    /// clip, or `None` when nothing of it is drawn.
+    fn clipped(&self, x: i32, y: i32, width: u32, height: u32) -> Option<Rect> {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+        .intersect(self.clip)
+    }
     /// Sets the opacity the following image blits are drawn with (see
     /// the `opacity` field); callers reset it to 255 when done.
     pub fn set_opacity(&mut self, opacity: u8) {
@@ -122,13 +133,7 @@ impl<'a> Canvas<'a> {
     /// `source` multiplied by the opacity, over the canvas; XRGB sources
     /// are opaque before the multiply.
     fn blit_faded(&mut self, x: i32, y: i32, width: u32, height: u32, source: &[u32], argb: bool) {
-        let Some(target) = (Rect {
-            x,
-            y,
-            width,
-            height,
-        })
-        .intersect(self.clip) else {
+        let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
         let opacity = self.opacity;
@@ -637,13 +642,7 @@ impl<'a> Canvas<'a> {
         if width == 0 || height == 0 || mask.len() != width as usize * height as usize {
             return;
         }
-        let Some(target) = (Rect {
-            x,
-            y,
-            width,
-            height,
-        })
-        .intersect(self.clip) else {
+        let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
         let opaque_src = (color >> 24) == 255;
@@ -689,13 +688,7 @@ impl<'a> Canvas<'a> {
         if sa == 0 {
             return;
         }
-        let Some(target) = (Rect {
-            x,
-            y,
-            width,
-            height,
-        })
-        .intersect(self.clip) else {
+        let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
         let lut = gamma_lut();
@@ -787,13 +780,7 @@ impl<'a> Canvas<'a> {
         if self.opacity < 255 {
             return self.blit_faded(x, y, width, height, source, false);
         }
-        let Some(target) = (Rect {
-            x,
-            y,
-            width,
-            height,
-        })
-        .intersect(self.clip) else {
+        let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
         let source_x = (target.x - x) as usize;
@@ -859,13 +846,7 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
-        let Some(target) = (Rect {
-            x,
-            y,
-            width,
-            height,
-        })
-        .intersect(self.clip) else {
+        let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
         let radius = radius.min(width / 2).min(height / 2);
@@ -963,13 +944,7 @@ impl<'a> Canvas<'a> {
         if self.opacity < 255 {
             return self.blit_faded(x, y, width, height, source, true);
         }
-        let Some(target) = (Rect {
-            x,
-            y,
-            width,
-            height,
-        })
-        .intersect(self.clip) else {
+        let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
         let source_x = (target.x - x) as usize;
@@ -1014,13 +989,7 @@ impl<'a> Canvas<'a> {
         if source.len() != source_width as usize * source_height as usize || target_width == 0 {
             return;
         }
-        let Some(target) = (Rect {
-            x,
-            y,
-            width: target_width,
-            height: target_height,
-        })
-        .intersect(self.clip) else {
+        let Some(target) = self.clipped(x, y, target_width, target_height) else {
             return;
         };
         for destination_y in target.y..target.y + target.height as i32 {
@@ -1064,13 +1033,7 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
-        let Some(target) = (Rect {
-            x,
-            y,
-            width: target_width,
-            height: target_height,
-        })
-        .intersect(self.clip) else {
+        let Some(target) = self.clipped(x, y, target_width, target_height) else {
             return;
         };
         for destination_y in target.y..target.y + target.height as i32 {
@@ -1120,38 +1083,18 @@ impl<'a> Canvas<'a> {
         radius: u32,
         backdrop: Option<u32>,
     ) {
-        if source.len() != source_width as usize * source_height as usize
-            || source_width == 0
-            || source_height == 0
-            || target_width == 0
-            || target_height == 0
-        {
-            return;
-        }
-        let shape = Rect {
+        self.blit_scaled(
             x,
             y,
-            width: target_width,
-            height: target_height,
-        };
-        let Some(target) = shape.intersect(self.clip) else {
-            return;
-        };
-        let radius = radius.min(target_width / 2).min(target_height / 2) as i32;
-        let right = x + target_width as i32;
-        let bottom = y + target_height as i32;
-        self.blit_scaled_inner(
-            shape,
-            target,
+            target_width,
+            target_height,
             source_width,
             source_height,
             source,
             argb,
             radius,
-            false,
+            RoundCorners::All,
             backdrop,
-            right,
-            bottom,
         );
     }
 
@@ -1175,6 +1118,41 @@ impl<'a> Canvas<'a> {
         radius: u32,
         backdrop: Option<u32>,
     ) {
+        self.blit_scaled(
+            x,
+            y,
+            target_width,
+            target_height,
+            source_width,
+            source_height,
+            source,
+            argb,
+            radius,
+            RoundCorners::Bottom,
+            backdrop,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
+    /// The scaled blits: `source` bilinearly scaled into the target
+    /// rectangle with the `corners` rounded by `radius`.
+    fn blit_scaled(
+        &mut self,
+        x: i32,
+        y: i32,
+        target_width: u32,
+        target_height: u32,
+        source_width: u32,
+        source_height: u32,
+        source: &[u32],
+        argb: bool,
+        radius: u32,
+        corners: RoundCorners,
+        backdrop: Option<u32>,
+    ) {
         if source.len() != source_width as usize * source_height as usize
             || source_width == 0
             || source_height == 0
@@ -1195,40 +1173,6 @@ impl<'a> Canvas<'a> {
         let radius = radius.min(target_width / 2).min(target_height / 2) as i32;
         let right = x + target_width as i32;
         let bottom = y + target_height as i32;
-        self.blit_scaled_inner(
-            shape,
-            target,
-            source_width,
-            source_height,
-            source,
-            argb,
-            radius,
-            true,
-            backdrop,
-            right,
-            bottom,
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
-    )]
-    fn blit_scaled_inner(
-        &mut self,
-        shape: Rect,
-        target: Rect,
-        source_width: u32,
-        source_height: u32,
-        source: &[u32],
-        argb: bool,
-        radius: i32,
-        bottom_only: bool,
-        backdrop: Option<u32>,
-        right: i32,
-        bottom: i32,
-    ) {
-        let (x, y, target_width, target_height) = (shape.x, shape.y, shape.width, shape.height);
         let opacity = self.opacity;
         if opacity == 0 {
             return;
@@ -1279,10 +1223,9 @@ impl<'a> Canvas<'a> {
                     )
                 }
             };
-            let vertical_corner = if bottom_only {
-                row >= bottom - radius
-            } else {
-                row < y + radius || row >= bottom - radius
+            let vertical_corner = match corners {
+                RoundCorners::All => row < y + radius || row >= bottom - radius,
+                RoundCorners::Bottom => row >= bottom - radius,
             };
             let (inner_start, inner_end) = if vertical_corner && radius > 0 {
                 let s = (x + radius).clamp(target_left, target_right);
@@ -1338,6 +1281,14 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// Which corners of a scaled blit are rounded.
+#[derive(Clone, Copy)]
+enum RoundCorners {
+    All,
+    /// Window content: the title bar above covers the top corners.
+    Bottom,
+}
+
 fn intersect_i64(x0: i64, y0: i64, x1: i64, y1: i64, clip: Rect) -> Option<Rect> {
     let cx0 = i64::from(clip.x);
     let cy0 = i64::from(clip.y);
@@ -1358,6 +1309,125 @@ fn intersect_i64(x0: i64, y0: i64, x1: i64, y1: i64, clip: Rect) -> Option<Rect>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every blit, under several clips and opacities, hashed against the
+    /// output recorded before the blits shared their clip and corner code.
+    #[test]
+    fn blits_match_recorded_output() {
+        fn hash(pixels: &[u32]) -> u64 {
+            pixels.iter().fold(0xcbf2_9ce4_8422_2325, |h, &p| {
+                (h ^ u64::from(p)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        }
+        let source: Vec<u32> = (0..13 * 9)
+            .map(|i: u32| {
+                let a = (i * 37 % 256) | 0x40;
+                let c = (i * 91) % (a + 1);
+                (a << 24) | (c << 16) | ((c / 2) << 8) | (c / 3)
+            })
+            .collect();
+        let mask: Vec<u8> = (0..13 * 9).map(|i: u32| (i * 53 % 256) as u8).collect();
+        let clips = [
+            Rect {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 30,
+            },
+            Rect {
+                x: 5,
+                y: 3,
+                width: 17,
+                height: 11,
+            },
+            Rect {
+                x: 30,
+                y: 20,
+                width: 10,
+                height: 10,
+            },
+        ];
+        let mut hashes = Vec::new();
+        for clip in clips {
+            for opacity in [255u8, 160, 0] {
+                for (x, y) in [(2, 1), (-4, -3), (29, 22)] {
+                    for case in 0..12 {
+                        let mut pixels: Vec<u32> = (0..40 * 30)
+                            .map(|i: u32| 0xff00_0000 | i.wrapping_mul(2_654_435_761) >> 8)
+                            .collect();
+                        let mut canvas = Canvas::new(&mut pixels, 40, 30);
+                        canvas.set_clip(clip);
+                        canvas.set_opacity(opacity);
+                        match case {
+                            0 => canvas.blit_mask(x, y, 13, 9, &mask, 0xc0_60_30_10),
+                            1 => canvas.blit_mask_gamma(x, y, 13, 9, &mask, 0xff_20_80_c0),
+                            2 => canvas.blit_xrgb(x, y, 13, 9, &source),
+                            3 => canvas.blit_argb(x, y, 13, 9, &source),
+                            4 => canvas.blit_window_buffer(
+                                x,
+                                y,
+                                17,
+                                12,
+                                13,
+                                9,
+                                &source,
+                                true,
+                                4,
+                                0xff_10_20_30,
+                            ),
+                            5 => {
+                                canvas.blit_window_buffer(x, y, 13, 9, 13, 9, &source, false, 3, 0)
+                            }
+                            6 => canvas.blit_resampled_argb(x, y, 7, 5, 13, 9, &source),
+                            7 => canvas.blit_scaled_argb(x, y, 21, 15, 13, 9, &source),
+                            8 => canvas.blit_scaled_rounded(
+                                x,
+                                y,
+                                21,
+                                15,
+                                13,
+                                9,
+                                &source,
+                                true,
+                                5,
+                                Some(0xff_ff_ff_ff),
+                            ),
+                            9 => canvas
+                                .blit_scaled_rounded(x, y, 13, 9, 13, 9, &source, false, 4, None),
+                            10 => canvas.blit_scaled_bottom_rounded(
+                                x, y, 21, 15, 13, 9, &source, true, 5, None,
+                            ),
+                            _ => canvas.blit_scaled_bottom_rounded(
+                                x,
+                                y,
+                                9,
+                                7,
+                                13,
+                                9,
+                                &source,
+                                false,
+                                3,
+                                Some(0x80_40_40_40),
+                            ),
+                        }
+                        let damage = canvas.damage().to_vec();
+                        let mut h = hash(&pixels);
+                        for rect in damage {
+                            h = h.wrapping_mul(31)
+                                ^ hash(&[rect.x as u32, rect.y as u32, rect.width, rect.height]);
+                        }
+                        hashes.push(h);
+                    }
+                }
+            }
+        }
+        let mut digest = 0u64;
+        for h in &hashes {
+            digest = digest.rotate_left(7) ^ h;
+        }
+        assert_eq!(hashes.len(), 324);
+        assert_eq!(digest, 0x48c5_476a_0d47_dbbc);
+    }
 
     #[test]
     fn clips_and_tracks_exact_damage() {

@@ -13,6 +13,8 @@ mod font;
 mod glass;
 mod image;
 mod jpeg;
+mod lru;
+pub mod motion;
 mod path;
 mod picture;
 mod rect;
@@ -42,6 +44,7 @@ pub use image::{
     ArgbImage, Frame, decode_png, downscale_argb_box, encode_png, frame_delay, open_png,
     scale_argb_contain, scale_argb_cover, scale_pixels,
 };
+pub use lru::Lru;
 pub use path::{AlphaMask, CornerRadii, InnerStroke, Path, PathFiller, Transform2D};
 pub use picture::{Orientation, Picture, PictureFormat, Placement, decode_picture};
 pub use rect::Rect;

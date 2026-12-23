@@ -6,8 +6,7 @@ use crate::bidi::{self, BaseDirection};
 use crate::color_glyph::{self, ColorGlyphBitmap};
 use crate::path::{AlphaMask, Path, PathFiller, Transform2D};
 use crate::shaper::{self, Script, ShapeInput};
-use crate::{Canvas, Rect};
-use std::collections::HashMap;
+use crate::{Canvas, Lru, Rect};
 use std::io;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -89,174 +88,7 @@ impl CachedGlyph {
 /// that reference the caller's foreground color (`0xFFFF`).
 type GlyphKey = (u16, u16, u16, Option<u32>);
 
-struct LruNode {
-    key: GlyphKey,
-    glyph: CachedGlyph,
-    bytes: usize,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-const ENTRY_OVERHEAD: usize =
-    std::mem::size_of::<Option<LruNode>>() + std::mem::size_of::<(GlyphKey, usize)>();
-
-struct GlyphCache {
-    nodes: Vec<Option<LruNode>>,
-    free: Vec<usize>,
-    index: HashMap<GlyphKey, usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-    bytes: usize,
-    max_bytes: usize,
-}
-
-impl GlyphCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            nodes: Vec::new(),
-            free: Vec::new(),
-            index: HashMap::new(),
-            head: None,
-            tail: None,
-            bytes: 0,
-            max_bytes,
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    fn budget(&self) -> usize {
-        self.max_bytes
-    }
-
-    fn set_budget(&mut self, max_bytes: usize) {
-        self.max_bytes = max_bytes;
-        while self.bytes > self.max_bytes {
-            if !self.evict_lru() {
-                break;
-            }
-        }
-        if self.index.is_empty() {
-            self.nodes.clear();
-            self.free.clear();
-        }
-    }
-
-    fn get(&mut self, key: &GlyphKey) -> Option<CachedGlyph> {
-        let slot = *self.index.get(key)?;
-        self.promote(slot);
-        Some(self.nodes[slot].as_ref()?.glyph.clone())
-    }
-
-    fn insert(&mut self, key: GlyphKey, glyph: CachedGlyph) {
-        if let Some(&slot) = self.index.get(&key) {
-            self.promote(slot);
-            return;
-        }
-        let entry_bytes = glyph.payload_bytes() + ENTRY_OVERHEAD;
-        if entry_bytes > self.max_bytes {
-            return;
-        }
-        while self.bytes + entry_bytes > self.max_bytes {
-            if !self.evict_lru() {
-                break;
-            }
-        }
-        let old_head = self.head;
-        let node = LruNode {
-            key,
-            glyph,
-            bytes: entry_bytes,
-            prev: None,
-            next: old_head,
-        };
-        let slot = if let Some(free_slot) = self.free.pop() {
-            self.nodes[free_slot] = Some(node);
-            free_slot
-        } else {
-            let new_slot = self.nodes.len();
-            self.nodes.push(Some(node));
-            new_slot
-        };
-        if let Some(h) = old_head
-            && let Some(head_node) = self.nodes[h].as_mut()
-        {
-            head_node.prev = Some(slot);
-        }
-        self.head = Some(slot);
-        if self.tail.is_none() {
-            self.tail = Some(slot);
-        }
-        self.index.insert(key, slot);
-        self.bytes += entry_bytes;
-    }
-
-    fn promote(&mut self, slot: usize) {
-        if self.head == Some(slot) {
-            return;
-        }
-        let Some(node) = self.nodes[slot].as_ref() else {
-            return;
-        };
-        let prev = node.prev;
-        let next = node.next;
-
-        if let Some(p) = prev
-            && let Some(prev_node) = self.nodes[p].as_mut()
-        {
-            prev_node.next = next;
-        }
-        if let Some(n) = next
-            && let Some(next_node) = self.nodes[n].as_mut()
-        {
-            next_node.prev = prev;
-        } else {
-            self.tail = prev;
-        }
-
-        let old_head = self.head;
-        if let Some(node) = self.nodes[slot].as_mut() {
-            node.prev = None;
-            node.next = old_head;
-        }
-        if let Some(h) = old_head
-            && let Some(head_node) = self.nodes[h].as_mut()
-        {
-            head_node.prev = Some(slot);
-        }
-        self.head = Some(slot);
-        if self.tail.is_none() {
-            self.tail = Some(slot);
-        }
-    }
-
-    fn evict_lru(&mut self) -> bool {
-        let Some(slot) = self.tail else {
-            return false;
-        };
-        let Some(node) = self.nodes[slot].take() else {
-            return false;
-        };
-        self.index.remove(&node.key);
-        self.bytes = self.bytes.saturating_sub(node.bytes);
-        self.free.push(slot);
-        self.tail = node.prev;
-        if let Some(p) = node.prev
-            && let Some(prev_node) = self.nodes[p].as_mut()
-        {
-            prev_node.next = None;
-        } else {
-            self.head = None;
-        }
-        true
-    }
-}
+type GlyphCache = Lru<GlyphKey, CachedGlyph>;
 
 /// A font file's bytes: owned, or a read-only mapping of the file whose
 /// pages every process using the same font shares (and only the tables
@@ -1276,18 +1108,19 @@ impl SoftwareFont {
         let slot = Self::cache_slot(face, font_index);
         let shared_key = (slot, glyph.0, pixel_size, None);
         if let Some(cached) = self.cache.get(&shared_key) {
-            return cached;
+            return cached.clone();
         }
         let fg_key = (slot, glyph.0, pixel_size, Some(foreground));
         if let Some(cached) = self.cache.get(&fg_key) {
-            return cached;
+            return cached.clone();
         }
         let rendered = self.rasterize_glyph(face, font_index, glyph, pixel_size, foreground);
         let key = match &rendered {
             CachedGlyph::Color(bmp) if bmp.uses_foreground => fg_key,
             _ => shared_key,
         };
-        self.cache.insert(key, rendered.clone());
+        self.cache
+            .insert(key, rendered.clone(), rendered.payload_bytes());
         rendered
     }
 
@@ -1915,7 +1748,7 @@ mod tests {
 
     #[test]
     fn lru_evicts_least_recently_used_entries_when_budget_is_tight() {
-        let mut cache = GlyphCache::new(ENTRY_OVERHEAD * 2 + 20);
+        let mut cache = GlyphCache::new(GlyphCache::ENTRY_OVERHEAD * 2 + 20);
         let mk = |byte: u8| {
             CachedGlyph::Mask(GlyphMask {
                 width: 3,
@@ -1929,12 +1762,12 @@ mod tests {
         let k2 = (1, 2, 16, None);
         let k3 = (0, 3, 16, None);
 
-        cache.insert(k1, mk(1));
-        cache.insert(k2, mk(2));
+        cache.insert(k1, mk(1), 9);
+        cache.insert(k2, mk(2), 9);
         assert_eq!(cache.len(), 2);
         // Touch k1 so k2 becomes the least-recently-used entry.
         assert!(cache.get(&k1).is_some());
-        cache.insert(k3, mk(3));
+        cache.insert(k3, mk(3), 9);
         assert_eq!(cache.len(), 2);
         assert!(cache.bytes() <= cache.budget());
         assert!(cache.get(&k2).is_none());
@@ -1949,7 +1782,7 @@ mod tests {
             top: 20,
             alpha: Arc::from([255; 400]),
         });
-        cache.insert((0, 4, 40, None), huge);
+        cache.insert((0, 4, 40, None), huge, 400);
         assert_eq!(cache.len(), 2);
         assert!(cache.bytes() <= cache.budget());
     }
