@@ -88,6 +88,7 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
+    #[cfg(test)]
     pub const fn from_wayland(depressed: u32, locked: u32) -> Self {
         Self::from_wayland_full(depressed, 0, locked, 0)
     }

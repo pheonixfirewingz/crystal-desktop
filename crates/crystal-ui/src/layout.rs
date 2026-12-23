@@ -261,12 +261,6 @@ impl<Msg> Grid<Msg> {
         self
     }
 
-    pub fn with_gaps(mut self, col_gap: f32, row_gap: f32) -> Self {
-        self.props.col_gap = col_gap.max(0.0);
-        self.props.row_gap = row_gap.max(0.0);
-        self
-    }
-
     pub fn with_padding(mut self, padding: Insets) -> Self {
         self.props.padding = padding;
         self

@@ -610,12 +610,8 @@ impl Greeter {
                     Column::new(vec![
                         self.avatar(self.selected, AVATAR),
                         Node::label(
-                            Label::new(&person.name).with_style(
-                                TextStyle::title()
-                                    .with_size(20.0)
-                                    .with_weight(FontWeight::Semibold)
-                                    .with_align(TextAlign::Center),
-                            ),
+                            Label::new(&person.name)
+                                .with_style(TextStyle::title().with_align(TextAlign::Center)),
                         ),
                     ])
                     .with_gap(8.0)

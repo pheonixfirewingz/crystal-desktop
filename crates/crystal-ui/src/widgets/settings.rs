@@ -63,11 +63,9 @@ pub fn stacked_row<M>(label: &str, control: Node<M>) -> Node<M> {
 
 pub fn footnote<M>(text: &str) -> Node<M> {
     let mut node = Node::label(
-        Label::new(text).secondary().with_style(
-            TextStyle::caption()
-                .with_size(11.5)
-                .with_wrap(TextWrap::Word),
-        ),
+        Label::new(text)
+            .secondary()
+            .with_style(TextStyle::note().with_wrap(TextWrap::Word)),
     )
     .padding(Insets::xy(6.0, 0.0));
     node.layout.max_width = Some(400.0);
@@ -765,7 +763,7 @@ pub fn detail_row<M>(
         Node::label(
             Label::new(subtitle)
                 .secondary()
-                .with_style(TextStyle::caption().with_size(11.5).with_ellipsis(true)),
+                .with_style(TextStyle::note().with_ellipsis(true)),
         ),
     ]))
     .grow(1.0);

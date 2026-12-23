@@ -165,7 +165,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                 } else {
                     ColorToken::Text2
                 };
-                let caption = || TextStyle::caption().with_size(12.0).with_tabular(true);
+                let caption = || TextStyle::small().with_tabular(true);
                 Node::row(
                     Row::new(vec![
                         Node::row(
@@ -202,11 +202,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     if !shell.compact() {
         children.push(Node::label(
             Label::new("Window layout")
-                .with_style(
-                    TextStyle::caption()
-                        .with_size(12.0)
-                        .with_weight(FontWeight::Semibold),
-                )
+                .with_style(TextStyle::small().with_weight(FontWeight::Semibold))
                 .secondary(),
         ));
         children.push(radio_cards(vec![
@@ -242,7 +238,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                     ),
                     Node::label(
                         Label::new(line)
-                            .with_style(TextStyle::caption().with_size(12.0).with_tabular(true))
+                            .with_style(TextStyle::small().with_tabular(true))
                             .secondary(),
                     ),
                 ])

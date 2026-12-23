@@ -549,6 +549,7 @@ impl GpuPainter {
         self.history.clear();
     }
 
+    #[cfg(test)]
     pub fn target_count(&self) -> usize {
         self.targets.len()
     }

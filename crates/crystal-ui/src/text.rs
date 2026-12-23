@@ -11,12 +11,18 @@ use std::io;
 pub enum TextRole {
     /// `11px` / Regular: timestamps, secondary taskbar text.
     Caption,
+    /// `11.5px` / Regular: footnotes, dense table cells.
+    Note,
+    /// `12px` / Regular: notification bodies, pills, taskbar clock.
+    Small,
     /// `13px` / Regular: default text, menus, title bars.
     Body,
     /// `13px` / Semibold: notification titles, section headers.
     Label,
     /// `20px` / Semibold: settings page titles.
     Title,
+    /// `22px` / Bold: Quartz page headers.
+    Heading,
     /// `52px` / Light: notification centre clock.
     Clock,
     /// Explicit logical pixel size.
@@ -27,9 +33,12 @@ impl TextRole {
     pub const fn logical_size(self) -> f32 {
         match self {
             Self::Caption => 11.0,
+            Self::Note => 11.5,
+            Self::Small => 12.0,
             Self::Body => 13.0,
             Self::Label => 13.0,
             Self::Title => 20.0,
+            Self::Heading => 22.0,
             Self::Clock => 52.0,
             Self::Custom(px) => px,
         }
@@ -37,8 +46,11 @@ impl TextRole {
 
     pub const fn default_weight(self) -> FontWeight {
         match self {
-            Self::Caption | Self::Body | Self::Custom(_) => FontWeight::Regular,
+            Self::Caption | Self::Note | Self::Small | Self::Body | Self::Custom(_) => {
+                FontWeight::Regular
+            }
             Self::Label | Self::Title => FontWeight::Semibold,
+            Self::Heading => FontWeight::Bold,
             Self::Clock => FontWeight::Light,
         }
     }
@@ -110,6 +122,14 @@ impl TextStyle {
         Self::from_role(TextRole::Caption)
     }
 
+    pub const fn note() -> Self {
+        Self::from_role(TextRole::Note)
+    }
+
+    pub const fn small() -> Self {
+        Self::from_role(TextRole::Small)
+    }
+
     pub const fn body() -> Self {
         Self::from_role(TextRole::Body)
     }
@@ -120,6 +140,10 @@ impl TextStyle {
 
     pub const fn title() -> Self {
         Self::from_role(TextRole::Title)
+    }
+
+    pub const fn heading() -> Self {
+        Self::from_role(TextRole::Heading)
     }
 
     pub const fn clock() -> Self {
@@ -157,11 +181,6 @@ impl TextStyle {
 
     pub const fn with_wrap(mut self, wrap: TextWrap) -> Self {
         self.wrap = wrap;
-        self
-    }
-
-    pub const fn with_max_lines(mut self, max_lines: Option<usize>) -> Self {
-        self.max_lines = max_lines;
         self
     }
 
@@ -771,11 +790,13 @@ mod tests {
         // Word wrap + line clamp + ellipsis.
         let wrapped = engine.layout_text(
             "ab w ab w ab",
-            TextStyle::body()
-                .with_size(20.0)
-                .with_wrap(TextWrap::Word)
-                .with_max_lines(Some(2))
-                .with_ellipsis(true),
+            TextStyle {
+                max_lines: Some(2),
+                ..TextStyle::body()
+                    .with_size(20.0)
+                    .with_wrap(TextWrap::Word)
+                    .with_ellipsis(true)
+            },
             Some(55.0),
             Scale::ONE,
         );

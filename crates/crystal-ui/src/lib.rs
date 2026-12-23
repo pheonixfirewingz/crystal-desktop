@@ -1,17 +1,22 @@
 //! Crystal's application framework (`plan/crystal_ui_framework.md`), shared by
-//! the shell and core apps (Onyx, Lattice, Refract, Beryl):
+//! the shell, the greeter, the portal, and every Crystal app:
 //!
 //! - [`App`] trait and multi-surface event-driven [`run`] / [`run_with_options`] loop
+//!   over one Wayland [`client`] connection
 //! - Retained widget [`tree::Tree`] with stable [`tree::WidgetId`] diffing and damage tracking
 //! - Cached two-pass [`layout`] (`Row`, `Column`, `Grid`, `Stack`, `Scroll`, `PanelBox`)
 //! - Pointer/keyboard/focus/long-press/double-click [`event`] handling and [`event::Breakpoint`]
-//! - Wrapped/clamped/ellipsized [`text`] layout with OpenType `tnum` tabular figures
+//! - Wrapped/clamped/ellipsized [`text`] layout with the spec's type tokens and tabular figures
 //! - Adaptive [`theme`] consumer (`crystal_theme_v1`) and glass declarations (`crystal_glass_v1`)
-//! - Font Awesome SVG [`icon`] rasterizer and 1 MB LRU cache
+//! - Font Awesome SVG [`icon`] rasterizer with a bounded LRU mask cache, and app logos ([`appicon`])
 //! - Deadline-driven [`anim`] engine (`cubic-bezier(0.2, 0.8, 0.2, 1)`)
-//! - PulseAudio default-sink control and change subscription ([`pulse`])
-//! - Synthesized event sounds: alerts and volume feedback ([`sound`])
-//! - Basic [`widgets`] (`Label`, `Icon`, `Button`, `IconButton`, `Chip`, `Divider`)
+//! - Accessibility tree export ([`a11y`])
+//! - The [`widgets`]: controls, editors, menus, overlays, notifications, settings
+//!   rows, tabs, file chooser, pictures, graphs, and QR codes
+//! - Desktop services: D-Bus ([`dbus`]), audio ([`pulse`], [`pipewire`], [`sound`]),
+//!   printing ([`ipp`]), installed apps and autostart ([`apps`], [`autostart`]),
+//!   drag and drop ([`dnd`]), background jobs ([`task`]), GPU surfaces ([`gpu`]),
+//!   wallpapers, user directories, and program runners
 
 pub mod a11y;
 pub mod anim;
@@ -505,17 +510,6 @@ impl UpdateCx {
         });
     }
 
-    /// File drag payloads queued by the app (tests).
-    pub fn started_file_drags(&self) -> Vec<&[PathBuf]> {
-        self.actions
-            .iter()
-            .filter_map(|action| match action {
-                SurfaceAction::StartDrag { paths, .. } => Some(paths.as_slice()),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Drag acceptance responses queued by the app (tests).
     pub fn drag_acceptances(&self) -> Vec<(Option<&str>, u32, u32)> {
         self.actions
@@ -875,11 +869,6 @@ impl<Msg> SurfaceState<Msg> {
             a11y_reported: None,
             a11y_private_sent: false,
         }
-    }
-
-    /// Whether an accessibility consumer subscribes to this surface.
-    pub fn a11y_subscribed(&self) -> bool {
-        self.a11y_reported.is_some()
     }
 
     pub fn viewport_logical(&self) -> Size {

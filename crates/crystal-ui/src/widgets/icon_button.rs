@@ -56,11 +56,6 @@ impl<Msg> IconButton<Msg> {
         self
     }
 
-    pub fn with_variant(mut self, variant: IconButtonVariant) -> Self {
-        self.variant = variant;
-        self
-    }
-
     pub fn surface(mut self) -> Self {
         self.variant = IconButtonVariant::Surface;
         self

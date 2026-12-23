@@ -30,17 +30,12 @@ impl Scale {
         Self::from_f32(scale_120 as f32 / 120.0)
     }
 
+    #[cfg(test)]
     /// Encodes this quarter-step scale as a `wp_fractional_scale_v1` numerator
     /// (`120` = 1.0×). Every quarter step maps to an exact multiple of 30.
     #[inline]
     pub const fn to_scale_120(self) -> u32 {
         (self.quarters as u32) * 30
-    }
-
-    /// Constructs a scale from quarter increments (`quarters >= 4`).
-    pub const fn from_quarters(quarters: u16) -> Self {
-        let clamped = if quarters < 4 { 4 } else { quarters };
-        Self { quarters: clamped }
     }
 
     /// Constructs an integer scale factor (`1` => `100%`, `2` => `200%`, etc.).
@@ -119,6 +114,7 @@ impl Scale {
         physical / self.factor()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn to_logical_point(self, px: f32, py: f32) -> Point {
         let inv = 1.0 / self.factor();
@@ -257,15 +253,6 @@ impl Rect {
             y,
             width,
             height,
-        }
-    }
-
-    pub const fn from_origin_size(origin: Point, size: Size) -> Self {
-        Self {
-            x: origin.x,
-            y: origin.y,
-            width: size.width,
-            height: size.height,
         }
     }
 
@@ -500,25 +487,6 @@ impl Constraints {
                 (self.min.height - dh).max(0.0).min(max_h),
             ),
             max: Size::new(max_w, max_h),
-        }
-    }
-
-    pub fn with_min(self, min: Size) -> Self {
-        Self {
-            min: Size::new(
-                min.width.max(self.min.width).min(self.max.width),
-                min.height.max(self.min.height).min(self.max.height),
-            ),
-            max: self.max,
-        }
-    }
-
-    pub fn with_max(self, max: Size) -> Self {
-        let mw = max.width.min(self.max.width);
-        let mh = max.height.min(self.max.height);
-        Self {
-            min: Size::new(self.min.width.min(mw), self.min.height.min(mh)),
-            max: Size::new(mw, mh),
         }
     }
 }

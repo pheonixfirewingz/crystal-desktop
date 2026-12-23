@@ -17,9 +17,8 @@ use crystal_ui::text::{TextEngine, TextStyle};
 use crystal_ui::theme::{ColorToken, GlassKind, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::{
-    Button, ButtonVariant, Chip, Divider, FileChooser, FileChooserMsg, FileFilter, Icon,
-    IconButton, IconButtonVariant, Label, MenuAction, MenuAnchor, MenuEvent, MenuItem, MenuResult,
-    MenuSpec, MenuState, Prompt,
+    Button, Chip, Divider, FileChooser, FileChooserMsg, FileFilter, Icon, IconButton, Label,
+    MenuAction, MenuAnchor, MenuEvent, MenuItem, MenuResult, MenuSpec, MenuState, Prompt,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -504,8 +503,7 @@ fn golden_button_variants_and_focus_ring() {
                         Node::button(Button::new("Delete").danger().with_icon(IconName::TrashCan))
                             .key("btn_danger"),
                         Node::button(Button::new("Disabled").disabled(true)).key("btn_disabled"),
-                        Node::button(Button::new("Compact").with_variant(ButtonVariant::Standard))
-                            .key("btn_focused"),
+                        Node::button(Button::new("Compact")).key("btn_focused"),
                     ])
                     .with_gap(10.0)
                     .with_align(Align::Center),
@@ -550,12 +548,8 @@ fn golden_icon_button_variants_and_focus_ring() {
                     .key("ib_surface"),
                 Node::icon_button(IconButton::new(IconName::PowerOff, "Power").accent())
                     .key("ib_accent"),
-                Node::icon_button(
-                    IconButton::new(IconName::Gear, "Settings")
-                        .with_variant(IconButtonVariant::Ghost)
-                        .active(true),
-                )
-                .key("ib_active"),
+                Node::icon_button(IconButton::new(IconName::Gear, "Settings").active(true))
+                    .key("ib_active"),
                 Node::icon_button(
                     IconButton::new(IconName::ChevronRight, "Forward")
                         .surface()
@@ -752,10 +746,12 @@ fn system_font_wraps_clamps_and_ellipsizes_when_installed() {
     let text = "Crystal Desktop builds frosted glass surfaces with zero idle CPU wakeups and bounded glyph caches";
     let laid = engine.layout_text(
         text,
-        TextStyle::body()
-            .with_wrap(crystal_ui::text::TextWrap::Word)
-            .with_max_lines(Some(2))
-            .with_ellipsis(true),
+        TextStyle {
+            max_lines: Some(2),
+            ..TextStyle::body()
+                .with_wrap(crystal_ui::text::TextWrap::Word)
+                .with_ellipsis(true)
+        },
         Some(180.0),
         Scale::ONE_25,
     );

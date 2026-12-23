@@ -916,12 +916,11 @@ impl DesktopState {
     pub fn overall_luma(&self) -> f32 {
         self.overall_luma
     }
-    pub fn surface_luma(&self, client_id: u64, surface_id: u32) -> Option<f32> {
-        self.surface_lumas.get(&(client_id, surface_id)).copied()
-    }
+    #[cfg(test)]
     pub fn glass_cache_rebuilds(&self) -> u64 {
         self.glass_cache.rebuilds()
     }
+    #[cfg(test)]
     pub fn glass_cache_hits(&self) -> u64 {
         self.glass_cache.hits()
     }
@@ -934,9 +933,11 @@ impl DesktopState {
     pub fn has_pending_damage(&self) -> bool {
         !self.pending_damage.is_empty() || self.view() != self.shown_view
     }
+    #[cfg(test)]
     pub fn blur_cache_hits(&self) -> u64 {
         self.blur_cache.hits()
     }
+    #[cfg(test)]
     /// Live glass regions updated only around damage.
     pub fn blur_partial_updates(&self) -> u64 {
         self.blur_cache.partial_updates()

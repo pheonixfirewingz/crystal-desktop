@@ -1,8 +1,8 @@
-//! Basic `crystal-ui` widgets (`Label`, `Icon`, `Button`, `IconButton`,
-//! `Chip`, `Divider`).
-//!
-//! Additional widget families (`Group`, `Switch`, `Slider`, `TextArea`,
-//! `ContextMenu`, etc.) are added here as downstream apps need them.
+//! The `crystal-ui` widgets: leaf widgets (`Label`, `Icon`, `Button`,
+//! `IconButton`, `Chip`, `Divider`, `TextField`, `TextArea`, `LineGraph`,
+//! `PictureView`, `QrView`, `Scrollbar`) and composites built from them
+//! (menus, overlays, notification cards, settings rows, tabs, the file
+//! chooser). Widget families are added here as the apps need them.
 
 pub mod button;
 pub mod chip;
@@ -52,11 +52,9 @@ pub use menu::{
 };
 pub use notification::{
     CardStyle, NotificationContent, NotificationFooter, empty_state, empty_state_with_hint,
-    notification_card, notification_card_with, notification_stack, pill_button, text_button,
+    notification_card_with, notification_stack, pill_button, text_button,
 };
-pub use overlays::{
-    Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip, prompt_field, reveal_field,
-};
+pub use overlays::{Dialog, Drawer, Prompt, Tooltip, prompt_field, reveal_field};
 pub use picture::{MAX_ZOOM, MIN_ZOOM, PictureView, Zoom};
 pub use qr::{QrCode, QrView, wifi_join_text};
 pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};

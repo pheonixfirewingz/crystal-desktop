@@ -846,7 +846,7 @@ impl Lattice {
                             basename(source)
                         ))
                         .secondary()
-                        .with_style(TextStyle::body().with_size(13.0))
+                        .with_style(TextStyle::body())
                         .ellipsis(true),
                     ),
                     Node::panel_box(
@@ -985,7 +985,7 @@ impl Lattice {
                         files::format_size(*size)
                     ))
                     .secondary()
-                    .with_style(TextStyle::body().with_size(13.0))
+                    .with_style(TextStyle::body())
                     .wrap(Some(3)),
                 )];
                 if *skipped > 0 {
@@ -1022,7 +1022,7 @@ impl Lattice {
                             format!("Could not create \u{201c}{name}\u{201d}")
                         })
                         .secondary()
-                        .with_style(TextStyle::body().with_size(13.0))
+                        .with_style(TextStyle::body())
                         .ellipsis(true),
                     ),
                     Node::label(

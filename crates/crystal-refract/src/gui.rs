@@ -80,11 +80,7 @@ fn choice_row<'a>(label: &str, options: impl Iterator<Item = (&'a str, bool, usi
         .collect();
     Node::column(
         Column::new(vec![
-            Node::label(
-                Label::new(label)
-                    .secondary()
-                    .with_style(TextStyle::body().with_size(12.0)),
-            ),
+            Node::label(Label::new(label).secondary().with_style(TextStyle::small())),
             Node::row(Row::new(buttons).with_gap(6.0)),
         ])
         .with_gap(4.0),
@@ -2024,7 +2020,7 @@ impl Refract {
                     extra.push(Node::label(
                         Label::new("No printers were found.")
                             .secondary()
-                            .with_style(TextStyle::body().with_size(12.0)),
+                            .with_style(TextStyle::small()),
                     ));
                 }
             }

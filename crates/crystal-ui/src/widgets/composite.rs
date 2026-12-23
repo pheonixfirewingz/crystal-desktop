@@ -115,11 +115,7 @@ pub fn toggle_tile<Msg>(icon: IconName, label: &str, state: &str, on: bool, msg:
     .height_px(30.0);
     let text = Node::column(Column::new(vec![
         Node::label(
-            Label::new(label).with_style(
-                TextStyle::caption()
-                    .with_size(12.0)
-                    .with_weight(FontWeight::Semibold),
-            ),
+            Label::new(label).with_style(TextStyle::small().with_weight(FontWeight::Semibold)),
         ),
         Node::label(
             Label::new(state)
@@ -174,8 +170,7 @@ pub fn media_card<Msg>(controls: MediaControls<Msg>) -> Node<Msg> {
     let text = Node::column(Column::new(vec![
         Node::label(
             Label::new(controls.line).with_style(
-                TextStyle::caption()
-                    .with_size(12.0)
+                TextStyle::small()
                     .with_weight(FontWeight::Semibold)
                     .with_ellipsis(true),
             ),
@@ -250,12 +245,7 @@ pub fn month_grid<Msg: Clone>(
             ),
             Node::label(
                 Label::new(title)
-                    .with_style(
-                        TextStyle::body()
-                            .with_size(13.0)
-                            .with_weight(FontWeight::Semibold)
-                            .with_align(crate::text::TextAlign::Center),
-                    )
+                    .with_style(TextStyle::label().with_align(crate::text::TextAlign::Center))
                     .align(crate::text::TextAlign::Center),
             )
             .grow(1.0),
@@ -277,7 +267,7 @@ pub fn month_grid<Msg: Clone>(
         .height_px(28.0)
         .fill_width()
     };
-    let caption = TextStyle::caption().with_size(11.0).with_tabular(true);
+    let caption = TextStyle::caption().with_tabular(true);
     let mut cells: Vec<Node<Msg>> = weekdays
         .iter()
         .map(|name| cell(Node::label(Label::new(*name).with_style(caption).muted())))
@@ -288,7 +278,7 @@ pub fn month_grid<Msg: Clone>(
                 cells.push(cell(Node::column(Column::new(Vec::new()))));
                 continue;
             };
-            let mut style = TextStyle::caption().with_size(12.0).with_tabular(true);
+            let mut style = TextStyle::small().with_tabular(true);
             if day.marked || day.today {
                 style = style.with_weight(FontWeight::Semibold);
             }
@@ -366,11 +356,7 @@ pub fn radio_cards<Msg>(options: Vec<(DiagramKind, &str, bool, Msg)>) -> Node<Ms
                         Node::diagram(Diagram::mini(kind, selected)),
                         Node::label(
                             Label::new(label)
-                                .with_style(
-                                    TextStyle::caption()
-                                        .with_size(12.0)
-                                        .with_weight(FontWeight::Medium),
-                                )
+                                .with_style(TextStyle::small().with_weight(FontWeight::Medium))
                                 .with_color(color),
                         ),
                     ])
@@ -401,10 +387,7 @@ pub fn app_tile<Msg>(icon: &AppIcon, label: &str, selected: bool, msg: Msg) -> N
         PanelBox::new(Node::column(
             Column::new(vec![
                 icon.view(30.0, 36.0, 44.0),
-                Node::label(
-                    Label::new(label)
-                        .with_style(TextStyle::caption().with_size(12.0).with_ellipsis(true)),
-                ),
+                Node::label(Label::new(label).with_style(TextStyle::small().with_ellipsis(true))),
             ])
             .with_gap(6.0)
             .with_align(Align::Center),
@@ -543,9 +526,7 @@ pub fn section_header<Msg>(title: &str, note: Option<&str>) -> Node<Msg> {
         vec![Node::label(Label::new(title).with_style(TextStyle::label())).grow(1.0)];
     if let Some(note) = note {
         children.push(Node::label(
-            Label::new(note)
-                .with_style(TextStyle::caption().with_size(12.0))
-                .secondary(),
+            Label::new(note).with_style(TextStyle::small()).secondary(),
         ));
     }
     Node::row(Row::new(children).with_align(Align::End))
@@ -625,8 +606,7 @@ pub fn workspace_pill<Msg>(number: u32, active: bool, occupied: bool, msg: Msg) 
     let mut children = vec![Node::label(
         Label::new(number.to_string())
             .with_style(
-                TextStyle::caption()
-                    .with_size(12.0)
+                TextStyle::small()
                     .with_weight(FontWeight::Semibold)
                     .with_tabular(true),
             )

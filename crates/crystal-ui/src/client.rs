@@ -862,11 +862,6 @@ impl WaylandRuntime {
         Ok(())
     }
 
-    /// Whether the compositor offered `crystal_a11y_provider_v1`.
-    pub fn has_a11y(&self) -> bool {
-        self.a11y
-    }
-
     /// Answers `snapshot_request` `serial` with `bytes` (an encoded
     /// snapshot) in a sealed memfd, which is closed once sent.
     pub fn a11y_snapshot(&mut self, serial: u32, bytes: &[u8]) -> io::Result<()> {
@@ -1411,10 +1406,6 @@ impl WaylandRuntime {
             }
         }
         Ok(())
-    }
-
-    pub fn wl_surface_id(&self, id: SurfaceId) -> Option<u32> {
-        self.surfaces.get(&id).map(|s| s.wl_surface)
     }
 
     pub fn commit_surface_only(&mut self, id: SurfaceId) -> io::Result<()> {
