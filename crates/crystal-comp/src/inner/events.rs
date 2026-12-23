@@ -877,6 +877,31 @@ fn send_gesture(
 
 /// `zwp_input_timestamps_v1.timestamp`, in nanoseconds, before an event
 /// with a time on `target`.
+/// `wl_pointer.button` or `wl_keyboard.key` (both opcode 3, the same
+/// arguments) to each of `targets`, after its input timestamp:
+/// `(serial, time, button or key, pressed)`.
+fn send_press(
+    connection: &mut Connection,
+    stamps: &[(u32, u32)],
+    targets: &[u32],
+    usec: u64,
+    (serial, time, code, pressed): (u32, u32, u32, bool),
+) -> io::Result<()> {
+    for &id in targets {
+        stamp(connection, stamps, id, usec)?;
+        connection.send(
+            id,
+            3,
+            Arguments::new()
+                .uint(serial)
+                .uint(time)
+                .uint(code)
+                .uint(u32::from(pressed)),
+        )?;
+    }
+    Ok(())
+}
+
 fn stamp(
     connection: &mut Connection,
     stamps: &[(u32, u32)],
@@ -1120,18 +1145,8 @@ pub(super) fn send_pending_input(
                     if pressed {
                         context.last_pointer_button_serial = Some(serial);
                     }
-                    for &id in &pointers {
-                        stamp(connection, &stamps, id, usec)?;
-                        connection.send(
-                            id,
-                            3,
-                            Arguments::new()
-                                .uint(serial)
-                                .uint(time)
-                                .uint(button)
-                                .uint(u32::from(pressed)),
-                        )?;
-                    }
+                    let press = (serial, time, button, pressed);
+                    send_press(connection, &stamps, &pointers, usec, press)?;
                 }
             }
             RoutedInput::PointerAxis {
@@ -1263,18 +1278,8 @@ pub(super) fn send_pending_input(
                     if pressed {
                         context.last_key_serial = Some(serial);
                     }
-                    for &id in &keyboards {
-                        stamp(connection, &stamps, id, usec)?;
-                        connection.send(
-                            id,
-                            3,
-                            Arguments::new()
-                                .uint(serial)
-                                .uint(time)
-                                .uint(key)
-                                .uint(u32::from(pressed)),
-                        )?;
-                    }
+                    let press = (serial, time, key, pressed);
+                    send_press(connection, &stamps, &keyboards, usec, press)?;
                 }
             }
             RoutedInput::Modifiers {

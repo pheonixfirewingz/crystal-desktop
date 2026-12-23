@@ -3,7 +3,7 @@
 use super::clipboard_send::{self, Payload};
 use super::dispatch::toplevel_surface;
 use super::{
-    ClientContext, ClipboardCapture, ClipboardEvent, DataSourceUse, DragDescriptor,
+    ClientContext, ClipboardCapture, ClipboardEvent, ClipboardHub, DataSourceUse, DragDescriptor,
     DraggedToplevel, Object, PASSWORD_MANAGER_HINT, SECRET_CLIPBOARD_LIFETIME, SelectionDescriptor,
     SurfaceKind, SurfaceRole, cancel_drag, ctrl_held, dnd_action, ensure_new_id, may_set_selection,
     protocol_error, read_new_id, spawn_clipboard_capture,
@@ -364,26 +364,8 @@ pub(super) fn dispatch(
                     if !captured
                         && shell_ready
                         && let Some(mime_type) = capture_mime
-                        && let Ok((reader, writer)) = crystal_sys::pipe::nonblocking_read_pipe()
+                        && capture_selection(&mut clipboard, context, source, mime_type)
                     {
-                        clipboard.push(
-                            context.client_id,
-                            ClipboardEvent::Send {
-                                source,
-                                mime_type: mime_type.clone(),
-                                fd: writer.into(),
-                            },
-                        );
-                        spawn_clipboard_capture(
-                            &mut clipboard,
-                            ClipboardCapture {
-                                reader,
-                                source: (context.client_id, source),
-                                mime_type,
-                            },
-                            context.clipboard,
-                            context.bell,
-                        );
                         now_captured = true;
                     }
                     if let Some(Object::DataSource { usage, .. }) = objects.get_mut(&source) {
@@ -423,26 +405,8 @@ pub(super) fn dispatch(
                 let mut did_capture = false;
                 if shell_ready
                     && let Some(mime_type) = capture_mime
-                    && let Ok((reader, writer)) = crystal_sys::pipe::nonblocking_read_pipe()
+                    && capture_selection(&mut clipboard, context, source, mime_type)
                 {
-                    clipboard.push(
-                        context.client_id,
-                        ClipboardEvent::Send {
-                            source,
-                            mime_type: mime_type.clone(),
-                            fd: writer.into(),
-                        },
-                    );
-                    spawn_clipboard_capture(
-                        &mut clipboard,
-                        ClipboardCapture {
-                            reader,
-                            source: (context.client_id, source),
-                            mime_type,
-                        },
-                        context.clipboard,
-                        context.bell,
-                    );
                     did_capture = true;
                 }
                 if source != 0
@@ -601,4 +565,36 @@ pub(super) fn dispatch(
         _ => unreachable!("dispatch routes only these objects here"),
     }
     Ok(())
+}
+
+/// Asks `source` for `mime_type` and has the clipboard history keep what
+/// it sends. Returns whether the capture started.
+fn capture_selection(
+    clipboard: &mut ClipboardHub,
+    context: &ClientContext<'_>,
+    source: u32,
+    mime_type: String,
+) -> bool {
+    let Ok((reader, writer)) = crystal_sys::pipe::nonblocking_read_pipe() else {
+        return false;
+    };
+    clipboard.push(
+        context.client_id,
+        ClipboardEvent::Send {
+            source,
+            mime_type: mime_type.clone(),
+            fd: writer.into(),
+        },
+    );
+    spawn_clipboard_capture(
+        clipboard,
+        ClipboardCapture {
+            reader,
+            source: (context.client_id, source),
+            mime_type,
+        },
+        context.clipboard,
+        context.bell,
+    );
+    true
 }
