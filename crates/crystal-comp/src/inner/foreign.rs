@@ -160,7 +160,7 @@ pub(super) fn import(
         context.foreign_generation = generation;
     }
     context.imports += 1;
-    objects.insert(id, Object::ForeignImported { v2, window });
+    objects.insert(id, Object::ForeignImported { v2, window, handle });
     connection.register_interface(
         id,
         if v2 {
@@ -239,22 +239,23 @@ pub(super) fn send_pending(
     if context.imports == 0 {
         return Ok(());
     }
-    let live: Vec<WindowId> = {
+    let mut gone = Vec::new();
+    {
         let hub = context.input.locked();
         if hub.foreign.generation == context.foreign_generation {
             return Ok(());
         }
         context.foreign_generation = hub.foreign.generation;
-        hub.foreign.handles.values().copied().collect()
-    };
-    let mut gone = Vec::new();
-    for (&id, object) in objects.iter_mut() {
-        if let Object::ForeignImported { window, .. } = object
-            && let Some(parent) = *window
-            && !live.contains(&parent)
-        {
-            *window = None;
-            gone.push(id);
+        // An import lives as long as its own handle, not any handle of
+        // the same window.
+        for (&id, object) in objects.iter_mut() {
+            if let Object::ForeignImported { window, handle, .. } = object
+                && window.is_some()
+                && !hub.foreign.handles.contains_key(handle.as_str())
+            {
+                *window = None;
+                gone.push(id);
+            }
         }
     }
     gone.sort_unstable();

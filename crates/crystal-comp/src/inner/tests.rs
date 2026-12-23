@@ -1666,6 +1666,8 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
         last_key_serial: None,
         last_pointer_enter_serial: None,
         fifo: Default::default(),
@@ -2325,6 +2327,89 @@ fn connect_drag_client(
     // dropped: wait for it to handle all of the above.
     roundtrip(&mut client, 98);
     (client, thread)
+}
+
+#[test]
+fn a_gone_client_leaves_no_attention_request() {
+    let mut hub = InputHub::default();
+    hub.attention.insert((81, 7));
+    hub.attention.insert((82, 7));
+    forget_input(&mut hub, 81);
+    assert_eq!(hub.attention.into_iter().collect::<Vec<_>>(), [(82, 7)]);
+}
+
+#[test]
+fn windows_are_suspended_while_locked_and_resume_at_unlock() {
+    let server = drag_server(vec![drag_window(81, 7, 0)]);
+    // Brings the window into the window manager.
+    server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
+    assert!(!server.input.locked().suspended.contains(&(81, 7)));
+    server.set_session_locked(true);
+    assert!(server.input.locked().suspended.contains(&(81, 7)));
+    server.set_session_locked(false);
+    assert!(!server.input.locked().suspended.contains(&(81, 7)));
+}
+
+#[test]
+fn a_finger_on_a_client_title_bar_moves_its_window() {
+    const TOUCH: u32 = 20;
+    let server = drag_server(vec![drag_window(81, 7, 0)]);
+    server.set_touch_available(true);
+    let (mut client, thread) = connect_drag_client(&server, 81);
+    client
+        .send(10, 2, Arguments::new().new_id(11).object(7))
+        .unwrap();
+    client.send(11, 1, Arguments::new().new_id(12)).unwrap();
+    client.send(3, 2, Arguments::new().new_id(TOUCH)).unwrap();
+    roundtrip(&mut client, 97);
+    server.forward_input(InputEvent::TouchDown {
+        id: 3,
+        x: 20.0,
+        y: 30.0,
+    });
+    let down = expect_event(&mut client, TOUCH, 0);
+    let serial = Reader::new(&down.body).uint().unwrap();
+    // xdg_toplevel.move with the touch's serial.
+    client
+        .send(12, 5, Arguments::new().object(3).uint(serial))
+        .unwrap();
+    roundtrip(&mut client, 96);
+    assert!(server.input.locked().dragging.is_some());
+    server.forward_input(InputEvent::TouchMotion {
+        id: 3,
+        x: 70.0,
+        y: 50.0,
+    });
+    let position = || {
+        server
+            .surfaces
+            .locked()
+            .iter()
+            .find(|s| s.client_id == 81)
+            .map(|s| (s.x, s.y))
+            .unwrap()
+    };
+    assert_eq!(position(), (50, 20));
+    server.forward_input(InputEvent::TouchUp { id: 3 });
+    assert!(server.input.locked().dragging.is_none());
+    assert!(server.input.locked().contact_drag.is_none());
+    // The drag took the finger over: the client hears no more of it.
+    client.send(1, 0, Arguments::new().new_id(95)).unwrap();
+    loop {
+        let event = client.receive().unwrap();
+        assert_ne!(event.sender_id, TOUCH, "touch event after the drag began");
+        if event.sender_id == 95 {
+            break;
+        }
+    }
+    // A late move naming the lifted finger starts nothing.
+    client
+        .send(12, 5, Arguments::new().object(3).uint(serial))
+        .unwrap();
+    roundtrip(&mut client, 94);
+    assert!(server.input.locked().dragging.is_none());
+    drop(client);
+    thread.join().unwrap().ok();
 }
 
 #[test]
@@ -5398,6 +5483,8 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
         last_key_serial: None,
         last_pointer_enter_serial: None,
         fifo: Default::default(),
@@ -5512,6 +5599,8 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
         last_key_serial: None,
         last_pointer_enter_serial: None,
         fifo: Default::default(),
@@ -6547,6 +6636,8 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
         last_key_serial: None,
         last_pointer_enter_serial: None,
         fifo: Default::default(),
@@ -6791,6 +6882,8 @@ fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
@@ -6973,6 +7066,8 @@ fn primary_selection_accepts_reasserting_same_source_with_added_targets() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
@@ -7112,6 +7207,8 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         shared: &surfaces,
         serial: 1,
         last_pointer_button_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,

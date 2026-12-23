@@ -1,8 +1,8 @@
 //! Input routing helpers, hit testing, focus, window-manager sync, and views.
 
 use super::{
-    InputHub, Object, ResizeDrag, RoutedInput, SHELL_CLIENT, SubsurfaceAnchor, SurfaceKind,
-    SurfaceRole, SurfaceSnapshot, frame_of, input_method, protocol,
+    Contact, InputHub, Object, ResizeDrag, RoutedInput, SHELL_CLIENT, SubsurfaceAnchor,
+    SurfaceKind, SurfaceRole, SurfaceSnapshot, frame_of, input_method, protocol,
 };
 use crate::desktop::InputEvent;
 use crate::overview::{self as views, AltTab, Overview, ViewAction, WindowSource};
@@ -1206,6 +1206,74 @@ pub(super) fn close_panel(hub: &mut InputHub) {
 
 /// Keys and buttons remembered as held. More than anyone presses at once.
 const MAX_HELD_KEYS: usize = 64;
+
+/// `BTN_LEFT`, which a finger or pen tip dragging a window releases.
+pub(super) const BTN_LEFT: u32 = 0x110;
+
+/// Input from the finger or pen tip moving or resizing a window for its
+/// client ([`InputHub::contact_drag`]) becomes what a mouse drag sees:
+/// motion moves the pointer, lifting it releases the button. Returns
+/// whether to release the drag first, and what is left to route.
+pub(super) fn contact_drag_input(
+    hub: &mut InputHub,
+    event: InputEvent,
+) -> (bool, Option<InputEvent>) {
+    use crystal_sys::input::TabletEvent;
+    enum Step {
+        Move(f64, f64),
+        Lift,
+        /// Ends the drag; the event still goes on.
+        Cancel,
+    }
+    let Some(contact) = hub.contact_drag else {
+        return (false, Some(event));
+    };
+    let step = match (contact, event) {
+        (Contact::Touch(held), InputEvent::TouchMotion { id, x, y }) if id == held => {
+            Step::Move(x, y)
+        }
+        (Contact::Touch(held), InputEvent::TouchUp { id }) if id == held => Step::Lift,
+        (Contact::Touch(_), InputEvent::TouchCancel) => Step::Cancel,
+        (Contact::Tool(held), InputEvent::Tablet(TabletEvent::Axis { tool, axes, .. }))
+            if tool.id == held =>
+        {
+            Step::Move(axes.x, axes.y)
+        }
+        (Contact::Tool(held), InputEvent::Tablet(TabletEvent::Tip { tool, down, .. }))
+            if tool.id == held && !down =>
+        {
+            Step::Lift
+        }
+        (
+            Contact::Tool(held),
+            InputEvent::Tablet(TabletEvent::Proximity {
+                tool,
+                entered: false,
+                ..
+            }),
+        ) if tool.id == held => Step::Cancel,
+        _ => return (false, Some(event)),
+    };
+    let dragging = hub.dragging.is_some() || hub.resizing.is_some() || hub.swap_dragging.is_some();
+    match step {
+        Step::Move(x, y) if dragging => (false, Some(InputEvent::PointerMotion { x, y })),
+        Step::Move(..) => {
+            // The drag ended another way: the contact is ordinary input
+            // again (a finger the drag took is no longer routed).
+            hub.contact_drag = None;
+            (false, Some(event))
+        }
+        // Its client was told the tip lifted when the drag began.
+        Step::Lift => {
+            hub.contact_drag = None;
+            (dragging, None)
+        }
+        Step::Cancel => {
+            hub.contact_drag = None;
+            (dragging, Some(event))
+        }
+    }
+}
 
 /// Follows which keys and buttons are down. Answers whether `event` belongs
 /// to a press the lock screen got, so nobody else may see it.

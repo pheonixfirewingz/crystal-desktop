@@ -930,6 +930,8 @@ pub(super) fn commit_surface(
 
 /// Largest client pointer image, in buffer pixels per side.
 const MAX_CURSOR_PIXELS: u32 = 512;
+/// Cursor images one client keeps: at most this many MiB.
+const MAX_CURSOR_IMAGES: usize = 8;
 
 /// Applies a commit to a cursor-role surface: the image is copied (SHM or
 /// single-pixel; a dma-buf shows the arrow), the buffer released, and the
@@ -971,7 +973,27 @@ fn commit_cursor(
             };
             connection.send(buffer_id, 0, Arguments::new())?;
             match &image {
-                Some(image) => context.cursor_images.insert(surface_id, image.clone()),
+                Some(image) => {
+                    // A client switching between a few cursor surfaces
+                    // keeps their images; more evict one that is not
+                    // showing.
+                    if context.cursor_images.len() >= MAX_CURSOR_IMAGES
+                        && !context.cursor_images.contains_key(&surface_id)
+                    {
+                        let showing = context.input.locked().cursor_surface.and_then(
+                            |(client, surface, _)| (client == context.client_id).then_some(surface),
+                        );
+                        let evict = context
+                            .cursor_images
+                            .keys()
+                            .copied()
+                            .find(|&id| Some(id) != showing);
+                        if let Some(evict) = evict {
+                            context.cursor_images.remove(&evict);
+                        }
+                    }
+                    context.cursor_images.insert(surface_id, image.clone())
+                }
                 None => context.cursor_images.remove(&surface_id),
             };
             image

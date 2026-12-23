@@ -5,8 +5,8 @@
 
 use super::input::{hit_window, queue_input, set_keyboard_focus};
 use super::{
-    ClientContext, InputHub, Object, RoutedInput, SurfaceKind, SurfaceRole, SurfaceSnapshot,
-    next_serial, protocol_error, read_new_id, to_buffer_space, to_fixed,
+    ClientContext, Contact, InputHub, Object, RoutedInput, SurfaceKind, SurfaceRole,
+    SurfaceSnapshot, next_serial, protocol_error, read_new_id, to_buffer_space, to_fixed,
 };
 use crate::sync::Locked;
 use crystal_sys::input::{TabletAxes, TabletEvent, TabletTool, TabletToolKind, tablet_axis};
@@ -38,6 +38,8 @@ struct ToolState {
     focus: Option<(u64, u32, f64, f64)>,
     /// The tip is down: the tool keeps its window until it lifts.
     down: bool,
+    /// Where the tool is (logical).
+    at: (f64, f64),
 }
 
 impl Hub {
@@ -171,6 +173,7 @@ pub(super) fn route(hub: &mut InputHub, surfaces: &mut Vec<SurfaceSnapshot>, eve
                 device,
                 focus: None,
                 down: false,
+                at: (axes.x, axes.y),
             });
             motion(hub, surfaces, device, tool, axes);
             frame(hub, tool.id);
@@ -274,6 +277,7 @@ fn motion(
     }
     if let Some(state) = hub.tablets.tools.get_mut(&tool.id) {
         state.focus = focus;
+        state.at = (axes.x, axes.y);
     }
     let Some((client, surface, origin_x, origin_y)) = focus else {
         return;
@@ -313,6 +317,25 @@ pub(super) fn target(
         x - local_x,
         y - local_y,
     ))
+}
+
+/// Where `tool` is while its tip is down on a window of `client`.
+pub(super) fn held_at(hub: &InputHub, tool: u64, client: u64) -> Option<(f64, f64)> {
+    let state = hub.tablets.tools.get(&tool)?;
+    (state.down && state.focus.is_some_and(|(c, ..)| c == client)).then_some(state.at)
+}
+
+/// A window drag takes `tool` over: its client is told the tip lifted.
+pub(super) fn lift_for_drag(hub: &mut InputHub, tool: u64) {
+    let Some(state) = hub.tablets.tools.get_mut(&tool) else {
+        return;
+    };
+    state.down = false;
+    if let Some((client, ..)) = state.focus {
+        let routed = Routed::Tip { tool, down: false };
+        queue_input(hub, client, RoutedInput::Tablet(routed));
+        queue_input(hub, client, RoutedInput::Tablet(Routed::Frame { tool }));
+    }
 }
 
 fn send_out(hub: &mut InputHub, client: u64, tool: u64) {
@@ -565,6 +588,9 @@ pub(super) fn send(
         }
         Routed::Tip { tool, down } => {
             let serial = down.then(|| next_serial(context));
+            if let Some(serial) = serial {
+                context.last_contact_serial = Some((serial, Contact::Tool(tool)));
+            }
             for id in tool_objects(context, tool) {
                 match serial {
                     Some(serial) => connection.send(id, 8, Arguments::new().uint(serial))?,

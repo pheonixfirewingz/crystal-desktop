@@ -3,8 +3,8 @@
 use super::clipboard_send::{self, Payload};
 use super::subsurface;
 use super::{
-    Buffer, CaptureRequest, ClientContext, ClipboardCapture, ClipboardEvent, DESKTOP_CLIENT,
-    DataSourceUse, DmabufPlane, DmabufSupport, DragDescriptor, DraggedToplevel,
+    Buffer, CaptureRequest, ClientContext, ClipboardCapture, ClipboardEvent, Contact,
+    DESKTOP_CLIENT, DataSourceUse, DmabufPlane, DmabufSupport, DragDescriptor, DraggedToplevel,
     GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER, GLOBAL_BACKGROUND_EFFECT,
     GLOBAL_COLOR_MANAGER, GLOBAL_COLOR_REPRESENTATION, GLOBAL_COMMIT_TIMING, GLOBAL_COMPOSITOR,
     GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL,
@@ -1232,13 +1232,21 @@ pub(super) fn dispatch(
                     0
                 };
                 let xdg = *xdg_surface;
-                // Only in answer to a button press the client got and whose
-                // button is still down: a late request must not start a
-                // drag that no release ends.
+                // Only in answer to a button press, touch, or pen tip the
+                // client got and that is still down: a late request must
+                // not start a drag that no release ends.
+                let by = if context.last_pointer_button_serial == Some(serial) {
+                    Some(None)
+                } else {
+                    context
+                        .last_contact_serial
+                        .filter(|&(down, _)| down == serial)
+                        .map(|(_, contact)| Some(contact))
+                };
                 if let Some(surface) = xdg_role_surface(objects, xdg)
-                    && context.last_pointer_button_serial == Some(serial)
+                    && let Some(contact) = by
                 {
-                    begin_client_drag(context, surface, message.opcode == 6, edges);
+                    begin_client_drag(context, surface, message.opcode == 6, edges, contact);
                 }
             }
             7 | 8 => {
@@ -5485,7 +5493,15 @@ pub(super) fn apply_toplevel_icon(
 /// `xdg_toplevel.move` / `resize`: a client-drawn title bar or border
 /// was pressed, so start the same drag Crystal's own decorations start.
 /// `edges` uses the protocol's bits (top 1, bottom 2, left 4, right 8).
-fn begin_client_drag(context: &ClientContext<'_>, surface: u32, resize: bool, edges: u32) {
+/// `contact` is the finger or pen tip that pressed, `None` for a pointer
+/// button: the drag then follows it until it lifts.
+fn begin_client_drag(
+    context: &ClientContext<'_>,
+    surface: u32,
+    resize: bool,
+    edges: u32,
+    contact: Option<Contact>,
+) {
     let id = (context.client_id, surface);
     let surfaces = context.shared.locked();
     let mut hub = context.input.locked();
@@ -5495,16 +5511,42 @@ fn begin_client_drag(context: &ClientContext<'_>, surface: u32, resize: bool, ed
     else {
         return;
     };
-    let held = hub.client_buttons.iter().any(|&(client, _)| client == id.0);
-    if hub.wm.is_phone() || window.fullscreen || !held {
+    let held = match contact {
+        None => hub
+            .client_buttons
+            .iter()
+            .any(|&(client, _)| client == id.0)
+            .then_some((hub.pointer_x, hub.pointer_y)),
+        Some(Contact::Touch(touch)) => hub
+            .touch_points
+            .get(&touch)
+            .filter(|point| point.client == id.0)
+            .map(|point| point.at),
+        Some(Contact::Tool(tool)) => super::tablet::held_at(&hub, tool, id.0),
+    };
+    let Some((px, py)) = held else {
+        return;
+    };
+    if hub.wm.is_phone() || window.fullscreen {
         return;
     }
-    let (px, py) = (hub.pointer_x, hub.pointer_y);
+    if resize && (hub.wm.is_window_tiled(id) || window.maximized) {
+        return;
+    }
+    // The finger or pen takes the pointer's place for the drag.
+    if let Some(contact) = contact {
+        hub.pointer_x = px;
+        hub.pointer_y = py;
+        hub.contact_drag = Some(contact);
+        match contact {
+            Contact::Touch(touch) => {
+                hub.touch_points.remove(&touch);
+            }
+            Contact::Tool(tool) => super::tablet::lift_for_drag(&mut hub, tool),
+        }
+    }
     let tiled = hub.wm.is_window_tiled(id);
     if resize {
-        if tiled || window.maximized {
-            return;
-        }
         let start = content_rect(window);
         begin_resize(&mut hub, id, (px, py), start, ResizeEdges::from_xdg(edges));
     } else if tiled {
@@ -5521,7 +5563,7 @@ fn begin_client_drag(context: &ClientContext<'_>, surface: u32, resize: bool, ed
             snap_target: None,
         });
     }
-    // The drag owns the pointer until the button is released.
+    // The drag owns the pointer until the button (or contact) is released.
     update_pointer_focus(&mut hub, None);
 }
 
