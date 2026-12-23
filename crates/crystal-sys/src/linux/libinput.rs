@@ -491,8 +491,9 @@ pub struct InputSession {
     tablets: Vec<(*mut c_void, u32)>,
     next_tablet: u32,
     /// Retained tools, numbered for the session (a tool without a serial
-    /// is only told apart by its `libinput_tablet_tool`).
-    tools: Vec<(*mut c_void, TabletTool)>,
+    /// is only told apart by its `libinput_tablet_tool`), and whether each
+    /// is in range: one in range is never forgotten.
+    tools: Vec<(*mut c_void, TabletTool, bool)>,
     next_tool: u64,
     /// Tablet arrivals and departures read while events were discarded.
     pending: Vec<SeatEvent>,
@@ -802,10 +803,16 @@ impl InputSession {
         }));
     }
 
-    /// The session's description of `tool`, retained the first time.
-    fn tool(&mut self, tool: *mut c_void) -> Option<TabletTool> {
-        if let Some(&(_, known)) = self.tools.iter().find(|&&(t, _)| t == tool) {
-            return Some(known);
+    /// The session's description of `tool`, retained the first time, and
+    /// now `in_range` or not. None when every retained tool is in range.
+    fn tool(&mut self, tool: *mut c_void, in_range: bool) -> Option<TabletTool> {
+        if let Some((_, known, range)) = self.tools.iter_mut().find(|(t, ..)| *t == tool) {
+            *range = in_range;
+            return Some(*known);
+        }
+        let evict = self.tools.iter().position(|&(.., range)| !range);
+        if self.tools.len() >= MAX_TOOLS && evict.is_none() {
+            return None;
         }
         // SAFETY: `tool` is the live tool of the current tablet event; every
         // getter is valid on it.
@@ -841,12 +848,14 @@ impl InputSession {
                 hardware_id: (self.api.tablet_tool_get_tool_id)(tool),
                 axes,
             };
-            if self.tools.len() >= MAX_TOOLS {
-                let (old, _) = self.tools.remove(0);
+            if self.tools.len() >= MAX_TOOLS
+                && let Some(evict) = evict
+            {
+                let (old, ..) = self.tools.remove(evict);
                 (self.api.tablet_tool_unref)(old);
             }
             (self.api.tablet_tool_ref)(tool);
-            self.tools.push((tool, known));
+            self.tools.push((tool, known, in_range));
             self.next_tool += 1;
             Some(known)
         }
@@ -863,7 +872,9 @@ impl InputSession {
             if ev.is_null() {
                 return None;
             }
-            let tool = self.tool((self.api.event_tablet_tool_get_tool)(ev))?;
+            let in_range = kind != LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY
+                || (self.api.event_tablet_tool_get_proximity_state)(ev) != 0;
+            let tool = self.tool((self.api.event_tablet_tool_get_tool)(ev), in_range)?;
             let api = self.api;
             let grid = f64::from(TOUCH_GRID);
             let changed = |has: unsafe extern "C" fn(*mut c_void) -> c_int, bit: u8| {
@@ -1114,7 +1125,7 @@ impl Drop for InputSession {
         // SAFETY: release all retained device references before tearing down
         // the libinput and udev contexts.
         unsafe {
-            for (tool, _) in self.tools.drain(..) {
+            for (tool, ..) in self.tools.drain(..) {
                 (self.api.tablet_tool_unref)(tool);
             }
             for dev in self.devices.drain(..) {

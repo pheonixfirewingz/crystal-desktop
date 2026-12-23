@@ -4,9 +4,13 @@
 # members of the `input` group could type or point.
 #
 # Unlike the `input` group, the ACL is held by the foreground session only:
-# logind removes it on a VT switch or logout, so background sessions and
-# other users cannot read keystrokes. Runs before 73-seat-late.rules, which
-# applies the uaccess tag.
+# logind removes it on a VT switch or logout, so a background session cannot
+# open a device afterwards. The ACL only governs opening: logind revokes the
+# open descriptors it handed out itself, not these, so a descriptor opened
+# while the session was in front keeps reading. crystal-comp closes its own
+# devices when its VT goes to the background; other processes of the user
+# are not covered. Runs before 73-seat-late.rules, which applies the uaccess
+# tag.
 ACTION=="remove", GOTO="crystal_input_end"
 SUBSYSTEM=="input", KERNEL=="event*", TAG+="uaccess"
 LABEL="crystal_input_end"

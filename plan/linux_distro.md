@@ -192,8 +192,12 @@ Accounts get the `video` group (backlight, power modes, sleep through
 `90-crystal-power.rules`): `crystal-admin add-user` adds it, and on Crystal
 Linux `crystal-linux-accounts.service` adds it to older accounts at boot.
 They do not get `input`: keyboards and mice come from the seat ACL, which
-only the foreground session holds, so background sessions cannot read
-keystrokes.
+only the foreground session holds, so a background session cannot open
+them. The ACL governs opening only: a descriptor opened while the session
+was in front keeps reading after a VT switch, since logind revokes only
+descriptors it handed out itself. crystal-comp closes its devices when its
+VT goes to the background; other processes of the same user are not
+covered.
 
 ## Installing from the source tree
 

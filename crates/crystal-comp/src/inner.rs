@@ -53,15 +53,15 @@ use self::dispatch::{
     dispatch, move_dragged_toplevel, send_pending_dmabuf_feedback, unmap_surface,
 };
 use self::input::{
-    abandon_gestures, anchor_subsurface, apply_home_gesture, begin_resize, close_panel, close_view,
-    content_rect, end_popup_grab, end_resize, follow_anchors, hit_menu, hit_surface, hit_window,
-    hub_pointer_x, hub_pointer_y, keyboard_target, lock_session, mark_touch, open_alt_tab,
-    open_overview, open_switcher, phone_go_home, pointer_lock_allowed, popup_focus, queue_input,
-    refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
-    route_alt_tab_input, route_overview_input, route_switcher_input, send_resize_configure,
-    set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
-    sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize,
-    toggle_start, track_held, unlock_session, update_pointer_focus,
+    BTN_LEFT, abandon_gestures, anchor_subsurface, apply_home_gesture, begin_resize, close_panel,
+    close_view, contact_drag_input, content_rect, end_popup_grab, end_resize, follow_anchors,
+    hit_menu, hit_surface, hit_window, hub_pointer_x, hub_pointer_y, keyboard_target, lock_session,
+    mark_touch, open_alt_tab, open_overview, open_switcher, phone_go_home, pointer_lock_allowed,
+    popup_focus, queue_input, refresh_resize_hover, refresh_views, release_stale_pointer_lock,
+    resize_hit, route_alt_tab_input, route_overview_input, route_switcher_input,
+    send_resize_configure, set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys,
+    stacked_candidates, sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit,
+    toggle_floating_maximize, toggle_start, track_held, unlock_session, update_pointer_focus,
 };
 
 use self::a11y_dispatch::{
@@ -703,6 +703,24 @@ struct MoveDrag {
     snap_target: Option<SnapTarget>,
 }
 
+/// A finger or tablet tool a client was told went down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Contact {
+    Touch(i32),
+    Tool(u64),
+}
+
+/// A finger down on a window whose client takes touch.
+#[derive(Clone, Copy, Debug)]
+struct TouchPoint {
+    client: u64,
+    surface: u32,
+    /// The surface's origin when the finger landed (logical).
+    origin: (i32, i32),
+    /// Where the finger is now (logical).
+    at: (f64, f64),
+}
+
 #[derive(Default)]
 struct InputHub {
     queues: HashMap<u64, InputQueue>,
@@ -868,7 +886,11 @@ struct InputHub {
     /// anyone else become pointer clicks.
     touch_clients: HashMap<u64, u32>,
     /// Contacts down on a touch client: its window and where it is.
-    touch_points: HashMap<i32, (u64, u32, i32, i32)>,
+    touch_points: HashMap<i32, TouchPoint>,
+    /// The finger or pen tip moving or resizing a window for its client
+    /// (`xdg_toplevel.move` / `resize` named its down): its motion drives
+    /// the drag and lifting it ends the drag.
+    contact_drag: Option<Contact>,
     /// Clients whose touch points changed since the last `wl_touch.frame`.
     touch_dirty: Vec<u64>,
     /// Drawing tablets and the tools in range.
@@ -2583,6 +2605,9 @@ impl InnerServer {
             } else {
                 unlock_session(&mut hub);
             }
+            // Windows are suspended while locked and resume at unlock.
+            sync_surfaces_into_wm(&mut hub, &surfaces);
+            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
             (hub.pointer_x, hub.pointer_y)
         };
         if !locked {
@@ -2622,6 +2647,19 @@ impl InnerServer {
     }
 
     fn route_input(&self, event: InputEvent) {
+        let (release, event) = contact_drag_input(&mut self.input.locked(), event);
+        if release {
+            self.route_event(InputEvent::PointerButton {
+                button: BTN_LEFT,
+                pressed: false,
+            });
+        }
+        if let Some(event) = event {
+            self.route_event(event);
+        }
+    }
+
+    fn route_event(&self, event: InputEvent) {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let now = Instant::now();
         let mut surfaces = self.surfaces.locked();
@@ -2982,7 +3020,6 @@ impl InnerServer {
                 }
             }
             InputEvent::PointerButton { button, pressed } => {
-                const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
                 // A click outside the client holding a popup grab closes
                 // its popups and goes nowhere else (xdg_popup.grab).
@@ -3471,8 +3508,15 @@ impl InnerServer {
                     return;
                 }
                 let origin = ((x - local_x) as i32, (y - local_y) as i32);
-                hub.touch_points
-                    .insert(id, (client, surface, origin.0, origin.1));
+                hub.touch_points.insert(
+                    id,
+                    TouchPoint {
+                        client,
+                        surface,
+                        origin,
+                        at: (x, y),
+                    },
+                );
                 // A touch raises and focuses its window, as a click does.
                 if let Some(index) = surfaces.iter().position(|window| {
                     window.client_id == client
@@ -3497,15 +3541,22 @@ impl InnerServer {
                 );
             }
             InputEvent::TouchMotion { id, x, y } => {
-                if let Some(&(client, surface, origin_x, origin_y)) = hub.touch_points.get(&id) {
-                    let (x, y) = (x - f64::from(origin_x), y - f64::from(origin_y));
+                if let Some(point) = hub.touch_points.get_mut(&id) {
+                    point.at = (x, y);
+                    let TouchPoint {
+                        client,
+                        surface,
+                        origin,
+                        ..
+                    } = *point;
+                    let (x, y) = (x - f64::from(origin.0), y - f64::from(origin.1));
                     let routed = RoutedInput::TouchMotion { id, surface, x, y };
                     mark_touch(&mut hub, client);
                     queue_input(&mut hub, client, routed);
                 }
             }
             InputEvent::TouchUp { id } => {
-                if let Some((client, ..)) = hub.touch_points.remove(&id) {
+                if let Some(TouchPoint { client, .. }) = hub.touch_points.remove(&id) {
                     mark_touch(&mut hub, client);
                     queue_input(&mut hub, client, RoutedInput::TouchUp { id });
                 }
@@ -3515,7 +3566,7 @@ impl InnerServer {
                 let cancel = event == InputEvent::TouchCancel;
                 let mut clients = std::mem::take(&mut hub.touch_dirty);
                 if cancel {
-                    clients.extend(hub.touch_points.drain().map(|(_, (client, ..))| client));
+                    clients.extend(hub.touch_points.drain().map(|(_, point)| point.client));
                     clients.sort_unstable();
                     clients.dedup();
                 }
@@ -4290,6 +4341,8 @@ enum Object {
     ForeignImported {
         v2: bool,
         window: Option<wm::WindowId>,
+        /// The handle it was imported by, which it lives as long as.
+        handle: String,
     },
     XdgOutputManager {
         version: u32,
@@ -4848,6 +4901,12 @@ struct ClientContext<'a> {
     shared: &'a Arc<Mutex<Vec<SurfaceSnapshot>>>,
     serial: u32,
     last_pointer_button_serial: Option<u32>,
+    /// The serial of the last `wl_touch.down` or tablet tool `down` this
+    /// client got, and the finger or tool: `xdg_toplevel.move` may name it.
+    last_contact_serial: Option<(u32, Contact)>,
+    /// Touch points this client was told went down; only their motion and
+    /// up follow.
+    touch_ids: Vec<i32>,
     /// The serial of the last key press this client got, which an
     /// `xdg_activation_token_v1` may name.
     last_key_serial: Option<u32>,
@@ -5054,6 +5113,8 @@ fn serve_client_with_security(
         shared: &shared,
         serial: 1,
         last_pointer_button_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
         last_key_serial: None,
         last_pointer_enter_serial: None,
         fifo: fifo::Fifo::default(),
@@ -5411,8 +5472,10 @@ fn forget_input(hub: &mut InputHub, client_id: u64) {
     hub.window_tags.retain(|id, _| id.0 != client_id);
     hub.session_bindings.retain(|id, _| id.0 != client_id);
     hub.session_owners.retain(|_, owner| *owner != client_id);
+    hub.attention.retain(|&(client, _)| client != client_id);
     hub.touch_clients.remove(&client_id);
-    hub.touch_points.retain(|_, point| point.0 != client_id);
+    hub.touch_points
+        .retain(|_, point| point.client != client_id);
     hub.touch_dirty.retain(|&client| client != client_id);
     hub.tablets.client_gone(client_id);
     if hub
