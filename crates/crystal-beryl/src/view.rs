@@ -14,8 +14,8 @@ use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Button, Chip, Dialog, Divider, EditorPointer, Icon, IconButton, Label, Prompt, TabItem, Tabs,
-    TextArea, empty_state,
+    Button, Chip, Dialog, Divider, EditorPointer, FieldBox, Icon, IconButton, Label, Prompt,
+    TabItem, Tabs, TextArea, empty_state,
 };
 
 const SIDEBAR_WIDTH: f32 = 228.0;
@@ -29,12 +29,7 @@ fn editor_node(editor: &TextArea, target: FocusTarget) -> Node<Message> {
             Message::EditorPointer(EditorPointer::Scroll(3)),
             |f: f32| Message::EditorPointer(EditorPointer::ScrollTo(f)),
         ),
-        FocusTarget::SidebarFilter => editor.node(
-            |p: Point| Message::FilterPointer(EditorPointer::Press(p)),
-            |p: Point| Message::FilterPointer(EditorPointer::Drag(p)),
-            Message::Noop,
-            Message::Noop,
-        ),
+        FocusTarget::SidebarFilter => editor.node_with(Message::FilterPointer),
         FocusTarget::FindQuery => editor.node(
             |p: Point| Message::FindQueryPointer(EditorPointer::Press(p)),
             |p: Point| Message::FindQueryPointer(EditorPointer::Drag(p)),
@@ -47,12 +42,7 @@ fn editor_node(editor: &TextArea, target: FocusTarget) -> Node<Message> {
             Message::Noop,
             Message::Noop,
         ),
-        FocusTarget::PromptField => editor.node(
-            |p: Point| Message::PromptPointer(EditorPointer::Press(p)),
-            |p: Point| Message::PromptPointer(EditorPointer::Drag(p)),
-            Message::Noop,
-            Message::Noop,
-        ),
+        FocusTarget::PromptField => editor.node_with(Message::PromptPointer),
     }
 }
 
@@ -62,43 +52,11 @@ fn input_box(
     active: bool,
     placeholder: &str,
 ) -> Node<Message> {
-    let empty = field.with_text(str::is_empty);
-    let inner = editor_node(field, target)
-        .glass(WidgetGlass::None)
-        .fill_width()
-        .fill_height();
-    let content = if empty && !placeholder.is_empty() {
-        Node::stack(
-            Stack::new(vec![
-                Node::label(
-                    Label::new(placeholder)
-                        .with_color(ColorToken::Text3)
-                        .with_style(TextStyle::body().with_size(13.0))
-                        .ellipsis(true),
-                )
-                .padding(Insets::xy(8.0, 7.0))
-                .fill_width(),
-                inner,
-            ])
-            .with_align(Align::Stretch, Align::Stretch),
-        )
-        .fill_width()
-        .fill_height()
-    } else {
-        inner
-    };
-    Node::panel_box(
-        PanelBox::new(content)
-            .with_background(ColorToken::Window2)
-            .with_border(if active {
-                ColorToken::Accent
-            } else {
-                ColorToken::Edge
-            })
-            .with_radii(Radii::uniform(8.0)),
-    )
-    .height_px(32.0)
-    .fill_width()
+    FieldBox::new(editor_node(field, target))
+        .focused(active)
+        .placeholder(field, placeholder)
+        .height(32.0)
+        .node()
 }
 
 fn toolbar_icon(
@@ -148,19 +106,9 @@ impl Beryl {
         }
         top_stack.push(body);
 
-        let main_layout = if self.drag_over {
-            Node::panel_box(
-                PanelBox::new(Node::column(Column::new(top_stack)))
-                    .with_radii(Radii::ZERO)
-                    .with_border(ColorToken::Accent),
-            )
+        let main_layout = Node::column(Column::new(top_stack))
             .fill_width()
-            .fill_height()
-        } else {
-            Node::column(Column::new(top_stack))
-                .fill_width()
-                .fill_height()
-        };
+            .fill_height();
 
         let Some(overlay) = &self.overlay else {
             return main_layout;

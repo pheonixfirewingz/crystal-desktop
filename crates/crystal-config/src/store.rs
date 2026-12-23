@@ -4,6 +4,7 @@ use crate::{Config, ConfigError};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -28,7 +29,7 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
 #[derive(Debug)]
 pub struct ConfigStore {
     path: PathBuf,
-    current: Config,
+    current: Arc<Config>,
 }
 
 impl ConfigStore {
@@ -45,7 +46,13 @@ impl ConfigStore {
             Ok(current) => (current, None),
             Err(error) => (environment_defaults(), Some(error)),
         };
-        Ok((Self { path, current }, error))
+        Ok((
+            Self {
+                path,
+                current: Arc::new(current),
+            },
+            error,
+        ))
     }
 
     /// Opens `path`, writing the locale's defaults there first when it does
@@ -58,11 +65,19 @@ impl ConfigStore {
     /// parse.
     pub fn open(path: PathBuf) -> Result<Self, ConfigError> {
         let current = read_or_create(&path)??;
-        Ok(Self { path, current })
+        Ok(Self {
+            path,
+            current: Arc::new(current),
+        })
     }
 
     /// The last valid configuration.
     pub fn current(&self) -> &Config {
+        &self.current
+    }
+
+    /// The last valid configuration, shared rather than copied.
+    pub fn shared(&self) -> &Arc<Config> {
         &self.current
     }
 
@@ -82,11 +97,11 @@ impl ConfigStore {
     /// on disk may already have been replaced.
     pub fn save(&mut self, config: Config) -> Result<(), ConfigError> {
         let bytes = config.to_validated_json()?;
-        if config == self.current {
+        if config == *self.current {
             return Ok(());
         }
         atomic_write(&self.path, &bytes)?;
-        self.current = config;
+        self.current = Arc::new(config);
         Ok(())
     }
 
@@ -97,10 +112,10 @@ impl ConfigStore {
     /// Any read or parse error; the last valid configuration is kept.
     pub fn reload(&mut self) -> Result<bool, ConfigError> {
         let candidate = Config::parse(&std::fs::read(&self.path)?)?;
-        if candidate == self.current {
+        if candidate == *self.current {
             return Ok(false);
         }
-        self.current = candidate;
+        self.current = Arc::new(candidate);
         Ok(true)
     }
 }

@@ -33,6 +33,7 @@ memory rules come from `CLAUDE.md` and override everything here.
 ```
 crates/crystal-ui/
   src/lib.rs         App trait, run loop, window
+  src/config.rs      the session configuration the runner follows
   src/client.rs      Wayland client: one connection, many surfaces
   src/geom.rs        Rect, Size, Insets, logical/physical scale
   src/tree.rs        retained widget tree, stable ids, dirty flags
@@ -83,23 +84,66 @@ loop {
   Apps register their own descriptors (a PTY, inotify, netlink) through
   `App::sources()`.
 - The only timer is the earliest deadline among running animations,
-  banner/long-press timers the app owns, and app deadlines. With no
-  deadline, the loop sleeps with no timeout.
+  banner/long-press timers the app owns, the focused field's caret blink,
+  and app deadlines. With no deadline, the loop sleeps with no timeout.
 - Rendering waits for the compositor's frame callback, so a hidden or
   unchanged window draws nothing.
+- `run_with_options` returns large freed allocations to the system
+  (`crystal_sys::process::return_large_allocations`), so an app's `main`
+  does not.
 
 ```rust
 pub trait App {
     type Msg;
     fn view(&self, cx: &mut ViewCx<Self::Msg>) -> Node;  // build or diff the tree
     fn update(&mut self, msg: Self::Msg, cx: &mut UpdateCx) -> Redraw;
-    fn sources(&self) -> &[Source] { &[] }                // extra fds to poll
+    fn sources(&self) -> SourceSet<'_>;                   // extra fds to poll
+    fn on_config(&mut self, config: &Settings, cx: &mut UpdateCx) -> Redraw;
+    fn on_config_error(&mut self, error: &ConfigError, cx: &mut UpdateCx) -> Redraw;
+    fn accepts_files(&self) -> bool;                      // false
+    fn on_files(&mut self, paths: Vec<PathBuf>, cx: &mut UpdateCx) -> Redraw;
+    // … and the other hooks, each with a default
 }
 ```
 
 `view` runs only when the app reports a change. Its result is diffed
 against the retained tree by widget id, so only nodes that really changed
 are marked dirty.
+
+### What the runner does for every app
+
+- **Configuration.** An app passes a `config::Settings` in
+  `RunOptions::config` (`Settings::open()` for the session file). The
+  runner watches the file in its own poll set, reloads it, and applies
+  the shared preferences to every surface, including ones opened later:
+  text size, bold text, reduced transparency, the double-click time, and
+  the motion policy. Then it calls `App::on_config` once right after
+  `init` and again after every change. A change is a reload that differs,
+  a damaged file that parses again, or a `Settings::save` (or `reload`)
+  through any clone of the handle, which the runner sees after the
+  current callback without waiting for the file watch. A file that no
+  longer parses calls `App::on_config_error` and keeps the last valid
+  configuration; `Settings::file_is_valid` says whether the file parsed
+  when last read or written. Apps keep a clone of the
+  `Settings` to read or save it later; clones share one store and one
+  `Arc<Config>`. Without `RunOptions::config` (the greeter, capture,
+  tests) the runner reads no file.
+- **Motion.** `config::animations_disabled()` is the only reader of
+  `CRYSTAL_DISABLE_ANIMATIONS` and `--no-animations`.
+  `config::motion_policy` combines it with `animations` and power saver;
+  apps that run their own tweens take the policy from
+  `Settings::motion_policy`. While motion is off, carets do not blink.
+- **Caret blink.** The runner ticks the focused field (the one last
+  given `set_focus(true)`) itself. It blinks for 10 s after the last
+  input, then stays on; with no focused field, or with motion off, there
+  is no blink deadline.
+- **Dropped files.** An app whose `accepts_files` is true gets
+  `text/uri-list` drags accepted for it, an accent outline around its
+  primary surface while one hovers, and the dropped paths in
+  `on_files`. The outline is a border on a panel that always wraps the
+  primary view, so a hover repaints only the border. The `on_drag_*`
+  and `on_drop` hooks stay for apps with their own drag and drop
+  (Lattice).
 
 ## GPU content
 
@@ -173,6 +217,12 @@ anything themselves.
   come from the font's `tnum` alternates where present.
 - Editing (`TextField`, `TextArea`): caret, selection, clipboard through
   `crystal-ui::client`, word and line motion, undo for the last 100 edits.
+  `node_with(fn(EditorPointer) -> Msg)` builds an editor's node with one
+  message for presses and drags (and, multi-line only, the wheel).
+  `FieldBox` draws a single-line field's box: the `Window2` fill, an
+  `Edge` border that turns `Accent` while focused, an optional leading
+  icon, and a placeholder while the field is empty (`prompt_field` uses
+  it).
 
 ## Icons
 
@@ -239,9 +289,10 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
 
 - Writes go to a same-directory temporary file, then fsync, atomic rename,
   and a parent-directory fsync.
-- Readers watch the file with inotify and apply changes live. A malformed
-  edit keeps the last valid configuration and shows a configuration-error
-  notification.
+- Readers watch the file with inotify and apply changes live (apps
+  through the runner, see "What the runner does for every app"). A
+  malformed edit keeps the last valid configuration and shows a
+  configuration-error notification.
 - `crystal-refract` flags edit the same store for scripts and tests, for
   example `--accent '#00d4ff' --blur 12`, `--banner-seconds 8`,
   `--notifications crystal.onyx off`, or `--night-light on`.
@@ -259,8 +310,9 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
 - Only the motions in the spec's motion table, all with one ease-out curve.
   Each animation is a deadline the loop wakes for. When the last one ends,
   the loop sleeps again.
-- `reduce_motion`, power saver, and the `animations` config set every
-  duration to zero.
+- `reduce_motion`, power saver, the `animations` config,
+  `CRYSTAL_DISABLE_ANIMATIONS`, and `--no-animations` set every duration
+  to zero. The runner applies the policy to every surface itself.
 
 ## Accessibility and input
 

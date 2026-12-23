@@ -41,8 +41,7 @@ pub enum Msg {
     ToggleA11yMenu,
     ToggleA11y(&'static str),
     ToggleWifi,
-    FieldPress(Point),
-    FieldDrag(Point),
+    Field(EditorPointer),
     Noop,
     /// First-run setup: a row of the current step's list, Next, Back,
     /// a privacy switch, a press in field `n`, show/hide field `n`, Wi-Fi.
@@ -646,7 +645,7 @@ impl Greeter {
         if !self.people.is_empty() && self.step != Step::Starting {
             let input_node = self
                 .field
-                .node(Msg::FieldPress, Msg::FieldDrag, Msg::Noop, Msg::Noop)
+                .node_with(Msg::Field)
                 .glass(WidgetGlass::None)
                 .fill_height();
             let field_inner = if is_secret {
@@ -975,12 +974,7 @@ impl App for Greeter {
                 self.send(&["wifi", "toggle"]);
                 self.network = read_network();
             }
-            Msg::FieldPress(point) | Msg::FieldDrag(point) => {
-                let event = if matches!(msg, Msg::FieldPress(_)) {
-                    EditorPointer::Press(point)
-                } else {
-                    EditorPointer::Drag(point)
-                };
+            Msg::Field(event) => {
                 return self.field.pointer(event, cx.modifiers().shift);
             }
             Msg::Noop
@@ -1014,13 +1008,10 @@ impl App for Greeter {
 
     fn next_deadline(&self) -> Option<Instant> {
         self.next_minute
-            .into_iter()
-            .chain(self.field.deadline())
-            .min()
     }
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
-        let mut redraw = self.field.tick(now);
+        let mut redraw = Redraw::None;
         if self.next_minute.is_some_and(|at| at <= now) {
             (self.clock, self.next_minute) = read_clock(self.clock_24h);
             self.network = read_network();

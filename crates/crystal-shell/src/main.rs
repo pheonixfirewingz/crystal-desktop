@@ -37,11 +37,12 @@ use crystal_ui::runner::{self, Launch};
 use crystal_ui::wallpaper;
 
 use apps::AppEntry;
-use crystal_config::{ConfigStore, ConfigWatcher, QuickSettings};
+use crystal_config::{ConfigError, QuickSettings};
 use crystal_renderer::Theme;
 use crystal_sys::fd::{AsFd, OwnedFd, RawFd};
 use crystal_ui::anim::{BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION};
 use crystal_ui::appicon::IconFile;
+use crystal_ui::config::Settings;
 use crystal_ui::event::{Key, KeyEvent, PointerButton};
 use crystal_ui::geom::{Point, Size};
 use crystal_ui::tree::Node;
@@ -274,7 +275,6 @@ const CLOSED_DISMISSED: u32 = 2;
 const APP_RUNNING: u32 = 1;
 const APP_ACTIVE: u32 = 2;
 
-const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
 const SOURCE_PULSE: u32 = 3;
 const SOURCE_NOTIFY: u32 = 4;
@@ -668,15 +668,13 @@ pub struct Shell {
     /// The last theme the compositor sent, and the look exported from it.
     theme_tokens: Option<crystal_renderer::Tokens>,
     exported_look: Option<theme_export::Look>,
-    config: ConfigStore,
-    config_watcher: ConfigWatcher,
+    config: Settings,
     apps_watcher: Option<AppWatcher>,
     config_error: Option<String>,
     applied_quick: QuickSettings,
     /// The variables handed to children and the session, once set.
     applied_environment: Option<Vec<(&'static str, Option<String>)>>,
     deterministic: bool,
-    animations_env: bool,
     system_session: bool,
     pub apps: Vec<AppEntry>,
     pub windows: Vec<Window>,
@@ -824,15 +822,11 @@ impl Shell {
     }
 
     fn animations(&self) -> bool {
-        self.animations_env && self.config.current().motion_enabled()
+        self.motion_policy().enabled()
     }
 
     fn motion_policy(&self) -> MotionPolicy {
-        MotionPolicy {
-            animations: self.animations(),
-            reduce_motion: false,
-            power_saver: self.quick().power_saver,
-        }
+        self.config.motion_policy()
     }
 
     pub fn panel(&self) -> Option<Panel> {
@@ -1153,46 +1147,44 @@ impl Shell {
             });
     }
 
-    fn reload_config(&mut self, cx: &mut UpdateCx) {
+    /// A configuration from the runner: read from disk, or saved here.
+    fn reload_config(&mut self, config: &Settings, cx: &mut UpdateCx) {
         let layout_before = self
             .config
             .current()
             .preference("window_layout", "")
             .to_owned();
-        match self.config.reload() {
-            Ok(changed) => {
-                self.config_error = None;
-                if changed {
-                    self.apply_quick_from_config();
-                    let location = self.config.current().preference("location", "off") == "on";
-                    if let Some(radios) = &mut self.radios {
-                        radios.set_location(location);
-                    }
-                    let layout = self.config.current().preference("window_layout", "");
-                    if layout != layout_before
-                        && let Some(mode) = Layout::from_name(layout)
-                    {
-                        self.set_layout(mode, cx);
-                    }
-                    self.status
-                        .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
-                    self.status.refresh_sink();
-                    self.status.refresh_backlight();
-                    self.load_pin_logos();
-                    self.invalidate_chrome(cx);
-                }
-            }
-            Err(error) => {
-                self.config_error = Some(format!(
-                    "{error}. The last valid configuration remains active."
-                ));
-            }
+        let changed = self.config.current() != config.current();
+        self.config = config.clone();
+        if config.file_is_valid() {
+            self.config_error = None;
         }
-        // After the reload: both follow the new values.
+        if changed {
+            self.apply_quick_from_config();
+            let location = self.config.current().preference("location", "off") == "on";
+            if let Some(radios) = &mut self.radios {
+                radios.set_location(location);
+            }
+            let layout = self.config.current().preference("window_layout", "");
+            if layout != layout_before
+                && let Some(mode) = Layout::from_name(layout)
+            {
+                self.set_layout(mode, cx);
+            }
+            self.status
+                .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
+            self.status.refresh_sink();
+            self.status.refresh_backlight();
+            self.load_pin_logos();
+            self.invalidate_chrome(cx);
+        }
+        self.follow_config(cx);
+    }
+
+    /// After a reload, good or not: what follows the configuration.
+    fn follow_config(&mut self, cx: &mut UpdateCx) {
         self.export_look();
         self.apply_environment();
-        cx.set_motion_policy(self.motion_policy());
-        cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
         self.sync_lock_info(cx);
         self.sync_config_error(cx);
@@ -3713,7 +3705,6 @@ impl Shell {
                 }
                 start::Action::PowerSaver => {
                     self.save_quick(|quick| quick.power_saver = !quick.power_saver);
-                    cx.set_motion_policy(self.motion_policy());
                 }
                 start::Action::BlockSleep => {
                     self.save_quick(|quick| quick.block_sleep = !quick.block_sleep);
@@ -4152,8 +4143,6 @@ impl App for Shell {
         }
         self.status
             .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
-        cx.set_motion_policy(self.motion_policy());
-        cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
         self.load_pin_logos();
         // The history from before a shell restart, unread counts aside.
@@ -4421,7 +4410,6 @@ impl App for Shell {
                         cx,
                     );
                 }
-                cx.set_motion_policy(self.motion_policy());
                 self.invalidate_chrome(cx);
                 if self.panel() == Some(Panel::Centre) {
                     cx.invalidate_surface(CENTRE, Redraw::View);
@@ -4878,7 +4866,6 @@ impl App for Shell {
 
     fn sources(&self) -> SourceSet<'_> {
         let mut sources = SourceSet::new();
-        sources.push(Source::new(SOURCE_CONFIG, self.config_watcher.as_fd()));
         if let Some(watcher) = &self.apps_watcher {
             sources.push(Source::new(SOURCE_APPS, watcher.as_fd()));
         }
@@ -4937,6 +4924,19 @@ impl App for Shell {
         sources
     }
 
+    fn on_config(&mut self, config: &Settings, cx: &mut UpdateCx) -> Redraw {
+        self.reload_config(config, cx);
+        Redraw::View
+    }
+
+    fn on_config_error(&mut self, error: &ConfigError, cx: &mut UpdateCx) -> Redraw {
+        self.config_error = Some(format!(
+            "{error}. The last valid configuration remains active."
+        ));
+        self.follow_config(cx);
+        Redraw::View
+    }
+
     fn on_source(&mut self, source_id: u32, cx: &mut UpdateCx) -> Redraw {
         match source_id {
             SOURCE_SEARCH => {
@@ -4946,14 +4946,6 @@ impl App for Shell {
                     cx.invalidate_surface(START, Redraw::View);
                 }
                 Redraw::None
-            }
-            SOURCE_CONFIG => {
-                match self.config_watcher.changed() {
-                    Ok(true) => self.reload_config(cx),
-                    Ok(false) => return Redraw::None,
-                    Err(error) => eprintln!("crystal-shell: config watch failed: {error}"),
-                }
-                Redraw::View
             }
             SOURCE_APPS => {
                 if let Some(watcher) = &mut self.apps_watcher {
@@ -5311,8 +5303,6 @@ impl App for Shell {
 }
 
 fn main() -> Result<()> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let fd: RawFd = std::env::var("CRYSTAL_SHELL_FD")?.parse()?;
     // crystal-comp passes its authenticated socket; apps launched by the
     // shell must never inherit it (it is taken close-on-exec).
@@ -5323,8 +5313,7 @@ fn main() -> Result<()> {
     let mut first_usage = usage::Usage::default();
     first_usage.sample(&apps, deterministic);
     eprintln!("crystal-shell: discovered {} applications", apps.len());
-    let (config, config_error) = ConfigStore::open_resilient(crystal_config::config_path()?)?;
-    let config_watcher = ConfigWatcher::new(config.path())?;
+    let (config, config_error) = Settings::open()?;
     let notification_waker = Arc::new(crystal_sys::poll::Waker::new()?);
     let notification_filter = Arc::new(crystal_ui::dbus::NotificationFilter::default());
     let (notification_tx, notification_rx) = std::sync::mpsc::channel();
@@ -5390,13 +5379,11 @@ fn main() -> Result<()> {
         theme_tokens: None,
         exported_look: None,
         applied_environment: None,
-        config,
-        config_watcher,
+        config: config.clone(),
         apps_watcher: (!deterministic).then(AppWatcher::open).flatten(),
         config_error: config_error.map(|e| e.to_string()),
         applied_quick,
         deterministic,
-        animations_env: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_none(),
         system_session: std::env::var_os("CRYSTAL_SYSTEM_SESSION").is_some(),
         apps,
         windows: Vec::new(),
@@ -5486,6 +5473,7 @@ fn main() -> Result<()> {
     };
     let options = RunOptions {
         stream: Some(Arc::new(stream)),
+        config: Some(config),
         ..RunOptions::default()
     };
     crystal_ui::run_with_options(

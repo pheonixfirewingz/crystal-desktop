@@ -478,6 +478,7 @@ pub(super) fn run(app: Lattice) -> io::Result<()> {
         },
         RunOptions {
             stream: Some(Arc::new(stream)),
+            config: Some(app.config.clone()),
             ..RunOptions::default()
         },
         app,

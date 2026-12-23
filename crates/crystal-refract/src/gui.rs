@@ -1,9 +1,9 @@
 use crate::admin::SecretString;
 use crate::updates::PackageSource;
-use crystal_config::{Config, ConfigStore, ConfigWatcher, config_path};
-use crystal_sys::fd::AsFd;
+use crystal_config::{Config, ConfigError};
 use crystal_ui::anim::{MotionPolicy, POPOVER_DURATION, Tween};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
+use crystal_ui::config::Settings;
 use crystal_ui::dbus::nm::{EapMethod, Join, Secret, Security, SignIn};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point};
@@ -23,7 +23,7 @@ use crystal_ui::widgets::{
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PREVIEW_SOURCE: u32 = 10;
@@ -113,11 +113,6 @@ const ID_STATUS: WidgetId = WidgetId::from_str("refract.status");
 const ID_CONTENT: WidgetId = WidgetId::from_str("refract.content");
 const ID_OVERLAY: WidgetId = WidgetId::from_str("refract.overlay");
 
-fn animations_disabled_by_env() -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    *DISABLED.get_or_init(|| std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some())
-}
-
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -128,21 +123,6 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         return false;
     }
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
-
-fn is_theme_key(key: &str) -> bool {
-    matches!(
-        key,
-        "accent"
-            | "glass"
-            | "motion"
-            | "power_saver"
-            | "text_size"
-            | "bold_text"
-            | "contrast"
-            | "wallpaper"
-            | "wallpaper_schedule"
-    )
 }
 
 /// The active custom wallpaper's thumbnail, decoded on a background thread
@@ -379,8 +359,7 @@ pub enum Msg {
     RemoveDevice(String),
     Confirm,
     Cancel,
-    FieldPress(Point),
-    FieldDrag(Point),
+    Field(EditorPointer),
     /// A press or drag in form field `0`, `1`, …
     FormPress(usize, Point),
     FormDrag(usize, Point),
@@ -562,8 +541,7 @@ const VPN_FILES: FileFilter = FileFilter {
 };
 
 pub struct Refract {
-    pub store: ConfigStore,
-    watch: ConfigWatcher,
+    pub store: Settings,
     history: Vec<Page>,
     index: usize,
     phone_stack: PushStack<Page>,
@@ -606,9 +584,8 @@ pub struct Refract {
 }
 
 pub fn run(page: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    let (store, status) = ConfigStore::open_resilient(config_path()?)?;
+    let (store, status) = Settings::open()?;
     let status = status.map(|e| e.to_string());
-    let watch = ConfigWatcher::new(store.path())?;
     let page_id = match page {
         Some("desktop") | None => Page::Appearance,
         Some("power") => Page::Battery,
@@ -617,12 +594,13 @@ pub fn run(page: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
             Page::from_id(requested).ok_or_else(|| format!("unknown Refract page: {requested}"))?
         }
     };
-    let app = Refract::new(store, watch, page_id, page.is_none(), status);
+    let app = Refract::new(store.clone(), page_id, page.is_none(), status);
     crystal_ui::run_with_options(
         SurfaceSpec::toplevel("Refract — Settings", "crystal.refract", (880, 620))
             .with_min_size(280, 120),
         crystal_ui::RunOptions {
             ui_font_only: true,
+            config: Some(store),
             ..Default::default()
         },
         app,
@@ -631,13 +609,7 @@ pub fn run(page: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl Refract {
-    fn new(
-        store: ConfigStore,
-        watch: ConfigWatcher,
-        page: Page,
-        phone_list: bool,
-        status: Option<String>,
-    ) -> Self {
+    fn new(store: Settings, page: Page, phone_list: bool, status: Option<String>) -> Self {
         let name = std::env::var("USER")
             .ok()
             .filter(|name| !name.is_empty())
@@ -646,7 +618,6 @@ impl Refract {
         avatar.refresh();
         Self {
             store,
-            watch,
             history: vec![page],
             index: 0,
             phone_stack: PushStack::new((!phone_list).then_some(page)),
@@ -685,12 +656,7 @@ impl Refract {
     }
 
     pub(crate) fn motion_policy(&self) -> MotionPolicy {
-        let config = self.store.current();
-        MotionPolicy {
-            animations: config.animations && !animations_disabled_by_env(),
-            power_saver: config.quick.power_saver,
-            ..MotionPolicy::default()
-        }
+        self.store.motion_policy()
     }
 
     pub(crate) fn switch(&self, key: &str, on: bool, msg: Msg) -> Node<Msg> {
@@ -1220,7 +1186,7 @@ impl Refract {
         );
     }
 
-    fn confirm_dialog(&mut self, cx: &mut UpdateCx) {
+    fn confirm_dialog(&mut self) {
         let text = self.field.as_ref().map(TextField::take_text);
         let Some(dialog) = self.dialog.take() else {
             return;
@@ -1344,7 +1310,7 @@ impl Refract {
                     self.open_proxy(key, Some(error.into()), Some(text));
                     return;
                 }
-                self.save(key, text, cx);
+                self.save(key, text);
             }
             Dialog::Pairing => {
                 self.status = self
@@ -1694,10 +1660,7 @@ impl Refract {
     fn dialog_view(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
         use crystal_ui::dbus::bluez::AgentRequest;
         let dialog = self.dialog.as_ref()?;
-        let field = self
-            .field
-            .as_ref()
-            .map(|field| field.node(Msg::FieldPress, Msg::FieldDrag, Msg::Noop, Msg::Noop));
+        let field = self.field.as_ref().map(|field| field.node_with(Msg::Field));
         let cancel = ("Cancel".to_owned(), Msg::Cancel);
         let (title, message, icon, confirm): (String, Option<String>, IconName, Option<&str>) =
             match dialog {
@@ -2249,7 +2212,7 @@ impl Refract {
         self.chooser = Some(FileChooser::new(&title, confirm, filter, start.as_deref()));
     }
 
-    fn chooser_event(&mut self, event: FileChooserEvent, cx: &mut UpdateCx) -> Redraw {
+    fn chooser_event(&mut self, event: FileChooserEvent) -> Redraw {
         match event {
             FileChooserEvent::Unchanged => return Redraw::None,
             FileChooserEvent::Changed => {}
@@ -2271,17 +2234,17 @@ impl Refract {
                         return Redraw::View;
                     }
                     ChooserTarget::DefaultWallpaper => {
-                        self.save("wallpaper", value.clone(), cx);
+                        self.save("wallpaper", value.clone());
                     }
                     ChooserTarget::ScheduleRule(index) => {
-                        self.mutate_config(cx, |c| {
+                        self.mutate_config(|c| {
                             if let Some(rule) = c.wallpaper_schedule.rules.get_mut(index) {
                                 rule.wallpaper.clone_from(&value);
                             }
                         });
                     }
                     ChooserTarget::NewRule { name, when } => {
-                        self.mutate_config(cx, |c| {
+                        self.mutate_config(|c| {
                             if c.wallpaper_schedule
                                 .upsert_rule(crystal_config::WallpaperRule {
                                     name,
@@ -2309,7 +2272,7 @@ impl Refract {
         Redraw::View
     }
 
-    fn mutate_config(&mut self, cx: &mut UpdateCx, edit: impl FnOnce(&mut Config)) {
+    fn mutate_config(&mut self, edit: impl FnOnce(&mut Config)) {
         let result = (|| {
             self.store.reload()?;
             let mut c = self.store.current().clone();
@@ -2320,10 +2283,9 @@ impl Refract {
             Ok::<_, crystal_config::ConfigError>(())
         })();
         self.status = result.err().map(|e| e.to_string());
-        self.apply_theme(cx);
     }
 
-    fn auto_match_wallpapers(&mut self, cx: &mut UpdateCx) {
+    fn auto_match_wallpapers(&mut self) {
         let Some(dir) = Self::pictures_wallpapers_dir() else {
             self.status = Some("Pictures directory not found.".into());
             return;
@@ -2343,7 +2305,7 @@ impl Refract {
             return;
         }
         let count = discovered.len();
-        self.mutate_config(cx, |c| {
+        self.mutate_config(|c| {
             for rule in discovered {
                 let _ = c.wallpaper_schedule.upsert_rule(rule);
             }
@@ -2369,13 +2331,7 @@ impl Refract {
         });
     }
 
-    fn apply_theme(&self, cx: &mut UpdateCx) {
-        let config = self.store.current();
-        cx.apply_accessibility(config);
-        cx.set_motion_policy(self.motion_policy());
-    }
-
-    fn save(&mut self, key: &str, value: String, cx: &mut UpdateCx) {
+    fn save(&mut self, key: &str, value: String) {
         let result = (|| {
             self.store.reload()?;
             let mut c = self.store.current().clone();
@@ -2401,9 +2357,6 @@ impl Refract {
             }
             Err(e) => Some(e.to_string()),
         };
-        if is_theme_key(key) {
-            self.apply_theme(cx);
-        }
     }
 }
 
@@ -2522,8 +2475,18 @@ fn apply(c: &mut Config, key: &str, value: String) {
 impl App for Refract {
     type Msg = Msg;
 
-    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
-        self.apply_theme(cx);
+    fn on_config(&mut self, config: &Settings, _: &mut UpdateCx) -> Redraw {
+        let changed = self.store.current() != config.current();
+        self.store = config.clone();
+        if !changed {
+            return Redraw::None;
+        }
+        self.sync_custom_preview(self.page() == Page::Wallpaper);
+        Redraw::View
+    }
+
+    fn on_config_error(&mut self, error: &ConfigError, _: &mut UpdateCx) -> Redraw {
+        self.status = Some(error.to_string());
         Redraw::View
     }
 
@@ -2760,7 +2723,7 @@ impl App for Refract {
             }
             Msg::SetRuleSpan(index, span) => {
                 self.selected_rule_span = None;
-                self.mutate_config(cx, |c| {
+                self.mutate_config(|c| {
                     if let Some(rule) = c.wallpaper_schedule.rules.get_mut(index)
                         && let crystal_config::WallpaperWindow::Holiday { span: current, .. } =
                             &mut rule.when
@@ -2772,7 +2735,7 @@ impl App for Refract {
             }
             Msg::ToggleRule(index) => {
                 let mut next_on = None;
-                self.mutate_config(cx, |c| {
+                self.mutate_config(|c| {
                     if let Some(rule) = c.wallpaper_schedule.rules.get_mut(index) {
                         rule.enabled = !rule.enabled;
                         next_on = Some(rule.enabled);
@@ -2785,7 +2748,7 @@ impl App for Refract {
             }
             Msg::RemoveRule(index) => {
                 self.selected_rule_span = None;
-                self.mutate_config(cx, |c| {
+                self.mutate_config(|c| {
                     if index < c.wallpaper_schedule.rules.len() {
                         c.wallpaper_schedule.rules.remove(index);
                     }
@@ -2793,7 +2756,7 @@ impl App for Refract {
                 needs_sync = true;
             }
             Msg::AutoMatchWallpapers => {
-                self.auto_match_wallpapers(cx);
+                self.auto_match_wallpapers();
                 needs_sync = true;
             }
             Msg::Chooser(msg) => {
@@ -2801,7 +2764,7 @@ impl App for Refract {
                     return Redraw::None;
                 };
                 let event = chooser.update(msg);
-                return self.chooser_event(event, cx);
+                return self.chooser_event(event);
             }
             Msg::OtherNetwork => self.open_hidden_network(Security::Psk, None, String::new()),
             Msg::Slide(key, value) => {
@@ -2824,7 +2787,7 @@ impl App for Refract {
                             .err()
                             .map(|e| e.to_string());
                     } else {
-                        self.save(key, value.to_string(), cx);
+                        self.save(key, value.to_string());
                     }
                 }
             }
@@ -2832,7 +2795,7 @@ impl App for Refract {
             Msg::Allow(id, on) => {
                 let switch_key = format!("allow:{id}");
                 self.animate_switch(&switch_key, on);
-                self.save(&switch_key, if on { "on" } else { "off" }.into(), cx);
+                self.save(&switch_key, if on { "on" } else { "off" }.into());
             }
             Msg::Set(key, value) => {
                 self.selected = None;
@@ -2859,7 +2822,7 @@ impl App for Refract {
                 // Without Location services Crystal forgets where it was;
                 // Night Light falls back to the time zone's coordinates.
                 if key == "location" && value == "off" {
-                    self.save("night_light_location", String::new(), cx);
+                    self.save("night_light_location", String::new());
                 }
                 if key == "default_files" && !value.is_empty() && !self.hardware.is_deterministic()
                 {
@@ -2872,7 +2835,7 @@ impl App for Refract {
                 }
                 match result {
                     Some(result) => self.status = result.err().map(|e| e.to_string()),
-                    None => self.save(key, value, cx),
+                    None => self.save(key, value),
                 }
                 if matches!(key, "wallpaper" | "wallpaper_schedule") {
                     needs_sync = true;
@@ -2908,7 +2871,7 @@ impl App for Refract {
                     && let Some(id) = id
                     && self.store.current().preference("vpn", "") != id
                 {
-                    self.save("vpn", id, cx);
+                    self.save("vpn", id);
                 }
             }
             Msg::RemoveVpn(path) => {
@@ -2937,7 +2900,7 @@ impl App for Refract {
                     .map(|e| e.to_string());
             }
             Msg::RemoveDevice(path) => self.open_dialog(Dialog::RemoveDevice(path), None),
-            Msg::Confirm => self.confirm_dialog(cx),
+            Msg::Confirm => self.confirm_dialog(),
             Msg::Cancel => self.close_dialog(),
             Msg::FormPress(index, point) | Msg::FormDrag(index, point) => {
                 if index != self.form_focus {
@@ -2954,14 +2917,9 @@ impl App for Refract {
                 field.pointer(event, cx.modifiers().shift);
                 return Redraw::View;
             }
-            Msg::FieldPress(point) | Msg::FieldDrag(point) => {
+            Msg::Field(event) => {
                 let Some(field) = &self.field else {
                     return Redraw::None;
-                };
-                let event = if matches!(msg, Msg::FieldPress(_)) {
-                    EditorPointer::Press(point)
-                } else {
-                    EditorPointer::Drag(point)
                 };
                 return field.pointer(event, cx.modifiers().shift);
             }
@@ -3211,8 +3169,6 @@ impl App for Refract {
         self.next_minute
             .into_iter()
             .chain(self.next_animation_deadline())
-            .chain(self.field.as_ref().and_then(|field| field.deadline()))
-            .chain(self.form.iter().filter_map(|(_, field)| field.deadline()))
             .chain(
                 self.hardware
                     .storage
@@ -3229,15 +3185,7 @@ impl App for Refract {
     }
 
     fn on_deadline(&mut self, now: std::time::Instant, _: &mut UpdateCx) -> Redraw {
-        let mut redraw = self
-            .field
-            .as_ref()
-            .map_or(Redraw::None, |field| field.tick(now));
-        for (_, field) in &self.form {
-            if field.tick(now) != Redraw::None {
-                redraw = Redraw::View;
-            }
-        }
+        let mut redraw = Redraw::None;
         if self.has_active_animations() {
             self.anim_now = now;
             self.switches.retain(|_, tween| tween.is_active(now));
@@ -3289,7 +3237,7 @@ impl App for Refract {
         }
         if let Some(chooser) = &mut self.chooser {
             let event = chooser.key(key);
-            return Some(self.chooser_event(event, cx));
+            return Some(self.chooser_event(event));
         }
         if self.dialog.is_some() {
             match key.key {
@@ -3343,7 +3291,7 @@ impl App for Refract {
     }
 
     fn sources(&self) -> SourceSet<'_> {
-        let mut sources = SourceSet::single(Source::new(0, self.watch.as_fd()));
+        let mut sources = SourceSet::new();
         self.hardware.sources(&mut sources);
         if let Some(loader) = &self.preview_loader {
             sources.push(Source::new(PREVIEW_SOURCE, loader.task.as_fd()));
@@ -3351,7 +3299,7 @@ impl App for Refract {
         sources
     }
 
-    fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+    fn on_source(&mut self, id: u32, _: &mut UpdateCx) -> Redraw {
         if id == PREVIEW_SOURCE {
             if let Some(thumb) = self.preview_loader.as_ref().and_then(|l| l.task.take())
                 && let Some(loader) = self.preview_loader.take()
@@ -3411,21 +3359,7 @@ impl App for Refract {
             }
             return redraw;
         }
-        if !self.watch.changed().unwrap_or(false) {
-            return Redraw::None;
-        }
-        match self.store.reload() {
-            Ok(false) => Redraw::None,
-            Ok(true) => {
-                self.apply_theme(cx);
-                self.sync_custom_preview(self.page() == Page::Wallpaper);
-                Redraw::View
-            }
-            Err(e) => {
-                self.status = Some(e.to_string());
-                Redraw::View
-            }
-        }
+        Redraw::None
     }
 }
 
@@ -3451,9 +3385,8 @@ mod tests {
     fn settings_pages_reconcile_at_both_breakpoints() {
         let path =
             std::env::temp_dir().join(format!("crystal-refract-test-{}", std::process::id()));
-        let store = ConfigStore::open(path.join("config.json")).unwrap();
-        let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, Page::Appearance, false, None);
+        let store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
+        let mut app = Refract::new(Settings::new(store), Page::Appearance, false, None);
         assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 22);
         for (width, height) in [(880, 620), (390, 740)] {
             app.compact = width < 640;
@@ -3481,9 +3414,8 @@ mod tests {
             "crystal-refract-scroll-test-{}",
             std::process::id()
         ));
-        let store = ConfigStore::open(path.join("config.json")).unwrap();
-        let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, Page::Appearance, false, None);
+        let store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
+        let mut app = Refract::new(Settings::new(store), Page::Appearance, false, None);
         let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
             let _ = std::fs::remove_dir_all(path);
             return;
@@ -3536,7 +3468,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);
-        let mut store = ConfigStore::open(path.join("config.json")).unwrap();
+        let mut store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
         let mut config = store.current().clone();
         config.wallpaper_schedule.enabled = true;
         config.wallpaper_schedule.rules = vec![
@@ -3568,8 +3500,7 @@ mod tests {
             },
         ];
         store.save(config).unwrap();
-        let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, Page::Wallpaper, false, None);
+        let mut app = Refract::new(Settings::new(store), Page::Wallpaper, false, None);
         for (width, height) in [(880, 620), (390, 740)] {
             app.compact = width < 640;
             let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
@@ -3589,9 +3520,8 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("crystal-refract-anim-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        let store = ConfigStore::open(path.join("config.json")).unwrap();
-        let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, Page::Appearance, false, None);
+        let store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
+        let mut app = Refract::new(Settings::new(store), Page::Appearance, false, None);
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
 
         // At rest before any interaction, there are no animation wakeups.
@@ -3640,9 +3570,8 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("crystal-refract-about-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        let store = ConfigStore::open(path.join("config.json")).unwrap();
-        let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, Page::About, false, None);
+        let store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
+        let mut app = Refract::new(Settings::new(store), Page::About, false, None);
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
 
         app.hardware.about = Some(crate::about::AboutInfo {

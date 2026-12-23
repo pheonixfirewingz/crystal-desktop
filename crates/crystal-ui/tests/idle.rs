@@ -510,6 +510,7 @@ fn unchanged_window_makes_zero_wakeups_over_10_seconds() {
             ui_font_only: false,
             stats: Some(app_stats),
             stream: None,
+            config: None,
         };
         crystal_ui::run_with_options(
             SurfaceSpec::toplevel("Idle Window", "crystal.test.idle", (480, 320)),
@@ -628,6 +629,7 @@ fn one_run_loop_drives_multiple_surfaces_with_independent_trees() {
             ui_font_only: false,
             stats: Some(app_stats),
             stream: None,
+            config: None,
         };
         crystal_ui::run_with_options(
             SurfaceSpec::toplevel("Main", "crystal.test.main", (480, 320)),
@@ -777,6 +779,7 @@ fn layout_event_overrides_surface_width_breakpoint() {
             ui_font_only: false,
             stats: None,
             stream: None,
+            config: None,
         };
         crystal_ui::run_with_options(
             SurfaceSpec::toplevel("Narrow", "crystal.test.narrow", (480, 320)),

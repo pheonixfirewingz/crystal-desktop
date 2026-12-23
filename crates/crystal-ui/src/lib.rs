@@ -19,6 +19,7 @@ pub mod appicon;
 pub mod apps;
 pub mod autostart;
 pub mod client;
+pub mod config;
 pub mod dbus;
 pub mod dnd;
 pub mod event;
@@ -42,6 +43,7 @@ pub mod widgets;
 use anim::{Animator, MotionPolicy};
 use client::{RuntimeEvent, WaylandRuntime};
 pub use client::{SurfaceId, SurfaceRoleSpec, SurfaceSpec, WireArg};
+use crystal_config::ConfigError;
 use crystal_renderer::{Canvas, GlassRegion, Tokens};
 use crystal_sys::fd::BorrowedFd;
 pub use event::Breakpoint;
@@ -276,10 +278,6 @@ pub struct UpdateCx {
     breakpoint: Option<Breakpoint>,
     quit: bool,
     actions: Vec<SurfaceAction>,
-    motion_policy: Option<MotionPolicy>,
-    text_scale: Option<f32>,
-    bold_text: Option<bool>,
-    reduce_transparency: Option<bool>,
     frame_unseen: bool,
 }
 
@@ -305,10 +303,6 @@ impl UpdateCx {
             breakpoint: None,
             quit: false,
             actions: Vec::new(),
-            motion_policy: None,
-            text_scale: None,
-            bold_text: None,
-            reduce_transparency: None,
             frame_unseen: false,
         }
     }
@@ -549,32 +543,6 @@ impl UpdateCx {
             .any(|action| matches!(action, SurfaceAction::RequestClipboard))
     }
 
-    pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
-        self.motion_policy = Some(policy);
-    }
-
-    /// Apply the shared text and transparency preferences to all app surfaces.
-    pub fn apply_accessibility(&mut self, config: &crystal_config::Config) {
-        self.set_text_scale(crystal_config::text_scale(
-            config.preference("text_size", "Default"),
-        ));
-        self.set_bold_text(config.preference("bold_text", "off") == "on");
-        self.set_reduce_transparency(config.blur == 0 || config.quick.power_saver);
-        event::set_double_click_duration(crystal_config::double_click(config));
-    }
-
-    pub fn set_text_scale(&mut self, scale: f32) {
-        self.text_scale = Some(scale);
-    }
-
-    pub fn set_bold_text(&mut self, bold: bool) {
-        self.bold_text = Some(bold);
-    }
-
-    pub fn set_reduce_transparency(&mut self, reduce: bool) {
-        self.reduce_transparency = Some(reduce);
-    }
-
     pub fn quit(&mut self) {
         self.quit = true;
     }
@@ -619,6 +587,36 @@ pub trait App {
     /// Called when an asynchronous clipboard read completes after
     /// [`UpdateCx::request_clipboard`].
     fn on_clipboard(&mut self, _text: String, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// The session configuration ([`RunOptions::config`]) as first read,
+    /// and again whenever it changes, on disk or through a save. The
+    /// runner has already applied the shared preferences and the motion
+    /// policy to every surface. Called once right after [`Self::init`]. Keep a
+    /// clone of `config` to read or save it later; clones share one store.
+    fn on_config(&mut self, _config: &config::Settings, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::View
+    }
+
+    /// The configuration file changed but does not parse or breaks the
+    /// schema; the last valid configuration stays in effect.
+    fn on_config_error(&mut self, _error: &ConfigError, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// Opts the app into dropped files and folders: the runner accepts
+    /// `text/uri-list` drags itself, outlines the primary surface in the
+    /// accent colour while one hovers, and passes what is dropped to
+    /// [`Self::on_files`]. The `on_drag_*` and [`Self::on_drop`] hooks are
+    /// then not called.
+    fn accepts_files(&self) -> bool {
+        false
+    }
+
+    /// Files or folders were dropped on the app (see
+    /// [`Self::accepts_files`]); `paths` is never empty.
+    fn on_files(&mut self, _paths: Vec<PathBuf>, _cx: &mut UpdateCx) -> Redraw {
         Redraw::None
     }
 
@@ -1301,6 +1299,10 @@ pub struct RunOptions {
     /// An already-connected compositor socket (the trusted shell's inherited
     /// descriptor) used instead of `WAYLAND_DISPLAY`.
     pub stream: Option<Arc<crystal_sys::net::UnixStream>>,
+    /// The session configuration the app follows (see
+    /// [`App::on_config`]). Without it only the session's
+    /// [`config::animations_disabled`] shapes the motion policy.
+    pub config: Option<config::Settings>,
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -1316,6 +1318,7 @@ impl std::fmt::Debug for RunOptions {
             .field("ui_font_only", &self.ui_font_only)
             .field("stats", &self.stats)
             .field("has_stream", &self.stream.is_some())
+            .field("config", &self.config.is_some())
             .finish()
     }
 }
@@ -1332,9 +1335,18 @@ pub fn run_with_options<A: App>(
     mut options: RunOptions,
     mut app: A,
 ) -> io::Result<()> {
+    // Surface buffers are large; give them back to the system when freed.
+    let _ = crystal_sys::process::return_large_allocations();
     if options.stats.is_none() {
         let _ = crystal_sys::process::prefer_efficiency_cores();
     }
+    let mut settings = options.config.take();
+    let mut config_watch = settings
+        .as_ref()
+        .and_then(|settings| crystal_config::ConfigWatcher::new(&settings.path()).ok());
+    let mut look = Look::of(settings.as_ref().map(config::Settings::current));
+    look.apply_globals();
+    let mut file_hover = false;
     let mut runtime = match (options.stream.take(), &options.wayland_socket) {
         (Some(stream), _) => WaylandRuntime::connect_stream(stream.try_clone()?)?,
         (None, Some(path)) => WaylandRuntime::connect_to_path(path)?,
@@ -1372,6 +1384,7 @@ pub fn run_with_options<A: App>(
         let mut st = SurfaceState::new_surface(id, phys_w, phys_h, active_scale, spec.argb, true);
         st.logical_size = (spec.initial_size.0.max(1), spec.initial_size.1.max(1));
         st.apply_tokens(initial_tokens);
+        look.apply(&mut st);
         st.set_output_breakpoint(initial_breakpoint);
         if matches!(
             spec.role,
@@ -1398,8 +1411,15 @@ pub fn run_with_options<A: App>(
         let mut pending_actions = Vec::new();
         let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
         let redraw = app.init(&mut cx);
-        apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+        apply_update_cx(cx, &mut pending_actions, &mut running);
         mark_all(&mut surfaces, redraw);
+        if let Some(settings) = &mut settings {
+            settings.take_change();
+            let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+            let redraw = app.on_config(settings, &mut cx);
+            apply_update_cx(cx, &mut pending_actions, &mut running);
+            mark_all(&mut surfaces, redraw);
+        }
         process_surface_actions(
             &mut runtime,
             &mut surfaces,
@@ -1407,6 +1427,7 @@ pub fn run_with_options<A: App>(
             &mut pending_actions,
             active_scale,
             &mut text,
+            look,
         )?;
     }
 
@@ -1459,7 +1480,7 @@ pub fn run_with_options<A: App>(
                         if let Some(st) = surfaces.get_mut(&surface) {
                             mark_one(st, redraw);
                         }
-                        apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                        apply_update_cx(cx, &mut pending_actions, &mut running);
                     }
                 }
                 RuntimeEvent::Scale { surface, scale } => {
@@ -1480,12 +1501,12 @@ pub fn run_with_options<A: App>(
                                 mark_one(st, redraw);
                                 st.view_dirty = true;
                             }
-                            apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                            apply_update_cx(cx, &mut pending_actions, &mut running);
                         }
                     } else if buffer_surfaces.contains(&surface) {
                         let mut cx = UpdateCx::new(surface);
                         let _ = app.on_configure(surface, Size::ZERO, scale, &text, &mut cx);
-                        apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                        apply_update_cx(cx, &mut pending_actions, &mut running);
                     }
                 }
                 RuntimeEvent::Theme {
@@ -1497,7 +1518,7 @@ pub fn run_with_options<A: App>(
                     }
                     let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                     app.on_theme(&tokens, &mut cx);
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::Theme {
                     surface: Some(sid),
@@ -1519,12 +1540,12 @@ pub fn run_with_options<A: App>(
                     let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                     cx.breakpoint = Some(primary_bp);
                     app.on_breakpoint(primary_bp, &mut cx);
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::Close { surface } | RuntimeEvent::PopupDone { surface } => {
                     let mut cx = UpdateCx::new(surface);
                     app.on_surface_close(surface, &mut cx);
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::Frame { surface } => {
                     if let Some(st) = surfaces.get_mut(&surface) {
@@ -1535,7 +1556,7 @@ pub fn run_with_options<A: App>(
                     if let Some(st) = surfaces.get_mut(&surface) {
                         mark_one(st, redraw);
                     }
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::PointerEnter { surface, x, y }
                 | RuntimeEvent::PointerMotion { surface, x, y }
@@ -1569,7 +1590,7 @@ pub fn run_with_options<A: App>(
                             &mut cx,
                         );
                         app_redraw = app_redraw.max(redraw);
-                        apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                        apply_update_cx(cx, &mut pending_actions, &mut running);
                     }
                 }
                 RuntimeEvent::PointerEnter { surface, x, y } => {
@@ -1697,7 +1718,7 @@ pub fn run_with_options<A: App>(
                     if let Some(st) = surfaces.get_mut(&surface) {
                         mark_one(st, redraw);
                     }
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::Modifiers {
                     depressed,
@@ -1791,7 +1812,7 @@ pub fn run_with_options<A: App>(
                     let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                     let redraw = app.on_protocol(opcode, &body, &mut cx);
                     app_redraw = app_redraw.max(redraw);
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::DragEnter {
                     surface,
@@ -1805,12 +1826,26 @@ pub fn run_with_options<A: App>(
                     cx.pointer = Some(point);
                     cx.modifiers = modifiers;
                     cx.breakpoint = surfaces.get(&surface).map(|st| st.breakpoint());
-                    let redraw =
-                        app.on_drag_enter(surface, point, &mime_types, source_actions, &mut cx);
+                    let redraw = if app.accepts_files() {
+                        let files = mime_types.iter().any(|mime| mime == dnd::MIME_URI_LIST);
+                        if files {
+                            cx.accept_drag(
+                                Some(dnd::MIME_URI_LIST.to_owned()),
+                                dnd::action::COPY,
+                                dnd::action::COPY,
+                            );
+                        } else {
+                            cx.accept_drag(None, dnd::action::NONE, dnd::action::NONE);
+                        }
+                        set_file_hover(&mut file_hover, files, &mut surfaces);
+                        Redraw::None
+                    } else {
+                        app.on_drag_enter(surface, point, &mime_types, source_actions, &mut cx)
+                    };
                     if let Some(st) = surfaces.get_mut(&surface) {
                         mark_one(st, redraw);
                     }
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::DragMotion { surface, x, y } => {
                     let point = Point::new(x as f32, y as f32);
@@ -1818,28 +1853,37 @@ pub fn run_with_options<A: App>(
                     cx.pointer = Some(point);
                     cx.modifiers = modifiers;
                     cx.breakpoint = surfaces.get(&surface).map(|st| st.breakpoint());
-                    let redraw = app.on_drag_motion(surface, point, &mut cx);
+                    let redraw = if app.accepts_files() {
+                        Redraw::None
+                    } else {
+                        app.on_drag_motion(surface, point, &mut cx)
+                    };
                     if let Some(st) = surfaces.get_mut(&surface) {
                         mark_one(st, redraw);
                     }
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::DragLeave { surface } => {
                     let mut cx = UpdateCx::new(surface);
                     cx.modifiers = modifiers;
                     cx.breakpoint = surfaces.get(&surface).map(|st| st.breakpoint());
-                    let redraw = app.on_drag_leave(surface, &mut cx);
+                    let redraw = if app.accepts_files() {
+                        set_file_hover(&mut file_hover, false, &mut surfaces);
+                        Redraw::None
+                    } else {
+                        app.on_drag_leave(surface, &mut cx)
+                    };
                     if let Some(st) = surfaces.get_mut(&surface) {
                         mark_one(st, redraw);
                     }
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::DragFinished { cancelled, action } => {
                     let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                     cx.modifiers = modifiers;
                     let redraw = app.on_drag_finished(cancelled, action, &mut cx);
                     app_redraw = app_redraw.max(redraw);
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::TextInput {
                     delete,
@@ -1900,7 +1944,7 @@ pub fn run_with_options<A: App>(
                     let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                     let redraw = app.on_clipboard(clip_text, &mut cx);
                     app_redraw = app_redraw.max(redraw);
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    apply_update_cx(cx, &mut pending_actions, &mut running);
                 }
                 Ok(None) => {}
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
@@ -1922,30 +1966,63 @@ pub fn run_with_options<A: App>(
                 cx.breakpoint = surfaces
                     .get(&drop_payload.surface)
                     .map(|st| st.breakpoint());
-                let redraw = app.on_drop(
-                    drop_payload.surface,
-                    point,
-                    drop_payload.action,
-                    paths,
-                    &mut cx,
-                );
+                let redraw = if app.accepts_files() {
+                    set_file_hover(&mut file_hover, false, &mut surfaces);
+                    if paths.is_empty() {
+                        Redraw::None
+                    } else {
+                        app.on_files(paths, &mut cx)
+                    }
+                } else {
+                    app.on_drop(
+                        drop_payload.surface,
+                        point,
+                        drop_payload.action,
+                        paths,
+                        &mut cx,
+                    )
+                };
                 if let Some(st) = surfaces.get_mut(&drop_payload.surface) {
                     mark_one(st, redraw);
                 }
-                apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                apply_update_cx(cx, &mut pending_actions, &mut running);
             }
             Ok(None) => {}
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
             Err(error) => return Err(error),
         }
 
-        // 2. Dispatch ready App::sources().
+        // 2. Reload a changed configuration, then dispatch ready
+        //    App::sources() (they follow the watcher in the poll set).
+        let first_app_source = usize::from(config_watch.is_some());
+        if first_app_source == 1
+            && last_wait.is_extra_ready(0)
+            && let (Some(watch), Some(settings)) = (&mut config_watch, &mut settings)
+        {
+            match watch.changed() {
+                Ok(true) => match settings.reload() {
+                    Ok(_) => {}
+                    Err(error) => {
+                        let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+                        let redraw = app.on_config_error(&error, &mut cx);
+                        app_redraw = app_redraw.max(redraw);
+                        apply_update_cx(cx, &mut pending_actions, &mut running);
+                    }
+                },
+                Ok(false) => {}
+                Err(error) => {
+                    // A watch that cannot be read would wake the loop forever.
+                    eprintln!("crystal-ui: configuration watch failed: {error}");
+                    config_watch = None;
+                }
+            }
+        }
         for (i, source_id) in extra_source_ids.iter().copied().enumerate() {
-            if last_wait.is_extra_ready(i) {
+            if last_wait.is_extra_ready(first_app_source + i) {
                 let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                 let redraw = app.on_source(source_id, &mut cx);
                 app_redraw = app_redraw.max(redraw);
-                apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                apply_update_cx(cx, &mut pending_actions, &mut running);
             }
         }
 
@@ -1960,7 +2037,7 @@ pub fn run_with_options<A: App>(
                 .is_some_and(|st| st.frame_pending);
             let redraw = app.on_deadline(now, &mut cx);
             app_redraw = app_redraw.max(redraw);
-            apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+            apply_update_cx(cx, &mut pending_actions, &mut running);
         }
 
         if let Some((surface, key)) = key_repeat.due(now) {
@@ -1992,8 +2069,33 @@ pub fn run_with_options<A: App>(
                 let mut cx = UpdateCx::new(surface);
                 app_redraw =
                     app_redraw.max(app.on_buffer_long_press(surface, press.origin, &mut cx));
-                apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                apply_update_cx(cx, &mut pending_actions, &mut running);
             }
+        }
+
+        // The focused field's caret blinks without the app.
+        if let Some(field) = widgets::input_field()
+            && field.deadline().is_some_and(|due| now >= due)
+        {
+            app_redraw = app_redraw.max(field.tick(now));
+        }
+
+        // A configuration read from disk or saved by the app this turn.
+        if let Some(settings) = &mut settings
+            && settings.take_change()
+        {
+            let next = Look::of(Some(settings.current()));
+            if next != look {
+                look = next;
+                look.apply_globals();
+                for st in surfaces.values_mut() {
+                    look.apply(st);
+                }
+            }
+            let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+            let redraw = app.on_config(settings, &mut cx);
+            app_redraw = app_redraw.max(redraw);
+            apply_update_cx(cx, &mut pending_actions, &mut running);
         }
 
         let surface_ids: Vec<SurfaceId> = surfaces.keys().copied().collect();
@@ -2030,6 +2132,7 @@ pub fn run_with_options<A: App>(
             &mut pending_actions,
             active_scale,
             &mut text,
+            look,
         )?;
 
         if !running {
@@ -2048,7 +2151,10 @@ pub fn run_with_options<A: App>(
                     motion_policy: st.motion_policy,
                     _marker: PhantomData,
                 };
-                let node = app.view_surface(sid, &mut cx);
+                let mut node = app.view_surface(sid, &mut cx);
+                if sid == SurfaceId::PRIMARY && app.accepts_files() {
+                    node = drop_frame(node, file_hover);
+                }
                 st.reconcile(node);
             }
         }
@@ -2172,6 +2278,9 @@ pub fn run_with_options<A: App>(
         // 6. Compute earliest deadline (None when completely idle).
         let now = Instant::now();
         let mut deadline = app.next_deadline();
+        if let Some(blink) = widgets::input_field().and_then(|field| field.deadline()) {
+            deadline = Some(deadline.map_or(blink, |d| d.min(blink)));
+        }
         if let Some((_, press)) = buffer_long_press {
             deadline = Some(deadline.map_or(press.deadline, |d| d.min(press.deadline)));
         }
@@ -2196,9 +2305,21 @@ pub fn run_with_options<A: App>(
         // 7. Block in `crystal_sys::poll::wait` until next real event or deadline.
         extra_source_ids.clear();
         {
-            let sources = app.sources();
-            extra_source_ids.extend(sources.iter().map(|source| source.id));
-            last_wait = runtime.wait(&sources, timeout)?;
+            let app_sources = app.sources();
+            extra_source_ids.extend(app_sources.iter().map(|source| source.id));
+            last_wait = match &config_watch {
+                Some(watch) => {
+                    let mut sources = SourceSet::single(Source::new(
+                        u32::MAX,
+                        crystal_sys::fd::AsFd::as_fd(watch),
+                    ));
+                    for source in app_sources.iter() {
+                        sources.push(*source);
+                    }
+                    runtime.wait(&sources, timeout)?
+                }
+                None => runtime.wait(&app_sources, timeout)?,
+            };
         }
         if let Some(stats) = &options.stats {
             stats.poll_wakeups.fetch_add(1, Ordering::Relaxed);
@@ -2352,7 +2473,7 @@ fn apply_text_input<A: App>(
         if let Some(st) = surfaces.get_mut(&surface) {
             mark_one(st, redraw);
         }
-        apply_update_cx(cx, surfaces, pending_actions, running);
+        apply_update_cx(cx, pending_actions, running);
     }
 }
 
@@ -2373,7 +2494,7 @@ fn dispatch_key<A: App>(
     {
         mark_one(st, redraw);
     }
-    apply_update_cx(cx, surfaces, pending_actions, running);
+    apply_update_cx(cx, pending_actions, running);
     let msgs = match surfaces.get_mut(&surface) {
         Some(st) if consumed.is_none() => st.input.key(&mut st.tree, event.key, event.pressed),
         _ => Vec::new(),
@@ -2400,7 +2521,7 @@ fn dispatch_messages<A: App>(
         if let Some(st) = surfaces.get_mut(&surface) {
             mark_one(st, redraw);
         }
-        apply_update_cx(cx, surfaces, pending_actions, running);
+        apply_update_cx(cx, pending_actions, running);
     }
 }
 
@@ -2420,42 +2541,92 @@ fn mark_all<Msg>(surfaces: &mut BTreeMap<SurfaceId, SurfaceState<Msg>>, redraw: 
     }
 }
 
-fn apply_update_cx<Msg>(
-    cx: UpdateCx,
-    surfaces: &mut BTreeMap<SurfaceId, SurfaceState<Msg>>,
-    pending_actions: &mut Vec<SurfaceAction>,
-    running: &mut bool,
-) {
+fn apply_update_cx(cx: UpdateCx, pending_actions: &mut Vec<SurfaceAction>, running: &mut bool) {
     if cx.quit {
         *running = false;
     }
-    if let Some(policy) = cx.motion_policy {
-        for st in surfaces.values_mut() {
-            st.motion_policy = policy;
-        }
-    }
-    if let Some(ts) = cx.text_scale {
-        for st in surfaces.values_mut() {
-            if st.theme.set_text_scale(ts) {
-                st.tree.mark_all_layout_dirty();
-            }
-        }
-    }
-    if let Some(bold) = cx.bold_text {
-        for st in surfaces.values_mut() {
-            if st.theme.set_bold_text(bold) {
-                st.tree.mark_all_layout_dirty();
-            }
-        }
-    }
-    if let Some(rt) = cx.reduce_transparency {
-        for st in surfaces.values_mut() {
-            if st.theme.set_reduce_transparency(rt) {
-                st.tree.mark_all_paint_dirty();
-            }
-        }
-    }
     pending_actions.extend(cx.actions);
+}
+
+/// What the session configuration asks of every surface: the motion
+/// policy, and (with a configuration) text size, bold text, and reduced
+/// transparency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    motion: MotionPolicy,
+    text: Option<TextLook>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextLook {
+    scale: f32,
+    bold: bool,
+    reduce_transparency: bool,
+    double_click: Duration,
+}
+
+impl Look {
+    fn of(config: Option<&crystal_config::Config>) -> Self {
+        Self {
+            motion: config::motion_policy(config),
+            text: config.map(|config| TextLook {
+                scale: crystal_config::text_scale(config.preference("text_size", "Default")),
+                bold: config.preference("bold_text", "off") == "on",
+                reduce_transparency: config.blur == 0 || config.quick.power_saver,
+                double_click: crystal_config::double_click(config),
+            }),
+        }
+    }
+
+    /// The parts that are not per surface: caret blinking and the
+    /// double-click time.
+    fn apply_globals(self) {
+        widgets::set_steady_caret(!self.motion.enabled());
+        if let Some(text) = self.text {
+            event::set_double_click_duration(text.double_click);
+        }
+    }
+
+    fn apply<Msg>(self, st: &mut SurfaceState<Msg>) {
+        st.motion_policy = self.motion;
+        let Some(text) = self.text else {
+            return;
+        };
+        let relayout = st.theme.set_text_scale(text.scale) | st.theme.set_bold_text(text.bold);
+        if relayout {
+            st.tree.mark_all_layout_dirty();
+        }
+        if st.theme.set_reduce_transparency(text.reduce_transparency) {
+            st.tree.mark_all_paint_dirty();
+        }
+    }
+}
+
+/// The primary surface's root inside the drop outline, lit while files
+/// hover over the app ([`App::accepts_files`]). Always present, so the
+/// tree keeps its shape and a hover repaints only the border.
+fn drop_frame<Msg>(root: Node<Msg>, hover: bool) -> Node<Msg> {
+    let frame = layout::PanelBox::new(root).with_radii(geom::Radii::ZERO);
+    let frame = if hover {
+        frame.with_border(theme::ColorToken::Accent)
+    } else {
+        frame
+    };
+    Node::panel_box(frame).fill_width().fill_height()
+}
+
+/// Lights or clears the drop outline, rebuilding the primary view only
+/// when it changes.
+fn set_file_hover<Msg>(
+    hover: &mut bool,
+    next: bool,
+    surfaces: &mut BTreeMap<SurfaceId, SurfaceState<Msg>>,
+) {
+    if std::mem::replace(hover, next) != next
+        && let Some(st) = surfaces.get_mut(&SurfaceId::PRIMARY)
+    {
+        st.view_dirty = true;
+    }
 }
 
 fn breakpoint_from_compact(compact: bool) -> Breakpoint {
@@ -2466,6 +2637,7 @@ fn breakpoint_from_compact(compact: bool) -> Breakpoint {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_surface_actions<Msg>(
     runtime: &mut WaylandRuntime,
     surfaces: &mut BTreeMap<SurfaceId, SurfaceState<Msg>>,
@@ -2473,6 +2645,7 @@ fn process_surface_actions<Msg>(
     pending_actions: &mut Vec<SurfaceAction>,
     scale: Scale,
     text: &mut TextEngine,
+    look: Look,
 ) -> io::Result<()> {
     let tokens = runtime.tokens();
     let output_breakpoint = runtime.compact().map(breakpoint_from_compact);
@@ -2487,6 +2660,7 @@ fn process_surface_actions<Msg>(
                     let mut st = SurfaceState::new_surface(id, pw, ph, scale, spec.argb, true);
                     st.logical_size = (spec.initial_size.0.max(1), spec.initial_size.1.max(1));
                     st.apply_tokens(tokens);
+                    look.apply(&mut st);
                     st.set_output_breakpoint(output_breakpoint);
                     if matches!(
                         spec.role,
@@ -2686,5 +2860,93 @@ mod text_input_tests {
         };
         let state = entry_input_state(&entry, SurfaceId::PRIMARY);
         assert_eq!((state.purpose, state.surrounding), (13, None));
+    }
+}
+
+#[cfg(test)]
+mod runner_hook_tests {
+    use super::*;
+
+    #[test]
+    fn the_look_follows_the_configuration() {
+        let mut config = crystal_config::Config {
+            animations: false,
+            ..Default::default()
+        };
+        config
+            .preferences
+            .insert("text_size".into(), "Larger".into());
+        config.preferences.insert("bold_text".into(), "on".into());
+        let look = Look::of(Some(&config));
+        let mut st: SurfaceState<()> =
+            SurfaceState::new(SurfaceId::PRIMARY, 64, 64, Scale::ONE, true);
+        look.apply(&mut st);
+        assert!(!st.motion_policy.enabled());
+        assert!(st.theme.text_scale() > 1.0);
+        // Without a configuration only the session decides, and the
+        // theme is left alone.
+        let bare = Look::of(None);
+        assert!(bare.text.is_none());
+        assert_eq!(bare.motion.enabled(), !config::animations_disabled());
+    }
+
+    #[test]
+    fn the_drop_outline_keeps_the_tree_and_repaints_only_on_change() {
+        let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
+            return;
+        };
+        let mut surface = HeadlessSurface::<()>::new(80, 60, Scale::ONE, font);
+        let view = || Node::label(widgets::Label::new("drop here"));
+        surface.render_node(drop_frame(view(), false));
+        assert!(
+            surface
+                .render_node(drop_frame(view(), false))
+                .damage
+                .is_empty()
+        );
+        assert!(
+            !surface
+                .render_node(drop_frame(view(), true))
+                .damage
+                .is_empty()
+        );
+        assert!(
+            surface
+                .render_node(drop_frame(view(), true))
+                .damage
+                .is_empty()
+        );
+
+        let mut surfaces = BTreeMap::new();
+        let mut st: SurfaceState<()> =
+            SurfaceState::new(SurfaceId::PRIMARY, 8, 8, Scale::ONE, true);
+        st.view_dirty = false;
+        surfaces.insert(SurfaceId::PRIMARY, st);
+        let mut hover = false;
+        set_file_hover(&mut hover, false, &mut surfaces);
+        assert!(!surfaces[&SurfaceId::PRIMARY].view_dirty);
+        set_file_hover(&mut hover, true, &mut surfaces);
+        assert!(hover && surfaces[&SurfaceId::PRIMARY].view_dirty);
+    }
+
+    #[test]
+    fn an_editor_node_wraps_presses_and_drags_in_one_message() {
+        let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
+            return;
+        };
+        let field = widgets::TextField::new("hello".into());
+        let mut surface = HeadlessSurface::new(200, 40, Scale::ONE, font);
+        surface.render_node(field.node_with(Some));
+        surface.pointer_move(20.0, 10.0);
+        let pressed = surface.pointer_button(PointerButton::Left, true);
+        assert!(matches!(
+            pressed.as_slice(),
+            [Some(widgets::EditorPointer::Press(_))]
+        ));
+        let dragged = surface.pointer_move(30.0, 10.0);
+        assert!(matches!(
+            dragged.as_slice(),
+            [Some(widgets::EditorPointer::Drag(_))]
+        ));
     }
 }
