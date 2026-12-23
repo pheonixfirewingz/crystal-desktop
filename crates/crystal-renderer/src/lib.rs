@@ -20,6 +20,8 @@ mod picture;
 mod rect;
 mod shape;
 mod shaper;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_font;
 mod theme;
 pub use bidi::BaseDirection;
 pub(crate) use blend::{

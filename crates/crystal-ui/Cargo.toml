@@ -13,6 +13,7 @@ crystal-renderer = { path = "../crystal-renderer" }
 crystal-wayland = { path = "../crystal-wayland" }
 
 [dev-dependencies]
+crystal-renderer = { path = "../crystal-renderer", features = ["test-fixtures"] }
 crystal-protocol-gen = { path = "../crystal-protocol-gen" }
 png.workspace = true
 

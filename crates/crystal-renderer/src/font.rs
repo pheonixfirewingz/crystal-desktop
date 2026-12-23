@@ -1667,6 +1667,7 @@ pub fn default_fallback_font_paths() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_font::{Bytes, TestFont, rect_outline, single_substitution_gsub};
 
     fn unique_temp_dir(name: &str) -> PathBuf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1866,174 +1867,16 @@ mod tests {
 
     #[test]
     fn tnum_substitutes_tabular_digit_glyphs_and_metrics_match() {
-        fn u16_be(out: &mut Vec<u8>, v: u16) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-        fn i16_be(out: &mut Vec<u8>, v: i16) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-        fn u32_be(out: &mut Vec<u8>, v: u32) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-
         // Glyphs: 0=.notdef, 1=' ', 2='0' (adv 620), 3='1' (adv 380), 4=tnum '0' (adv 550), 5=tnum '1' (adv 550)
-        let mut cmap = Vec::new();
-        u16_be(&mut cmap, 0);
-        u16_be(&mut cmap, 1);
-        u16_be(&mut cmap, 3);
-        u16_be(&mut cmap, 1);
-        u32_be(&mut cmap, 12);
-        let codes: [(u16, u16); 4] = [(0x0020, 1), (0x0030, 2), (0x0031, 3), (0xFFFF, 0)];
-        let seg_count = codes.len() as u16;
-        u16_be(&mut cmap, 4);
-        u16_be(&mut cmap, 16 + seg_count * 8);
-        u16_be(&mut cmap, 0);
-        u16_be(&mut cmap, seg_count * 2);
-        u16_be(&mut cmap, 8);
-        u16_be(&mut cmap, 2);
-        u16_be(&mut cmap, seg_count * 2 - 8);
-        for &(cp, _) in &codes {
-            u16_be(&mut cmap, cp);
-        }
-        u16_be(&mut cmap, 0);
-        for &(cp, _) in &codes {
-            u16_be(&mut cmap, cp);
-        }
-        for &(cp, gid) in &codes {
-            let delta = if cp == 0xFFFF {
-                1i16
-            } else {
-                (gid as i32 - cp as i32) as i16
-            };
-            i16_be(&mut cmap, delta);
-        }
-        for _ in &codes {
-            u16_be(&mut cmap, 0);
-        }
-
-        let mut head = Vec::new();
-        u16_be(&mut head, 1);
-        u16_be(&mut head, 0);
-        u32_be(&mut head, 0x0001_0000);
-        u32_be(&mut head, 0);
-        u32_be(&mut head, 0x5F0F_3CF5);
-        u16_be(&mut head, 0x0003);
-        u16_be(&mut head, 1000);
-        head.extend_from_slice(&[0; 16]);
-        i16_be(&mut head, 0);
-        i16_be(&mut head, 0);
-        i16_be(&mut head, 700);
-        i16_be(&mut head, 700);
-        u16_be(&mut head, 0);
-        u16_be(&mut head, 8);
-        i16_be(&mut head, 2);
-        i16_be(&mut head, 1);
-        i16_be(&mut head, 0);
-
-        let mut hhea = Vec::new();
-        u16_be(&mut hhea, 1);
-        u16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 800);
-        i16_be(&mut hhea, -200);
-        i16_be(&mut hhea, 0);
-        u16_be(&mut hhea, 700);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 700);
-        i16_be(&mut hhea, 1);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 0);
-        hhea.extend_from_slice(&[0; 8]);
-        i16_be(&mut hhea, 0);
-        u16_be(&mut hhea, 6);
-
-        let mut hmtx = Vec::new();
-        for adv in [500u16, 300, 620, 380, 550, 550] {
-            u16_be(&mut hmtx, adv);
-            i16_be(&mut hmtx, 0);
-        }
-
-        let mut maxp = Vec::new();
-        u32_be(&mut maxp, 0x0001_0000);
-        u16_be(&mut maxp, 6);
-        maxp.resize(32, 0);
-
-        let loca = vec![0u8; 7 * 4];
-        let glyf = vec![0u8; 4];
-
-        // GSUB v1.0 with DFLT -> tnum -> SingleSubst Format2 (2 -> 4, 3 -> 5).
-        let mut gsub = Vec::new();
-        u16_be(&mut gsub, 1); // major
-        u16_be(&mut gsub, 0); // minor
-        u16_be(&mut gsub, 10); // scriptListOffset
-        u16_be(&mut gsub, 30); // featureListOffset
-        u16_be(&mut gsub, 44); // lookupListOffset
-        // ScriptList (offset 10, len 20)
-        u16_be(&mut gsub, 1);
-        gsub.extend_from_slice(b"DFLT");
-        u16_be(&mut gsub, 8); // Script offset from ScriptList
-        u16_be(&mut gsub, 4); // defaultLangSysOffset from Script
-        u16_be(&mut gsub, 0); // langSysCount
-        u16_be(&mut gsub, 0); // lookupOrderOffset
-        u16_be(&mut gsub, 0xFFFF); // reqFeatureIndex
-        u16_be(&mut gsub, 1); // featureIndexCount
-        u16_be(&mut gsub, 0); // featureIndices[0]
-        // FeatureList (offset 30, len 14)
-        u16_be(&mut gsub, 1);
-        gsub.extend_from_slice(b"tnum");
-        u16_be(&mut gsub, 8); // Feature offset from FeatureList
-        u16_be(&mut gsub, 0); // featureParamsOffset
-        u16_be(&mut gsub, 1); // lookupIndexCount
-        u16_be(&mut gsub, 0); // lookupListIndices[0]
-        // LookupList (offset 44)
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 4); // Lookup offset from LookupList
-        u16_be(&mut gsub, 1); // lookupType = Single
-        u16_be(&mut gsub, 0); // lookupFlag
-        u16_be(&mut gsub, 1); // subTableCount
-        u16_be(&mut gsub, 8); // subtableOffset from Lookup
-        // SingleSubst Format2
-        u16_be(&mut gsub, 2); // format
-        u16_be(&mut gsub, 10); // coverageOffset
-        u16_be(&mut gsub, 2); // glyphCount
-        u16_be(&mut gsub, 4); // sub for gid 2 ('0')
-        u16_be(&mut gsub, 5); // sub for gid 3 ('1')
-        // Coverage Format1
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 2);
-        u16_be(&mut gsub, 2);
-        u16_be(&mut gsub, 3);
-
-        let tables: [(&[u8; 4], Vec<u8>); 8] = [
-            (b"GSUB", gsub),
-            (b"cmap", cmap),
-            (b"glyf", glyf),
-            (b"head", head),
-            (b"hhea", hhea),
-            (b"hmtx", hmtx),
-            (b"loca", loca),
-            (b"maxp", maxp),
-        ];
-        let mut sfnt = Vec::new();
-        u32_be(&mut sfnt, 0x0001_0000);
-        u16_be(&mut sfnt, tables.len() as u16);
-        u16_be(&mut sfnt, 128);
-        u16_be(&mut sfnt, 3);
-        u16_be(&mut sfnt, 0);
-        let mut offset = 12 + tables.len() * 16;
-        for (tag, data) in &tables {
-            sfnt.extend_from_slice(*tag);
-            u32_be(&mut sfnt, 0);
-            u32_be(&mut sfnt, offset as u32);
-            u32_be(&mut sfnt, data.len() as u32);
-            offset += (data.len() + 3) & !3;
-        }
-        for (_, data) in &tables {
-            sfnt.extend_from_slice(data);
-            while sfnt.len() % 4 != 0 {
-                sfnt.push(0);
-            }
-        }
+        let sfnt = TestFont::new(
+            &[(0x0020, 1), (0x0030, 2), (0x0031, 3)],
+            &[500, 300, 620, 380, 550, 550],
+        )
+        .with_table(
+            *b"GSUB",
+            single_substitution_gsub(*b"tnum", &[(2, 4), (3, 5)]),
+        )
+        .build();
 
         let font = SoftwareFont::from_bytes(sfnt).unwrap();
         let metrics = font.metrics(FontFace::Ui, 20);
@@ -2067,213 +1910,44 @@ mod tests {
         assert_eq!(grid.width, 96);
     }
 
-    fn build_simple_rect_glyf(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
-        let mut g = Vec::new();
-        // numberOfContours = 1
-        g.extend_from_slice(&1i16.to_be_bytes());
-        g.extend_from_slice(&x0.to_be_bytes());
-        g.extend_from_slice(&y0.to_be_bytes());
-        g.extend_from_slice(&x1.to_be_bytes());
-        g.extend_from_slice(&y1.to_be_bytes());
-        // endPtsOfContours[0] = 3
-        g.extend_from_slice(&3u16.to_be_bytes());
-        // instructionLength = 0
-        g.extend_from_slice(&0u16.to_be_bytes());
-        // 4 on-curve flags (0x01)
-        g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
-        // x deltas: x0, (x1-x0), 0, -(x1-x0)
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        for &v in &[x0, dx, 0, -dx] {
-            g.extend_from_slice(&v.to_be_bytes());
-        }
-        // y deltas: y0, 0, (y1-y0), 0
-        for &v in &[y0, 0, dy, 0] {
-            g.extend_from_slice(&v.to_be_bytes());
-        }
-        while g.len() % 4 != 0 {
-            g.push(0);
-        }
-        g
-    }
-
     fn build_synthetic_colr_ttf() -> Vec<u8> {
         build_synthetic_colr_ttf_with_layer1_palette(1)
     }
 
     fn build_synthetic_colr_ttf_with_layer1_palette(layer1_palette: u16) -> Vec<u8> {
-        fn u16_be(out: &mut Vec<u8>, v: u16) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-        fn i16_be(out: &mut Vec<u8>, v: i16) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-        fn u32_be(out: &mut Vec<u8>, v: u32) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
+        // CPAL v0: 1 palette, 2 entries: [0] = Red (BGRA: 0, 0, 255, 255), [1] = Blue (BGRA: 255, 0, 0, 255).
+        let mut cpal = Bytes::new();
+        cpal.u16(0) // version
+            .u16(2) // numPaletteEntries
+            .u16(1) // numPalettes
+            .u16(2) // numColorRecords
+            .u32(14) // colorRecordsArrayOffset
+            .u16(0) // colorRecordIndices[0]
+            .bytes(&[0, 0, 255, 255]) // Red
+            .bytes(&[255, 0, 0, 255]); // Blue
+
+        // COLR v0: base glyph 1 -> 2 layers (gid 2 palette 0 = Red, gid 3 palette 1 = Blue).
+        let mut colr = Bytes::new();
+        colr.u16(0) // version
+            .u16(1) // numBaseGlyphRecords
+            .u32(14) // baseGlyphRecordsOffset
+            .u32(20) // layerRecordsOffset
+            .u16(2); // numLayerRecords
+        // BaseGlyphRecord: glyphID=1, firstLayerIndex=0, numLayers=2
+        colr.u16(1).u16(0).u16(2);
+        // LayerRecord[0]: glyphID=2, paletteIndex=0
+        colr.u16(2).u16(0);
+        // LayerRecord[1]: glyphID=3, paletteIndex=layer1_palette
+        colr.u16(3).u16(layer1_palette);
 
         // Glyphs: 0=.notdef, 1='*' (U+2B50 star emoji, base color glyph),
         // 2=left red square layer, 3=right blue square layer.
-        let mut cmap = Vec::new();
-        u16_be(&mut cmap, 0);
-        u16_be(&mut cmap, 1);
-        u16_be(&mut cmap, 3);
-        u16_be(&mut cmap, 1);
-        u32_be(&mut cmap, 12);
-        let codes: [(u16, u16); 2] = [(0x2B50, 1), (0xFFFF, 0)];
-        let seg_count = codes.len() as u16;
-        u16_be(&mut cmap, 4);
-        u16_be(&mut cmap, 16 + seg_count * 8);
-        u16_be(&mut cmap, 0);
-        u16_be(&mut cmap, seg_count * 2);
-        u16_be(&mut cmap, 4);
-        u16_be(&mut cmap, 1);
-        u16_be(&mut cmap, 0);
-        for &(cp, _) in &codes {
-            u16_be(&mut cmap, cp);
-        }
-        u16_be(&mut cmap, 0);
-        for &(cp, _) in &codes {
-            u16_be(&mut cmap, cp);
-        }
-        for &(cp, gid) in &codes {
-            let delta = if cp == 0xFFFF {
-                1i16
-            } else {
-                (gid as i32 - cp as i32) as i16
-            };
-            i16_be(&mut cmap, delta);
-        }
-        for _ in &codes {
-            u16_be(&mut cmap, 0);
-        }
-
-        let mut head = Vec::new();
-        u16_be(&mut head, 1);
-        u16_be(&mut head, 0);
-        u32_be(&mut head, 0x0001_0000);
-        u32_be(&mut head, 0);
-        u32_be(&mut head, 0x5F0F_3CF5);
-        u16_be(&mut head, 0x0003);
-        u16_be(&mut head, 1000);
-        head.extend_from_slice(&[0; 16]);
-        i16_be(&mut head, 0);
-        i16_be(&mut head, 0);
-        i16_be(&mut head, 1000);
-        i16_be(&mut head, 800);
-        u16_be(&mut head, 0);
-        u16_be(&mut head, 8);
-        i16_be(&mut head, 2);
-        i16_be(&mut head, 1); // indexToLocFormat = long (u32)
-        i16_be(&mut head, 0);
-
-        let mut hhea = Vec::new();
-        u16_be(&mut hhea, 1);
-        u16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 800);
-        i16_be(&mut hhea, -200);
-        i16_be(&mut hhea, 0);
-        u16_be(&mut hhea, 1000);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 1000);
-        i16_be(&mut hhea, 1);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 0);
-        hhea.extend_from_slice(&[0; 8]);
-        i16_be(&mut hhea, 0);
-        u16_be(&mut hhea, 4);
-
-        let mut hmtx = Vec::new();
-        for adv in [500u16, 1000, 1000, 1000] {
-            u16_be(&mut hmtx, adv);
-            i16_be(&mut hmtx, 0);
-        }
-
-        let mut maxp = Vec::new();
-        u32_be(&mut maxp, 0x0001_0000);
-        u16_be(&mut maxp, 4);
-        maxp.resize(32, 0);
-
-        let g2 = build_simple_rect_glyf(50, 50, 450, 750);
-        let g3 = build_simple_rect_glyf(550, 50, 950, 750);
-        let mut glyf = Vec::new();
-        let o0 = 0u32;
-        let o1 = 0u32;
-        let o2 = 0u32;
-        glyf.extend_from_slice(&g2);
-        let o3 = glyf.len() as u32;
-        glyf.extend_from_slice(&g3);
-        let o4 = glyf.len() as u32;
-
-        let mut loca = Vec::new();
-        for o in [o0, o1, o2, o3, o4] {
-            u32_be(&mut loca, o);
-        }
-
-        // CPAL v0: 1 palette, 2 entries: [0] = Red (BGRA: 0, 0, 255, 255), [1] = Blue (BGRA: 255, 0, 0, 255).
-        let mut cpal = Vec::new();
-        u16_be(&mut cpal, 0); // version
-        u16_be(&mut cpal, 2); // numPaletteEntries
-        u16_be(&mut cpal, 1); // numPalettes
-        u16_be(&mut cpal, 2); // numColorRecords
-        u32_be(&mut cpal, 14); // colorRecordsArrayOffset
-        u16_be(&mut cpal, 0); // colorRecordIndices[0]
-        cpal.extend_from_slice(&[0, 0, 255, 255]); // Red
-        cpal.extend_from_slice(&[255, 0, 0, 255]); // Blue
-
-        // COLR v0: base glyph 1 -> 2 layers (gid 2 palette 0 = Red, gid 3 palette 1 = Blue).
-        let mut colr = Vec::new();
-        u16_be(&mut colr, 0); // version
-        u16_be(&mut colr, 1); // numBaseGlyphRecords
-        u32_be(&mut colr, 14); // baseGlyphRecordsOffset
-        u32_be(&mut colr, 20); // layerRecordsOffset
-        u16_be(&mut colr, 2); // numLayerRecords
-        // BaseGlyphRecord (6 bytes): glyphID=1, firstLayerIndex=0, numLayers=2
-        u16_be(&mut colr, 1);
-        u16_be(&mut colr, 0);
-        u16_be(&mut colr, 2);
-        // LayerRecord[0]: glyphID=2, paletteIndex=0
-        u16_be(&mut colr, 2);
-        u16_be(&mut colr, 0);
-        // LayerRecord[1]: glyphID=3, paletteIndex=layer1_palette
-        u16_be(&mut colr, 3);
-        u16_be(&mut colr, layer1_palette);
-
-        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
-            (b"COLR", colr),
-            (b"CPAL", cpal),
-            (b"cmap", cmap),
-            (b"glyf", glyf),
-            (b"head", head),
-            (b"hhea", hhea),
-            (b"hmtx", hmtx),
-            (b"loca", loca),
-            (b"maxp", maxp),
-        ];
-        tables.sort_by_key(|(tag, _)| *tag);
-
-        let mut sfnt = Vec::new();
-        u32_be(&mut sfnt, 0x0001_0000);
-        u16_be(&mut sfnt, tables.len() as u16);
-        u16_be(&mut sfnt, 128);
-        u16_be(&mut sfnt, 3);
-        u16_be(&mut sfnt, 16);
-        let mut offset = 12 + tables.len() * 16;
-        for (tag, data) in &tables {
-            sfnt.extend_from_slice(*tag);
-            u32_be(&mut sfnt, 0);
-            u32_be(&mut sfnt, offset as u32);
-            u32_be(&mut sfnt, data.len() as u32);
-            offset += (data.len() + 3) & !3;
-        }
-        for (_, data) in &tables {
-            sfnt.extend_from_slice(data);
-            while sfnt.len() % 4 != 0 {
-                sfnt.push(0);
-            }
-        }
-        sfnt
+        TestFont::new(&[(0x2B50, 1)], &[500, 1000, 1000, 1000])
+            .with_outline(2, rect_outline(50, 50, 450, 750))
+            .with_outline(3, rect_outline(550, 50, 950, 750))
+            .with_table(*b"COLR", colr.0)
+            .with_table(*b"CPAL", cpal.0)
+            .build()
     }
 
     #[test]
