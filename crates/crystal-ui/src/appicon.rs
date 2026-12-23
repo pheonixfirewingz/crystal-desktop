@@ -112,11 +112,6 @@ fn other_themes(base: &Path) -> Vec<PathBuf> {
     themes
 }
 
-/// The PNG (or explicit `.ico`) file for `icon` (an `Icon=` value), if there is one.
-pub fn find_png(icon: &str) -> Option<PathBuf> {
-    find_png_in(icon, &icon_bases())
-}
-
 fn find_png_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
     let icon = icon.trim();
     if icon.is_empty() {

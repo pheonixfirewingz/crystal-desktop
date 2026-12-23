@@ -15,7 +15,7 @@ use crystal_ui::apps::AppEntry;
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::{IconName, app_glyph};
 use crystal_ui::layout::{Align, Column, Row};
-use crystal_ui::text::{FontWeight, TextStyle};
+use crystal_ui::text::TextStyle;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::usage_bar;
@@ -369,7 +369,7 @@ fn size_text(kib: u64) -> String {
 fn caption(text: String) -> Node<Msg> {
     Node::label(
         Label::new(text)
-            .with_style(TextStyle::caption().with_size(12.0).with_tabular(true))
+            .with_style(TextStyle::small().with_tabular(true))
             .secondary(),
     )
 }
@@ -387,11 +387,7 @@ fn meter(icon: IconName, title: &str, value: String, fraction: f32, detail: Stri
                     ),
                     Node::label(Label::new(title).with_style(TextStyle::label())).grow(1.0),
                     Node::label(
-                        Label::new(value).with_style(
-                            TextStyle::body()
-                                .with_weight(FontWeight::Semibold)
-                                .with_tabular(true),
-                        ),
+                        Label::new(value).with_style(TextStyle::label().with_tabular(true)),
                     ),
                 ])
                 .with_gap(8.0)

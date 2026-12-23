@@ -508,42 +508,6 @@ impl Bus {
         }
     }
 
-    /// Sends a call and blocks until its reply along with any attached Unix
-    /// file descriptors, for short-lived connections opened with
-    /// [`Self::open_with_fds`].
-    pub fn call_wait_with_fds(
-        &mut self,
-        destination: &str,
-        path: &str,
-        interface: &str,
-        member: &str,
-        args: &[Value],
-        timeout: Duration,
-    ) -> io::Result<(Message, Vec<OwnedFd>)> {
-        let serial = self.call_interactive(destination, path, interface, member, args)?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || !self.readable(remaining)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{member} timed out"),
-                ));
-            }
-            let mut reply = None;
-            for (message, fds) in self.receive_with_fds()? {
-                if reply.is_none() && message.reply_serial == Some(serial) {
-                    reply = Some((message, fds));
-                } else if self.queued.len() < MAX_BATCH {
-                    self.queued.push_back((message, fds));
-                }
-            }
-            if let Some((message, fds)) = reply {
-                return reply_result(message).map(|reply| (reply, fds));
-            }
-        }
-    }
-
     /// Receives pending D-Bus messages together with any attached Unix file descriptors.
     pub fn receive_with_fds(&mut self) -> io::Result<Vec<(Message, Vec<OwnedFd>)>> {
         let mut messages: Vec<(Message, Vec<OwnedFd>)> = self.queued.drain(..).collect();

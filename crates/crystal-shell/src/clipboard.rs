@@ -157,7 +157,7 @@ fn item_card(item: &ClipboardItem, selected: bool) -> Node<Msg> {
     );
     let label = Node::label(
         Label::new(preview_text(&item.text))
-            .with_style(TextStyle::body().with_size(13.0).with_wrap(TextWrap::Word))
+            .with_style(TextStyle::body().with_wrap(TextWrap::Word))
             .wrap(Some(3)),
     );
     let lead = match (item.kind, &item.thumb) {
@@ -227,7 +227,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             Node::label(
                 Label::new(count_text)
                     .secondary()
-                    .with_style(TextStyle::caption().with_size(12.0).with_tabular(true)),
+                    .with_style(TextStyle::small().with_tabular(true)),
             )
             .grow(1.0),
         );
@@ -270,7 +270,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     let footer = Node::label(
         Label::new("Click or press Enter to paste · Esc to close")
             .secondary()
-            .with_style(TextStyle::caption().with_size(11.5)),
+            .with_style(TextStyle::note()),
     );
 
     let content = Node::column(Column::new(vec![header, body, footer]).with_gap(12.0)).fill_width();

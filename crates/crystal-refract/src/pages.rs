@@ -357,7 +357,6 @@ impl Refract {
                     rule_rows.push(shown("No window rules", "Matches app ID or toplevel tag"));
                 }
                 rule_rows.push(action("Add window rule", "Add…", Msg::AddWindowRule));
-                #[allow(unused_mut)]
                 let mut items = vec![
                     section(
                         vec![stacked_row(

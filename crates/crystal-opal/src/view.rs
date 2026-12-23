@@ -117,7 +117,7 @@ impl Opal {
         let mut title = vec![
             Node::label(
                 Label::new(name)
-                    .with_style(TextStyle::body().with_size(13.0))
+                    .with_style(TextStyle::body())
                     .ellipsis(true),
             )
             .fill_width(),
@@ -128,7 +128,7 @@ impl Opal {
                 Node::label(
                     Label::new(info)
                         .secondary()
-                        .with_style(TextStyle::caption().with_size(11.0))
+                        .with_style(TextStyle::caption())
                         .ellipsis(true),
                 )
                 .fill_width(),

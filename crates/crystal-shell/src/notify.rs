@@ -401,12 +401,6 @@ impl Notifications {
         removed
     }
 
-    pub fn clear_app(&mut self, app: &str) {
-        self.list.retain(|notification| notification.app != app);
-        self.unread = self.unread.min(self.list.len() as u32);
-        self.prune();
-    }
-
     pub fn clear(&mut self) {
         self.list.clear();
         self.unread = 0;
@@ -697,7 +691,7 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
     }
     let caption = |text: String| {
         Label::new(text)
-            .with_style(TextStyle::caption().with_size(11.0))
+            .with_style(TextStyle::caption())
             .secondary()
     };
     if shell.notifications.expanded.contains(app) {
@@ -707,8 +701,7 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
                     Node::label(
                         Label::new(&newest.app_name)
                             .with_style(
-                                TextStyle::caption()
-                                    .with_size(12.0)
+                                TextStyle::small()
                                     .with_weight(FontWeight::Semibold)
                                     .with_ellipsis(true),
                             )
@@ -752,21 +745,12 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
     let header = Node::column(
         Column::new(vec![
             Node::label(
-                Label::new(&shell.status.clock).with_style(
-                    TextStyle::clock()
-                        .with_size(52.0)
-                        .with_weight(FontWeight::Light)
-                        .with_tabular(true)
-                        .with_line_height(1.0),
-                ),
+                Label::new(&shell.status.clock)
+                    .with_style(TextStyle::clock().with_tabular(true).with_line_height(1.0)),
             ),
             Node::label(
                 Label::new(&state.date)
-                    .with_style(
-                        TextStyle::body()
-                            .with_size(13.0)
-                            .with_weight(FontWeight::Medium),
-                    )
+                    .with_style(TextStyle::body().with_weight(FontWeight::Medium))
                     .secondary(),
             ),
         ])

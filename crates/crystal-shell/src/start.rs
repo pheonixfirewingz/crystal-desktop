@@ -411,11 +411,7 @@ fn nav_pill(label: &str, icon: IconName, icon_first: bool, msg: Msg) -> Node<Msg
     );
     let text = Node::label(
         Label::new(label)
-            .with_style(
-                TextStyle::caption()
-                    .with_size(12.0)
-                    .with_weight(FontWeight::Medium),
-            )
+            .with_style(TextStyle::small().with_weight(FontWeight::Medium))
             .secondary(),
     );
     let children = if icon_first {
@@ -534,7 +530,7 @@ fn all_apps_body(shell: &Shell) -> Node<Msg> {
                     Node::label(Label::new("All apps").with_style(TextStyle::label())),
                     Node::label(
                         Label::new(format!("{count} app{}", if count == 1 { "" } else { "s" }))
-                            .with_style(TextStyle::caption().with_size(12.0))
+                            .with_style(TextStyle::small())
                             .secondary(),
                     ),
                 ])

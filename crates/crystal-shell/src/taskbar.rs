@@ -647,9 +647,7 @@ fn status_button(shell: &Shell) -> Node<Msg> {
 /// The usage applet: CPU and memory in use, opening the usage panel.
 fn usage_button(shell: &Shell) -> Node<Msg> {
     let figure = |text: String| {
-        Node::label(
-            Label::new(text).with_style(TextStyle::caption().with_size(12.0).with_tabular(true)),
-        )
+        Node::label(Label::new(text).with_style(TextStyle::small().with_tabular(true)))
     };
     taskbar_button(
         Node::row(
@@ -677,8 +675,7 @@ fn clock_button(shell: &Shell) -> Node<Msg> {
         Column::new(vec![
             Node::label(
                 Label::new(&shell.status.clock).with_style(
-                    TextStyle::caption()
-                        .with_size(12.0)
+                    TextStyle::small()
                         .with_weight(FontWeight::Medium)
                         .with_tabular(true)
                         .with_line_height(1.2),
@@ -919,12 +916,7 @@ pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
     };
     let left = status_strip_button(Node::row(
         Row::new(vec![Node::label(
-            Label::new(time_text).with_style(
-                TextStyle::caption()
-                    .with_size(13.0)
-                    .with_weight(FontWeight::Semibold)
-                    .with_tabular(true),
-            ),
+            Label::new(time_text).with_style(TextStyle::label().with_tabular(true)),
         )])
         .with_align(Align::Center),
     ))

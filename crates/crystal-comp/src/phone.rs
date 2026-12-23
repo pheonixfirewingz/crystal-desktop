@@ -303,6 +303,7 @@ impl Switcher {
         }
     }
 
+    #[cfg(test)]
     pub fn card_count(&self) -> usize {
         self.cards.len()
     }

@@ -742,11 +742,7 @@ pub const TIMER_PRESETS: [u32; 4] = [1, 5, 10, 25];
 fn section(title: &str) -> Node<Msg> {
     Node::label(
         Label::new(title)
-            .with_style(
-                TextStyle::caption()
-                    .with_size(12.0)
-                    .with_weight(FontWeight::Semibold),
-            )
+            .with_style(TextStyle::small().with_weight(FontWeight::Semibold))
             .secondary(),
     )
 }
@@ -754,13 +750,11 @@ fn section(title: &str) -> Node<Msg> {
 fn line(left: String, right: String) -> Node<Msg> {
     Node::row(
         Row::new(vec![
-            Node::label(
-                Label::new(left).with_style(TextStyle::body().with_size(13.0).with_ellipsis(true)),
-            )
-            .grow(1.0),
+            Node::label(Label::new(left).with_style(TextStyle::body().with_ellipsis(true)))
+                .grow(1.0),
             Node::label(
                 Label::new(right)
-                    .with_style(TextStyle::caption().with_size(12.0).with_tabular(true))
+                    .with_style(TextStyle::small().with_tabular(true))
                     .secondary(),
             ),
         ])
@@ -824,7 +818,7 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
         rows.push(
             Node::label(
                 Label::new("No events this week")
-                    .with_style(TextStyle::caption().with_size(12.0))
+                    .with_style(TextStyle::small())
                     .muted(),
             )
             .fill_width(),
@@ -868,7 +862,7 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
                             .with_box_size(16.0)
                             .with_color(ColorToken::Text2),
                     ),
-                    Node::label(Label::new(text).with_style(TextStyle::body().with_size(13.0))),
+                    Node::label(Label::new(text).with_style(TextStyle::body())),
                 ])
                 .with_gap(8.0)
                 .with_align(Align::Center),
@@ -887,7 +881,7 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
             vec![
                 Node::label(
                     Label::new(format!("{minutes} min · ends at {ends}"))
-                        .with_style(TextStyle::body().with_size(13.0)),
+                        .with_style(TextStyle::body()),
                 )
                 .grow(1.0),
                 pill_button(None, "Cancel", false, Msg::Timer(None)),

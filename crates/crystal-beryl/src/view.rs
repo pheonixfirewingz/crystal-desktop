@@ -73,7 +73,7 @@ fn input_box(
                 Node::label(
                     Label::new(placeholder)
                         .with_color(ColorToken::Text3)
-                        .with_style(TextStyle::body().with_size(13.0))
+                        .with_style(TextStyle::body())
                         .ellipsis(true),
                 )
                 .padding(Insets::xy(8.0, 7.0))

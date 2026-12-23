@@ -719,8 +719,7 @@ impl Avatar {
             Radii::uniform(self.size * 0.5).to_physical(scale),
             tokens.accent,
         );
-        let style = TextStyle::caption()
-            .with_size(12.0)
+        let style = TextStyle::small()
             .with_weight(FontWeight::Bold)
             .with_align(TextAlign::Center);
         let layout = get_or_layout_text(cached, &self.initial, style, None, scale, engine);

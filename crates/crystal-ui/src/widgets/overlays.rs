@@ -1,14 +1,14 @@
 //! Shared overlay chrome and deadline-driven navigation.
 
 use crate::anim::{MotionPolicy, Tween};
-use crate::event::{Breakpoint, Key};
+use crate::event::Breakpoint;
 use crate::geom::{Insets, Point, Radii, Size};
 use crate::icon::IconName;
-use crate::layout::{Align, Column, Justify, PanelBox, Row, Scroll, Stack};
-use crate::text::{FontWeight, TextAlign, TextStyle};
+use crate::layout::{Align, Column, Justify, PanelBox, Row, Stack};
+use crate::text::{TextAlign, TextStyle};
 use crate::theme::{ColorToken, WidgetGlass};
 use crate::tree::Node;
-use crate::widgets::menu::{control, glyph, header, text};
+use crate::widgets::menu::{header, text};
 use crate::widgets::{Button, Divider, IconButton, Label};
 use std::time::{Duration, Instant};
 
@@ -182,10 +182,6 @@ impl Dialog {
             .with_align(Align::Stretch, Align::Stretch),
         )
     }
-
-    pub fn dismisses(key: Key) -> bool {
-        key == Key::Escape
-    }
 }
 
 /// A modal question over a window: a title, an optional message, an
@@ -239,7 +235,7 @@ impl<M: Clone> Prompt<M> {
             children.push(Node::label(
                 Label::new(message.as_str())
                     .secondary()
-                    .with_style(TextStyle::body().with_size(13.0))
+                    .with_style(TextStyle::body())
                     .wrap(Some(6)),
             ));
         }
@@ -327,69 +323,12 @@ pub fn reveal_field<M: Clone>(field: Node<M>, revealed: bool, toggle: M) -> Node
 pub fn prompt_field<M: Clone>(label: &str, field: Node<M>, focused: bool) -> Node<M> {
     Node::column(
         Column::new(vec![
-            Node::label(
-                Label::new(label)
-                    .secondary()
-                    .with_style(TextStyle::body().with_size(12.0)),
-            ),
+            Node::label(Label::new(label).secondary().with_style(TextStyle::small())),
             field_box(field, focused),
         ])
         .with_gap(4.0),
     )
     .fill_width()
-}
-
-pub const OSD_DURATION: Duration = Duration::from_millis(1100);
-
-/// A single passive on-screen display. Replacing it restarts its expiry.
-#[derive(Clone, Debug)]
-pub struct OsdToast {
-    text: String,
-    icon: IconName,
-    expires: Instant,
-}
-
-impl OsdToast {
-    pub fn new(text: impl Into<String>, icon: IconName, now: Instant) -> Self {
-        Self {
-            text: text.into(),
-            icon,
-            expires: now + OSD_DURATION,
-        }
-    }
-
-    pub fn deadline(&self) -> Instant {
-        self.expires
-    }
-
-    pub fn view<M>(&self, viewport: Size, now: Instant) -> Option<Node<M>> {
-        if now >= self.expires {
-            return None;
-        }
-        let content = Node::row(
-            Row::new(vec![
-                glyph(self.icon, 22.0, ColorToken::Text),
-                Node::label(
-                    Label::new(&self.text).ellipsis(true).with_style(
-                        TextStyle::body()
-                            .with_size(14.0)
-                            .with_weight(FontWeight::Semibold),
-                    ),
-                ),
-            ])
-            .with_gap(10.0)
-            .with_align(Align::Center),
-        );
-        Some(
-            Node::stack(
-                Stack::new(vec![glass(content, 18.0, Insets::xy(20.0, 14.0))])
-                    .with_align(Align::Center, Align::Center)
-                    .with_padding(Insets::new(0.0, 0.0, viewport.height * 0.2, 0.0)),
-            )
-            .fill_width()
-            .fill_height(),
-        )
-    }
 }
 
 const NAVIGATION_DURATION: Duration = Duration::from_millis(220);
@@ -457,91 +396,6 @@ impl Drawer {
             ])
             .with_align(Align::Stretch, Align::Stretch),
         ))
-    }
-
-    pub fn dismisses(key: Key) -> bool {
-        key == Key::Escape
-    }
-}
-
-const MAX_PUSH_PAGES: usize = 16;
-
-/// Stores page identifiers. Callers build the visible page on demand.
-#[derive(Clone, Debug)]
-pub struct PushStack<Page> {
-    root: Page,
-    pages: Vec<(Page, String)>,
-    motion: Tween,
-}
-
-impl<Page> PushStack<Page> {
-    pub fn new(root: Page) -> Self {
-        Self {
-            root,
-            pages: Vec::new(),
-            motion: Tween::settled(0.0),
-        }
-    }
-
-    pub fn current(&self) -> &Page {
-        self.pages.last().map_or(&self.root, |(page, _)| page)
-    }
-
-    /// `back_label` names the page the caller is leaving.
-    pub fn push(
-        &mut self,
-        page: Page,
-        back_label: impl Into<String>,
-        now: Instant,
-        policy: MotionPolicy,
-    ) -> bool {
-        if self.pages.len() >= MAX_PUSH_PAGES {
-            return false;
-        }
-        self.pages.push((page, back_label.into()));
-        self.motion = Tween::start(1.0, 0.0, now, NAVIGATION_DURATION, policy);
-        true
-    }
-
-    pub fn pop(&mut self, now: Instant, policy: MotionPolicy) -> bool {
-        if self.pages.pop().is_none() {
-            return false;
-        }
-        self.motion = Tween::start(-1.0, 0.0, now, NAVIGATION_DURATION, policy);
-        true
-    }
-
-    pub fn next_deadline(&self, now: Instant, policy: MotionPolicy) -> Option<Instant> {
-        frame_deadline(self.motion, now, policy)
-    }
-
-    pub fn view<M>(&self, content: Node<M>, viewport: Size, now: Instant, back: M) -> Node<M> {
-        let mut children = Vec::new();
-        let mut toolbar = 0.0;
-        if let Some((_, back_label)) = self.pages.last() {
-            let row = Node::row(
-                Row::new(vec![
-                    glyph(IconName::ChevronLeft, 14.0, ColorToken::Accent),
-                    text(back_label, 15.0, ColorToken::Accent),
-                ])
-                .with_align(Align::Center)
-                .with_gap(8.0),
-            );
-            children.push(control(row, 40.0, 8.0, Insets::xy(12.0, 0.0), false).on_click(back));
-            toolbar = 40.0;
-        }
-        children.push(
-            Node::scroll(Scroll::vertical(content.fill_width()))
-                .fill_width()
-                .height_px((viewport.height - toolbar).max(0.0)),
-        );
-        Node::stack(Stack::new(vec![placed(
-            Node::column(Column::new(children)).width_px(viewport.width),
-            self.motion.value(now) * viewport.width,
-            0.0,
-        )]))
-        .fill_width()
-        .fill_height()
     }
 }
 

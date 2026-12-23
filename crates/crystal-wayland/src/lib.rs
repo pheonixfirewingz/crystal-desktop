@@ -568,11 +568,6 @@ impl Connection {
         })
     }
 
-    /// Traces this connection's frames to stderr, labelled `role`.
-    pub fn set_trace_role(&mut self, role: impl Into<String>) {
-        self.trace_role = Some(role.into());
-    }
-
     /// Marks this connection as the host-facing connection. This also clears
     /// an inherited inner trace setting when only inner tracing was requested.
     pub fn mark_outer(&mut self) {

@@ -17,7 +17,6 @@ const COMMAND_GET_SINK_INPUT_INFO_LIST: u32 = 30;
 const COMMAND_GET_SOURCE_OUTPUT_INFO_LIST: u32 = 32;
 const COMMAND_SET_SINK_INPUT_VOLUME: u32 = 37;
 const COMMAND_RECORD_STREAM_KILLED: u32 = 65;
-const COMMAND_SET_SINK_INPUT_MUTE: u32 = 69;
 const COMMAND_GET_CARD_INFO_LIST: u32 = 89;
 const COMMAND_SET_CARD_PROFILE: u32 = 90;
 const SUBSCRIPTION_MASK_SINK_INPUT: u32 = 0x0004;
@@ -171,19 +170,6 @@ pub enum AudioBackend {
     PipeWire,
     PulseAudio,
     Alsa,
-}
-
-/// Reports the newest audio backend currently available on this system.
-pub fn active_backend() -> Option<AudioBackend> {
-    if crate::pipewire::is_available() {
-        Some(AudioBackend::PipeWire)
-    } else if socket_path().is_ok_and(|p| p.exists()) {
-        Some(AudioBackend::PulseAudio)
-    } else if crystal_sys::alsa::cards().is_ok() {
-        Some(AudioBackend::Alsa)
-    } else {
-        None
-    }
 }
 
 fn alsa_mixer() -> io::Result<Mixer> {
@@ -442,20 +428,6 @@ pub fn set_stream_volume(stream: &Stream, percent: u32) -> io::Result<()> {
     })
 }
 
-pub fn set_stream_muted(stream: &Stream, muted: bool) -> io::Result<()> {
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_node_muted(stream.index, muted).is_ok()
-    {
-        return Ok(());
-    }
-    with_control(|client| {
-        let mut request = Tags::command(COMMAND_SET_SINK_INPUT_MUTE, client.next_tag());
-        request.u32(stream.index);
-        request.boolean(muted);
-        client.request_ack(request)
-    })
-}
-
 /// Lists the sound cards with more than one profile to choose from. It
 /// takes its own connection at a newer protocol version (profile
 /// availability arrived in version 29), so read it only when cards change.
@@ -521,11 +493,6 @@ pub fn set_muted(state: &SinkState, muted: bool) -> io::Result<()> {
         client.request_ack(request)
     })
     .or_else(|_| crystal_sys::alsa::set_playback_muted(state.index, muted))
-}
-
-pub fn adjust_volume(state: &SinkState, delta_percent: i32) -> io::Result<()> {
-    let current = state.percent() as i32;
-    set_volume(state, (current + delta_percent).clamp(0, 150) as u32)
 }
 
 /// The raw channel volume for `percent` (0–150) of normal.

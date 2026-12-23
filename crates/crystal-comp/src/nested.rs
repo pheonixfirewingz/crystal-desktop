@@ -290,10 +290,6 @@ impl NestedBackend {
         Ok(backend)
     }
 
-    pub fn shortcut_capture_status(&self) -> (bool, bool) {
-        (self.shortcut_capture, self.inhibition_active)
-    }
-
     pub fn shortcut_inhibition_available(&self) -> bool {
         self.inhibit_manager
     }

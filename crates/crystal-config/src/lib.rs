@@ -17,8 +17,9 @@ mod store;
 mod wm;
 mod xkb;
 
-// TODO: list avatar's items once PR #1 (which edits avatar.rs) merges.
-pub use avatar::*;
+pub use avatar::{
+    avatar_candidates, avatar_path, current_user_avatar_path, parse_accounts_service_icon,
+};
 pub use choices::{
     COLOR_FILTER_CHOICES, DEFAULT_DOUBLE_CLICK, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_RATE,
     DISPLAY_SCALE_CHOICES, DWELL_CHOICES, KEY_DELAY_CHOICES, MAGNIFICATION_CHOICES,

@@ -825,6 +825,7 @@ impl NetworkManager {
         self.device.is_some()
     }
 
+    #[cfg(test)]
     /// The connected network's name.
     pub fn connected_ssid(&self) -> Option<String> {
         if self.device_state != STATE_ACTIVATED {

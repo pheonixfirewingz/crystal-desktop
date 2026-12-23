@@ -5,7 +5,7 @@
 //! `crystal_renderer`: there is no light or dark mode and no literal color
 //! palette in widgets.
 
-use crate::geom::{Rect, Scale};
+use crate::geom::Scale;
 use crate::tree::Tree;
 use crystal_renderer::{Canvas, CornerRadii, GlassElevation, MAX_GLASS_REGIONS};
 pub use crystal_renderer::{GlassKind, GlassRegion, Side, ThemeWire, Tokens, pick_side};
@@ -263,6 +263,7 @@ impl Theme {
         self.recompute_effective()
     }
 
+    #[cfg(test)]
     /// Decodes a `crystal_theme_v1` wire payload and updates the theme.
     /// Returns `true` only when the effective visual tokens changed.
     pub fn apply_wire(&mut self, wire: ThemeWire) -> bool {
@@ -407,17 +408,6 @@ pub fn collect_glass_regions<Msg>(
 #[inline]
 pub fn blend_over(overlay: u32, base: u32) -> u32 {
     crystal_renderer::over(overlay, base)
-}
-
-/// Logical rectangle containment helper used by theme/geometry tests.
-#[inline]
-pub fn logical_bounds(width_px: u32, height_px: u32, scale: Scale) -> Rect {
-    Rect::new(
-        0.0,
-        0.0,
-        scale.to_logical_f32(width_px as f32),
-        scale.to_logical_f32(height_px as f32),
-    )
 }
 
 #[cfg(test)]

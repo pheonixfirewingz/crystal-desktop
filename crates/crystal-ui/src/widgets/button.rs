@@ -50,11 +50,6 @@ impl<Msg> Button<Msg> {
         self
     }
 
-    pub fn with_variant(mut self, variant: ButtonVariant) -> Self {
-        self.variant = variant;
-        self
-    }
-
     pub fn primary(mut self) -> Self {
         self.variant = ButtonVariant::Primary;
         self

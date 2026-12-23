@@ -67,6 +67,7 @@ pub struct IncomingNotification {
 }
 
 impl IncomingNotification {
+    #[cfg(test)]
     pub fn has_action(&self, key: &str) -> bool {
         self.actions.iter().any(|(k, _)| k == key)
     }

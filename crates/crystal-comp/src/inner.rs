@@ -2060,6 +2060,7 @@ impl InnerServer {
         drop(surfaces);
         self.bell.ring_clients();
     }
+    #[cfg(test)]
     /// Whether the desktop overview is open.
     pub fn overview_open(&self) -> bool {
         self.input.locked().overview.is_some()
@@ -2279,6 +2280,7 @@ impl InnerServer {
         self.output_scale_120.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn set_output_size(&self, width: u32, height: u32) {
         self.set_output_geometry(width, height, 120);
     }
@@ -2514,9 +2516,11 @@ impl InnerServer {
     pub fn take_browser_request(&self) -> bool {
         std::mem::take(&mut self.input.locked().browser_requested)
     }
+    #[cfg(test)]
     pub fn take_panel_request(&self) -> Option<u32> {
         self.input.locked().panel_requests.pop_front()
     }
+    #[cfg(test)]
     pub fn take_window_menu_request(&self) -> Option<(u64, u32, i32, i32)> {
         self.input.locked().window_menu_requests.pop_front()
     }

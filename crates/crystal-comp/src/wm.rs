@@ -1218,14 +1218,6 @@ impl WindowManager {
         mask
     }
 
-    /// Lists non-minimized windows on `workspace` in their layout order.
-    pub fn visible_on_workspace(&self, workspace: u8) -> Vec<&ManagedWindow> {
-        self.windows
-            .iter()
-            .filter(|w| w.workspace == workspace && !w.minimized)
-            .collect()
-    }
-
     /// Returns the topmost focus candidate on `workspace`.
     pub fn top_window(&self, workspace: u8) -> Option<WindowId> {
         if let Some(focus) = self.focused
@@ -1938,11 +1930,6 @@ impl WindowManager {
         let next = !self.window(id)?.pip;
         self.set_pip(id, next, output, reserved, now)
             .then_some(next)
-    }
-
-    /// Clears saved Show Desktop state (called when a user focuses or opens a window).
-    pub fn clear_show_desktop(&mut self) {
-        self.show_desktop_hidden.clear();
     }
 
     /// Toggles Show Desktop on the active workspace: minimizes all visible

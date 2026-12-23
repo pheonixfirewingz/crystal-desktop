@@ -1,5 +1,6 @@
 //! Font Awesome Free 6 SVG path parser, analytical rasterizer (via
-//! `crystal_renderer::PathFiller`), and 1 MB per-process LRU icon mask cache.
+//! `crystal_renderer::PathFiller`), and a bounded per-process LRU icon mask cache
+//! ([`ICON_CACHE_BUDGET`]).
 
 use crystal_renderer::{AlphaMask, Canvas, Lru, Path, PathFiller, Transform2D};
 use std::collections::HashMap;
@@ -710,15 +711,9 @@ pub struct CachedIconMask {
     pub alpha: Arc<[u8]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum IconKey {
-    Builtin(IconName),
-    Custom(u64),
-}
+type CacheKey = (IconName, u16);
 
-type CacheKey = (IconKey, u16);
-
-/// Per-process bounded 1 MB LRU cache for Font Awesome icon masks.
+/// Per-process bounded LRU cache for Font Awesome icon masks.
 pub struct IconCache {
     masks: Lru<CacheKey, CachedIconMask>,
     parsed_paths: HashMap<IconName, ParsedSvg>,
@@ -775,7 +770,7 @@ impl IconCache {
     /// Returns (and caches) a square `px_size × px_size` alpha mask for `icon`,
     /// preserving aspect ratio and centering inside the square box.
     pub fn rasterize(&mut self, icon: IconName, px_size: u16) -> CachedIconMask {
-        let key = (IconKey::Builtin(icon), px_size);
+        let key = (icon, px_size);
         if let Some(hit) = self.get(&key) {
             return hit;
         }
@@ -798,29 +793,6 @@ impl IconCache {
                 alpha: Arc::from([]),
             };
         };
-        let mask = rasterize_svg_into(parsed, px_size, &mut self.filler, &mut self.mask_scratch);
-        self.insert(key, mask.clone());
-        mask
-    }
-
-    /// Rasterizes and caches a custom parsed SVG under `custom_id` at `px_size`.
-    pub fn rasterize_custom(
-        &mut self,
-        custom_id: u64,
-        parsed: &ParsedSvg,
-        px_size: u16,
-    ) -> CachedIconMask {
-        let key = (IconKey::Custom(custom_id), px_size);
-        if let Some(hit) = self.get(&key) {
-            return hit;
-        }
-        if px_size == 0 {
-            return CachedIconMask {
-                width: 0,
-                height: 0,
-                alpha: Arc::from([]),
-            };
-        }
         let mask = rasterize_svg_into(parsed, px_size, &mut self.filler, &mut self.mask_scratch);
         self.insert(key, mask.clone());
         mask
@@ -950,21 +922,9 @@ mod tests {
         tight.rasterize(IconName::Folder, 32);
         tight.rasterize(IconName::Gear, 32);
         assert_eq!(tight.cached_icons(), 2);
-        assert!(
-            tight
-                .masks
-                .contains(&(IconKey::Builtin(IconName::Folder), 32))
-        );
-        assert!(
-            tight
-                .masks
-                .contains(&(IconKey::Builtin(IconName::Gear), 32))
-        );
-        assert!(
-            !tight
-                .masks
-                .contains(&(IconKey::Builtin(IconName::Terminal), 32))
-        );
+        assert!(tight.masks.contains(&(IconName::Folder, 32)));
+        assert!(tight.masks.contains(&(IconName::Gear, 32)));
+        assert!(!tight.masks.contains(&(IconName::Terminal, 32)));
 
         // Stress full budget with large sizes across all icons.
         let mut cache = IconCache::new();
