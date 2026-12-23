@@ -7190,7 +7190,7 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
 
 #[test]
 fn region_subtraction_cuts_holes_and_edges() {
-    use super::dispatch::subtract_rectangle;
+    use super::surface::subtract_rectangle;
     let area = |rects: &[(i32, i32, u32, u32)]| -> u64 {
         rects.iter().map(|r| u64::from(r.2) * u64::from(r.3)).sum()
     };
