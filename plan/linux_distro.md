@@ -133,7 +133,7 @@ So the smallest working non-systemd base is elogind, eudev, a
 
 | Package | Used for |
 |---|---|
-| `flatpak` | App store, updates, sandboxed apps. On Arch it pulls in `accountsservice` (through `libmalcontent`); Crystal does not use it, but it cannot be removed while Flatpak is installed |
+| `flatpak` | App store, updates, sandboxed apps. Crystal Linux installs Bazaar (`io.github.kolunmi.Bazaar`) from Flathub as its store, once, on the first boot with a network (`crystal-linux-default-apps.service`). On Arch it pulls in `accountsservice` (through `libmalcontent`); Crystal does not use it, but it cannot be removed while Flatpak is installed |
 
 System updates go through the distro's own package manager (`pacman`),
 which the base already has.
