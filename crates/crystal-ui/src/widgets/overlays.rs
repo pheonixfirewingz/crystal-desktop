@@ -240,7 +240,7 @@ impl<M: Clone> Prompt<M> {
             ));
         }
         if let Some(field) = self.field {
-            children.push(field_box(field, true));
+            children.push(FieldBox::new(field).focused(true).node());
         }
         children.extend(extra);
         let mut buttons = vec![Node::button(
@@ -274,19 +274,111 @@ impl<M: Clone> Prompt<M> {
     }
 }
 
-fn field_box<M: Clone>(field: Node<M>, focused: bool) -> Node<M> {
-    Node::panel_box(
-        PanelBox::new(field.glass(WidgetGlass::None).fill_width().fill_height())
-            .with_background(ColorToken::Window2)
-            .with_border(if focused {
-                ColorToken::Accent
-            } else {
-                ColorToken::Edge
-            })
-            .with_radii(Radii::uniform(8.0)),
-    )
-    .height_px(36.0)
-    .fill_width()
+/// The box around a single-line text field: a `Window2` fill, an `Edge`
+/// border that turns `Accent` while the field has the keyboard, an
+/// optional leading icon, and a placeholder while the field is empty.
+/// `field` is the editor's node ([`crate::widgets::TextArea::node_with`]),
+/// or a row holding it (see [`reveal_field`]).
+#[derive(Debug)]
+pub struct FieldBox<'a, M> {
+    field: Node<M>,
+    focused: bool,
+    placeholder: Option<&'a str>,
+    icon: Option<IconName>,
+    height: f32,
+}
+
+impl<'a, M: Clone> FieldBox<'a, M> {
+    pub fn new(field: Node<M>) -> Self {
+        Self {
+            field,
+            focused: false,
+            placeholder: None,
+            icon: None,
+            height: 36.0,
+        }
+    }
+
+    /// Draws the accent border (the field has the keyboard).
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
+    /// Shows `text` under the caret while `editor` is empty.
+    pub fn placeholder(mut self, editor: &crate::widgets::TextArea, text: &'a str) -> Self {
+        self.placeholder = (!text.is_empty() && editor.with_text(str::is_empty)).then_some(text);
+        self
+    }
+
+    /// A small glyph before the text, such as a magnifying glass.
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// Logical height (36 by default).
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    pub fn node(self) -> Node<M> {
+        let field = self
+            .field
+            .glass(WidgetGlass::None)
+            .fill_width()
+            .fill_height();
+        let field = match self.placeholder {
+            Some(text) => Node::stack(
+                Stack::new(vec![
+                    Node::label(
+                        Label::new(text)
+                            .with_color(ColorToken::Text3)
+                            .with_style(TextStyle::body())
+                            .ellipsis(true),
+                    )
+                    .padding(Insets::xy(8.0, 7.0))
+                    .fill_width(),
+                    field,
+                ])
+                .with_align(Align::Stretch, Align::Stretch),
+            )
+            .fill_width()
+            .fill_height(),
+            None => field,
+        };
+        let content = match self.icon {
+            Some(icon) => Node::row(
+                Row::new(vec![
+                    Node::icon(
+                        crate::widgets::Icon::new(icon)
+                            .with_size(12.0)
+                            .with_color(ColorToken::Text2),
+                    ),
+                    field.grow(1.0),
+                ])
+                .with_gap(6.0)
+                .with_align(Align::Center)
+                .with_padding(Insets::new(0.0, 0.0, 0.0, 8.0)),
+            )
+            .fill_width()
+            .fill_height(),
+            None => field,
+        };
+        Node::panel_box(
+            PanelBox::new(content)
+                .with_background(ColorToken::Window2)
+                .with_border(if self.focused {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::Edge
+                })
+                .with_radii(Radii::uniform(8.0)),
+        )
+        .height_px(self.height)
+        .fill_width()
+    }
 }
 
 /// A password field with a show/hide button at its end. `revealed` is the
@@ -324,7 +416,7 @@ pub fn prompt_field<M: Clone>(label: &str, field: Node<M>, focused: bool) -> Nod
     Node::column(
         Column::new(vec![
             Node::label(Label::new(label).secondary().with_style(TextStyle::small())),
-            field_box(field, focused),
+            FieldBox::new(field).focused(focused).node(),
         ])
         .with_gap(4.0),
     )

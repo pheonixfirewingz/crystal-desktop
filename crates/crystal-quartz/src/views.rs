@@ -15,7 +15,7 @@ use crate::{Msg, Page, PerfTarget, Quartz, TEAL_ICON, VIOLET_ICON};
 use crystal_sys::process::ProcessSignal;
 use crystal_sys::system::ProcessState;
 use crystal_ui::a11y::{Role, Semantics};
-use crystal_ui::geom::{Insets, Point, Radii};
+use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::icon::{IconName, app_glyph};
 use crystal_ui::layout::{Align, Column, Grid, Justify, PanelBox, PressStyle, Row, Scroll};
 use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
@@ -23,7 +23,7 @@ use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::{category, group, switch, usage_bar};
 use crystal_ui::widgets::{
-    Button, Chip, Divider, EditorPointer, Icon, IconButton, Label, LineGraph, Logo, TextField,
+    Button, Chip, Divider, FieldBox, Icon, IconButton, Label, LineGraph, Logo, TextField,
 };
 
 pub(crate) fn render(app: &Quartz, viewport_width: f32, compact: bool) -> Node<Msg> {
@@ -214,29 +214,12 @@ fn top_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
         230.0
     };
 
-    let search = Node::panel_box(
-        PanelBox::new(
-            Node::row(
-                Row::new(vec![
-                    Node::icon(
-                        Icon::new(IconName::MagnifyingGlass)
-                            .with_size(12.0)
-                            .with_color(ColorToken::Text2),
-                    ),
-                    search_editor_node(&app.search).height_px(24.0).grow(1.0),
-                ])
-                .with_gap(6.0)
-                .with_align(Align::Center),
-            )
-            .padding(Insets::xy(8.0, 2.0))
-            .fill_width(),
-        )
-        .with_background(ColorToken::Window)
-        .with_border(ColorToken::Edge)
-        .with_radii(Radii::uniform(8.0)),
-    )
-    .width_px(search_w)
-    .height_px(30.0);
+    let search = FieldBox::new(app.search.node_with(Msg::SearchPointer))
+        .icon(IconName::MagnifyingGlass)
+        .focused(app.search_focused)
+        .height(30.0)
+        .node()
+        .width_px(search_w);
 
     let has_selection =
         app.selected_pid.is_some() && matches!(app.page, Page::Processes | Page::Details);
@@ -2354,14 +2337,9 @@ fn run_task_dialog(field: &TextField, error: Option<&str>, viewport_width: f32) 
                 .secondary()
                 .with_style(TextStyle::caption().with_size(12.5)),
         ),
-        Node::panel_box(
-            PanelBox::new(run_editor_node(field).height_px(32.0))
-                .with_background(ColorToken::Window)
-                .with_border(ColorToken::Accent)
-                .with_radii(Radii::uniform(8.0))
-                .with_padding(Insets::xy(8.0, 2.0)),
-        )
-        .fill_width(),
+        FieldBox::new(field.node_with(Msg::RunDialogPointer))
+            .focused(true)
+            .node(),
     ];
 
     if let Some(err) = error {
@@ -2408,24 +2386,6 @@ fn run_task_dialog(field: &TextField, error: Option<&str>, viewport_width: f32) 
 // ---------------------------------------------------------------------------
 // HELPERS
 // ---------------------------------------------------------------------------
-
-fn search_editor_node(field: &TextField) -> Node<Msg> {
-    field.node(
-        |p: Point| Msg::SearchPointer(EditorPointer::Press(p)),
-        |p: Point| Msg::SearchPointer(EditorPointer::Drag(p)),
-        Msg::SearchPointer(EditorPointer::Scroll(-3)),
-        Msg::SearchPointer(EditorPointer::Scroll(3)),
-    )
-}
-
-fn run_editor_node(field: &TextField) -> Node<Msg> {
-    field.node(
-        |p: Point| Msg::RunDialogPointer(EditorPointer::Press(p)),
-        |p: Point| Msg::RunDialogPointer(EditorPointer::Drag(p)),
-        Msg::RunDialogPointer(EditorPointer::Scroll(-3)),
-        Msg::RunDialogPointer(EditorPointer::Scroll(3)),
-    )
-}
 
 fn tabular_cell(text: String, color: ColorToken, width: f32) -> Node<Msg> {
     Node::label(

@@ -211,10 +211,7 @@ pub fn confirm(config: &Config, path: &Path) -> io::Result<Command> {
 }
 
 fn trust_store() -> io::Result<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+    let data_home = crystal_sys::dirs::data_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG data directory"))?;
     Ok(data_home.join("crystal/trusted-apps"))
 }

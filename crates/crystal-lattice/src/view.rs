@@ -387,12 +387,7 @@ impl Lattice {
                 title,
                 message: Some(message),
                 icon: Some(icon),
-                field: Some(prompt.field().node(
-                    Msg::PromptPress,
-                    Msg::PromptDrag,
-                    Msg::Inside,
-                    Msg::Inside,
-                )),
+                field: Some(prompt.field().node_with(Msg::PromptPointer)),
                 confirm: Some((confirm.into(), Msg::PromptConfirm)),
                 cancel: ("Cancel".into(), Msg::PromptCancel),
                 inside: Msg::Inside,

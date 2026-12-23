@@ -1,19 +1,16 @@
 mod library;
 mod view;
 
-use crystal_config::{ConfigStore, ConfigWatcher};
-use crystal_sys::fs::write_atomic;
-use crystal_sys::{fd::AsFd, fs};
+use crystal_sys::fs::{self, write_atomic};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
+use crystal_ui::config::Settings;
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
     EditResult, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, TextArea,
     TextField, TextStats,
 };
-use crystal_ui::{
-    App, Breakpoint, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options,
-};
+use crystal_ui::{App, Breakpoint, Redraw, RunOptions, UpdateCx, ViewCx, run_with_options};
 use library::{
     BerylState, MAX_DISCARDED, MAX_TABS, NOTE_LIMIT, NoteEntry, SessionData, SessionLock,
     SessionTab, default_note_path, delete_note, filename, format_date, highest_scratch_backup,
@@ -326,9 +323,8 @@ pub(crate) struct Beryl {
     pub(crate) focus: FocusTarget,
     pub(crate) error: Option<String>,
     focused: bool,
-    pub(crate) drag_over: bool,
-    no_animations: bool,
-    config: Option<(ConfigStore, ConfigWatcher)>,
+    /// Power saver is on: drafts save less often.
+    power_saver: bool,
 }
 
 impl Beryl {
@@ -339,7 +335,7 @@ impl Beryl {
             state: state_file_path(),
             session: session_dir_path(),
         };
-        Ok(Self::with_paths(explicit_path, paths)?.with_config())
+        Self::with_paths(explicit_path, paths)
     }
 
     fn with_paths(explicit_path: Option<PathBuf>, paths: Paths) -> io::Result<Self> {
@@ -474,19 +470,8 @@ impl Beryl {
             focus: FocusTarget::Editor,
             error: startup_error,
             focused: false,
-            drag_over: false,
-            no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
-            config: None,
+            power_saver: false,
         })
-    }
-
-    fn with_config(mut self) -> Self {
-        self.config = crystal_config::config_path().ok().and_then(|path| {
-            let (store, _) = ConfigStore::open_resilient(path).ok()?;
-            let watcher = ConfigWatcher::new(store.path()).ok()?;
-            Some((store, watcher))
-        });
-        self
     }
 
     pub(crate) fn current_tab(&self) -> &Tab {
@@ -528,14 +513,11 @@ impl Beryl {
             self.focus = next;
             cx.cancel_clipboard();
             self.active_field().set_focus(self.focused);
-            self.sync_config(cx);
         }
     }
 
     pub fn is_power_saver(&self) -> bool {
-        self.config
-            .as_ref()
-            .is_some_and(|(store, _)| store.current().quick.power_saver)
+        self.power_saver
     }
 
     pub fn is_current_pinned(&self) -> bool {
@@ -544,15 +526,6 @@ impl Beryl {
             .as_ref()
             .is_some_and(|d| self.state.is_pinned(d))
             || tab.path.as_ref().is_some_and(|p| self.state.is_pinned(p))
-    }
-
-    fn sync_config(&self, cx: &mut UpdateCx) {
-        let config = self.config.as_ref().map(|(store, _)| store.current());
-        if let Some(config) = config {
-            cx.apply_accessibility(config);
-        }
-        let steady = self.no_animations || config.is_some_and(|config| !config.motion_enabled());
-        self.active_field().set_steady_caret(steady);
     }
 
     fn autosave_delay(&self) -> Duration {
@@ -735,7 +708,6 @@ impl Beryl {
         self.error = None;
         self.focus = FocusTarget::Editor;
         self.active_field().set_focus(self.focused);
-        self.sync_config(cx);
         if self.find.is_some() {
             self.recompute_find(false);
         }
@@ -753,7 +725,6 @@ impl Beryl {
         self.error = None;
         self.focus = FocusTarget::Editor;
         self.active_field().set_focus(self.focused);
-        self.sync_config(cx);
         if self.find.is_some() {
             self.recompute_find(false);
         }
@@ -798,7 +769,6 @@ impl Beryl {
                 self.error = None;
                 self.focus = FocusTarget::Editor;
                 self.active_field().set_focus(self.focused);
-                self.sync_config(cx);
                 if self.find.is_some() {
                     self.recompute_find(false);
                 }
@@ -852,7 +822,6 @@ impl Beryl {
         self.error = None;
         self.focus = FocusTarget::Editor;
         self.active_field().set_focus(self.focused);
-        self.sync_config(cx);
         if self.find.is_some() {
             self.recompute_find(false);
         }
@@ -1298,52 +1267,11 @@ impl App for Beryl {
         self.build_view(cx)
     }
 
-    fn on_drag_enter(
-        &mut self,
-        _: SurfaceId,
-        _: crystal_ui::geom::Point,
-        mime_types: &[String],
-        _: u32,
-        cx: &mut UpdateCx,
-    ) -> Redraw {
-        if mime_types
-            .iter()
-            .any(|m| m == crystal_ui::dnd::MIME_URI_LIST)
-        {
-            self.drag_over = true;
-            cx.accept_drag(
-                Some(crystal_ui::dnd::MIME_URI_LIST.to_owned()),
-                crystal_ui::dnd::action::COPY,
-                crystal_ui::dnd::action::COPY,
-            );
-            Redraw::View
-        } else {
-            cx.accept_drag(
-                None,
-                crystal_ui::dnd::action::NONE,
-                crystal_ui::dnd::action::NONE,
-            );
-            Redraw::None
-        }
+    fn accepts_files(&self) -> bool {
+        true
     }
 
-    fn on_drag_leave(&mut self, _: SurfaceId, _: &mut UpdateCx) -> Redraw {
-        if std::mem::take(&mut self.drag_over) {
-            Redraw::View
-        } else {
-            Redraw::None
-        }
-    }
-
-    fn on_drop(
-        &mut self,
-        _: SurfaceId,
-        _: crystal_ui::geom::Point,
-        _: u32,
-        paths: Vec<PathBuf>,
-        cx: &mut UpdateCx,
-    ) -> Redraw {
-        self.drag_over = false;
+    fn on_files(&mut self, paths: Vec<PathBuf>, cx: &mut UpdateCx) -> Redraw {
         let mut opened = false;
         let mut saw_dir = false;
         for path in paths {
@@ -1579,8 +1507,8 @@ impl App for Beryl {
         }
     }
 
-    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
-        self.sync_config(cx);
+    fn on_config(&mut self, config: &Settings, _: &mut UpdateCx) -> Redraw {
+        self.power_saver = config.current().quick.power_saver;
         Redraw::View
     }
 
@@ -1725,37 +1653,13 @@ impl App for Beryl {
         self.edited(result)
     }
 
-    fn sources(&self) -> SourceSet<'_> {
-        self.config
-            .as_ref()
-            .map_or_else(SourceSet::new, |(_, watcher)| {
-                SourceSet::single(Source::new(1, watcher.as_fd()))
-            })
-    }
-
-    fn on_source(&mut self, _: u32, cx: &mut UpdateCx) -> Redraw {
-        if let Some((store, watcher)) = &mut self.config
-            && watcher.changed().unwrap_or(false)
-            && store.reload().unwrap_or(false)
-        {
-            self.sync_config(cx);
-            return Redraw::View;
-        }
-        Redraw::None
-    }
-
     fn next_deadline(&self) -> Option<Instant> {
-        let blink = self.active_field().deadline();
         let save_at = self.tabs.iter().filter_map(|t| t.save_at).min();
-        blink
-            .into_iter()
-            .chain(save_at)
-            .chain(self.session_retry_at)
-            .min()
+        save_at.into_iter().chain(self.session_retry_at).min()
     }
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
-        let mut redraw = self.active_field().tick(now);
+        let mut redraw = Redraw::None;
         for idx in 0..self.tabs.len() {
             if self.tabs[idx]
                 .save_at
@@ -1804,14 +1708,13 @@ impl App for Beryl {
 }
 
 fn main() -> io::Result<()> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let explicit_path = std::env::args_os().nth(1).map(PathBuf::from);
     let app = Beryl::new(explicit_path)?;
     run_with_options(
         SurfaceSpec::toplevel(app.window_title(), APP_ID, (820, 540)),
         RunOptions {
             ui_font_only: true,
+            config: Settings::open().ok().map(|(settings, _)| settings),
             ..RunOptions::default()
         },
         app,
@@ -2177,31 +2080,8 @@ mod tests {
         let mut app = test_app(&directory, None);
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
 
-        app.on_drag_enter(
-            SurfaceId::PRIMARY,
-            crystal_ui::geom::Point::new(100.0, 100.0),
-            &[crystal_ui::dnd::MIME_URI_LIST.to_owned()],
-            crystal_ui::dnd::action::COPY | crystal_ui::dnd::action::MOVE,
-            &mut cx,
-        );
-        assert!(app.drag_over);
-        assert_eq!(
-            cx.drag_acceptances(),
-            vec![(
-                Some(crystal_ui::dnd::MIME_URI_LIST),
-                crystal_ui::dnd::action::COPY,
-                crystal_ui::dnd::action::COPY
-            )]
-        );
-
-        app.on_drop(
-            SurfaceId::PRIMARY,
-            crystal_ui::geom::Point::new(100.0, 100.0),
-            crystal_ui::dnd::action::COPY,
-            vec![subdir.clone(), dropped.clone()],
-            &mut cx,
-        );
-        assert!(!app.drag_over);
+        assert!(app.accepts_files());
+        app.on_files(vec![subdir.clone(), dropped.clone()], &mut cx);
         assert_eq!(app.current_tab().display_name(), "dropped.md");
         assert!(
             app.current_tab()

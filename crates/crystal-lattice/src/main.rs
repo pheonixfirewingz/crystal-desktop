@@ -12,6 +12,7 @@ use crystal_sys::{
     fs,
     watch::DirectoryWatcher,
 };
+use crystal_ui::config::Settings;
 use crystal_ui::{
     App, Breakpoint, Redraw, Source, SourceSet, SurfaceId, SurfaceSpec, UpdateCx, ViewCx,
     anim::MotionPolicy,
@@ -39,7 +40,6 @@ const MAX_PINS: usize = 32;
 const MAX_CHILDREN: usize = 16;
 const WATCH_SOURCE: u32 = 0;
 const FIRST_CHILD_SOURCE: u32 = 1;
-const CONFIG_SOURCE: u32 = u32::MAX;
 const COMPRESS_SOURCE: u32 = u32::MAX - 1;
 const LOGO_CACHE_SOURCE: u32 = u32::MAX - 2;
 const THUMB_SOURCE: u32 = u32::MAX - 3;
@@ -236,8 +236,7 @@ enum VolumeMsg {
 #[derive(Clone, Debug, PartialEq)]
 enum Msg {
     Volume(VolumeMsg),
-    PromptPress(Point),
-    PromptDrag(Point),
+    PromptPointer(EditorPointer),
     PromptConfirm,
     PromptCancel,
     Go(PathBuf),
@@ -337,15 +336,14 @@ struct Lattice {
     compress: Option<CompressDialog>,
     drawer: Drawer,
     breakpoint: Breakpoint,
+    /// The runner's motion policy, for the drawer and menus.
     motion: MotionPolicy,
-    no_animations: bool,
     now: Instant,
     status: Option<String>,
     children: Vec<(Child, OwnedFd)>,
     open_menu: bool,
     desktop: Option<desktop::Desktop>,
-    config: crystal_config::ConfigStore,
-    config_watch: crystal_config::ConfigWatcher,
+    config: Settings,
     /// Drives, phones, and shares (Files windows only).
     volumes: Option<volumes::Volumes>,
     server: Option<ServerPrompt>,
@@ -356,12 +354,6 @@ struct Lattice {
 }
 
 impl Lattice {
-    fn apply_motion(&mut self, cx: &mut UpdateCx) {
-        self.motion.animations = self.config.current().motion_enabled() && !self.no_animations;
-        cx.set_motion_policy(self.motion);
-        cx.apply_accessibility(self.config.current());
-    }
-
     fn path(&self) -> &Path {
         &self.tabs[self.active].path
     }
@@ -957,13 +949,8 @@ impl Lattice {
         }
         match msg {
             Msg::Volume(action) => self.volume(action),
-            Msg::PromptPress(point) | Msg::PromptDrag(point) => {
+            Msg::PromptPointer(event) => {
                 if let Some(prompt) = &self.server {
-                    let event = if matches!(msg, Msg::PromptPress(_)) {
-                        EditorPointer::Press(point)
-                    } else {
-                        EditorPointer::Drag(point)
-                    };
                     prompt.field().pointer(event, cx.modifiers().shift);
                 }
             }
@@ -1264,20 +1251,22 @@ impl Lattice {
         }
     }
 
-    fn on_config_source(&mut self, cx: &mut UpdateCx) -> Redraw {
-        if self.config_watch.changed().unwrap_or(false) && self.config.reload().unwrap_or(false) {
-            self.apply_motion(cx);
-            let show_hidden = self.config.current().show_hidden_files();
-            if self.show_hidden != show_hidden {
-                self.show_hidden = show_hidden;
-                if self.desktop.is_none() || files::is_directory(self.path()) {
-                    let _ = self.reload();
-                }
-            }
-            self.refresh_desktop_programs(true);
-            return Redraw::View;
+    fn sync_config(&mut self, config: &Settings) -> Redraw {
+        let changed = self.config.current() != config.current();
+        self.config = config.clone();
+        self.motion = config.motion_policy();
+        if !changed {
+            return Redraw::None;
         }
-        Redraw::None
+        let show_hidden = self.config.current().show_hidden_files();
+        if self.show_hidden != show_hidden {
+            self.show_hidden = show_hidden;
+            if self.desktop.is_none() || files::is_directory(self.path()) {
+                let _ = self.reload();
+            }
+        }
+        self.refresh_desktop_programs(true);
+        Redraw::View
     }
 
     fn on_watch_source(&mut self) -> Redraw {
@@ -1486,8 +1475,11 @@ impl App for Lattice {
 
     type Msg = Msg;
 
-    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
-        self.apply_motion(cx);
+    fn on_config(&mut self, config: &Settings, _: &mut UpdateCx) -> Redraw {
+        self.sync_config(config)
+    }
+
+    fn init(&mut self, _: &mut UpdateCx) -> Redraw {
         if self.open_menu && self.desktop.is_none() {
             self.menu = Some(MenuState::new(
                 self.menu_spec(Target::Background),
@@ -1624,7 +1616,6 @@ impl App for Lattice {
         if let Some(fd) = self.thumbs.as_ref().and_then(thumbs::Thumbs::as_fd) {
             sources.push(Source::new(THUMB_SOURCE, fd));
         }
-        sources.push(Source::new(CONFIG_SOURCE, self.config_watch.as_fd()));
         if let Some(CompressDialog::Running { job, .. }) = &self.compress {
             sources.push(Source::new(COMPRESS_SOURCE, job.as_fd()));
         }
@@ -1640,7 +1631,7 @@ impl App for Lattice {
         sources
     }
 
-    fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+    fn on_source(&mut self, id: u32, _: &mut UpdateCx) -> Redraw {
         match id {
             THUMB_SOURCE => {
                 if self.thumbs.as_mut().is_some_and(thumbs::Thumbs::ready) {
@@ -1670,7 +1661,6 @@ impl App for Lattice {
                 }
                 Redraw::None
             }
-            CONFIG_SOURCE => self.on_config_source(cx),
             WATCH_SOURCE => self.on_watch_source(),
             _ => {
                 // Several descriptors can be returned in the same poll batch.
@@ -1699,7 +1689,6 @@ impl App for Lattice {
         self.drawer
             .next_deadline(self.now, self.motion)
             .into_iter()
-            .chain(self.server.as_ref().and_then(|p| p.field().deadline()))
             .chain(
                 self.menu
                     .as_ref()
@@ -1710,9 +1699,6 @@ impl App for Lattice {
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
         self.now = now;
-        if let Some(prompt) = &self.server {
-            prompt.field().tick(now);
-        }
         if let Some(menu) = &mut self.menu {
             menu.advance(now, self.motion);
         }
@@ -1749,8 +1735,6 @@ impl Drop for Lattice {
 }
 
 fn main() -> io::Result<()> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let home = match crystal_sys::dirs::home() {
         Some(home) => home,
         None => std::env::current_dir()?,
@@ -1762,7 +1746,6 @@ fn main() -> io::Result<()> {
     let mut desktop = false;
     let mut run = None;
     let mut args = std::env::args_os().skip(1);
-    let mut no_animations = std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some();
     while let Some(arg) = args.next() {
         if arg == "--run" {
             // Opens the program's folder and runs it, asking first if needed.
@@ -1772,7 +1755,7 @@ fn main() -> io::Result<()> {
         } else if arg == "--open-context-menu" {
             open_menu = true;
         } else if arg == "--no-animations" {
-            no_animations = true;
+            // Read by the runner (`crystal_ui::config::animations_disabled`).
         } else if arg == "--desktop" {
             desktop = true;
         } else if initial.is_none() {
@@ -1799,12 +1782,7 @@ fn main() -> io::Result<()> {
                 .map_or(resolved.clone(), Path::to_path_buf)
         }
     };
-    let (config, _) = crystal_config::ConfigStore::open_resilient(
-        crystal_config::config_path().map_err(io::Error::other)?,
-    )
-    .map_err(io::Error::other)?;
-    let config_watch =
-        crystal_config::ConfigWatcher::new(config.path()).map_err(io::Error::other)?;
+    let (config, _) = Settings::open().map_err(io::Error::other)?;
     let now = Instant::now();
     let home = fs::canonicalize(&home).unwrap_or(home);
     let mut app = Lattice {
@@ -1838,15 +1816,13 @@ fn main() -> io::Result<()> {
         compress: None,
         drawer: Drawer::default(),
         breakpoint: Breakpoint::Desktop,
-        motion: MotionPolicy::default(),
-        no_animations,
+        motion: config.motion_policy(),
         now,
         status: None,
         children: Vec::new(),
         open_menu,
         desktop: desktop.then(desktop::Desktop::new),
         config,
-        config_watch,
         volumes: (!desktop).then(volumes::Volumes::open),
         server: None,
         notice: None,
@@ -1870,8 +1846,12 @@ fn main() -> io::Result<()> {
         app.reveal = Some(path.clone());
         app.open(path)?;
     }
-    crystal_ui::run(
+    crystal_ui::run_with_options(
         SurfaceSpec::toplevel("Lattice", "crystal.lattice", (900, 560)),
+        crystal_ui::RunOptions {
+            config: Some(app.config.clone()),
+            ..crystal_ui::RunOptions::default()
+        },
         app,
     )
 }
@@ -1919,8 +1899,7 @@ mod tests {
         let cfg_path = root.join("config.json");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&trash).unwrap();
-        let (config, _) = crystal_config::ConfigStore::open_resilient(cfg_path).unwrap();
-        let config_watch = crystal_config::ConfigWatcher::new(config.path()).unwrap();
+        let (config, _) = Settings::open_at(cfg_path).unwrap();
         let mut app = Lattice {
             home: home.clone(),
             trash,
@@ -1953,14 +1932,12 @@ mod tests {
             drawer: Drawer::default(),
             breakpoint: Breakpoint::Desktop,
             motion: MotionPolicy::default(),
-            no_animations: true,
             now: Instant::now(),
             status: None,
             children: Vec::new(),
             open_menu: false,
             desktop: None,
             config,
-            config_watch,
             volumes: None,
             server: None,
             notice: None,

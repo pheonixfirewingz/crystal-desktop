@@ -8,8 +8,11 @@ fn test_shell(name: &str) -> Shell {
         std::env::temp_dir().join(format!("crystal-shell-test-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("config.json");
-    let (config, _) = ConfigStore::open_resilient(path).unwrap();
-    let config_watcher = ConfigWatcher::new(config.path()).unwrap();
+    let (mut config, _) = Settings::open_at(path).unwrap();
+    // Tests run without animations unless they turn them on.
+    let mut still = config.current().clone();
+    still.animations = false;
+    config.save(still).unwrap();
     let applied_quick = config.current().quick;
     let mut status = Status {
         network: Some("crystal-home".into()),
@@ -47,13 +50,11 @@ fn test_shell(name: &str) -> Shell {
         theme_tokens: None,
         exported_look: None,
         config,
-        config_watcher,
         apps_watcher: None,
         config_error: None,
         applied_quick,
         applied_environment: None,
         deterministic: true,
-        animations_env: false,
         system_session: false,
         a11y_reading: 0,
         apps: vec![
@@ -1373,7 +1374,9 @@ fn phone_status_strip_dock_and_panel_fits() {
 #[test]
 fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
     let mut shell = test_shell("phone-dock");
-    shell.animations_env = true;
+    let mut animated = shell.config.current().clone();
+    animated.animations = true;
+    shell.config.save(animated).unwrap();
 
     let mut cx = UpdateCx::detached(TASKBAR);
     shell

@@ -373,6 +373,12 @@ impl<Msg> Node<Msg> {
     }
 
     /// Primary-button release delivering node-local logical coordinates.
+    /// A text editor's presses and drags, wrapped by one message.
+    pub(crate) fn on_editor_pointer(mut self, f: fn(crate::widgets::EditorPointer) -> Msg) -> Self {
+        self.interaction_mut().editor_pointer = Some(f);
+        self
+    }
+
     pub fn on_pointer_up(mut self, f: fn(Point) -> Msg) -> Self {
         self.interaction_mut().pointer_up = Some(f);
         self
@@ -1727,7 +1733,9 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         self.interaction_of(id).is_some_and(|interaction| {
-            interaction.drag.is_some() || interaction.pointer_drag.is_some()
+            interaction.drag.is_some()
+                || interaction.pointer_drag.is_some()
+                || interaction.editor_pointer.is_some()
         })
     }
 
@@ -1768,9 +1776,14 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         let node = self.node(self.index_of(id)?)?;
-        let f = node.interaction().pointer_down?;
+        let interaction = node.interaction();
         let rect = node.cached_rect;
-        Some(f(Point::new(point.x - rect.x, point.y - rect.y)))
+        let local = Point::new(point.x - rect.x, point.y - rect.y);
+        match (interaction.pointer_down, interaction.editor_pointer) {
+            (Some(f), _) => Some(f(local)),
+            (None, Some(f)) => Some(f(crate::widgets::EditorPointer::Press(local))),
+            (None, None) => None,
+        }
     }
 
     pub fn pointer_drag_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
@@ -1778,9 +1791,14 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         let node = self.node(self.index_of(id)?)?;
-        let f = node.interaction().pointer_drag?;
+        let interaction = node.interaction();
         let rect = node.cached_rect;
-        Some(f(Point::new(point.x - rect.x, point.y - rect.y)))
+        let local = Point::new(point.x - rect.x, point.y - rect.y);
+        match (interaction.pointer_drag, interaction.editor_pointer) {
+            (Some(f), _) => Some(f(local)),
+            (None, Some(f)) => Some(f(crate::widgets::EditorPointer::Drag(local))),
+            (None, None) => None,
+        }
     }
 
     pub fn pointer_up_msg(&self, id: WidgetId, point: Point) -> Option<Msg>

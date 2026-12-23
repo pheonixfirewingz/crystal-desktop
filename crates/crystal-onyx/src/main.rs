@@ -6,9 +6,7 @@ mod grid;
 mod pty;
 mod terminal;
 
-use crystal_config::{ConfigStore, ConfigWatcher};
 use crystal_sys::fd::AsFd;
-use crystal_ui::anim::MotionPolicy;
 #[cfg(test)]
 use crystal_ui::event::PointerButton;
 use crystal_ui::event::{Key, KeyEvent};
@@ -36,7 +34,6 @@ use terminal::SearchMatch;
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
 const CONTEXT_MENU_SURFACE: SurfaceId = SurfaceId(2);
-const SOURCE_CONFIG: u32 = 0;
 
 const FIND_BAR_HEIGHT: f32 = 36.0;
 const MENU_WIDTH: f32 = 240.0;
@@ -121,12 +118,9 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let mut args = std::env::args().skip(1);
     let mut command = None;
     let mut initial_tabs = 1usize;
-    let mut no_animations = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--command" => command = Some(args.next().ok_or("--command requires a shell command")?),
@@ -136,7 +130,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("--tabs requires 1..8".into());
                 }
             }
-            "--no-animations" => no_animations = true,
+            // Read by the runner (`crystal_ui::config::animations_disabled`).
+            "--no-animations" => {}
             "--help" | "-h" => {
                 println!("crystal-onyx [--command SHELL-COMMAND] [--tabs 1..8] [--no-animations]");
                 return Ok(());
@@ -145,9 +140,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let app = OnyxApp::new(command, initial_tabs, no_animations)?;
-    crystal_ui::run(
+    let app = OnyxApp::new(command, initial_tabs)?;
+    crystal_ui::run_with_options(
         SurfaceSpec::toplevel("Onyx", "crystal.onyx", (760, 470)),
+        crystal_ui::RunOptions {
+            config: crystal_ui::config::Settings::open()
+                .ok()
+                .map(|(settings, _)| settings),
+            ..crystal_ui::RunOptions::default()
+        },
         app,
     )?;
     Ok(())
@@ -155,7 +156,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 struct OnyxApp {
     command: Option<String>,
-    no_animations: bool,
     sessions: Vec<Session>,
     next_session_id: u32,
     active: usize,
@@ -177,9 +177,6 @@ struct OnyxApp {
     search_match_idx: usize,
     scroll_activity: u64,
     menu_open: bool,
-    drag_over: bool,
-    config: Option<ConfigStore>,
-    config_watcher: Option<ConfigWatcher>,
     openers: Vec<Opener>,
 }
 
@@ -187,7 +184,6 @@ impl OnyxApp {
     fn new(
         command: Option<String>,
         initial_tabs: usize,
-        no_animations: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut next_session_id = 1u32;
         let mut sessions = Vec::with_capacity(initial_tabs);
@@ -204,19 +200,8 @@ impl OnyxApp {
                 None,
             )?);
         }
-        let (config, config_watcher) = match crystal_config::config_path() {
-            Ok(path) => match ConfigStore::open_resilient(path) {
-                Ok((store, _)) => {
-                    let watcher = ConfigWatcher::new(store.path()).ok();
-                    (Some(store), watcher)
-                }
-                Err(_) => (None, None),
-            },
-            Err(_) => (None, None),
-        };
         Ok(Self {
             command,
-            no_animations,
             sessions,
             next_session_id,
             active: 0,
@@ -235,32 +220,12 @@ impl OnyxApp {
             search_match_idx: 0,
             scroll_activity: 0,
             menu_open: false,
-            drag_over: false,
-            config,
-            config_watcher,
             openers: Vec::new(),
         })
     }
 
     fn write_active(&mut self, bytes: &[u8]) {
         self.sessions[self.active].write_bytes(bytes);
-    }
-
-    fn sync_config(&self, cx: &mut UpdateCx) {
-        if let Some(store) = &self.config {
-            let cfg = store.current();
-            cx.set_motion_policy(MotionPolicy {
-                animations: !self.no_animations && cfg.animations,
-                reduce_motion: false,
-                power_saver: cfg.quick.power_saver,
-            });
-            cx.apply_accessibility(cfg);
-        } else if self.no_animations {
-            cx.set_motion_policy(MotionPolicy {
-                animations: false,
-                ..MotionPolicy::default()
-            });
-        }
     }
 
     fn grid_dimensions(&self) -> (usize, usize) {
@@ -320,9 +285,9 @@ impl OnyxApp {
             return;
         }
         // Keep tracked openers within `crystal-ui`'s extra-fd poll capacity so
-        // every accepted child's exit notification is deliverable.
-        let used =
-            usize::from(self.config_watcher.is_some()) + self.sessions.len() + self.openers.len();
+        // every accepted child's exit notification is deliverable (one goes
+        // to the runner's configuration watch).
+        let used = 1 + self.sessions.len() + self.openers.len();
         if used >= crystal_sys::poll::MAX_FDS.saturating_sub(3) {
             return;
         }
@@ -758,8 +723,7 @@ impl App for OnyxApp {
         })
     }
 
-    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
-        self.sync_config(cx);
+    fn init(&mut self, _: &mut UpdateCx) -> Redraw {
         let mut any = false;
         for (idx, session) in self.sessions.iter_mut().enumerate() {
             if session.pump() && idx == self.active {
@@ -802,9 +766,6 @@ impl App for OnyxApp {
 
     fn sources(&self) -> SourceSet<'_> {
         let mut set = SourceSet::new();
-        if let Some(watcher) = &self.config_watcher {
-            set.push(Source::new(SOURCE_CONFIG, watcher.as_fd()));
-        }
         for session in &self.sessions {
             if let Some(fd) = session.master_fd() {
                 // Queued input wakes Onyx when the PTY has room for it.
@@ -818,20 +779,6 @@ impl App for OnyxApp {
     }
 
     fn on_source(&mut self, source_id: u32, cx: &mut UpdateCx) -> Redraw {
-        if source_id == SOURCE_CONFIG {
-            if self
-                .config_watcher
-                .as_mut()
-                .is_some_and(|w| w.changed().unwrap_or(false))
-            {
-                if let Some(store) = self.config.as_mut() {
-                    let _ = store.reload();
-                }
-                self.sync_config(cx);
-                return Redraw::View;
-            }
-            return Redraw::None;
-        }
         if let Some(pos) = self.openers.iter().position(|o| o.id == source_id) {
             let mut opener = self.openers.swap_remove(pos);
             let _ = opener.child.wait();
@@ -1107,69 +1054,23 @@ impl App for OnyxApp {
             children.push(self.view_find_bar());
         }
 
-        let mut root_panel = PanelBox::new(Node::column(Column::new(children)))
+        let root_panel = PanelBox::new(Node::column(Column::new(children)))
             .with_radii(Radii::ZERO)
             .with_glass(WidgetGlass::Onyx);
-        if self.drag_over {
-            root_panel = root_panel.with_border(ColorToken::Accent);
-        }
         Node::panel_box(root_panel)
             .fill_width()
             .fill_height()
             .key("onyx_root")
     }
 
-    fn on_drag_enter(
-        &mut self,
-        _: SurfaceId,
-        _: Point,
-        mime_types: &[String],
-        _: u32,
-        cx: &mut UpdateCx,
-    ) -> Redraw {
-        if mime_types
-            .iter()
-            .any(|m| m == crystal_ui::dnd::MIME_URI_LIST)
-        {
-            self.drag_over = true;
-            cx.accept_drag(
-                Some(crystal_ui::dnd::MIME_URI_LIST.to_owned()),
-                crystal_ui::dnd::action::COPY,
-                crystal_ui::dnd::action::COPY,
-            );
-            Redraw::View
-        } else {
-            cx.accept_drag(
-                None,
-                crystal_ui::dnd::action::NONE,
-                crystal_ui::dnd::action::NONE,
-            );
-            Redraw::None
-        }
+    fn accepts_files(&self) -> bool {
+        true
     }
 
-    fn on_drag_leave(&mut self, _: SurfaceId, _: &mut UpdateCx) -> Redraw {
-        if std::mem::take(&mut self.drag_over) {
-            Redraw::View
-        } else {
-            Redraw::None
-        }
-    }
-
-    fn on_drop(
-        &mut self,
-        _: SurfaceId,
-        _: Point,
-        _: u32,
-        paths: Vec<std::path::PathBuf>,
-        _: &mut UpdateCx,
-    ) -> Redraw {
-        self.drag_over = false;
-        if !paths.is_empty() {
-            let mut quoted = crystal_ui::dnd::shell_quote_paths(&paths);
-            quoted.push(' ');
-            self.write_active(quoted.as_bytes());
-        }
+    fn on_files(&mut self, paths: Vec<std::path::PathBuf>, _: &mut UpdateCx) -> Redraw {
+        let mut quoted = crystal_ui::dnd::shell_quote_paths(&paths);
+        quoted.push(' ');
+        self.write_active(quoted.as_bytes());
         Redraw::View
     }
 
@@ -1408,10 +1309,7 @@ mod tests {
     use std::time::Duration;
 
     fn test_app(tabs: usize, command: Option<&str>) -> OnyxApp {
-        let mut app = OnyxApp::new(command.map(str::to_owned), tabs, false).unwrap();
-        app.config = None;
-        app.config_watcher = None;
-        app
+        OnyxApp::new(command.map(str::to_owned), tabs).unwrap()
     }
 
     fn minimal_mono_ttf() -> Vec<u8> {
@@ -1856,30 +1754,14 @@ mod tests {
     }
 
     #[test]
-    fn drag_and_drop_accepts_uri_list_and_clears_highlight() {
+    fn dropped_files_are_accepted_and_typed() {
         let mut app = test_app(1, Some("true"));
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert!(app.accepts_files());
         assert_eq!(
-            app.on_drag_enter(
-                SurfaceId::PRIMARY,
-                Point::new(40.0, 40.0),
-                &[crystal_ui::dnd::MIME_URI_LIST.to_owned()],
-                crystal_ui::dnd::action::COPY | crystal_ui::dnd::action::MOVE,
-                &mut cx,
-            ),
+            app.on_files(vec![std::path::PathBuf::from("/tmp/a b")], &mut cx),
             Redraw::View
         );
-        assert!(app.drag_over);
-        assert_eq!(
-            cx.drag_acceptances(),
-            vec![(
-                Some(crystal_ui::dnd::MIME_URI_LIST),
-                crystal_ui::dnd::action::COPY,
-                crystal_ui::dnd::action::COPY
-            )]
-        );
-        assert_eq!(app.on_drag_leave(SurfaceId::PRIMARY, &mut cx), Redraw::View);
-        assert!(!app.drag_over);
     }
 
     #[test]
