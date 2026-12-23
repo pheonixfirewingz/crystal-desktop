@@ -23,7 +23,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 use ui::{Area, Delivery, Editor, Mode, Outcome, Prompt, Request};
 
-/// Time for the compositor to show a frame without the prompt in it.
+/// Time for the compositor to show a frame without the prompt in it. It is
+/// waited out in one blocking wait, not in a poll set: nothing of this
+/// process may reach the screen before the grab (a second portal call's
+/// prompt would land in the frame), and the prompt and the editor block the
+/// same thread for far longer anyway.
 const SETTLE: Duration = Duration::from_millis(350);
 
 /// The local time as `YYYY-MM-DD HH-MM-SS`, for file names.

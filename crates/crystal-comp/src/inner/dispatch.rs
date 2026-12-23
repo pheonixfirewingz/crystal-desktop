@@ -699,6 +699,8 @@ pub(super) fn dispatch(
                     context.pointer_surface = None;
                 }
                 context.pending_offsets.remove(&id);
+                context.surface_offsets.remove(&id);
+                context.shell_positions.remove(&id);
                 context.pending_transforms.remove(&id);
                 context.buffer_transforms.remove(&id);
                 super::fifo::surface_gone(connection, objects, context, id)?;
@@ -1211,7 +1213,7 @@ pub(super) fn dispatch(
                         && pointed
                         && !hub.wm.is_phone()
                     {
-                        hub.window_menu_requests.push_back((
+                        hub.request_window_menu((
                             client,
                             surface,
                             wx.saturating_add(x),

@@ -653,7 +653,7 @@ pub(super) fn open_switcher(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], ou
         return;
     }
     close_panel(hub);
-    hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
+    hub.request_panel(protocol::PANEL_SWITCHER);
     hub.home_swipe = None;
     hub.wm.set_phone_drag(None);
     let sources: Vec<CardSource<'_>> = hub
@@ -854,7 +854,7 @@ pub(super) fn open_overview(
     hub.overview = Some(view);
     take_keyboard_for_view(hub);
     // The shell closes its panels and banner, as for the phone switcher.
-    hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
+    hub.request_panel(protocol::PANEL_SWITCHER);
 }
 
 /// Brings an open view in line with the windows (live thumbnails, closed
@@ -1191,7 +1191,7 @@ pub(super) fn toggle_start(hub: &mut InputHub, panel: u32) {
         close_panel(hub);
     } else {
         hub.active_panel = Some(panel);
-        hub.panel_requests.push_back(panel);
+        hub.request_panel(panel);
     }
 }
 
@@ -1199,7 +1199,7 @@ pub(super) fn toggle_start(hub: &mut InputHub, panel: u32) {
 /// focused window.
 pub(super) fn close_panel(hub: &mut InputHub) {
     if hub.active_panel.take().is_some() {
-        hub.panel_requests.push_back(protocol::PANEL_CLOSE);
+        hub.request_panel(protocol::PANEL_CLOSE);
     }
     set_keyboard_grab(hub, None);
 }
