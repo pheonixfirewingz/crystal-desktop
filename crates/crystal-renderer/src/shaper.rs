@@ -10,7 +10,8 @@ use ttf_parser::gdef::GlyphClass;
 use ttf_parser::gpos::{PairAdjustment, PositioningSubtable, SingleAdjustment, ValueRecord};
 use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable};
 use ttf_parser::opentype_layout::{
-    ChainedContextLookup, ContextLookup, LayoutTable, Lookup, LookupFlags, SequenceLookupRecord,
+    ChainedContextLookup, ContextLookup, Coverage, LayoutTable, Lookup, LookupFlags,
+    SequenceLookupRecord,
 };
 use ttf_parser::{Face, GlyphId, LazyArray16, Tag};
 
@@ -836,21 +837,19 @@ fn apply_gsub_at(
             SubstitutionSubtable::ReverseChainSingle(rev) => {
                 let g = buf[pos].glyph_id;
                 if let Some(cov_idx) = rev.coverage.get(g)
-                    && match_backtrack_coverages(
-                        face,
+                    && match_backtrack(
+                        (face, flags, filter_set),
                         buf,
                         pos,
                         rev.backtrack_coverages,
-                        flags,
-                        filter_set,
+                        covers,
                     )
-                    && match_lookahead_coverages(
-                        face,
+                    && match_lookahead(
+                        (face, flags, filter_set),
                         buf,
                         pos + 1,
                         rev.lookahead_coverages,
-                        flags,
-                        filter_set,
+                        covers,
                     )
                     && let Some(sub) = rev.substitutes.get(cov_idx)
                 {
@@ -1224,6 +1223,8 @@ impl MatchedPositions {
     }
 }
 
+type ContextMatch<'a> = (MatchedPositions, LazyArray16<'a, SequenceLookupRecord>);
+
 fn match_context<'a>(
     face: &Face<'_>,
     buf: &[GlyphInfo],
@@ -1231,31 +1232,15 @@ fn match_context<'a>(
     ctx: &ContextLookup<'a>,
     flags: LookupFlags,
     filter_set: Option<u16>,
-) -> Option<(MatchedPositions, LazyArray16<'a, SequenceLookupRecord>)> {
+) -> Option<ContextMatch<'a>> {
+    let skip = (face, flags, filter_set);
     match ctx {
         ContextLookup::Format1 { coverage, sets } => {
-            let idx = coverage.get(buf[pos].glyph_id)?;
-            let set = sets.get(idx)?;
-            for rule in set {
-                let mut matched = MatchedPositions::with_first(pos);
-                let mut cursor = pos + 1;
-                let mut ok = true;
-                for expected in rule.input {
-                    if let Some(next_pos) = next_non_skipped(face, buf, cursor, flags, filter_set)
-                        && buf[next_pos].glyph_id.0 == expected
-                    {
-                        matched.push(next_pos);
-                        cursor = next_pos + 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    return Some((matched, rule.lookups));
-                }
-            }
-            None
+            let set = sets.get(coverage.get(buf[pos].glyph_id)?)?;
+            set.into_iter().find_map(|rule| {
+                let (matched, _) = match_input(skip, buf, pos, rule.input, same_glyph)?;
+                Some((matched, rule.lookups))
+            })
         }
         ContextLookup::Format2 {
             coverage,
@@ -1263,51 +1248,19 @@ fn match_context<'a>(
             sets,
         } => {
             coverage.get(buf[pos].glyph_id)?;
-            let first_class = classes.get(buf[pos].glyph_id);
-            let set = sets.get(first_class)?;
-            for rule in set {
-                let mut matched = MatchedPositions::with_first(pos);
-                let mut cursor = pos + 1;
-                let mut ok = true;
-                for expected_class in rule.input {
-                    if let Some(next_pos) = next_non_skipped(face, buf, cursor, flags, filter_set)
-                        && classes.get(buf[next_pos].glyph_id) == expected_class
-                    {
-                        matched.push(next_pos);
-                        cursor = next_pos + 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    return Some((matched, rule.lookups));
-                }
-            }
-            None
+            let set = sets.get(classes.get(buf[pos].glyph_id))?;
+            let in_class = |glyph: GlyphId, class: u16| classes.get(glyph) == class;
+            set.into_iter().find_map(|rule| {
+                let (matched, _) = match_input(skip, buf, pos, rule.input, in_class)?;
+                Some((matched, rule.lookups))
+            })
         }
         ContextLookup::Format3 {
             coverage: _,
             coverages,
             lookups,
         } => {
-            let mut matched = MatchedPositions::empty();
-            let mut cursor = pos;
-            for (k, cov) in coverages.into_iter().enumerate() {
-                let target = if k == 0 {
-                    Some(cursor)
-                } else {
-                    next_non_skipped(face, buf, cursor, flags, filter_set)
-                };
-                if let Some(t) = target
-                    && cov.get(buf[t].glyph_id).is_some()
-                {
-                    matched.push(t);
-                    cursor = t + 1;
-                } else {
-                    return None;
-                }
-            }
+            let (matched, _) = match_input_coverages(skip, buf, pos, *coverages)?;
             Some((matched, *lookups))
         }
     }
@@ -1320,62 +1273,17 @@ fn match_chained_context<'a>(
     chain: &ChainedContextLookup<'a>,
     flags: LookupFlags,
     filter_set: Option<u16>,
-) -> Option<(MatchedPositions, LazyArray16<'a, SequenceLookupRecord>)> {
+) -> Option<ContextMatch<'a>> {
+    let skip = (face, flags, filter_set);
     match chain {
         ChainedContextLookup::Format1 { coverage, sets } => {
-            let idx = coverage.get(buf[pos].glyph_id)?;
-            let set = sets.get(idx)?;
-            for rule in set {
-                // Input
-                let mut matched = MatchedPositions::with_first(pos);
-                let mut cursor = pos + 1;
-                let mut ok = true;
-                for expected in rule.input {
-                    if let Some(next_pos) = next_non_skipped(face, buf, cursor, flags, filter_set)
-                        && buf[next_pos].glyph_id.0 == expected
-                    {
-                        matched.push(next_pos);
-                        cursor = next_pos + 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-                // Backtrack (stored in reverse order from pos - 1)
-                let mut b_cursor = pos as isize - 1;
-                for expected in rule.backtrack {
-                    if let Some(prev_pos) = prev_non_skipped(face, buf, b_cursor, flags, filter_set)
-                        && buf[prev_pos].glyph_id.0 == expected
-                    {
-                        b_cursor = prev_pos as isize - 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-                // Lookahead
-                let mut l_cursor = cursor;
-                for expected in rule.lookahead {
-                    if let Some(next_pos) = next_non_skipped(face, buf, l_cursor, flags, filter_set)
-                        && buf[next_pos].glyph_id.0 == expected
-                    {
-                        l_cursor = next_pos + 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    return Some((matched, rule.lookups));
-                }
-            }
-            None
+            let set = sets.get(coverage.get(buf[pos].glyph_id)?)?;
+            set.into_iter().find_map(|rule| {
+                let (matched, cursor) = match_input(skip, buf, pos, rule.input, same_glyph)?;
+                (match_backtrack(skip, buf, pos, rule.backtrack, same_glyph)
+                    && match_lookahead(skip, buf, cursor, rule.lookahead, same_glyph))
+                .then_some((matched, rule.lookups))
+            })
         }
         ChainedContextLookup::Format2 {
             coverage,
@@ -1385,56 +1293,16 @@ fn match_chained_context<'a>(
             sets,
         } => {
             coverage.get(buf[pos].glyph_id)?;
-            let first_class = input_classes.get(buf[pos].glyph_id);
-            let set = sets.get(first_class)?;
-            for rule in set {
-                let mut matched = MatchedPositions::with_first(pos);
-                let mut cursor = pos + 1;
-                let mut ok = true;
-                for expected_cls in rule.input {
-                    if let Some(next_pos) = next_non_skipped(face, buf, cursor, flags, filter_set)
-                        && input_classes.get(buf[next_pos].glyph_id) == expected_cls
-                    {
-                        matched.push(next_pos);
-                        cursor = next_pos + 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-                let mut b_cursor = pos as isize - 1;
-                for expected_cls in rule.backtrack {
-                    if let Some(prev_pos) = prev_non_skipped(face, buf, b_cursor, flags, filter_set)
-                        && backtrack_classes.get(buf[prev_pos].glyph_id) == expected_cls
-                    {
-                        b_cursor = prev_pos as isize - 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-                let mut l_cursor = cursor;
-                for expected_cls in rule.lookahead {
-                    if let Some(next_pos) = next_non_skipped(face, buf, l_cursor, flags, filter_set)
-                        && lookahead_classes.get(buf[next_pos].glyph_id) == expected_cls
-                    {
-                        l_cursor = next_pos + 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    return Some((matched, rule.lookups));
-                }
-            }
-            None
+            let set = sets.get(input_classes.get(buf[pos].glyph_id))?;
+            let in_input = |glyph: GlyphId, class: u16| input_classes.get(glyph) == class;
+            let in_backtrack = |glyph: GlyphId, class: u16| backtrack_classes.get(glyph) == class;
+            let in_lookahead = |glyph: GlyphId, class: u16| lookahead_classes.get(glyph) == class;
+            set.into_iter().find_map(|rule| {
+                let (matched, cursor) = match_input(skip, buf, pos, rule.input, in_input)?;
+                (match_backtrack(skip, buf, pos, rule.backtrack, in_backtrack)
+                    && match_lookahead(skip, buf, cursor, rule.lookahead, in_lookahead))
+                .then_some((matched, rule.lookups))
+            })
         }
         ChainedContextLookup::Format3 {
             coverage: _,
@@ -1443,78 +1311,109 @@ fn match_chained_context<'a>(
             lookahead_coverages,
             lookups,
         } => {
-            let mut matched = MatchedPositions::empty();
-            let mut cursor = pos;
-            for (k, cov) in input_coverages.into_iter().enumerate() {
-                let target = if k == 0 {
-                    Some(cursor)
-                } else {
-                    next_non_skipped(face, buf, cursor, flags, filter_set)
-                };
-                if let Some(t) = target
-                    && cov.get(buf[t].glyph_id).is_some()
-                {
-                    matched.push(t);
-                    cursor = t + 1;
-                } else {
-                    return None;
-                }
-            }
-            if !match_backtrack_coverages(face, buf, pos, *backtrack_coverages, flags, filter_set) {
-                return None;
-            }
-            if !match_lookahead_coverages(
-                face,
-                buf,
-                cursor,
-                *lookahead_coverages,
-                flags,
-                filter_set,
-            ) {
-                return None;
-            }
-            Some((matched, *lookups))
+            let (matched, cursor) = match_input_coverages(skip, buf, pos, *input_coverages)?;
+            (match_backtrack(skip, buf, pos, *backtrack_coverages, covers)
+                && match_lookahead(skip, buf, cursor, *lookahead_coverages, covers))
+            .then_some((matched, *lookups))
         }
     }
 }
 
-fn match_backtrack_coverages<'a>(
-    face: &Face<'_>,
+/// What decides which glyphs a lookup skips: the face (for GDEF classes),
+/// the lookup flags and the mark filtering set.
+type Skip<'f, 'd> = (&'f Face<'d>, LookupFlags, Option<u16>);
+
+fn same_glyph(glyph: GlyphId, expected: u16) -> bool {
+    glyph.0 == expected
+}
+
+fn covers(glyph: GlyphId, coverage: Coverage<'_>) -> bool {
+    coverage.get(glyph).is_some()
+}
+
+/// Matches `items` against the glyphs after `pos`, skipping those the
+/// lookup ignores. Returns the matched positions (`pos` first) and the
+/// position after the last one.
+fn match_input<T>(
+    (face, flags, filter_set): Skip<'_, '_>,
     buf: &[GlyphInfo],
     pos: usize,
-    coverages: impl IntoIterator<Item = ttf_parser::opentype_layout::Coverage<'a>>,
-    flags: LookupFlags,
-    filter_set: Option<u16>,
+    items: impl IntoIterator<Item = T>,
+    matches: impl Fn(GlyphId, T) -> bool,
+) -> Option<(MatchedPositions, usize)> {
+    let mut matched = MatchedPositions::with_first(pos);
+    let mut cursor = pos + 1;
+    for item in items {
+        let next_pos = next_non_skipped(face, buf, cursor, flags, filter_set)?;
+        if !matches(buf[next_pos].glyph_id, item) {
+            return None;
+        }
+        matched.push(next_pos);
+        cursor = next_pos + 1;
+    }
+    Some((matched, cursor))
+}
+
+/// Format 3 input: the first coverage at `pos` itself, the rest at the
+/// following glyphs the lookup does not skip.
+fn match_input_coverages<'a>(
+    (face, flags, filter_set): Skip<'_, '_>,
+    buf: &[GlyphInfo],
+    pos: usize,
+    coverages: impl IntoIterator<Item = Coverage<'a>>,
+) -> Option<(MatchedPositions, usize)> {
+    let mut matched = MatchedPositions::empty();
+    let mut cursor = pos;
+    for (k, cov) in coverages.into_iter().enumerate() {
+        let target = if k == 0 {
+            cursor
+        } else {
+            next_non_skipped(face, buf, cursor, flags, filter_set)?
+        };
+        if !covers(buf[target].glyph_id, cov) {
+            return None;
+        }
+        matched.push(target);
+        cursor = target + 1;
+    }
+    Some((matched, cursor))
+}
+
+/// Matches `items` against the glyphs before `pos`, nearest first.
+fn match_backtrack<T>(
+    (face, flags, filter_set): Skip<'_, '_>,
+    buf: &[GlyphInfo],
+    pos: usize,
+    items: impl IntoIterator<Item = T>,
+    matches: impl Fn(GlyphId, T) -> bool,
 ) -> bool {
     let mut b_cursor = pos as isize - 1;
-    for cov in coverages {
-        if let Some(prev_pos) = prev_non_skipped(face, buf, b_cursor, flags, filter_set)
-            && cov.get(buf[prev_pos].glyph_id).is_some()
-        {
-            b_cursor = prev_pos as isize - 1;
-        } else {
-            return false;
+    for item in items {
+        match prev_non_skipped(face, buf, b_cursor, flags, filter_set) {
+            Some(prev_pos) if matches(buf[prev_pos].glyph_id, item) => {
+                b_cursor = prev_pos as isize - 1;
+            }
+            _ => return false,
         }
     }
     true
 }
 
-fn match_lookahead_coverages<'a>(
-    face: &Face<'_>,
+/// Matches `items` against the glyphs from `start` on.
+fn match_lookahead<T>(
+    (face, flags, filter_set): Skip<'_, '_>,
     buf: &[GlyphInfo],
     start: usize,
-    coverages: impl IntoIterator<Item = ttf_parser::opentype_layout::Coverage<'a>>,
-    flags: LookupFlags,
-    filter_set: Option<u16>,
+    items: impl IntoIterator<Item = T>,
+    matches: impl Fn(GlyphId, T) -> bool,
 ) -> bool {
     let mut l_cursor = start;
-    for cov in coverages {
-        if let Some(next_pos) = next_non_skipped(face, buf, l_cursor, flags, filter_set)
-            && cov.get(buf[next_pos].glyph_id).is_some()
-        {
-            l_cursor = next_pos + 1;
-        } else {
-            return false;
+    for item in items {
+        match next_non_skipped(face, buf, l_cursor, flags, filter_set) {
+            Some(next_pos) if matches(buf[next_pos].glyph_id, item) => {
+                l_cursor = next_pos + 1;
+            }
+            _ => return false,
         }
     }
     true
@@ -1863,10 +1762,12 @@ fn pre_shape_thai(face: &Face<'_>, buf: &mut Vec<GlyphInfo>) {
 // Unicode helper predicates
 // ---------------------------------------------------------------------------
 
+/// Nonspacing combining marks (`Mn`) and variation selectors: the one
+/// table behind mark positioning, Arabic joining (transparent) and the
+/// BiDi `NSM` class.
 pub(crate) fn is_nonspacing_mark(ch: char) -> bool {
-    let cp = ch as u32;
     matches!(
-        cp,
+        ch as u32,
         0x0300..=0x036F
             | 0x0483..=0x0489
             | 0x0591..=0x05BD
@@ -1881,7 +1782,17 @@ pub(crate) fn is_nonspacing_mark(ch: char) -> bool {
             | 0x06DF..=0x06E4
             | 0x06E7..=0x06E8
             | 0x06EA..=0x06ED
-            | 0x0901..=0x0902
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x0816..=0x0819
+            | 0x081B..=0x0823
+            | 0x0825..=0x0827
+            | 0x0829..=0x082D
+            | 0x0859..=0x085B
+            | 0x08D3..=0x08E1
+            | 0x08E3..=0x0902
+            | 0x093A
             | 0x093C
             | 0x0941..=0x0948
             | 0x094D
