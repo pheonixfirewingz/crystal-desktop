@@ -145,6 +145,22 @@ define_icons!(
     (Xmark, "xmark"),
 );
 
+impl IconName {
+    /// The battery glyph for a charge of `percent`, rounded to the nearest
+    /// quarter: empty up to 10%, then a quarter, a half, three quarters, and
+    /// full from 88%. The taskbar, Quick Settings, and the login screen all
+    /// use it, so they agree at every charge.
+    pub fn battery(percent: u8) -> Self {
+        match percent {
+            0..=10 => Self::BatteryEmpty,
+            11..=37 => Self::BatteryQuarter,
+            38..=62 => Self::BatteryHalf,
+            63..=87 => Self::BatteryThreeQuarters,
+            _ => Self::BatteryFull,
+        }
+    }
+}
+
 /// The glyph and colour for an app or window (`plan/ui_design_spec.md`,
 /// "Icons"): Onyx `terminal` in `text`, Lattice `folder` in `#3d8bf2`,
 /// Refract `gear` in `text 2`, Beryl `pen-to-square` in `#f0a01c`, and a

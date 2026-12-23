@@ -144,15 +144,6 @@ pub struct Tray {
     watched_names: HashMap<String, usize>,
 }
 
-fn name_owner_match_rule(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains('\'') {
-        return None;
-    }
-    Some(format!(
-        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"
-    ))
-}
-
 impl Tray {
     pub fn open() -> Self {
         let mut tray = Self {
@@ -207,7 +198,7 @@ impl Tray {
     }
 
     fn watch_name(&mut self, name: &str) {
-        let Some(rule) = name_owner_match_rule(name) else {
+        let Some(rule) = crystal_ui::dbus::name_owner_match_rule(name) else {
             return;
         };
         let count = self.watched_names.entry(name.to_owned()).or_insert(0);
@@ -226,7 +217,7 @@ impl Tray {
         *count -= 1;
         if *count == 0 {
             self.watched_names.remove(name);
-            if let Some(rule) = name_owner_match_rule(name)
+            if let Some(rule) = crystal_ui::dbus::name_owner_match_rule(name)
                 && let Some(bus) = &mut self.bus
             {
                 let _ = bus.remove_match(&rule);

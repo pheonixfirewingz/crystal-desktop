@@ -28,6 +28,7 @@ use crystal_renderer::{Side, Tokens};
 use crystal_sys::dirs::config_home;
 use std::io;
 use std::path::Path;
+use xdg_desktop_portal_crystal::{accent_rgb, text_factor};
 
 const MARKER: &str = "# Managed by Crystal (crystal-shell theme export).";
 
@@ -55,24 +56,11 @@ impl Look {
         }
     }
 
-    fn rgb(&self) -> (u8, u8, u8) {
-        (
-            (self.accent >> 16) as u8,
-            (self.accent >> 8) as u8,
-            self.accent as u8,
-        )
-    }
-
     /// Black or white text on the accent, whichever reads better.
     fn on_accent(&self) -> &'static str {
-        let (r, g, b) = self.rgb();
+        let (r, g, b) = accent_rgb(self.accent);
         let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
         if luma > 150.0 { "#000000" } else { "#ffffff" }
-    }
-
-    /// The text scale without the noise of widening it.
-    fn text_factor(&self) -> f64 {
-        (f64::from(self.text_scale) * 100.0).round() / 100.0
     }
 
     fn hex(&self) -> String {
@@ -199,7 +187,7 @@ pub fn export_files(look: &Look) -> io::Result<()> {
                 // 1024ths of a dot per inch.
                 (
                     "gtk-xft-dpi",
-                    format!("{:.0}", 96.0 * 1024.0 * look.text_factor()),
+                    format!("{:.0}", 96.0 * 1024.0 * text_factor(look.text_scale)),
                 ),
             ],
         );
@@ -211,7 +199,7 @@ pub fn export_files(look: &Look) -> io::Result<()> {
         let css = config.join(dir).join("gtk.css");
         write_if_changed(&css, &with_import(&read(&css)))?;
     }
-    let (r, g, b) = look.rgb();
+    let (r, g, b) = accent_rgb(look.accent);
     let kdeglobals = config.join("kdeglobals");
     let updated = set_ini(
         &read(&kdeglobals),

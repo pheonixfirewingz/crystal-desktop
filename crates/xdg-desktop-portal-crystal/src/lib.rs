@@ -75,22 +75,21 @@ pub struct PortalLook {
     pub text_scale: f32,
 }
 
+/// The red, green, and blue bytes of a `0xRRGGBB` accent.
+pub fn accent_rgb(accent: u32) -> (u8, u8, u8) {
+    ((accent >> 16) as u8, (accent >> 8) as u8, accent as u8)
+}
+
+/// A text scale rounded to hundredths, without the noise of widening the
+/// `f32` (`1.1`, not `1.100000023841858`).
+pub fn text_factor(text_scale: f32) -> f64 {
+    (f64::from(text_scale) * 100.0).round() / 100.0
+}
+
 impl PortalLook {
-    fn rgb(&self) -> (u8, u8, u8) {
-        (
-            (self.accent >> 16) as u8,
-            (self.accent >> 8) as u8,
-            self.accent as u8,
-        )
-    }
-
-    fn text_factor(&self) -> f64 {
-        (f64::from(self.text_scale) * 100.0).round() / 100.0
-    }
-
     /// The portal's settings: namespace, key, and value.
     pub fn settings(&self) -> Vec<(&'static str, &'static str, Value)> {
-        let (r, g, b) = self.rgb();
+        let (r, g, b) = accent_rgb(self.accent);
         vec![
             (
                 APPEARANCE,
@@ -120,7 +119,7 @@ impl PortalLook {
             (
                 INTERFACE,
                 "text-scaling-factor",
-                Value::F64(self.text_factor()),
+                Value::F64(text_factor(self.text_scale)),
             ),
         ]
     }
@@ -718,22 +717,12 @@ impl PortalDialog {
                     )
                     .fill_width(),
                 );
-                let card_width =
-                    (SCREENCAST_MODAL_WIDTH as f32).min((viewport.width - 32.0).max(260.0));
-                let card = Node::panel_box(
-                    PanelBox::new(Node::column(Column::new(rows).with_gap(14.0)).fill_width())
-                        .with_glass(WidgetGlass::Glass { floating: true })
-                        .with_radii(Radii::uniform(16.0))
-                        .with_padding(Insets::all(20.0)),
+                crystal_ui::widgets::dialog_card(
+                    rows,
+                    14.0,
+                    SCREENCAST_MODAL_WIDTH as f32,
+                    viewport,
                 )
-                .width_px(card_width);
-                Node::column(
-                    Column::new(vec![card])
-                        .with_align(Align::Center)
-                        .with_justify(Justify::Center),
-                )
-                .width_px(viewport.width)
-                .height_px(viewport.height)
             }
         }
     }
@@ -990,15 +979,6 @@ struct InhibitorEntry {
     sender: String,
 }
 
-fn name_owner_match_rule(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains('\'') {
-        return None;
-    }
-    Some(format!(
-        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"
-    ))
-}
-
 struct PendingAccess {
     call: Message,
     on_grant: AccessAction,
@@ -1085,7 +1065,7 @@ impl PortalState {
     }
 
     fn watch_sender(&mut self, bus: &mut Bus, sender: &str) {
-        let Some(rule) = name_owner_match_rule(sender) else {
+        let Some(rule) = crystal_ui::dbus::name_owner_match_rule(sender) else {
             return;
         };
         let count = self.watched_senders.entry(sender.to_owned()).or_insert(0);
@@ -1102,7 +1082,7 @@ impl PortalState {
         *count -= 1;
         if *count == 0 {
             self.watched_senders.remove(sender);
-            if let Some(rule) = name_owner_match_rule(sender) {
+            if let Some(rule) = crystal_ui::dbus::name_owner_match_rule(sender) {
                 let _ = bus.remove_match(&rule);
             }
         }

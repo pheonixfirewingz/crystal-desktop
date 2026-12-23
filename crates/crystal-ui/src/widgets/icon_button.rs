@@ -4,8 +4,9 @@
 use crate::event::Breakpoint;
 use crate::geom::{Constraints, Radii, Rect, Scale, Size};
 use crate::icon::{IconCache, IconName};
-use crate::theme::{Theme, blend_over, with_alpha_factor};
+use crate::theme::{Theme, with_alpha_factor};
 use crate::tree::WidgetState;
+use crate::widgets::pressable;
 use crate::widgets::{Interaction, LeafDiff};
 use crystal_renderer::Canvas;
 
@@ -111,15 +112,7 @@ impl<Msg> IconButton<Msg> {
     where
         Msg: Clone,
     {
-        if self.disabled {
-            return Interaction::default();
-        }
-        Interaction {
-            click: self.on_click.clone(),
-            double_click: None,
-            long_press: self.on_long_press.clone(),
-            ..Interaction::default()
-        }
+        pressable::interaction(self.disabled, &self.on_click, &None, &self.on_long_press)
     }
 
     pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
@@ -160,68 +153,41 @@ impl<Msg> IconButton<Msg> {
         }
         let (_, icon_size, radius) = self.metrics(breakpoint);
         let radii = Radii::uniform(radius);
-        let rect_px = scale.to_physical_rect(rect);
-        let radii_px = radii.to_physical(scale);
         let tokens = theme.tokens();
-        let opacity = if self.disabled { 0.40 } else { 1.0 };
-
-        let (bg, border, fg) = match self.variant {
+        let opacity = pressable::opacity(self.disabled);
+        // An active button looks pressed, except the accent one.
+        let held = (state.pressed || self.active, state.hovered);
+        let (fill, border, fg) = match self.variant {
             IconButtonVariant::Ghost => {
-                let fill = if self.disabled {
-                    None
-                } else if state.pressed || self.active {
-                    Some(tokens.press)
-                } else if state.hovered {
-                    Some(tokens.hover)
-                } else {
-                    None
-                };
                 let fg = if state.hovered || state.pressed || self.active {
                     tokens.text
                 } else {
                     tokens.text_2
                 };
-                (fill, None, fg)
+                (pressable::ghost_fill(tokens, held, self.disabled), None, fg)
             }
-            IconButtonVariant::Surface => {
-                let base = tokens.window_panel;
-                let fill = if self.disabled {
-                    base
-                } else if state.pressed || self.active {
-                    blend_over(tokens.press, base)
-                } else if state.hovered {
-                    blend_over(tokens.hover, base)
-                } else {
-                    base
-                };
-                (Some(fill), Some(tokens.edge), tokens.text)
-            }
-            IconButtonVariant::Accent => {
-                let base = tokens.accent;
-                let fill = if self.disabled {
-                    base
-                } else if state.pressed {
-                    blend_over(tokens.press, base)
-                } else if state.hovered {
-                    blend_over(tokens.hover, base)
-                } else {
-                    base
-                };
-                (Some(fill), None, tokens.on_accent)
-            }
+            IconButtonVariant::Surface => (
+                Some(pressable::tinted(
+                    tokens,
+                    tokens.window_panel,
+                    held,
+                    self.disabled,
+                )),
+                Some(tokens.edge),
+                tokens.text,
+            ),
+            IconButtonVariant::Accent => (
+                Some(pressable::tinted(
+                    tokens,
+                    tokens.accent,
+                    (state.pressed, state.hovered),
+                    self.disabled,
+                )),
+                None,
+                tokens.on_accent,
+            ),
         };
-
-        if let Some(fill) = bg {
-            canvas.rounded_fill_corners(rect_px, radii_px, with_alpha_factor(fill, opacity));
-        }
-        if let Some(edge) = border {
-            canvas.inner_stroke(
-                rect_px,
-                radii_px,
-                crystal_renderer::InnerStroke::Full,
-                with_alpha_factor(edge, opacity),
-            );
-        }
+        let rect_px = pressable::paint_surface(canvas, rect, radii, scale, (fill, border), opacity);
 
         let icon_px = scale.to_physical_u32(icon_size).clamp(1, 256) as u16;
         let ix = rect_px.x + ((rect_px.width as i32 - i32::from(icon_px)) / 2);
@@ -234,9 +200,6 @@ impl<Msg> IconButton<Msg> {
             icon_px,
             with_alpha_factor(fg, opacity),
         );
-
-        if state.focus_visible && !self.disabled {
-            crate::event::draw_focus_ring(canvas, rect, radii, scale, tokens);
-        }
+        pressable::paint_focus(canvas, rect, radii, scale, state, self.disabled, tokens);
     }
 }

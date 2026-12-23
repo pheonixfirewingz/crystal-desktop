@@ -43,6 +43,23 @@ pub fn set_brightness(bus: Option<&mut Bus>, percent: u8) -> io::Result<()> {
     }
 }
 
+/// Sets the system time zone through timedated on a connection of its
+/// own and waits up to `timeout` for the answer, without asking for a
+/// password: it succeeds where a polkit rule already allows it (the
+/// first-run setup as root, the shell for the active local user).
+pub fn set_timezone_unattended(zone: &str, timeout: std::time::Duration) -> io::Result<()> {
+    let mut bus = Bus::open(super::BusKind::System)?;
+    bus.call_wait(
+        TIMEDATE,
+        TIMEDATE_PATH,
+        TIMEDATE,
+        "SetTimezone",
+        &[Value::str(zone), Value::Bool(false)],
+        timeout,
+    )
+    .map(|_| ())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Pending {
     Properties,

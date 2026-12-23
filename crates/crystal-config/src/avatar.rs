@@ -35,7 +35,7 @@ pub fn avatar_candidates(user: &str, home: Option<&Path>) -> Vec<PathBuf> {
 /// `CRYSTAL_DETERMINISTIC` is set (so acceptance goldens never depend on the
 /// host user's picture).
 pub fn current_user_avatar_path() -> Option<PathBuf> {
-    if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
+    if crate::deterministic() {
         return None;
     }
     let user = crystal_sys::users::current_name()

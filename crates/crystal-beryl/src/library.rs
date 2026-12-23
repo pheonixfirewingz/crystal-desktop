@@ -6,7 +6,7 @@ use crystal_ui::widgets::TextArea;
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 pub(crate) const NOTE_LIMIT: usize = 1024 * 1024;
 pub(crate) const MAX_TABS: usize = 16;
@@ -365,18 +365,8 @@ pub(crate) fn save_session(session_dir: &Path, data: &SessionData) -> io::Result
     write_atomic(&session_dir.join("session.json"), payload.as_bytes(), None)
 }
 
-pub(crate) fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-pub(crate) fn filename(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
+pub(crate) use crystal_sys::time::now_unix_secs;
+pub(crate) use crystal_ui::format::{basename as filename, format_bytes};
 
 pub(crate) fn display_title(path: &Path) -> String {
     let name = filename(path);
@@ -645,15 +635,5 @@ pub(crate) fn format_relative_time(modified_secs: u64, now_secs: u64) -> String 
         calendar::relative_time(delta)
     } else {
         format_date(modified_secs)
-    }
-}
-
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }

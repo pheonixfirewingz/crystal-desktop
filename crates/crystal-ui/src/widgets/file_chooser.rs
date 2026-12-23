@@ -8,6 +8,7 @@
 //! makes no wakeups. Only one preview is held at a time.
 
 use crate::event::{Breakpoint, Key, KeyEvent};
+use crate::format::{basename, format_bytes, natural_cmp};
 use crate::geom::{Constraints, Insets, Radii, Rect, Scale, Size};
 use crate::icon::{IconCache, IconName};
 use crate::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack};
@@ -450,7 +451,7 @@ impl FileChooser {
                 Node::panel_box(
                     PanelBox::new(Node::row(
                         Row::new(vec![
-                            icon(*glyph, 14.0, color),
+                            Node::icon(Icon::sized(*glyph, 14.0, color)),
                             Node::label(Label::new(name).with_color(color).ellipsis(true)),
                         ])
                         .with_gap(8.0)
@@ -501,12 +502,12 @@ impl FileChooser {
         let detail = if entry.directory {
             "Folder".to_owned()
         } else {
-            format_size(entry.size)
+            format_bytes(entry.size)
         };
         let mut node = Node::panel_box(
             PanelBox::new(Node::row(
                 Row::new(vec![
-                    icon(glyph, 16.0, color),
+                    Node::icon(Icon::sized(glyph, 16.0, color)),
                     Node::label(Label::new(&entry.name).ellipsis(true)).grow(1.0),
                     Node::label(
                         Label::new(detail)
@@ -592,7 +593,7 @@ impl FileChooser {
         let picture = match &self.preview {
             Some(thumbnail) => thumbnail.node(10.0),
             None => Node::stack(
-                Stack::new(vec![icon(
+                Stack::new(vec![Node::icon(Icon::sized(
                     if self.filter.is_image() {
                         IconName::Image
                     } else {
@@ -600,7 +601,7 @@ impl FileChooser {
                     },
                     36.0,
                     ColorToken::Text3,
-                )])
+                ))])
                 .with_align(Align::Center, Align::Center),
             ),
         };
@@ -620,7 +621,7 @@ impl FileChooser {
                         .with_style(TextStyle::label())
                         .wrap(Some(3)),
                 ));
-                let mut detail = format_size(entry.size);
+                let mut detail = format_bytes(entry.size);
                 if let Some(t) = &self.preview {
                     detail = format!("{} × {} · {detail}", t.source_width, t.source_height);
                 }
@@ -796,42 +797,12 @@ fn read_folder(dir: &Path, filter: FileFilter, hidden: bool) -> io::Result<(Vec<
             size: metadata.len(),
         });
     }
-    entries.sort_by_cached_key(|e| (!e.directory, e.name.to_lowercase()));
+    entries.sort_by(|a, b| {
+        b.directory
+            .cmp(&a.directory)
+            .then_with(|| natural_cmp(&a.name, &b.name))
+    });
     Ok((entries, truncated))
-}
-
-fn basename(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn icon<M>(name: IconName, size: f32, color: ColorToken) -> Node<M> {
-    Node::icon(
-        Icon::new(name)
-            .with_size(size)
-            .with_box_size(size)
-            .with_color(color),
-    )
-}
-
-pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return format!("{bytes} bytes");
-    }
-    let mut value = bytes as f64 / 1000.0;
-    let mut unit = 0;
-    while value >= 1000.0 && unit + 1 < UNITS.len() {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if value < 10.0 {
-        format!("{value:.1} {}", UNITS[unit])
-    } else {
-        format!("{value:.0} {}", UNITS[unit])
-    }
 }
 
 /// A small, decoded copy of an image. The full image is dropped as soon as
@@ -1141,12 +1112,5 @@ mod tests {
         };
         let t = Thumbnail::from_image(&small, 440, 280);
         assert_eq!((t.width, t.height), (8, 8));
-    }
-
-    #[test]
-    fn sizes_read_like_a_file_manager() {
-        assert_eq!(format_size(512), "512 bytes");
-        assert_eq!(format_size(2_100_000), "2.1 MB");
-        assert_eq!(format_size(48_000), "48 KB");
     }
 }

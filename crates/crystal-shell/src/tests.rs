@@ -109,7 +109,7 @@ fn test_shell(name: &str) -> Shell {
         phone: PhoneMode::Off,
         phone_initialized: false,
         status_strip_mapped: false,
-        dock_fade: Fade::settled(1.0),
+        dock_fade: Tween::settled(1.0),
         dock_y: None,
         output: (1920, 1080),
         status,
@@ -137,10 +137,10 @@ fn test_shell(name: &str) -> Shell {
         menu: None,
         notifications: Notifications::default(),
         banner_mapped: false,
-        banner_fade: Fade::settled(0.0),
+        banner_fade: Tween::settled(0.0),
         osd: None,
         osd_mapped: false,
-        osd_fade: Fade::settled(0.0),
+        osd_fade: Tween::settled(0.0),
         unsaved_volume: None,
         unsaved_brightness: None,
         notification_rx: None,
@@ -861,12 +861,12 @@ fn protocol_xml_matches_shell_opcode_tables() {
 #[test]
 fn fades_are_timed_and_reversible() {
     let start = Instant::now();
-    let mut fade = Fade::settled(0.0);
-    fade.retarget(1.0, start, POPOVER_DURATION);
+    let mut fade = Tween::settled(0.0);
+    fade.retarget(1.0, start, POPOVER_DURATION, RESOLVED);
     assert_eq!(fade.value(start), 0.0);
     let middle = fade.value(start + POPOVER_DURATION / 2);
     assert!(middle > 0.5 && middle < 1.0);
-    assert!(!fade.running(start + Duration::from_secs(1)));
+    assert!(!fade.is_active(start + Duration::from_secs(1)));
     assert_eq!(fade.value(start + Duration::from_secs(1)), 1.0);
 }
 

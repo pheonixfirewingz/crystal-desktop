@@ -40,7 +40,9 @@ use apps::AppEntry;
 use crystal_config::{ConfigStore, ConfigWatcher, QuickSettings};
 use crystal_renderer::Theme;
 use crystal_sys::fd::{AsFd, OwnedFd, RawFd};
-use crystal_ui::anim::{BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION};
+use crystal_ui::anim::{
+    BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION, Tween,
+};
 use crystal_ui::appicon::IconFile;
 use crystal_ui::event::{Key, KeyEvent, PointerButton};
 use crystal_ui::geom::{Point, Size};
@@ -527,53 +529,20 @@ const PANELS: [Panel; 5] = [
     Panel::Clipboard,
 ];
 
-/// A popover surface's fade (opacity 0–1) and the 8px rise that goes with it.
-#[derive(Clone, Copy, Debug)]
-struct Fade {
-    from: f32,
-    to: f32,
-    started: Instant,
-    duration: Duration,
-}
-
-impl Fade {
-    fn settled(value: f32) -> Self {
-        Self {
-            from: value,
-            to: value,
-            started: Instant::now(),
-            duration: Duration::ZERO,
-        }
-    }
-
-    fn value(&self, now: Instant) -> f32 {
-        if self.duration.is_zero() {
-            return self.to;
-        }
-        let t = (now.saturating_duration_since(self.started).as_secs_f32()
-            / self.duration.as_secs_f32())
-        .clamp(0.0, 1.0);
-        self.from + (self.to - self.from) * crystal_ui::anim::spec_ease_out(t)
-    }
-
-    fn running(&self, now: Instant) -> bool {
-        !self.duration.is_zero() && now.saturating_duration_since(self.started) < self.duration
-    }
-
-    fn retarget(&mut self, to: f32, now: Instant, duration: Duration) {
-        self.from = self.value(now);
-        self.to = to;
-        self.started = now;
-        self.duration = duration;
-    }
-}
+/// The policy for retargeting a fade whose duration the shell already
+/// resolved (`Shell::motion_duration`, zero when animations are off).
+const RESOLVED: MotionPolicy = MotionPolicy {
+    animations: true,
+    reduce_motion: false,
+    power_saver: false,
+};
 
 /// One popover surface (Start or Quick Settings) and its motion.
 struct Popover {
     id: SurfaceId,
     open: bool,
     mapped: bool,
-    fade: Fade,
+    fade: Tween,
 }
 
 impl Popover {
@@ -582,7 +551,7 @@ impl Popover {
             id,
             open: false,
             mapped: false,
-            fade: Fade::settled(0.0),
+            fade: Tween::settled(0.0),
         }
     }
 }
@@ -705,7 +674,7 @@ pub struct Shell {
     pub phone: PhoneMode,
     phone_initialized: bool,
     status_strip_mapped: bool,
-    dock_fade: Fade,
+    dock_fade: Tween,
     dock_y: Option<i32>,
     pub output: (u32, u32),
     pub status: Status,
@@ -744,11 +713,11 @@ pub struct Shell {
     pub notifications: Notifications,
     /// The banner surface and its enter/exit motion (opacity 0–1).
     banner_mapped: bool,
-    banner_fade: Fade,
+    banner_fade: Tween,
     /// The level OSD while it shows, and its fade (opacity 0–1).
     pub osd: Option<osd::Osd>,
     osd_mapped: bool,
-    osd_fade: Fade,
+    osd_fade: Tween,
     /// Levels changed by keys, saved to the configuration once the OSD
     /// goes so a held key does not rewrite it on every step.
     unsaved_volume: Option<u8>,
@@ -1366,7 +1335,7 @@ impl Shell {
             popover.open = open;
             popover
                 .fade
-                .retarget(if open { 1.0 } else { 0.0 }, now, duration);
+                .retarget(if open { 1.0 } else { 0.0 }, now, duration, RESOLVED);
             if open && !popover.mapped {
                 popover.mapped = true;
                 let id = popover.id;
@@ -1431,7 +1400,7 @@ impl Shell {
         notifications.date = status::long_date();
         if notifications.banner.is_some() {
             notifications.banner = None;
-            self.banner_fade = Fade::settled(0.0);
+            self.banner_fade = Tween::settled(0.0);
         }
         if let Some(today) = &mut self.today {
             today.reset_month();
@@ -1518,7 +1487,7 @@ impl Shell {
             (visible_y, 1.0, false)
         } else {
             let value = self.dock_fade.value(now);
-            let running = self.dock_fade.running(now);
+            let running = self.dock_fade.is_active(now);
             let y = visible_y + ((1.0 - value) * surface_h as f32).round() as i32;
             (y, value, running)
         };
@@ -1540,7 +1509,7 @@ impl Shell {
                 continue;
             }
             let value = popover.fade.value(now);
-            let (id, open, running) = (popover.id, popover.open, popover.fade.running(now));
+            let (id, open, running) = (popover.id, popover.open, popover.fade.is_active(now));
             running_any |= running;
             if !open && !running {
                 cx.close_surface(id);
@@ -1582,9 +1551,9 @@ impl Shell {
             hovered,
             leaving: false,
         });
-        self.banner_fade = Fade::settled(0.0);
+        self.banner_fade = Tween::settled(0.0);
         self.banner_fade
-            .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION));
+            .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION), RESOLVED);
         cx.invalidate_surface(BANNER, Redraw::View);
         self.play_alert();
         self.animate(now, cx);
@@ -1629,7 +1598,7 @@ impl Shell {
             );
             self.invalidate_chrome(cx);
         }
-        self.banner_fade.retarget(0.0, now, duration);
+        self.banner_fade.retarget(0.0, now, duration, RESOLVED);
         self.animate(now, cx);
     }
 
@@ -1666,7 +1635,7 @@ impl Shell {
         if self.output.0 == 0 {
             return false;
         }
-        let running = self.banner_fade.running(now);
+        let running = self.banner_fade.is_active(now);
         if banner.leaving && !running {
             self.notifications.banner = None;
             self.banner_mapped = false;
@@ -1805,7 +1774,7 @@ impl Shell {
         self.osd = Some(next);
         if !showing {
             self.osd_fade
-                .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION));
+                .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION), RESOLVED);
         }
         cx.invalidate_surface(OSD, Redraw::View);
         self.animate(now, cx);
@@ -1817,8 +1786,12 @@ impl Shell {
             return;
         };
         osd.deadline = None;
-        self.osd_fade
-            .retarget(0.0, now, self.motion_duration(BANNER_OUT_DURATION));
+        self.osd_fade.retarget(
+            0.0,
+            now,
+            self.motion_duration(BANNER_OUT_DURATION),
+            RESOLVED,
+        );
         let volume = self.unsaved_volume.take();
         let brightness = self.unsaved_brightness.take();
         if volume.is_some() || brightness.is_some() {
@@ -1867,7 +1840,7 @@ impl Shell {
         if self.output.0 == 0 {
             return false;
         }
-        let running = self.osd_fade.running(now);
+        let running = self.osd_fade.is_active(now);
         if osd.leaving() && !running {
             self.osd = None;
             self.osd_mapped = false;
@@ -2985,7 +2958,7 @@ impl Shell {
         let target_dock = if phone == PhoneMode::App { 0.0 } else { 1.0 };
         if !self.phone_initialized {
             self.phone_initialized = true;
-            self.dock_fade = Fade::settled(target_dock);
+            self.dock_fade = Tween::settled(target_dock);
         } else if phone != prev_phone {
             let between_home_and_app = matches!(
                 (prev_phone, phone),
@@ -2996,7 +2969,8 @@ impl Shell {
             } else {
                 Duration::ZERO
             };
-            self.dock_fade.retarget(target_dock, now, duration);
+            self.dock_fade
+                .retarget(target_dock, now, duration, RESOLVED);
         }
         if output_changed || phone != prev_phone {
             self.animate(now, cx);
@@ -3396,7 +3370,7 @@ impl Shell {
                 self.close_all(cx);
                 if self.notifications.banner.is_some() {
                     self.notifications.banner = None;
-                    self.banner_fade = Fade::settled(0.0);
+                    self.banner_fade = Tween::settled(0.0);
                 }
                 if self.banner_mapped {
                     self.banner_mapped = false;
@@ -5413,7 +5387,7 @@ fn main() -> Result<()> {
         phone: PhoneMode::Off,
         phone_initialized: false,
         status_strip_mapped: false,
-        dock_fade: Fade::settled(1.0),
+        dock_fade: Tween::settled(1.0),
         dock_y: None,
         output: (0, 0),
         radios: (!deterministic).then(|| radios::Radios::open(location_on)),
@@ -5449,10 +5423,10 @@ fn main() -> Result<()> {
         menu: None,
         notifications: Notifications::default(),
         banner_mapped: false,
-        banner_fade: Fade::settled(0.0),
+        banner_fade: Tween::settled(0.0),
         osd: None,
         osd_mapped: false,
-        osd_fade: Fade::settled(0.0),
+        osd_fade: Tween::settled(0.0),
         unsaved_volume: None,
         unsaved_brightness: None,
         notification_rx: Some(notification_rx),

@@ -46,7 +46,9 @@ crates/crystal-ui/
                      compositor's window frames)
   src/a11y.rs        semantics and accessibility export
   src/widgets/       one file per widget family
-  src/dnd.rs         drag-and-drop (text/uri-list)
+  src/dnd.rs         drag-and-drop (text/uri-list), file:// URIs,
+                     percent escapes, shell quoting
+  src/format.rs      byte sizes, file names, natural name order
   src/gpu.rs         GPU-drawn surfaces for apps that need them
   src/task.rs        background jobs on short-lived threads
   src/apps.rs        installed apps (desktop entries)
@@ -56,9 +58,10 @@ crates/crystal-ui/
   src/userdirs.rs    XDG user directories
   src/wallpaper.rs   the built-in wallpapers
   src/sound.rs       event sounds
-  src/dbus.rs, dbus/ D-Bus wire support and clients (BlueZ,
-                     NetworkManager, power modes, logind and other
-                     system services)
+  src/dbus.rs, dbus/ D-Bus: one connection and wire format (dbus/bus.rs),
+                     the notification service on it, and clients
+                     (BlueZ, NetworkManager, power modes, logind and
+                     other system services)
   src/pulse.rs       PulseAudio native-protocol client
   src/pipewire.rs    PipeWire native-protocol client
   src/ipp.rs         IPP client for CUPS

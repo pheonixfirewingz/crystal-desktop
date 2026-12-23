@@ -100,16 +100,8 @@ fn read_network() -> NetState {
 fn battery_icon(percent: u8, charging: bool) -> IconName {
     if charging {
         IconName::Bolt
-    } else if percent >= 85 {
-        IconName::BatteryFull
-    } else if percent >= 60 {
-        IconName::BatteryThreeQuarters
-    } else if percent >= 35 {
-        IconName::BatteryHalf
-    } else if percent >= 15 {
-        IconName::BatteryQuarter
     } else {
-        IconName::BatteryEmpty
+        IconName::battery(percent)
     }
 }
 
@@ -1096,6 +1088,7 @@ mod tests {
         assert_eq!(battery_icon(50, true), IconName::Bolt);
         assert_eq!(battery_icon(95, false), IconName::BatteryFull);
         assert_eq!(battery_icon(10, false), IconName::BatteryEmpty);
+        assert_eq!(battery_icon(86, false), IconName::BatteryThreeQuarters);
     }
 
     #[test]

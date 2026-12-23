@@ -219,9 +219,12 @@ pub fn consumer_executable(
     }
 }
 
-/// Inherited variables a consumer keeps; everything else (`LD_PRELOAD`,
-/// `LD_LIBRARY_PATH`, `WAYLAND_DISPLAY`, tool hooks, ...) is dropped.
-const CONSUMER_ENV_ALLOW: &[&str] = &[
+/// Inherited variables a trusted helper the compositor starts (an
+/// accessibility consumer, `crystal-ime`) keeps: what it needs to reach the
+/// session bus and read its configuration. Everything else (`LD_PRELOAD`,
+/// `LD_LIBRARY_PATH`, `WAYLAND_DISPLAY`, tool hooks, ...) is dropped. Both
+/// helpers see what the user types or reads, so it is one decision.
+const HELPER_ENV_ALLOW: &[&str] = &[
     "HOME",
     "USER",
     "LOGNAME",
@@ -240,26 +243,35 @@ const CONSUMER_ENV_ALLOW: &[&str] = &[
 /// `PATH` for consumers: fixed, never the session's.
 pub const CONSUMER_PATH: &str = "/usr/bin:/bin";
 
-/// The complete environment of a consumer of `kind`, built from `inherited`
-/// (the compositor's own environment) by an allowlist: the variables in
-/// [`CONSUMER_ENV_ALLOW`] and `LC_*`, a fixed `PATH`, and
-/// `CRYSTAL_A11Y_FD=3` and `CRYSTAL_A11Y_KIND`. The caller clears the
-/// command's environment first.
-pub fn consumer_environment(
-    kind: ConsumerKind,
+/// A trusted helper's environment from `inherited` (the compositor's own)
+/// by an allowlist: the variables in [`HELPER_ENV_ALLOW`] and `LC_*`, and
+/// the fixed [`CONSUMER_PATH`]. The caller adds the helper's own variables
+/// and clears the command's environment first.
+pub fn helper_environment(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = inherited
         .into_iter()
         .filter(|(name, _)| {
             name.to_str().is_some_and(|name| {
-                CONSUMER_ENV_ALLOW.contains(&name)
+                HELPER_ENV_ALLOW.contains(&name)
                     || (name.starts_with("LC_")
                         && name[3..].bytes().all(|b| b.is_ascii_uppercase()))
             })
         })
         .collect();
     env.push(("PATH".into(), CONSUMER_PATH.into()));
+    env
+}
+
+/// The complete environment of a consumer of `kind`: the
+/// [`helper_environment`] of `inherited`, and `CRYSTAL_A11Y_FD=3` and
+/// `CRYSTAL_A11Y_KIND`. The caller clears the command's environment first.
+pub fn consumer_environment(
+    kind: ConsumerKind,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    let mut env = helper_environment(inherited);
     env.push(("CRYSTAL_A11Y_FD".into(), "3".into()));
     env.push((
         "CRYSTAL_A11Y_KIND".into(),

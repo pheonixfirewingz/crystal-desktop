@@ -338,6 +338,14 @@ faces, a bounded glyph cache, and no other fonts in the shell.
 Digits that change in place (the clock, battery, counters) use tabular
 figures.
 
+Sizes of files, disks, and memory are in binary units, written the IEC
+way: `512 B`, `1.5 KiB`, `340 MiB`, `48.2 GiB`, with one decimal below
+100 (dropped when it is `.0`). Every app uses `crystal_ui::format::
+format_bytes`, so a file shows the same size in Lattice, the file chooser,
+Beryl, Refract, and Quartz. The taskbar's memory applet keeps its tenth
+(`5.0 GiB`) so its width holds still. Names in a folder sort in natural order, case
+ignored (`file2` before `file10`), everywhere a folder is listed.
+
 ## Geometry
 
 | Element | Value |
@@ -442,7 +450,7 @@ block it.
   or action, and no app can draw or hide it
   (`accessibility_agent_spec.md`, I8). Absent otherwise.
 - **Right:** the usage applet (microchip icon and CPU percent, memory icon
-  and memory in use, `7%` / `5.7 GB`) that opens the usage panel
+  and memory in use, `7%` / `5.7 GiB`) that opens the usage panel
   (`tray_widgets_design_spec.md`, "Usage panel"; not on phones). Then a
   status button (Do not disturb moon when on, Wi-Fi, a shield while a VPN
   is up, volume, battery icon, and percentage) that opens Quick Settings. Then the clock

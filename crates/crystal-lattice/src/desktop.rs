@@ -153,7 +153,7 @@ pub(super) struct Desktop {
 
 impl Desktop {
     pub(super) fn new() -> Self {
-        let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
+        let deterministic = crystal_config::deterministic();
         let logo_watch = (!deterministic)
             .then(appicon::pin_logo_cache_dir)
             .flatten()

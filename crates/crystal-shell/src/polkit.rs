@@ -19,7 +19,7 @@ use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Radii, Size};
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row};
+use crystal_ui::layout::{Align, Justify, PanelBox, Row};
 use crystal_ui::text::TextStyle;
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
@@ -322,22 +322,7 @@ impl PolkitModal {
         .fill_width();
         children.push(buttons);
 
-        let card_width = (MODAL_WIDTH as f32).min((viewport.width - 32.0).max(260.0));
-        let card = Node::panel_box(
-            PanelBox::new(Node::column(Column::new(children).with_gap(14.0)).fill_width())
-                .with_glass(WidgetGlass::Glass { floating: true })
-                .with_radii(Radii::uniform(16.0))
-                .with_padding(Insets::all(20.0)),
-        )
-        .width_px(card_width);
-
-        Node::column(
-            Column::new(vec![card])
-                .with_align(Align::Center)
-                .with_justify(Justify::Center),
-        )
-        .width_px(viewport.width)
-        .height_px(viewport.height)
+        crystal_ui::widgets::dialog_card(children, 14.0, MODAL_WIDTH as f32, viewport)
     }
 }
 

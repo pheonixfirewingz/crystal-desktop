@@ -3,6 +3,7 @@
 //! closed page holds no connection and wakes nothing.
 use crate::gui::Page;
 use crystal_config::Config;
+use crystal_config::deterministic;
 use crystal_sys::fd::AsFd;
 use crystal_sys::rfkill::{RadioKind, Rfkill};
 use crystal_sys::{power, route, time, uevent};
@@ -182,10 +183,6 @@ pub struct Hardware {
     about_loader: Option<Task<crate::about::AboutInfo>>,
     /// Whether the user just copied the system report on the About page.
     pub about_copied: bool,
-}
-
-fn deterministic() -> bool {
-    std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
 }
 
 impl Hardware {

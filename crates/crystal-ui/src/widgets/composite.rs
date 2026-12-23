@@ -4,7 +4,7 @@
 //! items.
 
 use crate::a11y::{Role, Semantics};
-use crate::geom::{Insets, Radii};
+use crate::geom::{Insets, Radii, Size};
 use crate::icon::IconName;
 use crate::layout::{Align, Column, Grid, Justify, PanelBox, PressStyle, Row, Stack};
 use crate::text::{FontWeight, TextStyle};
@@ -27,6 +27,27 @@ pub fn popover<Msg>(child: Node<Msg>, padding: f32) -> Node<Msg> {
             .with_padding(Insets::all(padding))
             .with_glass(WidgetGlass::Glass { floating: true }),
     )
+}
+
+/// A modal dialog card (polkit, session end, portal dialogs): floating
+/// glass, 16px radius, 20px padding, `rows` stacked `gap` apart. It is
+/// `width` wide, or the viewport less a 16px margin each side on a narrow
+/// screen (never under 260px), and centred in a `viewport`-sized node.
+pub fn dialog_card<Msg>(rows: Vec<Node<Msg>>, gap: f32, width: f32, viewport: Size) -> Node<Msg> {
+    let card = Node::panel_box(
+        PanelBox::new(Node::column(Column::new(rows).with_gap(gap)).fill_width())
+            .with_glass(WidgetGlass::Glass { floating: true })
+            .with_radii(Radii::uniform(16.0))
+            .with_padding(Insets::all(20.0)),
+    )
+    .width_px(width.min((viewport.width - 32.0).max(260.0)));
+    Node::column(
+        Column::new(vec![card])
+            .with_align(Align::Center)
+            .with_justify(Justify::Center),
+    )
+    .width_px(viewport.width)
+    .height_px(viewport.height)
 }
 
 /// A glass context or power menu (`.ctx`): 14px radius, 6px padding, rows
