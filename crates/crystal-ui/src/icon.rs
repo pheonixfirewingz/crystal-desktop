@@ -901,7 +901,7 @@ mod tests {
 
         let mut mask = AlphaMask::new(80, 60);
         let mut filler = PathFiller::new();
-        filler.fill_mask(&path, &mut mask);
+        filler.fill_mask_transformed(&path, Transform2D::IDENTITY, &mut mask);
         assert!(mask.pixels().iter().any(|&a| a > 0));
 
         // Verify compact scientific notation and negative numbers without whitespace.

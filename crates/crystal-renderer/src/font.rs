@@ -367,14 +367,11 @@ impl SoftwareFont {
         })
     }
 
-    pub fn from_faces(ui: impl Into<Arc<[u8]>>, mono: Option<Arc<[u8]>>) -> io::Result<Self> {
-        Self::from_font_bytes(FontBytes::from(ui.into()), mono.map(FontBytes::from))
-    }
-
     pub fn open(path: &FsPath) -> io::Result<Self> {
         Self::from_font_bytes(FontBytes::open(path)?, None)
     }
 
+    #[cfg(test)]
     pub fn open_faces(ui_path: &FsPath, mono_path: Option<&FsPath>) -> io::Result<Self> {
         let mono = mono_path.map(FontBytes::open).transpose()?;
         Self::from_font_bytes(FontBytes::open(ui_path)?, mono)
@@ -410,6 +407,7 @@ impl SoftwareFont {
     }
 
     /// Appends a fallback font face to the fallback chain (builder style).
+    #[cfg(test)]
     pub fn with_fallback(mut self, bytes: FontBytes) -> io::Result<Self> {
         self.add_fallback(bytes)?;
         Ok(self)
@@ -425,17 +423,9 @@ impl SoftwareFont {
     }
 
     /// Number of configured fallback font slots.
+    #[cfg(test)]
     pub fn fallback_count(&self) -> usize {
         self.fallbacks.len()
-    }
-
-    pub fn with_cache_budget(mut self, max_bytes: usize) -> Self {
-        self.cache.set_budget(max_bytes);
-        self
-    }
-
-    pub fn has_mono_face(&self) -> bool {
-        self.mono.is_some()
     }
 
     fn face_bytes(&self, face: FontFace) -> &[u8] {
@@ -840,6 +830,7 @@ impl SoftwareFont {
     /// Lays out fixed-grid monospace `(column, character)` cells at exact
     /// multiples of `cell_width` in [`FontFace::Mono`] (falling back to the UI
     /// face when no separate monospace font is loaded).
+    #[cfg(test)]
     pub fn layout_mono_grid(
         &self,
         cells: &[(i32, char)],

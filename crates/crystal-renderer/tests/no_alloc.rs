@@ -2,7 +2,8 @@
 //! mask blit operations allocate zero heap memory after warm-up.
 
 use crystal_renderer::{
-    AlphaMask, Canvas, CornerRadii, GlassColors, InnerStroke, Path, PathFiller, Rect, rgba,
+    AlphaMask, Canvas, CornerRadii, GlassColors, InnerStroke, Path, PathFiller, Rect, Transform2D,
+    rgba,
 };
 use crystal_sys::alloc::CountingAllocator;
 
@@ -40,7 +41,7 @@ fn fill_100x100_allocates_nothing_after_warmup() {
     };
 
     // Warm up PathFiller, thread-local path scratch, AlphaMask, and GammaLut.
-    filler.fill_mask(&path, &mut mask);
+    filler.fill_mask_transformed(&path, Transform2D::IDENTITY, &mut mask);
     {
         let mut canvas = Canvas::new(&mut pixels, 100, 100);
         filler.fill_canvas(&path, &mut canvas, 0x80ff_4080);
@@ -58,14 +59,14 @@ fn fill_100x100_allocates_nothing_after_warmup() {
             radii,
             glass,
         );
-        canvas.blit_alpha_mask(0, 0, &mask, 0xffff_ffff);
+        canvas.blit_mask(0, 0, 100, 100, mask.pixels(), 0xffff_ffff);
         canvas.blit_mask_gamma(0, 0, 100, 100, mask.pixels(), 0xffff_ffff);
     }
 
     assert_eq!(
-        measure_allocs(|| filler.fill_mask(&path, &mut mask)),
+        measure_allocs(|| filler.fill_mask_transformed(&path, Transform2D::IDENTITY, &mut mask)),
         0,
-        "PathFiller::fill_mask allocated after warm-up"
+        "PathFiller::fill_mask_transformed allocated after warm-up"
     );
     assert_eq!(
         measure_allocs(|| {
@@ -120,10 +121,10 @@ fn fill_100x100_allocates_nothing_after_warmup() {
     assert_eq!(
         measure_allocs(|| {
             let mut canvas = Canvas::new(&mut pixels, 100, 100);
-            canvas.blit_alpha_mask(0, 0, &mask, 0xffff_ffff);
+            canvas.blit_mask(0, 0, 100, 100, mask.pixels(), 0xffff_ffff);
         }),
         0,
-        "Canvas::blit_alpha_mask allocated after warm-up"
+        "Canvas::blit_mask allocated after warm-up"
     );
     assert_eq!(
         measure_allocs(|| {

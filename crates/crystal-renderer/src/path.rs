@@ -286,21 +286,6 @@ impl Path {
         }
     }
 
-    pub fn push_rect(&mut self, rect: Rect) {
-        if rect.width == 0 || rect.height == 0 {
-            return;
-        }
-        let x0 = rect.x as f32;
-        let y0 = rect.y as f32;
-        let x1 = x0 + rect.width as f32;
-        let y1 = y0 + rect.height as f32;
-        self.move_to(x0, y0);
-        self.line_to(x1, y0);
-        self.line_to(x1, y1);
-        self.line_to(x0, y1);
-        self.close();
-    }
-
     pub fn push_rounded_rect(&mut self, rect: Rect, radii: CornerRadii) {
         if rect.width == 0 || rect.height == 0 {
             return;
@@ -312,6 +297,7 @@ impl Path {
         self.push_rounded_rect_bounds(x0, y0, x0 + w, y0 + h, radii, false);
     }
 
+    #[cfg(test)]
     pub fn push_rounded_rect_ccw(&mut self, rect: Rect, radii: CornerRadii) {
         if rect.width == 0 || rect.height == 0 {
             return;
@@ -596,19 +582,6 @@ impl Path {
             }
         }
     }
-
-    pub fn push_circle(&mut self, cx: f32, cy: f32, radius: f32) {
-        if radius <= 0.0 {
-            return;
-        }
-        let k = radius * KAPPA;
-        self.move_to(cx, cy - radius);
-        self.cubic_to(cx + k, cy - radius, cx + radius, cy - k, cx + radius, cy);
-        self.cubic_to(cx + radius, cy + k, cx + k, cy + radius, cx, cy + radius);
-        self.cubic_to(cx - k, cy + radius, cx - radius, cy + k, cx - radius, cy);
-        self.cubic_to(cx - radius, cy - k, cx - k, cy - radius, cx, cy - radius);
-        self.close();
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -673,10 +646,6 @@ impl PathFiller {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn fill_mask(&mut self, path: &Path, mask: &mut AlphaMask) {
-        self.fill_mask_transformed(path, Transform2D::IDENTITY, mask);
     }
 
     pub fn fill_mask_transformed(
@@ -1235,7 +1204,7 @@ mod tests {
             CornerRadii::ZERO,
         );
         let mut mask = AlphaMask::new(24, 24);
-        PathFiller::new().fill_mask(&path, &mut mask);
+        PathFiller::new().fill_mask_transformed(&path, Transform2D::IDENTITY, &mut mask);
         assert_eq!(mask.pixels()[0], 0);
         assert_eq!(mask.pixels()[4 * 24 + 4], 255);
         assert_eq!(mask.pixels()[12 * 24 + 12], 0);
@@ -1251,7 +1220,7 @@ mod tests {
 
         let mut filler = PathFiller::new();
         let mut mask = AlphaMask::new(32, 32);
-        filler.fill_mask(&path, &mut mask);
+        filler.fill_mask_transformed(&path, Transform2D::IDENTITY, &mut mask);
         assert_eq!(mask.pixels()[20 * 32 + 16], 255);
         assert_eq!(mask.pixels()[2 * 32 + 16], 0);
         assert!(mask.pixels().iter().any(|&alpha| alpha > 0 && alpha < 255));
@@ -1323,7 +1292,7 @@ mod tests {
         let mut top_mask = AlphaMask::new(32, 24);
         let mut p_top = Path::new();
         p_top.push_inner_stroke(rect, radii, InnerStroke::Top);
-        filler.fill_mask(&p_top, &mut top_mask);
+        filler.fill_mask_transformed(&p_top, Transform2D::IDENTITY, &mut top_mask);
         // Top middle row y=2 is lit; row y=3 and bottom row y=21 are empty.
         assert_eq!(top_mask.pixels()[2 * 32 + 16], 255);
         assert_eq!(top_mask.pixels()[3 * 32 + 16], 0);
@@ -1332,7 +1301,7 @@ mod tests {
         let mut bot_mask = AlphaMask::new(32, 24);
         let mut p_bot = Path::new();
         p_bot.push_inner_stroke(rect, radii, InnerStroke::Bottom);
-        filler.fill_mask(&p_bot, &mut bot_mask);
+        filler.fill_mask_transformed(&p_bot, Transform2D::IDENTITY, &mut bot_mask);
         assert_eq!(bot_mask.pixels()[21 * 32 + 16], 255);
         assert_eq!(bot_mask.pixels()[20 * 32 + 16], 0);
         assert_eq!(bot_mask.pixels()[2 * 32 + 16], 0);
@@ -1340,7 +1309,7 @@ mod tests {
         let mut ring_mask = AlphaMask::new(32, 24);
         let mut p_ring = Path::new();
         p_ring.push_inner_stroke(rect, radii, InnerStroke::Full);
-        filler.fill_mask(&p_ring, &mut ring_mask);
+        filler.fill_mask_transformed(&p_ring, Transform2D::IDENTITY, &mut ring_mask);
         assert_eq!(ring_mask.pixels()[2 * 32 + 16], 255);
         assert_eq!(ring_mask.pixels()[21 * 32 + 16], 255);
         assert_eq!(ring_mask.pixels()[12 * 32 + 2], 255);

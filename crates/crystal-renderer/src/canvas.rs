@@ -1,19 +1,12 @@
 //! The software canvas: clipped, damage-tracked drawing into a pixel buffer.
 
-use crate::blend::{bilinear_mix, bilinear_sample, gamma_lut, interpolate_argb, window_span};
+use crate::blend::{bilinear_mix, bilinear_sample, gamma_lut, window_span};
 use crate::coverage::{
     CornerMask, RoundedAxes, erfc_approx, rounded_coverage, rounded_distance,
     rounded_distance_corners,
 };
-use crate::path::{self, AlphaMask, CornerRadii, InnerStroke, Path, Transform2D};
+use crate::path::{self, CornerRadii, InnerStroke, Path};
 use crate::{BlurCache, Rect, image, over, over_span, scale_argb, with_row_scratch};
-
-/// Direction of a linear gradient.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Axis {
-    Horizontal,
-    Vertical,
-}
 
 const INLINE_DAMAGE_CAP: usize = 16;
 const EMPTY_RECT: Rect = Rect {
@@ -94,6 +87,7 @@ impl<'a> Canvas<'a> {
             self.damage_overflow.push(rect);
         }
     }
+    #[cfg(test)]
     pub fn clear_damage(&mut self) {
         self.damage_len = 0;
         self.damage_overflow.clear();
@@ -225,53 +219,10 @@ impl<'a> Canvas<'a> {
         entries[&key].upsample_into(self.pixels, self.width, target, columns, lines);
         self.push_damage(target);
     }
-    pub fn linear_gradient(&mut self, rect: Rect, start: u32, end: u32, axis: Axis) {
-        let Some(target) = rect.intersect(self.clip) else {
-            return;
-        };
-        let stride = self.width as usize;
-        let x0 = target.x as usize;
-        let w = target.width as usize;
-        match axis {
-            Axis::Vertical => {
-                let maximum = rect.height.saturating_sub(1);
-                for y in target.y..target.y + target.height as i32 {
-                    let position = (y - rect.y).max(0) as u32;
-                    let color = interpolate_argb(start, end, position.min(maximum), maximum);
-                    let row = y as usize * stride;
-                    self.pixels[row + x0..row + x0 + w].fill(color);
-                }
-            }
-            Axis::Horizontal => {
-                let maximum = rect.width.saturating_sub(1);
-                let first_row = target.y as usize * stride;
-                for (dx, slot) in self.pixels[first_row + x0..first_row + x0 + w]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    let position = (target.x + dx as i32 - rect.x).max(0) as u32;
-                    *slot = interpolate_argb(start, end, position.min(maximum), maximum);
-                }
-                for y in target.y + 1..target.y + target.height as i32 {
-                    let dst_start = y as usize * stride + x0;
-                    self.pixels
-                        .copy_within(first_row + x0..first_row + x0 + w, dst_start);
-                }
-            }
-        }
-        self.push_damage(target);
-    }
     /// Fills `path` using non-zero winding and analytical scanline coverage,
     /// clipped to the current damage clip.
     pub fn fill_path(&mut self, path: &Path, color: u32) {
         path::with_scratch(|_, filler| filler.fill_canvas(path, self, color));
-    }
-    /// Fills `path` after applying `transform` before flattening, clipped to
-    /// the current damage clip.
-    pub fn fill_path_transformed(&mut self, path: &Path, transform: Transform2D, color: u32) {
-        path::with_scratch(|_, filler| {
-            filler.fill_canvas_transformed(path, transform, self, color)
-        });
     }
     pub fn rounded_fill(&mut self, rect: Rect, radius: u32, color: u32) {
         self.rounded_fill_corners(rect, CornerRadii::uniform(radius as f32), color);
@@ -666,9 +617,6 @@ impl<'a> Canvas<'a> {
         }
         self.push_damage(target);
     }
-    pub fn blit_alpha_mask(&mut self, x: i32, y: i32, mask: &AlphaMask, color: u32) {
-        self.blit_mask(x, y, mask.width(), mask.height(), mask.pixels(), color);
-    }
     /// Blends an 8-bit coverage `mask` (`width`×`height`) at `(x, y)` with
     /// premultiplied ARGB `color` using gamma-correct linear-light blending,
     /// clipped to the current damage clip.
@@ -798,26 +746,6 @@ impl<'a> Canvas<'a> {
         }
         self.push_damage(target);
     }
-    /// Blits window content whose bottom corners are rounded by `radius`:
-    /// corner pixels outside the curve are blended by coverage so whatever
-    /// lies beneath shows through.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
-    )]
-    pub fn blit_window(
-        &mut self,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-        source: &[u32],
-        argb: bool,
-        radius: u32,
-    ) {
-        self.blit_window_buffer(x, y, width, height, width, height, source, argb, radius, 0);
-    }
-
     /// Blits window content of `buffer_width × buffer_height` into a frame content
     /// area of `width × height` (used while a window glides before its buffer
     /// re-commits at the new size, filling any uncovered area with `fallback_color`).
@@ -1574,20 +1502,7 @@ mod tests {
             1,
             0xff00d4ff,
         );
-        canvas.linear_gradient(
-            Rect {
-                x: 7,
-                y: 6,
-                width: 6,
-                height: 4,
-            },
-            0xff000000,
-            0xffffffff,
-            Axis::Horizontal,
-        );
         canvas.blit_scaled_argb(1, 15, 6, 3, 2, 1, &[0xffff0000, 0xff0000ff]);
-        assert_eq!(pixels[8 * 20 + 7], 0xff000000);
-        assert_eq!(pixels[8 * 20 + 12], 0xffffffff);
         let middle = pixels[16 * 20 + 3];
         assert!((middle >> 16) & 255 > 0);
         assert!(middle & 255 > 0);

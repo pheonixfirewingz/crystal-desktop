@@ -31,7 +31,7 @@ pub(crate) use blend::{
 pub use blend::{over, rgba};
 pub use blur_cache::BlurCache;
 pub(crate) use blur_cache::HARD_BLUR_CACHE_ENTRIES;
-pub use canvas::{Axis, Canvas};
+pub use canvas::Canvas;
 pub(crate) use coverage::{CornerMask, full_span, rounded_coverage};
 pub use decoration::{DecorationControl, DecorationLayout, WindowState};
 pub use font::{
