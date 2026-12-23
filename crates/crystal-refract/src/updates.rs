@@ -8,6 +8,7 @@
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
+use crystal_sys::time::now_unix_secs;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader};
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Least time between progress wakes while a command streams output, so a
 /// chatty package manager cannot cause a repaint storm.
@@ -471,13 +472,6 @@ enum Job {
         id: String,
         source: PackageSource,
     },
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 fn command_exists(program: &str) -> bool {
@@ -1113,10 +1107,6 @@ pub fn is_valid_package_id(id: &str) -> bool {
         })
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// Builds the interactive shell command for uninstalling one package in Onyx.
 pub fn terminal_uninstall_command(
     manager: Option<PackageManager>,
@@ -1126,7 +1116,7 @@ pub fn terminal_uninstall_command(
     if !is_valid_package_id(id) {
         return None;
     }
-    let quoted = shell_quote(id);
+    let quoted = crystal_ui::dnd::shell_quote(id);
     if source == PackageSource::Flatpak {
         return Some(format!("flatpak uninstall {quoted}"));
     }
@@ -1457,7 +1447,7 @@ mod tests {
                 PackageSource::System
             )
             .as_deref(),
-            Some("sudo pacman -Rs 'firefox'")
+            Some("sudo pacman -Rs firefox")
         );
         assert_eq!(
             terminal_uninstall_command(
@@ -1466,22 +1456,22 @@ mod tests {
                 PackageSource::Aur
             )
             .as_deref(),
-            Some("sudo pacman -Rs 'paru-bin'")
+            Some("sudo pacman -Rs paru-bin")
         );
         assert_eq!(
             terminal_uninstall_command(Some(PackageManager::Apt), "curl", PackageSource::System)
                 .as_deref(),
-            Some("sudo apt remove 'curl'")
+            Some("sudo apt remove curl")
         );
         assert_eq!(
             terminal_uninstall_command(Some(PackageManager::Dnf), "htop", PackageSource::System)
                 .as_deref(),
-            Some("sudo dnf remove 'htop'")
+            Some("sudo dnf remove htop")
         );
         assert_eq!(
             terminal_uninstall_command(None, "org.mozilla.firefox", PackageSource::Flatpak)
                 .as_deref(),
-            Some("flatpak uninstall 'org.mozilla.firefox'")
+            Some("flatpak uninstall org.mozilla.firefox")
         );
         assert_eq!(
             terminal_uninstall_command(

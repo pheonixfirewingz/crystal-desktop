@@ -2331,32 +2331,12 @@ fn parse_osc7_cwd(uri: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    let bytes = percent_decode(raw_path.as_bytes())?;
+    let bytes = crystal_ui::dnd::percent_decode(raw_path)?;
     if bytes.is_empty() || bytes.contains(&0) {
         return None;
     }
     let path_str = String::from_utf8(bytes).ok()?;
     Some(PathBuf::from(path_str))
-}
-
-fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%' {
-            if i + 2 >= input.len() {
-                return None;
-            }
-            let hi = (input[i + 1] as char).to_digit(16)?;
-            let lo = (input[i + 2] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(input[i]);
-            i += 1;
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]

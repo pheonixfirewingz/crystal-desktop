@@ -11,13 +11,14 @@
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::fs::{self, FsSpace};
 use crystal_sys::poll::Waker;
+use crystal_sys::time::now_unix_secs;
 use crystal_ui::userdirs::{self, UserDir};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_WALK_DEPTH: usize = 32;
 const MAX_WALK_ENTRIES: usize = 200_000;
@@ -278,35 +279,7 @@ impl Drop for Storage {
     }
 }
 
-/// Formats raw bytes as `1.2 TB`, `48.2 GB`, `340 MB`, `12 KB`, or `0 B`.
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format_unit(b / TIB, "TB")
-    } else if b >= GIB {
-        format_unit(b / GIB, "GB")
-    } else if b >= MIB {
-        format_unit(b / MIB, "MB")
-    } else if b >= KIB {
-        format!("{:.0} KB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn format_unit(value: f64, unit: &str) -> String {
-    if value >= 100.0 {
-        format!("{value:.0} {unit}")
-    } else {
-        let text = format!("{value:.1}");
-        let trimmed = text.strip_suffix(".0").unwrap_or(&text);
-        format!("{trimmed} {unit}")
-    }
-}
+pub use crystal_ui::format::format_bytes;
 
 /// Parses `/proc/mounts` into deduplicated real `(device, mount_point, fs_type)`
 /// entries, sorted with `/` first, then `/home`, then alphabetically.
@@ -422,13 +395,6 @@ fn state_home() -> Option<PathBuf> {
 
 fn cache_path() -> Option<PathBuf> {
     Some(state_home()?.join("crystal/storage-scan.cache"))
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// Seconds left before a scan taken at `scanned_at` expires, or 0 if stale
@@ -981,17 +947,6 @@ pub fn clean_dir_contents(dir: &Path) -> io::Result<(usize, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn formats_bytes_cleanly() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(4 * 1024), "4 KB");
-        assert_eq!(format_bytes(12 * 1024 * 1024), "12 MB");
-        assert_eq!(format_bytes(1_536 * 1024 * 1024), "1.5 GB");
-        assert_eq!(format_bytes(256 * 1024 * 1024 * 1024), "256 GB");
-        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024 * 1024), "2 TB");
-    }
 
     #[test]
     fn parses_and_deduplicates_real_mounts() {

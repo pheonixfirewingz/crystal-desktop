@@ -57,6 +57,12 @@ pub use xkb::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Whether `CRYSTAL_DETERMINISTIC` is set: acceptance runs, where nothing
+/// shown may depend on the host (its hardware, clock, user, or files).
+pub fn deterministic() -> bool {
+    std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
+}
+
 /// Supported `config.json` schema version.
 pub const SCHEMA_VERSION: u64 = 1;
 /// Default glass blur radius in pixels.

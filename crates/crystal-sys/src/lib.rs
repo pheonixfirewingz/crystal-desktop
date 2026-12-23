@@ -2067,6 +2067,27 @@ pub mod system {
         cgroup.lines().find_map(|line| line.strip_prefix("0::"))
     }
 
+    /// The deepest control group containing both `a` and `b` (cgroup v2
+    /// paths such as `/user.slice/app.scope`), cut at a `/`.
+    pub fn common_cgroup<'a>(a: &'a str, b: &str) -> &'a str {
+        let mut end = 0;
+        for ((index, x), y) in a.char_indices().zip(b.chars()) {
+            if x != y {
+                return &a[..end];
+            }
+            if x == '/' {
+                end = index;
+            }
+        }
+        let shorter = a.len().min(b.len());
+        let at_boundary = |text: &str| text.len() == shorter || text[shorter..].starts_with('/');
+        if at_boundary(a) && at_boundary(b) {
+            &a[..shorter]
+        } else {
+            &a[..end]
+        }
+    }
+
     /// Parses full memory metrics from `/proc/meminfo`.
     pub fn parse_detailed_memory(meminfo: &str) -> Option<DetailedMemory> {
         let field = |key: &str| {
@@ -2595,6 +2616,13 @@ pub mod time {
     /// value is meaningful to them (unlike [`std::time::Instant`]).
     pub fn monotonic() -> std::time::Duration {
         crate::platform::time::monotonic()
+    }
+    /// Whole seconds since the Unix epoch on the wall clock (0 if the clock
+    /// is set before 1970). Portable: it needs only `std`.
+    pub fn now_unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
     }
 }
 

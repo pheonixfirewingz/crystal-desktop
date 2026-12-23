@@ -3,10 +3,11 @@
 use crate::event::Breakpoint;
 use crate::geom::{Constraints, Insets, Radii, Rect, Scale, Size};
 use crate::icon::{IconCache, IconName};
-use crate::text::{TextEngine, TextStyle};
-use crate::theme::{ColorToken, Theme, blend_over, with_alpha_factor};
+use crate::text::TextEngine;
+use crate::theme::{ColorToken, Theme};
 use crate::tree::{CachedText, WidgetState};
-use crate::widgets::{Interaction, LeafDiff, get_or_layout_text, paint_icon_and_label};
+use crate::widgets::pressable::{self, LabelFace};
+use crate::widgets::{Interaction, LeafDiff};
 use crystal_renderer::Canvas;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -98,44 +99,36 @@ impl<Msg> Button<Msg> {
         }
     }
 
-    fn text_style(breakpoint: Breakpoint, theme: &Theme) -> TextStyle {
-        let (_, _, _, base_size, _, _) = Self::metrics(breakpoint);
-        let size = (base_size * theme.text_scale()).max(10.0);
-        TextStyle::label()
-            .with_size(size)
-            .with_weight(if theme.bold_text() {
-                crate::text::FontWeight::Bold
-            } else {
-                crate::text::FontWeight::Medium
-            })
+    fn face(&self, breakpoint: Breakpoint, theme: &Theme) -> LabelFace<'_> {
+        let (_, pad, _, font_size, icon_size, gap) = Self::metrics(breakpoint);
+        LabelFace {
+            label: &self.label,
+            icon: self.icon,
+            icon_size,
+            gap,
+            pad,
+            style: pressable::label_style(font_size, theme),
+        }
     }
 
     pub(crate) fn interaction(&self) -> Interaction<Msg>
     where
         Msg: Clone,
     {
-        if self.disabled {
-            return Interaction::default();
-        }
-        Interaction {
-            click: self.on_click.clone(),
-            double_click: self.on_double_click.clone(),
-            long_press: self.on_long_press.clone(),
-            ..Interaction::default()
-        }
+        pressable::interaction(
+            self.disabled,
+            &self.on_click,
+            &self.on_double_click,
+            &self.on_long_press,
+        )
     }
 
     pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
-        if self.label != other.label || self.icon.is_some() != other.icon.is_some() {
-            LeafDiff::Layout
-        } else if self.icon != other.icon
-            || self.variant != other.variant
-            || self.disabled != other.disabled
-        {
-            LeafDiff::PaintOnly
-        } else {
-            LeafDiff::None
-        }
+        pressable::label_diff(
+            (&self.label, &other.label),
+            (self.icon, other.icon),
+            self.variant != other.variant || self.disabled != other.disabled,
+        )
     }
 
     pub(crate) fn measure(
@@ -147,27 +140,25 @@ impl<Msg> Button<Msg> {
         theme: &Theme,
         cached_text: &mut Option<CachedText>,
     ) -> Size {
-        let (min_h, pad, _, _, icon_size, gap) = Self::metrics(breakpoint);
-        let style = Self::text_style(breakpoint, theme);
-        let icon_extra = if self.icon.is_some() {
-            icon_size + gap
+        let (min_h, ..) = Self::metrics(breakpoint);
+        let face = self.face(breakpoint, theme);
+        let (width, text) = pressable::measure_label(
+            constraints,
+            face.pad,
+            face.icon_extra(),
+            face.label,
+            face.style,
+            scale,
+            engine,
+            cached_text,
+        );
+        let icon_h = if self.icon.is_some() {
+            face.icon_size
         } else {
             0.0
         };
-        let max_text_w = constraints
-            .max
-            .width
-            .is_finite()
-            .then_some((constraints.max.width - pad.horizontal() - icon_extra).max(0.0));
-        let layout = get_or_layout_text(cached_text, &self.label, style, max_text_w, scale, engine);
-        let text_size = layout.logical_size();
-        let w = pad.horizontal() + icon_extra + text_size.width;
-        let h = (pad.vertical()
-            + text_size
-                .height
-                .max(if self.icon.is_some() { icon_size } else { 0.0 }))
-        .max(min_h);
-        constraints.constrain(Size::new(w, h))
+        let height = (face.pad.vertical() + text.height.max(icon_h)).max(min_h);
+        constraints.constrain(Size::new(width, height))
     }
 
     #[expect(
@@ -189,99 +180,33 @@ impl<Msg> Button<Msg> {
         if rect.is_empty() {
             return;
         }
-        let (_, pad, radius, _, icon_size, gap) = Self::metrics(breakpoint);
-        let radii = Radii::uniform(radius);
-        let rect_px = scale.to_physical_rect(rect);
-        let radii_px = radii.to_physical(scale);
+        let (_, _, radius, ..) = Self::metrics(breakpoint);
         let tokens = theme.tokens();
-        let opacity = if self.disabled { 0.40 } else { 1.0 };
-
-        let (bg, border, fg) = match self.variant {
-            ButtonVariant::Standard => {
-                let base = theme.color(ColorToken::Window);
-                let fill = if self.disabled {
-                    base
-                } else if state.pressed {
-                    blend_over(tokens.press, base)
-                } else if state.hovered {
-                    blend_over(tokens.hover, base)
-                } else {
-                    base
-                };
-                (Some(fill), Some(tokens.edge), tokens.text)
-            }
-            ButtonVariant::Primary => {
-                let base = tokens.accent;
-                let fill = if self.disabled {
-                    base
-                } else if state.pressed {
-                    blend_over(tokens.press, base)
-                } else if state.hovered {
-                    blend_over(tokens.hover, base)
-                } else {
-                    base
-                };
-                (Some(fill), None, tokens.on_accent)
-            }
-            ButtonVariant::Ghost => {
-                let fill = if self.disabled {
-                    None
-                } else if state.pressed {
-                    Some(tokens.press)
-                } else if state.hovered {
-                    Some(tokens.hover)
-                } else {
-                    None
-                };
-                (fill, None, tokens.text)
-            }
-            ButtonVariant::Danger => {
-                let fill = if self.disabled {
-                    None
-                } else if state.pressed {
-                    Some(tokens.press)
-                } else if state.hovered {
-                    Some(tokens.hover)
-                } else {
-                    None
-                };
-                (fill, Some(tokens.edge), tokens.error)
-            }
+        let input = (state.pressed, state.hovered);
+        let tinted = |base| Some(pressable::tinted(tokens, base, input, self.disabled));
+        let ghost = pressable::ghost_fill(tokens, input, self.disabled);
+        let colors = match self.variant {
+            ButtonVariant::Standard => (
+                tinted(theme.color(ColorToken::Window)),
+                Some(tokens.edge),
+                tokens.text,
+            ),
+            ButtonVariant::Primary => (tinted(tokens.accent), None, tokens.on_accent),
+            ButtonVariant::Ghost => (ghost, None, tokens.text),
+            ButtonVariant::Danger => (ghost, Some(tokens.edge), tokens.error),
         };
-
-        if let Some(fill) = bg {
-            canvas.rounded_fill_corners(rect_px, radii_px, with_alpha_factor(fill, opacity));
-        }
-        if let Some(edge) = border {
-            canvas.inner_stroke(
-                rect_px,
-                radii_px,
-                crystal_renderer::InnerStroke::Full,
-                with_alpha_factor(edge, opacity),
-            );
-        }
-
-        let fg = with_alpha_factor(fg, opacity);
-        let inner = rect.inset(pad);
-        let style = Self::text_style(breakpoint, theme);
-        paint_icon_and_label(
+        self.face(breakpoint, theme).paint(
             canvas,
-            inner,
-            rect_px,
+            rect,
+            Radii::uniform(radius),
             scale,
-            self.icon,
-            icon_size,
-            gap,
-            &self.label,
-            style,
-            fg,
+            colors,
+            state,
+            self.disabled,
+            theme,
             engine,
             icons,
             cached_text,
         );
-
-        if state.focus_visible && !self.disabled {
-            crate::event::draw_focus_ring(canvas, rect, radii, scale, tokens);
-        }
     }
 }

@@ -17,8 +17,8 @@ use crate::ui::{Delivery, Mode, Outcome, Request};
 use crystal_sys::fd::AsFd;
 use crystal_sys::poll::PollFd;
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
+use crystal_ui::dnd::file_uri;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
@@ -67,20 +67,6 @@ fn reply(bus: &mut Bus, call: &Message, code: u32, results: Value) {
 
 fn empty() -> Value {
     Value::properties([])
-}
-
-/// A `file://` URI for `path`: every byte outside RFC 3986's unreserved
-/// characters and `/` is percent-encoded.
-fn file_uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            let _ = write!(uri, "%{byte:02X}");
-        }
-    }
-    uri
 }
 
 /// `Screenshot`: ask, grab, optionally pick a region, save, reply the URI.

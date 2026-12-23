@@ -20,6 +20,7 @@ pub mod menu;
 pub mod notification;
 pub mod overlays;
 pub mod picture;
+mod pressable;
 pub mod qr;
 pub mod scrollbar;
 pub mod tabs;
@@ -27,10 +28,10 @@ pub mod tabs;
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
 pub use composite::{
-    AppIcon, MediaControls, MonthDay, app_tile, file_icon, folder_icon, folder_icon_with_halo,
-    icon_chip, list_row, media_card, menu, menu_item, menu_separator, month_grid, popover,
-    radio_cards, section_header, slider_row, status_strip, status_strip_button, taskbar_app,
-    taskbar_button, tile_grid, toggle_tile, workspace_pill,
+    AppIcon, MediaControls, MonthDay, app_tile, dialog_card, file_icon, folder_icon,
+    folder_icon_with_halo, icon_chip, list_row, media_card, menu, menu_item, menu_separator,
+    month_grid, popover, radio_cards, section_header, slider_row, status_strip,
+    status_strip_button, taskbar_app, taskbar_button, tile_grid, toggle_tile, workspace_pill,
 };
 pub use controls::{
     AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,

@@ -444,16 +444,6 @@ fn small_icon(name: IconName, color: ColorToken, dimmed: bool) -> Node<Msg> {
     )
 }
 
-pub fn battery_icon(percent: u8) -> IconName {
-    match percent {
-        0..=10 => IconName::BatteryEmpty,
-        11..=37 => IconName::BatteryQuarter,
-        38..=62 => IconName::BatteryHalf,
-        63..=87 => IconName::BatteryThreeQuarters,
-        _ => IconName::BatteryFull,
-    }
-}
-
 /// Icon and semantic color for a battery state (green bolt when charging,
 /// amber leaf when power saver is on, warning at <= 30%, error at <= 15%).
 pub fn battery_icon_for(
@@ -466,15 +456,15 @@ pub fn battery_icon_for(
         let icon = if power_saver {
             IconName::Leaf
         } else {
-            battery_icon(battery.percent)
+            IconName::battery(battery.percent)
         };
         (icon, ColorToken::Error)
     } else if power_saver {
         (IconName::Leaf, ColorToken::Warn)
     } else if battery.percent <= 30 {
-        (battery_icon(battery.percent), ColorToken::Warn)
+        (IconName::battery(battery.percent), ColorToken::Warn)
     } else {
-        (battery_icon(battery.percent), ColorToken::Text)
+        (IconName::battery(battery.percent), ColorToken::Text)
     }
 }
 

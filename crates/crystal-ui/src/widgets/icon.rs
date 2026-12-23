@@ -29,6 +29,14 @@ impl Icon {
         }
     }
 
+    /// A `size` glyph in a `size` box, in `color`.
+    pub fn sized(name: IconName, size: f32, color: ColorToken) -> Self {
+        Self::new(name)
+            .with_size(size)
+            .with_box_size(size)
+            .with_color(color)
+    }
+
     pub fn with_size(mut self, size: f32) -> Self {
         self.size = size.max(1.0);
         self

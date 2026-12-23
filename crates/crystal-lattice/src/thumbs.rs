@@ -15,6 +15,7 @@
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
+use crystal_ui::dnd::file_uri;
 use crystal_ui::widgets::Thumbnail;
 use std::collections::HashMap;
 use std::io::Read;
@@ -86,20 +87,6 @@ pub fn md5(input: &[u8]) -> [u8; 16] {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// `file://` URI of an absolute path, escaping all but RFC 3986's
-/// unreserved characters and `/`, as GLib does.
-pub fn file_uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(byte as char);
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    uri
 }
 
 fn cache_home() -> Option<PathBuf> {

@@ -1,5 +1,6 @@
 use crystal_sys::fs;
-use std::cmp::Ordering;
+use crystal_ui::dnd::percent_encode_path;
+use crystal_ui::format::natural_cmp;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -252,9 +253,11 @@ pub(crate) fn read_entries(path: &Path, show_hidden: bool) -> io::Result<Vec<Ent
             })
         })
         .collect::<Vec<_>>();
-    entries.sort_by(|left, right| match right.directory.cmp(&left.directory) {
-        Ordering::Equal => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
-        ordering => ordering,
+    entries.sort_by(|left, right| {
+        right
+            .directory
+            .cmp(&left.directory)
+            .then_with(|| natural_cmp(&left.name, &right.name))
     });
     Ok(entries)
 }
@@ -326,19 +329,6 @@ pub(crate) fn move_to_trash_at(path: &Path, data_home: &Path) -> io::Result<()> 
     Ok(())
 }
 
-fn percent_encode_path(path: &Path) -> String {
-    let mut encoded = String::new();
-    // On Unix-family targets the encoded bytes are exactly the raw path bytes.
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
 pub fn iso_utc(timestamp: u64) -> String {
     let days = (timestamp / 86_400) as i64;
     let seconds = timestamp % 86_400;
@@ -385,18 +375,6 @@ pub fn directory_size(path: &Path) -> u64 {
             .sum()
     }
     walk(path, 0)
-}
-
-pub(crate) fn format_size(size: u64) -> String {
-    if size >= 1024 * 1024 * 1024 {
-        format!("{} GB", size / (1024 * 1024 * 1024))
-    } else if size >= 1024 * 1024 {
-        format!("{} MB", size / (1024 * 1024))
-    } else if size >= 1024 {
-        format!("{} KB", size / 1024)
-    } else {
-        format!("{size} B")
-    }
 }
 
 pub(crate) fn trash_info(path: &Path) -> io::Result<PathBuf> {

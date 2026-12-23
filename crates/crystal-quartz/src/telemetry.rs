@@ -2,6 +2,7 @@
 //! autostart / systemd service discovery for Quartz (Crystal Task Manager).
 
 use crystal_sys::route::Link;
+use crystal_sys::system::common_cgroup;
 use crystal_sys::system::{
     CpuTimes, DetailedMemory, DiskStat, GpuStat, NetStat, PowerStat, ProcessInfo, ProcessState,
     SystemSummary,
@@ -1043,26 +1044,6 @@ fn apply_cgroup_totals(
     }
 }
 
-/// The deepest control group containing both `a` and `b`.
-fn common_cgroup<'a>(a: &'a str, b: &str) -> &'a str {
-    let mut end = 0;
-    for ((index, x), y) in a.char_indices().zip(b.chars()) {
-        if x != y {
-            return &a[..end];
-        }
-        if x == '/' {
-            end = index;
-        }
-    }
-    let shorter = a.len().min(b.len());
-    let at_boundary = |text: &str| text.len() == shorter || text[shorter..].starts_with('/');
-    if at_boundary(a) && at_boundary(b) {
-        &a[..shorter]
-    } else {
-        &a[..end]
-    }
-}
-
 /// Groups processes into compacted application/process trees by walking `ppid`
 /// up to the nearest non-session root ancestor, then merging same-named groups
 /// (e.g. T3 Code + its Electron renderer/GPU/utility/antigravity/resource-monitor
@@ -1346,52 +1327,32 @@ fn startup_entry(entry: AutostartEntry) -> Option<StartupEntry> {
     })
 }
 
-/// Formats kibibytes as `12.4 MB` or `5.2 GB`.
+/// Formats kibibytes in the shared IEC units ([`format_bytes`]).
 pub fn format_kib(kib: u64) -> String {
-    if kib >= 1_048_576 {
-        format!("{:.1} GB", kib as f64 / 1_048_576.0)
-    } else if kib >= 1024 {
-        format!("{:.1} MB", kib as f64 / 1024.0)
-    } else {
-        format!("{kib} KB")
-    }
+    format_bytes(kib.saturating_mul(1024))
 }
 
-/// Formats a `used / total` kibibyte pair compactly (`8.2 / 16.0 GB`) without
+/// Formats a `used / total` kibibyte pair compactly (`8.2 / 16.0 GiB`) without
 /// repeating the unit so it never clips in narrow tiles or summary cards.
 pub fn format_kib_pair(used_kib: u64, total_kib: u64) -> String {
     if total_kib >= 1_048_576 {
         format!(
-            "{:.1} / {:.1} GB",
+            "{:.1} / {:.1} GiB",
             used_kib as f64 / 1_048_576.0,
             total_kib as f64 / 1_048_576.0
         )
     } else if total_kib >= 1024 {
         format!(
-            "{:.0} / {:.0} MB",
+            "{:.0} / {:.0} MiB",
             used_kib as f64 / 1024.0,
             total_kib as f64 / 1024.0
         )
     } else {
-        format!("{used_kib} / {total_kib} KB")
+        format!("{used_kib} / {total_kib} KiB")
     }
 }
 
-/// Formats raw bytes as `1.2 GB`, `42.0 MB`, `128 KB`, or `512 B`.
-pub fn format_bytes(bytes: u64) -> String {
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const KIB: f64 = 1024.0;
-    if bytes as f64 >= GIB {
-        format!("{:.2} GB", bytes as f64 / GIB)
-    } else if bytes as f64 >= MIB {
-        format!("{:.1} MB", bytes as f64 / MIB)
-    } else if bytes as f64 >= KIB {
-        format!("{:.0} KB", bytes as f64 / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
+pub use crystal_ui::format::format_bytes;
 
 /// Formats byte/sec disk throughput as `0.0 MB/s` or `12.4 MB/s`.
 pub fn format_disk_rate(bps: u64) -> String {
@@ -1806,9 +1767,9 @@ mod tests {
 
     #[test]
     fn formats_units_and_uptime() {
-        assert_eq!(format_kib(512), "512 KB");
-        assert_eq!(format_kib(1024 * 12), "12.0 MB");
-        assert_eq!(format_kib(1_048_576 * 2), "2.0 GB");
+        assert_eq!(format_kib(512), "512 KiB");
+        assert_eq!(format_kib(1024 * 12), "12 MiB");
+        assert_eq!(format_kib(1_048_576 * 2), "2 GiB");
         assert_eq!(format_uptime(90_061), "1:01:01:01");
         assert_eq!(format_cpu_ticks(366_100), "1:01:01");
         assert_eq!(format_net_rate(1_250_000), "10.0 Mbps");

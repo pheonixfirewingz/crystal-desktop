@@ -160,12 +160,12 @@ fn parse_xbel(contents: &str) -> Vec<PathBuf> {
         let Some(path) = attribute("href").and_then(|href| {
             unescape_xml(&href)
                 .strip_prefix("file://")
-                .map(percent_decode)
+                .and_then(crystal_ui::dnd::percent_decode)
         }) else {
             continue;
         };
         let modified = attribute("modified").unwrap_or_default();
-        let path = PathBuf::from(path);
+        let path = crystal_sys::fs::path_from_bytes(path);
         if let Some(existing) = entries.iter_mut().find(|(_, known)| *known == path) {
             existing.0 = existing.0.clone().max(modified);
         } else {
@@ -185,26 +185,6 @@ fn unescape_xml(value: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(byte) = value
-                .get(index + 1..index + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        {
-            out.push(byte);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

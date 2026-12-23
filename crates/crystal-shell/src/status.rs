@@ -22,11 +22,8 @@ pub struct Status {
     pub date: String,
 }
 
+use crystal_config::deterministic;
 use crystal_sys::power::{Battery, battery, brightness};
-
-fn deterministic() -> bool {
-    std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
-}
 
 impl Status {
     /// Reads every source once.

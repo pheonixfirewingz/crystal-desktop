@@ -163,16 +163,7 @@ pub fn set_timezone(zone: String) {
     let _ = std::thread::Builder::new()
         .name("crystal-timezone".into())
         .spawn(move || {
-            if let Ok(mut bus) = Bus::open(BusKind::System) {
-                let _ = bus.call_wait(
-                    "org.freedesktop.timedate1",
-                    "/org/freedesktop/timedate1",
-                    "org.freedesktop.timedate1",
-                    "SetTimezone",
-                    &[Value::str(zone), Value::Bool(false)],
-                    TIMEOUT,
-                );
-            }
+            let _ = crystal_ui::dbus::system::set_timezone_unattended(&zone, TIMEOUT);
         });
 }
 

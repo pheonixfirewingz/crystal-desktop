@@ -82,43 +82,13 @@ impl Engine {
     }
 }
 
-/// Inherited variables `crystal-ime` keeps: what it needs to reach the
-/// session bus and read its configuration. `LD_PRELOAD` and the rest are
-/// dropped; it sees every key typed into text fields.
-const ENV_ALLOW: &[&str] = &[
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "LANGUAGE",
-    "TZ",
-    "XDG_RUNTIME_DIR",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_CONFIG_DIRS",
-    "XDG_DATA_DIRS",
-    "DBUS_SESSION_BUS_ADDRESS",
-];
-
-/// The complete environment of `crystal-ime`, built from `inherited` by
-/// an allowlist ([`ENV_ALLOW`] and `LC_*`), a fixed `PATH`, and
+/// The complete environment of `crystal-ime`: the shared
+/// [`crate::a11y::helper_environment`] of `inherited`, and
 /// `CRYSTAL_IME_FD=3`. The caller clears the command's environment first.
 pub fn environment(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
-    let mut env: Vec<(OsString, OsString)> = inherited
-        .into_iter()
-        .filter(|(name, _)| {
-            name.to_str().is_some_and(|name| {
-                ENV_ALLOW.contains(&name)
-                    || (name.starts_with("LC_")
-                        && name[3..].bytes().all(|b| b.is_ascii_uppercase()))
-            })
-        })
-        .collect();
-    env.push(("PATH".into(), crate::a11y::CONSUMER_PATH.into()));
+    let mut env = crate::a11y::helper_environment(inherited);
     env.push(("CRYSTAL_IME_FD".into(), "3".into()));
     env
 }

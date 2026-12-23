@@ -145,13 +145,11 @@ pub fn apply(message: &[&str], admin: &Path) -> Option<Vec<String>> {
             None
         }
         ["setup-timezone", zone] if valid_zone(zone) => {
-            system_call(
-                "org.freedesktop.timedate1",
-                "/org/freedesktop/timedate1",
-                "org.freedesktop.timedate1",
-                "SetTimezone",
-                &[Value::str(*zone), Value::Bool(false)],
-            );
+            if let Err(error) =
+                crystal_ui::dbus::system::set_timezone_unattended(zone, Duration::from_secs(5))
+            {
+                eprintln!("crystal-greeter: setup SetTimezone: {error}");
+            }
             None
         }
         [

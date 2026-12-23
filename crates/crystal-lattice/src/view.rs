@@ -3,6 +3,8 @@ use super::{
     ServerPrompt, Target, VolumeMsg, archive, files,
 };
 use crystal_sys::fs;
+pub(crate) use crystal_ui::format::basename;
+use crystal_ui::format::format_bytes;
 use crystal_ui::{
     ViewCx,
     geom::{Insets, Point, Radii},
@@ -65,13 +67,6 @@ impl FileGrid {
     }
 }
 
-pub(crate) fn basename(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
-
 pub(crate) fn glyph(path: &Path, directory: bool) -> I {
     if directory {
         return I::Folder;
@@ -86,15 +81,6 @@ pub(crate) fn glyph(path: &Path, directory: bool) -> I {
 
 fn label(text: impl Into<String>) -> Node<Msg> {
     Node::label(Label::new(text).ellipsis(true))
-}
-
-fn icon(name: I, size: f32, color: C) -> Node<Msg> {
-    Node::icon(
-        Icon::new(name)
-            .with_size(size)
-            .with_box_size(size)
-            .with_color(color),
-    )
 }
 
 fn button(name: I, title: &str, size: f32, msg: Msg) -> Node<Msg> {
@@ -262,7 +248,7 @@ impl Lattice {
             let msg = Msg::Context(Target::Place(path.clone()), point);
             let mut panel = PanelBox::new(Node::row(
                 Row::new(vec![
-                    icon(glyph, 16.0, color),
+                    Node::icon(Icon::sized(glyph, 16.0, color)),
                     Node::label(
                         Label::new(self.place_name(&path))
                             .with_color(color)
@@ -914,8 +900,8 @@ impl Lattice {
                 } else if snapshot.total_bytes > 0 {
                     format!(
                         "{percent}% \u{00b7} {} / {}",
-                        files::format_size(snapshot.done_bytes),
-                        files::format_size(snapshot.total_bytes)
+                        format_bytes(snapshot.done_bytes),
+                        format_bytes(snapshot.total_bytes)
                     )
                 } else {
                     format!("{percent}%")
@@ -982,7 +968,7 @@ impl Lattice {
                             "Created"
                         },
                         basename(destination),
-                        files::format_size(*size)
+                        format_bytes(*size)
                     ))
                     .secondary()
                     .with_style(TextStyle::body().with_size(13.0))
@@ -1044,7 +1030,7 @@ impl Lattice {
 
         let header = Node::row(
             Row::new(vec![
-                icon(I::FileZipper, 20.0, title_color),
+                Node::icon(Icon::sized(I::FileZipper, 20.0, title_color)),
                 Node::label(
                     Label::new(title)
                         .with_style(
@@ -1111,7 +1097,7 @@ fn device_row(
 ) -> Node<Msg> {
     let color = if selected { C::OnAccent } else { C::Text };
     let mut items = vec![
-        icon(glyph, 16.0, color),
+        Node::icon(Icon::sized(glyph, 16.0, color)),
         Node::label(Label::new(name).with_color(color).ellipsis(true)).grow(1.0),
     ];
     if let Some(eject) = eject {
@@ -1179,7 +1165,7 @@ pub(crate) fn properties(path: &Path, trashed: bool) -> io::Result<Dialog> {
                 format!("{} items", fs::read_dir(path)?.count()),
             )
         } else {
-            ("Size".into(), files::format_size(meta.len()))
+            ("Size".into(), format_bytes(meta.len()))
         },
         (
             "Modified".into(),

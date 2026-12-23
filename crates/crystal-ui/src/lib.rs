@@ -22,6 +22,7 @@ pub mod client;
 pub mod dbus;
 pub mod dnd;
 pub mod event;
+pub mod format;
 pub mod geom;
 pub mod gpu;
 pub mod icon;

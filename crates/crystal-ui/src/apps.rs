@@ -1,6 +1,8 @@
 //! Installed applications: XDG desktop-entry discovery, `Exec` parsing,
 //! and launching.
 
+use crate::dnd::shell_quote;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
     /// Desktop-file ID without `.desktop`; matched against window app IDs.
@@ -61,27 +63,6 @@ pub fn app_for_window<'a>(apps: &'a [AppEntry], app_id: &str) -> Option<&'a AppE
         let id = app.id.to_lowercase();
         id == app_id || id.rsplit('.').next() == app_id.rsplit('.').next()
     })
-}
-
-fn shell_quote(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b':' | b'=' | b'+')
-        })
-    {
-        return arg.to_owned();
-    }
-    let mut quoted = String::with_capacity(arg.len() + 2);
-    quoted.push('\'');
-    for ch in arg.chars() {
-        if ch == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(ch);
-        }
-    }
-    quoted.push('\'');
-    quoted
 }
 
 /// Starts `app` with `extra` arguments appended. Crystal binaries resolve
