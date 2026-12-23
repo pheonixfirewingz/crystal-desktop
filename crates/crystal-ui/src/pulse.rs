@@ -1231,9 +1231,7 @@ fn socket_path() -> io::Result<PathBuf> {
     }
     let runtime = std::env::var_os("PULSE_RUNTIME_PATH")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR").map(|path| PathBuf::from(path).join("pulse"))
-        })
+        .or_else(|| crystal_sys::dirs::runtime_dir().map(|path| path.join("pulse")))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PulseAudio runtime is unset"))?;
     Ok(runtime.join("native"))
 }
@@ -1243,13 +1241,11 @@ fn read_cookie() -> [u8; 256] {
     if let Some(path) = std::env::var_os("PULSE_COOKIE") {
         paths.push(PathBuf::from(path));
     }
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        paths.push(PathBuf::from(config).join("pulse/cookie"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        paths.push(PathBuf::from(home).join(".config/pulse/cookie"));
+    if let Some(config) = crystal_sys::dirs::config_home() {
+        paths.push(config.join("pulse/cookie"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        paths.push(PathBuf::from(home).join(".pulse-cookie"));
+    if let Some(home) = crystal_sys::dirs::home() {
+        paths.push(home.join(".pulse-cookie"));
     }
     paths
         .into_iter()

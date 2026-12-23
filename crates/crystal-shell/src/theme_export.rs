@@ -25,8 +25,9 @@
 
 use crystal_config::Config;
 use crystal_renderer::{Side, Tokens};
+use crystal_sys::dirs::config_home;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MARKER: &str = "# Managed by Crystal (crystal-shell theme export).";
 
@@ -139,13 +140,6 @@ pub fn set_ini(text: &str, section: &str, values: &[(&str, String)]) -> String {
     text
 }
 
-fn config_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-}
-
 /// Writes `content` to `path` if it differs, atomically.
 fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
     if std::fs::read_to_string(path).is_ok_and(|old| old == content) {
@@ -237,8 +231,8 @@ pub fn export_files(look: &Look) -> io::Result<()> {
     );
     write_if_changed(&kdeglobals, &updated)?;
     // The X cursor default, unless the user set their own.
-    if let Some(home) = std::env::var_os("HOME") {
-        let index = PathBuf::from(home).join(".icons/default/index.theme");
+    if let Some(home) = crystal_sys::dirs::home() {
+        let index = home.join(".icons/default/index.theme");
         let existing = read(&index);
         if existing.is_empty() || existing.starts_with(MARKER) {
             write_if_changed(

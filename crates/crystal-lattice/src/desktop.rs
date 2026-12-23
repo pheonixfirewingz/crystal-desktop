@@ -353,10 +353,7 @@ impl Desktop {
 
 /// `$XDG_STATE_HOME/crystal/desktop-layout` (default `~/.local/state`).
 fn layout_path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
+    let state = crystal_sys::dirs::state_home()?;
     Some(state.join("crystal/desktop-layout"))
 }
 

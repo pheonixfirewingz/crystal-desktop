@@ -324,25 +324,9 @@ fn read_user_name() -> String {
     if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
         return "Crystal user".into();
     }
-    let login = std::env::var("USER").unwrap_or_default();
-    let full = std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|passwd| {
-            passwd.lines().find_map(|line| {
-                let mut fields = line.split(':');
-                (fields.next()? == login)
-                    .then(|| fields.nth(3))
-                    .flatten()
-                    .and_then(|gecos| gecos.split(',').next())
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-            })
-        });
-    full.unwrap_or(if login.is_empty() {
-        "Crystal user".into()
-    } else {
-        login
-    })
+    crystal_sys::users::current()
+        .map(|user| user.display_name().to_owned())
+        .unwrap_or_else(|_| "Crystal user".into())
 }
 
 fn result_row(shell: &Shell, item: Item, selected: bool) -> Node<Msg> {

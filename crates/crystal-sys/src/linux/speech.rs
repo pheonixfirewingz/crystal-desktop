@@ -15,7 +15,7 @@ pub fn dispatcher_socket(runtime_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub fn connect_dispatcher() -> io::Result<UnixStream> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let runtime = crate::dirs::runtime_dir();
     let path = dispatcher_socket(runtime.as_deref())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is unset"))?;
     UnixStream::connect(path)

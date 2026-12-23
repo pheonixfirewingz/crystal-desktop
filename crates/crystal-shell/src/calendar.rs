@@ -511,10 +511,7 @@ fn eds_objects(from: i64, days: i64) -> Option<Vec<String>> {
 
 /// Evolution's local calendar files, read when the service is missing.
 fn local_ics_files() -> Vec<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    let base = crystal_sys::dirs::data_home();
     let Some(dir) = base.map(|b| b.join("evolution/calendar")) else {
         return Vec::new();
     };

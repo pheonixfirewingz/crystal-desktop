@@ -51,16 +51,7 @@ impl SessionStore {
     /// Default state file path (`$XDG_STATE_HOME/crystal/session-windows.json`
     /// or `~/.local/state/crystal/session-windows.json`).
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(state) = std::env::var_os("XDG_STATE_HOME")
-            && !state.is_empty()
-        {
-            return Some(PathBuf::from(state).join("crystal/session-windows.json"));
-        }
-        let home = std::env::var_os("HOME")?;
-        if home.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(home).join(".local/state/crystal/session-windows.json"))
+        Some(crystal_sys::dirs::state_home()?.join("crystal/session-windows.json"))
     }
 
     pub fn load_default() -> Self {

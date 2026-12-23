@@ -2744,9 +2744,9 @@ fn display_path() -> io::Result<PathBuf> {
     if display.is_absolute() {
         return Ok(display);
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+    let runtime = crystal_sys::dirs::runtime_dir()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is unset"))?;
-    Ok(PathBuf::from(runtime).join(display))
+    Ok(runtime.join(display))
 }
 
 fn from_fixed(value: i32) -> f64 {

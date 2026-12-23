@@ -14,6 +14,7 @@
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::{PollFd, Waker};
+use crystal_sys::secret::SecretString;
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Radii, Size};
@@ -71,7 +72,7 @@ enum PolkitCommand {
     Submit {
         cookie: String,
         username: String,
-        password: ZeroizedString,
+        password: SecretString,
     },
     Cancel {
         cookie: String,
@@ -84,56 +85,8 @@ struct HelperResult {
     outcome: Result<(), String>,
 }
 
-/// A password buffer that wipes its bytes on drop.
-#[derive(Clone, Default)]
-pub struct ZeroizedString(String);
-
-impl ZeroizedString {
-    pub fn push(&mut self, ch: char) {
-        if self.0.len() < 256 {
-            self.0.push(ch);
-        }
-    }
-
-    pub fn pop(&mut self) {
-        self.0.pop();
-    }
-
-    pub fn clear(&mut self) {
-        // SAFETY: zeroize operates on a valid mutable byte slice; clearing
-        // immediately after ensures UTF-8 invariants stay intact.
-        crystal_sys::secret::zeroize(unsafe_free_bytes_clear(&mut self.0));
-    }
-
-    pub fn len_chars(&self) -> usize {
-        self.0.chars().count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn take(&mut self) -> Self {
-        Self(std::mem::take(&mut self.0))
-    }
-}
-
-fn unsafe_free_bytes_clear(s: &mut String) -> &mut [u8] {
-    // Move out into a Vec<u8>, zeroize it, and leave `s` empty without unsafe.
-    let mut bytes = std::mem::take(s).into_bytes();
-    crystal_sys::secret::zeroize(&mut bytes);
-    &mut []
-}
-
-impl Drop for ZeroizedString {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
+/// Longest password the dialog accepts, in bytes.
+const MAX_PASSWORD: usize = 256;
 
 /// Messages produced by the Polkit modal UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,7 +100,7 @@ pub enum PolkitMsg {
 pub struct PolkitModal {
     pub request: AuthRequest,
     pub identity_index: usize,
-    pub password: ZeroizedString,
+    pub password: SecretString,
     pub error: Option<String>,
     pub busy: bool,
 }
@@ -157,7 +110,7 @@ impl PolkitModal {
         Self {
             request,
             identity_index: 0,
-            password: ZeroizedString::default(),
+            password: SecretString::with_limit(MAX_PASSWORD),
             error: None,
             busy: false,
         }
@@ -301,7 +254,7 @@ impl PolkitModal {
         let dots = if self.password.is_empty() {
             "Password".to_owned()
         } else {
-            "•".repeat(self.password.len_chars())
+            "•".repeat(self.password.char_count())
         };
         let dots_color = if self.password.is_empty() {
             ColorToken::Text3
@@ -436,7 +389,7 @@ impl PolkitAgent {
         events
     }
 
-    pub fn submit(&self, cookie: String, username: String, password: ZeroizedString) {
+    pub fn submit(&self, cookie: String, username: String, password: SecretString) {
         let _ = self.cmd_tx.send(PolkitCommand::Submit {
             cookie,
             username,
@@ -725,7 +678,7 @@ fn query_logind_session_id(bus: &mut Bus) -> Option<String> {
 }
 
 fn default_identities() -> Vec<String> {
-    if let Ok(name) = crystal_sys::auth::current_username() {
+    if let Ok(name) = crystal_sys::users::current_name() {
         return vec![name];
     }
     if let Ok(user) = std::env::var("USER")
@@ -739,7 +692,7 @@ fn default_identities() -> Vec<String> {
 /// Parses Polkit `a(sa{sv})` identities into ordered usernames, preferring the
 /// current user first.
 pub fn parse_identities(value: &Value) -> Vec<String> {
-    let current = crystal_sys::auth::current_username().ok();
+    let current = crystal_sys::users::current_name().ok();
     let mut users = Vec::new();
     for item in value.items() {
         let Value::Struct(fields) = item else {
@@ -768,21 +721,7 @@ pub fn parse_identities(value: &Value) -> Vec<String> {
 }
 
 fn username_for_uid(uid: u32) -> Option<String> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    parse_passwd_uid(&passwd, uid)
-}
-
-fn parse_passwd_uid(passwd: &str, uid: u32) -> Option<String> {
-    for line in passwd.lines() {
-        let mut parts = line.split(':');
-        let name = parts.next()?;
-        let _pw = parts.next()?;
-        let id = parts.next()?.parse::<u32>().ok()?;
-        if id == uid && !name.is_empty() {
-            return Some(name.to_owned());
-        }
-    }
-    None
+    crystal_sys::users::by_uid(uid).ok().map(|user| user.name)
 }
 
 fn resolve_helper() -> io::Result<PathBuf> {
@@ -800,11 +739,7 @@ fn resolve_helper() -> io::Result<PathBuf> {
 
 /// Verifies `cookie` with `password` for `username`: through polkitd's
 /// helper socket when it exists, else the setuid helper binary.
-fn run_polkit_helper(
-    username: &str,
-    cookie: &str,
-    password: &ZeroizedString,
-) -> Result<(), String> {
+fn run_polkit_helper(username: &str, cookie: &str, password: &SecretString) -> Result<(), String> {
     if Path::new(HELPER_SOCKET).exists() {
         return run_socket_helper(username, cookie, password);
     }
@@ -813,11 +748,7 @@ fn run_polkit_helper(
 
 /// Connects to [`HELPER_SOCKET`], which systemd serves with a fresh root
 /// helper per connection.
-fn run_socket_helper(
-    username: &str,
-    cookie: &str,
-    password: &ZeroizedString,
-) -> Result<(), String> {
+fn run_socket_helper(username: &str, cookie: &str, password: &SecretString) -> Result<(), String> {
     let stream = crystal_sys::net::UnixStream::connect(HELPER_SOCKET)
         .map_err(|e| format!("Could not reach the authentication helper: {e}"))?;
     // Only root can listen in /run/polkit; check anyway before sending a
@@ -834,19 +765,16 @@ fn run_socket_helper(
 
 /// Runs the setuid `polkit-agent-helper-1 <username>` (polkit 125 and
 /// earlier).
-fn run_setuid_helper(
-    username: &str,
-    cookie: &str,
-    password: &ZeroizedString,
-) -> Result<(), String> {
+fn run_setuid_helper(username: &str, cookie: &str, password: &SecretString) -> Result<(), String> {
     let helper = resolve_helper().map_err(|e| e.to_string())?;
-    let mut child = Command::new(helper)
-        .arg(username)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Could not start authentication helper: {e}"))?;
+    let mut child = crystal_sys::process::spawn(
+        Command::new(helper)
+            .arg(username)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|e| format!("Could not start authentication helper: {e}"))?;
 
     let mut stdin = child
         .stdin
@@ -869,7 +797,7 @@ pub fn drive_helper_protocol<W: Write, R: BufRead>(
     stdin: &mut W,
     mut stdout: R,
     cookie: &str,
-    password: &ZeroizedString,
+    password: &SecretString,
 ) -> Result<(), String> {
     writeln!(stdin, "{cookie}").map_err(|e| format!("Helper write failed: {e}"))?;
     stdin
@@ -918,17 +846,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_passwd_uids() {
-        let passwd =
-            "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n";
-        assert_eq!(parse_passwd_uid(passwd, 0).as_deref(), Some("root"));
-        assert_eq!(parse_passwd_uid(passwd, 1000).as_deref(), Some("alice"));
-        assert_eq!(parse_passwd_uid(passwd, 9999), None);
-    }
-
-    #[test]
     fn drives_helper_protocol_success_and_failure() {
-        let mut pw = ZeroizedString::default();
+        let mut pw = SecretString::default();
         for ch in "s3cret".chars() {
             pw.push(ch);
         }
@@ -960,7 +879,7 @@ mod tests {
         });
         assert_eq!(modal.username(), "alice");
         assert!(modal.type_text("pass"));
-        assert_eq!(modal.password.len_chars(), 4);
+        assert_eq!(modal.password.char_count(), 4);
         let (changed, msg) = modal.key(&KeyEvent {
             code: 14,
             key: Key::Backspace,
@@ -971,7 +890,7 @@ mod tests {
         });
         assert!(changed);
         assert_eq!(msg, None);
-        assert_eq!(modal.password.len_chars(), 3);
+        assert_eq!(modal.password.char_count(), 3);
 
         let (_, msg) = modal.key(&KeyEvent {
             code: 28,

@@ -68,12 +68,7 @@ impl AutostartEntry {
 /// Returns the user autostart directory (`$XDG_CONFIG_HOME/autostart` or
 /// `~/.config/autostart`).
 pub fn user_autostart_dir() -> Option<PathBuf> {
-    if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !cfg.is_empty()
-    {
-        return Some(PathBuf::from(cfg).join("autostart"));
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/autostart"))
+    Some(crystal_sys::dirs::config_home()?.join("autostart"))
 }
 
 /// Returns all XDG autostart directories in precedence order (user first, then
@@ -83,10 +78,7 @@ pub fn autostart_directories() -> Vec<(PathBuf, AutostartSource)> {
     if let Some(user) = user_autostart_dir() {
         dirs.push((user, AutostartSource::User));
     }
-    let sys_dirs = std::env::var_os("XDG_CONFIG_DIRS")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/etc/xdg".into());
-    for dir in std::env::split_paths(&sys_dirs) {
+    for dir in crystal_sys::dirs::config_dirs() {
         let candidate = dir.join("autostart");
         if !dirs.iter().any(|(d, _)| d == &candidate) {
             dirs.push((candidate, AutostartSource::System));

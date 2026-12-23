@@ -147,7 +147,7 @@ impl NestedBackend {
         {
             (width, height) = saved;
         }
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        let runtime = crystal_sys::dirs::runtime_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is unset"))?;
         let display = std::env::var_os("WAYLAND_DISPLAY")
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "WAYLAND_DISPLAY is unset"))?;
@@ -157,7 +157,7 @@ impl NestedBackend {
                 "WAYLAND_DISPLAY must be a display name",
             ));
         }
-        let mut path = PathBuf::from(runtime);
+        let mut path = runtime;
         path.push(display);
         let mut connection = Connection::connect(&path)?;
         connection.mark_outer();
@@ -832,13 +832,8 @@ fn decode_output_scale(body: &[u8]) -> io::Result<u32> {
 }
 
 fn nested_size_path() -> io::Result<PathBuf> {
-    let mut path = if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
-        PathBuf::from(state)
-    } else {
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is unset"))?;
-        PathBuf::from(home).join(".local/state")
-    };
+    let mut path = crystal_sys::dirs::state_home()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is unset"))?;
     path.push("crystal/nested-size");
     Ok(path)
 }

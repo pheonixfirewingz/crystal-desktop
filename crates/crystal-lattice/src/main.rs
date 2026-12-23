@@ -1751,8 +1751,8 @@ impl Drop for Lattice {
 fn main() -> io::Result<()> {
     // Surface buffers are large; give them back to the system when freed.
     let _ = crystal_sys::process::return_large_allocations();
-    let home = match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home),
+    let home = match crystal_sys::dirs::home() {
+        Some(home) => home,
         None => std::env::current_dir()?,
     };
     let trash = data_home()?.join("Trash/files");

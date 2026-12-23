@@ -551,7 +551,7 @@ impl Opal {
             .as_ref()
             .and_then(|shown| shown.path.parent().map(Path::to_path_buf))
             .or_else(|| {
-                let home = PathBuf::from(std::env::var_os("HOME")?);
+                let home = crystal_sys::dirs::home()?;
                 let pictures = crystal_ui::userdirs::load(&home)
                     .into_iter()
                     .find(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Pictures)

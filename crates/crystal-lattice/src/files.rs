@@ -260,11 +260,8 @@ pub(crate) fn read_entries(path: &Path, show_hidden: bool) -> io::Result<Vec<Ent
 }
 
 pub(crate) fn data_home() -> io::Result<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG data directory"))?;
-    Ok(data_home)
+    crystal_sys::dirs::data_home()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG data directory"))
 }
 
 pub(crate) fn move_to_trash_at(path: &Path, data_home: &Path) -> io::Result<()> {

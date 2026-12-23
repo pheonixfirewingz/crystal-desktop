@@ -41,21 +41,14 @@ pub(crate) fn browser_command(configured_id: &str) -> Command {
 
 fn desktop_app_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(data_home).join("applications"));
-    } else if let Some(home) = &home {
-        dirs.push(home.join(".local/share/applications"));
+    if let Some(data_home) = crystal_sys::dirs::data_home() {
+        dirs.push(data_home.join("applications"));
     }
-    if let Some(home) = &home {
+    if let Some(home) = crystal_sys::dirs::home() {
         dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
     }
-    let data_dirs =
-        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    for entry in std::env::split_paths(&data_dirs) {
-        if !entry.as_os_str().is_empty() {
-            dirs.push(entry.join("applications"));
-        }
+    for entry in crystal_sys::dirs::data_dirs() {
+        dirs.push(entry.join("applications"));
     }
     dirs
 }
@@ -103,10 +96,8 @@ fn first_web_browser_desktop_command() -> Option<Command> {
 
 fn default_browser_from_mimeapps() -> Option<String> {
     let mut paths = Vec::new();
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-        paths.push(PathBuf::from(config_home).join("mimeapps.list"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        paths.push(PathBuf::from(home).join(".config/mimeapps.list"));
+    if let Some(config_home) = crystal_sys::dirs::config_home() {
+        paths.push(config_home.join("mimeapps.list"));
     }
     for dir in desktop_app_dirs() {
         paths.push(dir.join("mimeapps.list"));

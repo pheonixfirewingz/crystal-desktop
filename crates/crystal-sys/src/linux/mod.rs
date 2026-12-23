@@ -2445,7 +2445,6 @@ mod directory_watcher_tests {
 }
 
 pub mod alsa;
-pub mod auth;
 pub mod crash;
 pub mod power;
 pub mod rfkill;
@@ -2453,3 +2452,4 @@ pub mod route;
 pub mod session;
 pub mod speech;
 pub mod system;
+pub mod users;

@@ -13,6 +13,7 @@
 //! `desktop_search` in `config.json` (Refract › Privacy & Security) is
 //! `names` (default), `contents`, or `off`; `off` also deletes the index.
 
+use crystal_sys::dirs::home;
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -63,15 +64,7 @@ impl Mode {
 }
 
 fn index_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .map(|cache| cache.join("crystal/search-index"))
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    crystal_sys::dirs::cache_home().map(|cache| cache.join("crystal/search-index"))
 }
 
 fn text_extension(name: &str) -> bool {

@@ -161,18 +161,17 @@ pub fn matching_apps(apps: &[AppEntry], query: &str) -> Vec<usize> {
 /// (including user and system Flatpak export directories).
 pub fn application_directories() -> Vec<std::path::PathBuf> {
     let mut directories = Vec::new();
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        directories.push(std::path::PathBuf::from(data_home).join("applications"));
-    } else if let Some(home) = &home {
-        directories.push(home.join(".local/share/applications"));
+    if let Some(data_home) = crystal_sys::dirs::data_home() {
+        directories.push(data_home.join("applications"));
     }
-    if let Some(home) = &home {
+    if let Some(home) = crystal_sys::dirs::home() {
         directories.push(home.join(".local/share/flatpak/exports/share/applications"));
     }
-    let data_dirs =
-        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    directories.extend(std::env::split_paths(&data_dirs).map(|path| path.join("applications")));
+    directories.extend(
+        crystal_sys::dirs::data_dirs()
+            .into_iter()
+            .map(|path| path.join("applications")),
+    );
     for extra in [
         "/var/lib/flatpak/exports/share/applications",
         "/var/lib/snapd/desktop/applications",

@@ -547,9 +547,7 @@ fn read_scanners() -> Result<Vec<Scanner>, String> {
 
 /// Scans one page at 300 dpi into `~/Pictures/Scan YYYY-MM-DD HH.MM.SS.png`.
 fn scan(device: &str) -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("no home")?;
+    let home = crystal_sys::dirs::home().ok_or("no home")?;
     let pictures = crystal_ui::userdirs::load(&home)
         .into_iter()
         .find(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Pictures)

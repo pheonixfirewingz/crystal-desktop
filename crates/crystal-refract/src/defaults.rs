@@ -17,7 +17,7 @@
 
 use crate::admin::{self, Task};
 use crystal_sys::fd::BorrowedFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Desktop files read at most.
 const MAX_HANDLERS: usize = 256;
@@ -150,21 +150,16 @@ pub fn parse_handler(id: &str, text: &str) -> Option<Handler> {
 
 fn application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(data).join("applications"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/applications"));
+    if let Some(data) = crystal_sys::dirs::data_home() {
+        dirs.push(data.join("applications"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/flatpak/exports/share/applications"));
+    if let Some(home) = crystal_sys::dirs::home() {
+        dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
     }
-    let system =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
     dirs.extend(
-        system
-            .split(':')
-            .filter(|d| !d.is_empty())
-            .map(|d| Path::new(d).join("applications")),
+        crystal_sys::dirs::data_dirs()
+            .into_iter()
+            .map(|d| d.join("applications")),
     );
     let flatpak = PathBuf::from("/var/lib/flatpak/exports/share/applications");
     if !dirs.contains(&flatpak) {
@@ -203,11 +198,7 @@ fn read_handlers() -> Vec<Handler> {
 }
 
 pub fn mimeapps_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|config| config.join("mimeapps.list"))
+    crystal_sys::dirs::config_home().map(|config| config.join("mimeapps.list"))
 }
 
 /// The `[Default Applications]` choice for `mime` in a mimeapps.list.

@@ -27,14 +27,14 @@
 //! crystal-admin avatar                     the caller's own PNG on stdin
 //! ```
 
-use std::io::{self, BufRead, Read, Write};
+use crystal_sys::secret::SecretString;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 const TRUSTED_BIN_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
 const LOGIND_DROPIN: &str = "/etc/systemd/logind.conf.d/60-crystal.conf";
 const SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
-const ADMIN_GROUPS: [&str; 3] = ["wheel", "sudo", "admin"];
 const LID_ACTIONS: [&str; 6] = [
     "suspend",
     "suspend-then-hibernate",
@@ -122,7 +122,7 @@ fn run(args: &[&str]) -> Result {
             human_account(user)?;
             let group = admin_group().ok_or_else(no_admin_group)?;
             let flag = if *admin == "1" { "-a" } else { "-d" };
-            tool("gpasswd", &[flag, user, group], None)
+            tool("gpasswd", &[flag, user, &group], None)
         }
         ["autologin", user] => autologin(user),
         ["lid", battery, plugged] => {
@@ -163,8 +163,8 @@ fn add_user(user: &str, full_name: &str, is_admin: bool) -> Result {
     // (session/90-crystal-power.rules). Input devices come from logind's
     // seat ACL for the active session instead of the `input` group, which
     // would let background sessions read keystrokes.
-    let mut groups: Vec<&str> = group_exists("video")
-        .then_some("video")
+    let mut groups: Vec<String> = group_exists("video")
+        .then(|| "video".to_owned())
         .into_iter()
         .collect();
     if is_admin {
@@ -230,7 +230,7 @@ fn system_upgrade() -> Result {
 }
 
 fn remove_package(name: &str) -> Result {
-    if !valid_package_name(name) {
+    if !crystal_sys::packages::valid_name(name) {
         return Err(Error::Usage);
     }
     if Path::new(IMAGE_UPDATER).is_file() {
@@ -275,9 +275,11 @@ fn write_avatar(user: &str, image: &[u8]) -> Result {
     let dir = Path::new(AVATAR_DIR);
     std::fs::create_dir_all(dir)?;
     crystal_sys::fs::set_mode(dir, 0o755)?;
-    let path = dir.join(user);
-    let temp = dir.join(format!(".{user}.new.{}", std::process::id()));
-    write_atomic(&path, &temp, image)
+    Ok(crystal_sys::fs::write_atomic(
+        &dir.join(user),
+        image,
+        Some(0o644),
+    )?)
 }
 
 fn no_admin_group() -> Error {
@@ -359,7 +361,7 @@ fn tool(name: &str, args: &[&str], input: Option<&[u8]>) -> Result {
             Stdio::null()
         })
         .stdout(Stdio::null());
-    let mut child = command.spawn()?;
+    let mut child = crystal_sys::process::spawn(&mut command)?;
     let write_err = if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         stdin.write_all(input).err()
     } else {
@@ -378,66 +380,32 @@ fn tool(name: &str, args: &[&str], input: Option<&[u8]>) -> Result {
     Ok(())
 }
 
-fn chpasswd(user: &str, password: &Secret) -> Result {
-    let mut line = Secret(Vec::with_capacity(user.len() + password.0.len() + 2));
-    line.0.extend_from_slice(user.as_bytes());
-    line.0.push(b':');
-    line.0.extend_from_slice(&password.0);
-    line.0.push(b'\n');
-    tool("chpasswd", &[], Some(&line.0))
+fn chpasswd(user: &str, password: &SecretString) -> Result {
+    let mut line = SecretString::with_limit(user.len() + password.len() + 2);
+    line.push_str(user);
+    line.push(':');
+    line.push_str(password.as_str());
+    line.push('\n');
+    tool("chpasswd", &[], Some(line.as_bytes()))
 }
 
-/// A password that is zeroed when dropped.
-struct Secret(Vec<u8>);
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.0.fill(0);
-        std::hint::black_box(&self.0);
-    }
-}
-
-fn read_secret() -> Result<Secret> {
-    let mut line = Secret(Vec::new());
-    io::stdin()
-        .lock()
-        .take(MAX_SECRET as u64 + 1)
-        .read_until(b'\n', &mut line.0)?;
-    if line.0.last() == Some(&b'\n') {
-        line.0.pop();
-    }
-    if line.0.is_empty() || line.0.len() > MAX_SECRET || line.0.contains(&0) {
+fn read_secret() -> Result<SecretString> {
+    let line = SecretString::read_line(&mut io::stdin().lock(), MAX_SECRET)
+        .map_err(|_| Error::Failed("The password is empty or too long".into()))?;
+    if line.is_empty() || line.as_bytes().contains(&0) {
         return Err(Error::Failed("The password is empty or too long".into()));
     }
     Ok(line)
 }
 
-/// `user`'s UID, from `/etc/passwd`.
+/// `user`'s UID, from the user database.
 fn account(user: &str) -> Option<u32> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    passwd_uid(&passwd, user)
-}
-
-fn passwd_uid(passwd: &str, user: &str) -> Option<u32> {
-    passwd.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        (fields.next()? == user).then_some(())?;
-        fields.nth(1)?.parse().ok()
-    })
+    crystal_sys::users::by_name(user).ok().map(|user| user.uid)
 }
 
 fn caller_name() -> Option<String> {
-    let uid = std::env::var("PKEXEC_UID").ok()?;
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    passwd_user(&passwd, &uid)
-}
-
-fn passwd_user(passwd: &str, uid: &str) -> Option<String> {
-    passwd.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        let name = fields.next()?;
-        (fields.nth(1) == Some(uid)).then(|| name.to_owned())
-    })
+    let uid = std::env::var("PKEXEC_UID").ok()?.parse().ok()?;
+    crystal_sys::users::by_uid(uid).ok().map(|user| user.name)
 }
 
 /// Accepts only an existing account in the people range of
@@ -447,39 +415,24 @@ fn human_account(user: &str) -> Result {
         return Err(Error::Usage);
     }
     let uid = account(user).ok_or_else(|| Error::Failed(format!("{user} does not exist")))?;
-    let defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
-    let (min, max) = uid_range(&defs);
-    if (min..=max).contains(&uid) {
+    if crystal_sys::users::people_uids().contains(uid) {
         Ok(())
     } else {
         Err(Error::Failed(format!("{user} is a system account")))
     }
 }
 
-fn uid_range(login_defs: &str) -> (u32, u32) {
-    let value = |key: &str, default: u32| {
-        login_defs
-            .lines()
-            .find_map(|line| {
-                let mut words = line.split_whitespace();
-                (words.next()? == key).then_some(())?;
-                words.next()?.parse().ok()
-            })
-            .unwrap_or(default)
-    };
-    (value("UID_MIN", 1000), value("UID_MAX", 60000))
-}
-
-fn admin_group() -> Option<&'static str> {
-    ADMIN_GROUPS.into_iter().find(|name| group_exists(name))
+/// The group new administrators join: the first of
+/// [`crystal_sys::users::ADMIN_GROUPS`] this system has.
+fn admin_group() -> Option<String> {
+    crystal_sys::users::admin_groups()
+        .into_iter()
+        .next()
+        .map(|group| group.name)
 }
 
 fn group_exists(name: &str) -> bool {
-    std::fs::read_to_string("/etc/group").is_ok_and(|group| {
-        group
-            .lines()
-            .any(|line| line.split(':').next() == Some(name))
-    })
+    crystal_sys::users::group(name).is_ok()
 }
 
 /// The `useradd` rule: a lowercase letter or `_`, then up to 31 of
@@ -496,16 +449,6 @@ fn valid_user_name(name: &str) -> bool {
 /// The GECOS field: printable, without the `:` and `,` that separate fields.
 fn valid_full_name(name: &str) -> bool {
     name.chars().count() <= 128 && !name.chars().any(|c| c.is_control() || c == ':' || c == ',')
-}
-
-fn valid_package_name(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 256
-        && !id.starts_with(['-', '.'])
-        && !id.contains("..")
-        && id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'@')
-        })
 }
 
 /// A block device under `/dev`, after resolving links.
@@ -541,19 +484,11 @@ fn write_root_file(path: &str, content: &str) -> Result {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension(format!("conf.new.{}", std::process::id()));
-    write_atomic(path, &temp, content.as_bytes())
-}
-
-fn write_atomic(path: &Path, temp: &Path, content: &[u8]) -> Result {
-    if let Err(err) = std::fs::write(temp, content)
-        .and_then(|()| crystal_sys::fs::set_mode(temp, 0o644))
-        .and_then(|()| std::fs::rename(temp, path))
-    {
-        let _ = std::fs::remove_file(temp);
-        return Err(err.into());
-    }
-    Ok(())
+    Ok(crystal_sys::fs::write_atomic(
+        path,
+        content.as_bytes(),
+        Some(0o644),
+    )?)
 }
 
 #[cfg(test)]
@@ -575,16 +510,10 @@ mod tests {
     }
 
     #[test]
-    fn reads_passwd_and_login_defs() {
-        let passwd = "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
-        assert_eq!(passwd_uid(passwd, "alice"), Some(1000));
-        assert_eq!(passwd_uid(passwd, "root"), Some(0));
-        assert_eq!(passwd_uid(passwd, "bob"), None);
-        assert_eq!(passwd_user(passwd, "1000").as_deref(), Some("alice"));
-        assert_eq!(passwd_user(passwd, "0").as_deref(), Some("root"));
-        assert_eq!(passwd_user(passwd, "9999"), None);
-        assert_eq!(uid_range(""), (1000, 60000));
-        assert_eq!(uid_range("UID_MIN 500\n# x\nUID_MAX\t2000\n"), (500, 2000));
+    fn root_is_never_a_human_account() {
+        assert_eq!(account("root"), Some(0));
+        assert!(human_account("root").is_err());
+        assert!(account("no-such-user-crystal").is_none());
     }
 
     #[test]

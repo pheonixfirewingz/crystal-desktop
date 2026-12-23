@@ -605,7 +605,7 @@ pub fn parse_printers(response: &Response, default: &str) -> Vec<Printer> {
 }
 
 pub fn user() -> String {
-    crystal_sys::auth::current_username().unwrap_or_else(|_| "root".into())
+    crystal_sys::users::current_name().unwrap_or_else(|_| "root".into())
 }
 
 pub fn printer_uri(name: &str) -> String {

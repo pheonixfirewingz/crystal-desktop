@@ -386,9 +386,9 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
         return Some(preset.nominal_luma());
     }
     let path = if let Some(relative) = configured.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = crystal_sys::dirs::home()
     {
-        PathBuf::from(home).join(relative)
+        home.join(relative)
     } else {
         PathBuf::from(configured)
     };
@@ -499,8 +499,8 @@ fn report_shown<B: Backend>(backend: &mut B, inner: &InnerServer, awaiting: &mut
 }
 
 fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is unset")?;
-    let inner = InnerServer::start(std::path::Path::new(&runtime))?;
+    let runtime = crystal_sys::dirs::runtime_dir().ok_or("XDG_RUNTIME_DIR is unset")?;
+    let inner = InnerServer::start(&runtime)?;
     let (mut config, _) =
         crystal_config::ConfigStore::open_resilient(crystal_config::config_path()?)?;
     let mut config_watcher = crystal_config::ConfigWatcher::new(config.path())?;

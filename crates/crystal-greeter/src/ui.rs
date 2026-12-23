@@ -265,8 +265,7 @@ pub fn explain(reason: &str) -> String {
 
 impl Greeter {
     pub fn new() -> Self {
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        let people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        let people = config::people();
         let avatars = people
             .iter()
             .map(|person| {
@@ -341,8 +340,7 @@ impl Greeter {
 
     /// Re-reads the people who can log in (after setup made the first).
     fn reload_people(&mut self) {
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        self.people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        self.people = config::people();
         self.avatars = self
             .people
             .iter()

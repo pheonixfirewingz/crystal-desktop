@@ -287,11 +287,7 @@ pub fn runs(app: &crate::apps::AppEntry, command: &str) -> bool {
 }
 
 fn reports_dir() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/state")))?;
-    Some(state.join("crystal/crashes"))
+    Some(crystal_sys::dirs::state_home()?.join("crystal/crashes"))
 }
 
 fn parse_seen(text: &str) -> Option<(u64, u32)> {
