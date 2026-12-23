@@ -365,32 +365,13 @@ fn read_bounded_string(path: &Path, limit: u64) -> Option<String> {
 }
 
 fn parse_flatpakref_icon(contents: &str) -> (Option<&str>, Option<&str>) {
-    let mut in_ref = false;
-    let mut name = None;
-    let mut icon = None;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_ref = line == "[Flatpak Ref]";
-            continue;
-        }
-        if !in_ref || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        if value.is_empty() {
-            continue;
-        }
-        match key.trim() {
-            "Name" => name = Some(value),
-            "Icon" => icon = Some(value),
-            _ => {}
-        }
-    }
-    (name, icon)
+    let value = |wanted: &str| {
+        crystal_config::desktop_entry::group(contents, "Flatpak Ref")
+            .filter(|&(key, value)| key == wanted && !value.is_empty())
+            .map(|(_, value)| value)
+            .last()
+    };
+    (value("Name"), value("Icon"))
 }
 
 /// Decodes an ARGB32 network-byte-order (big-endian `[a, r, g, b]`) pixmap

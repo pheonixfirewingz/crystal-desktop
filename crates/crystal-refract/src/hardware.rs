@@ -744,18 +744,7 @@ impl Hardware {
     pub fn clock(&self, h24: bool) -> String {
         self.local_time.map_or_else(
             || "Unavailable".into(),
-            |local| {
-                if h24 {
-                    format!("{:02}:{:02}", local.hour, local.minute)
-                } else {
-                    format!(
-                        "{}:{:02} {}",
-                        (local.hour + 11) % 12 + 1,
-                        local.minute,
-                        if local.hour < 12 { "AM" } else { "PM" }
-                    )
-                }
-            },
+            |local| crystal_config::calendar::clock_text(local.hour, local.minute, h24),
         )
     }
 

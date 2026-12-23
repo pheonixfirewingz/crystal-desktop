@@ -2,6 +2,7 @@
 //! can start (`wayland-sessions`), what it remembers between logins, and the
 //! people it lists.
 
+use crystal_config::desktop_entry::DesktopEntry;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG: &str = "/etc/crystal/greeter.conf";
@@ -118,66 +119,14 @@ pub struct Session {
     pub desktop_names: String,
 }
 
-/// Splits a desktop entry `Exec` line into words, dropping field codes.
-pub fn exec_words(exec: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let (mut quoted, mut escaped, mut any) = (false, false, false);
-    for c in exec.chars() {
-        if escaped {
-            word.push(c);
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == '"' {
-            quoted = !quoted;
-            any = true;
-        } else if c.is_whitespace() && !quoted {
-            if any || !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-            any = false;
-        } else {
-            word.push(c);
-        }
-    }
-    if any || !word.is_empty() {
-        words.push(word);
-    }
-    words
-        .into_iter()
-        .filter(|word| !(word.len() == 2 && word.starts_with('%')))
-        .collect()
-}
-
 pub fn parse_session(id: &str, text: &str) -> Option<Session> {
-    let (mut name, mut exec, mut names, mut hidden, mut in_entry) =
-        (None, None, String::new(), false, false);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("Name=") {
-            name.get_or_insert_with(|| value.to_owned());
-        } else if let Some(value) = line.strip_prefix("Exec=") {
-            exec = Some(exec_words(value));
-        } else if let Some(value) = line.strip_prefix("DesktopNames=") {
-            names = value.trim_end_matches(';').replace(';', ":");
-        } else if line == "Hidden=true" || line == "NoDisplay=true" {
-            hidden = true;
-        }
-    }
-    let exec = exec.filter(|words| !words.is_empty())?;
-    (!hidden).then(|| Session {
+    let entry = DesktopEntry::parse(text)?;
+    let exec = entry.command()?;
+    (!entry.is_hidden()).then(|| Session {
         id: id.to_owned(),
-        name: name.unwrap_or_else(|| id.to_owned()),
+        name: entry.name.unwrap_or_else(|| id.to_owned()),
         exec,
-        desktop_names: names,
+        desktop_names: entry.desktop_names.join(":"),
     })
 }
 
@@ -354,8 +303,12 @@ mod tests {
         .unwrap();
         assert_eq!(session.exec, ["/home/ada/.local/bin/crystal-session"]);
         assert_eq!(session.desktop_names, "Crystal");
-        assert_eq!(exec_words("sh -c 'x y'"), ["sh", "-c", "'x", "y'"]);
-        assert_eq!(exec_words(r#"run "a b" c\ d"#), ["run", "a b", "c d"]);
+        let session = parse_session(
+            "sway",
+            "[Desktop Entry]\nName=Sway\nExec=sh -c 'x y' \"a b\" c\\\\ d\n",
+        )
+        .unwrap();
+        assert_eq!(session.exec, ["sh", "-c", "x y", "a b", "c d"]);
         assert!(parse_session("x", "[Desktop Entry]\nName=X\n").is_none());
     }
 

@@ -1,5 +1,6 @@
 //! Notes library scanning, persistence, and safe atomic file I/O for Beryl.
 
+use crystal_config::calendar;
 use crystal_sys::fs;
 use crystal_ui::widgets::TextArea;
 use std::collections::HashSet;
@@ -684,42 +685,19 @@ pub(crate) fn delete_note(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Converts a Unix timestamp in seconds to `(year, month, day)` in UTC
-/// using Howard Hinnant's civil-from-days algorithm.
-pub(crate) fn civil_date(unix_secs: u64) -> (i64, u32, u32) {
-    let z = (unix_secs / 86_400) as i64 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
-}
-
 pub(crate) fn format_date(unix_secs: u64) -> String {
-    let (y, m, d) = civil_date(unix_secs);
+    let (y, m, d) = calendar::civil_from_days((unix_secs / 86_400) as i64);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// `now`, `5 min ago`, `2 h ago`, `3 d ago`, then the date after a week.
 pub(crate) fn format_relative_time(modified_secs: u64, now_secs: u64) -> String {
     if modified_secs == 0 {
         return String::new();
     }
     let delta = now_secs.saturating_sub(modified_secs);
-    if delta < 60 {
-        "Just now".into()
-    } else if delta < 3600 {
-        format!("{}m", delta / 60)
-    } else if delta < 86_400 {
-        format!("{}h", delta / 3600)
-    } else if delta < 2 * 86_400 {
-        "Yesterday".into()
-    } else if delta < 7 * 86_400 {
-        format!("{}d", delta / 86_400)
+    if delta < 7 * 86_400 {
+        calendar::relative_time(delta)
     } else {
         format_date(modified_secs)
     }

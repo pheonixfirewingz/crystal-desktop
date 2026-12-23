@@ -1,5 +1,7 @@
-//! Installed applications: XDG desktop-entry discovery, `Exec` parsing,
-//! and launching.
+//! Installed applications: XDG desktop-entry discovery and launching.
+//! Desktop files are read by `crystal_config::desktop_entry`.
+
+use crystal_config::desktop_entry::DesktopEntry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
@@ -255,160 +257,55 @@ pub fn discover_apps() -> Vec<AppEntry> {
 }
 
 pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
-    let mut in_entry = false;
-    let mut name = None;
-    let mut exec = None;
-    let mut application = false;
-    let mut hidden = false;
-    let mut kind = None;
-    let mut category = None;
-    let mut fallback_category = None;
-    let mut icon = None;
-    let mut terminal = false;
-    let mut working_dir = None;
-    let mut try_exec = None;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((raw_key, raw_value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        let value = raw_value.trim();
-        match key {
-            "Name" => name = Some(value.to_owned()),
-            "Exec" => exec = Some(value),
-            "TryExec" if !value.is_empty() => try_exec = Some(value),
-            "Type" => application = value == "Application",
-            "GenericName" if !value.is_empty() => kind = Some(value.to_owned()),
-            "Icon" if !value.is_empty() => icon = Some(value.to_owned()),
-            "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
-            "Path" if !value.is_empty() => working_dir = Some(value.to_owned()),
-            "Categories" => {
-                for item in value.split(';') {
-                    match item {
-                        "TerminalEmulator" => category = Some("Terminal"),
-                        "FileManager" => category = Some("Files"),
-                        "TextEditor" => category = Some("Text Editor"),
-                        "WebBrowser" => category = Some("Web Browser"),
-                        "Development" if fallback_category.is_none() => {
-                            fallback_category = Some("Development")
-                        }
-                        "Graphics" if fallback_category.is_none() => {
-                            fallback_category = Some("Graphics")
-                        }
-                        "AudioVideo" | "Audio" | "Video" if fallback_category.is_none() => {
-                            fallback_category = Some("Media")
-                        }
-                        "Game" if fallback_category.is_none() => fallback_category = Some("Game"),
-                        "Office" if fallback_category.is_none() => {
-                            fallback_category = Some("Office")
-                        }
-                        "Network" if fallback_category.is_none() => {
-                            fallback_category = Some("Internet")
-                        }
-                        "Settings" if fallback_category.is_none() => {
-                            fallback_category = Some("Settings")
-                        }
-                        "System" if fallback_category.is_none() => {
-                            fallback_category = Some("System")
-                        }
-                        "Utility" if fallback_category.is_none() => {
-                            fallback_category = Some("Utility")
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "Hidden" | "NoDisplay" if value.eq_ignore_ascii_case("true") => hidden = true,
-            _ => {}
-        }
-    }
-    if let Some(target) = try_exec
+    let entry = DesktopEntry::parse(contents)?;
+    if let Some(target) = entry.try_exec.as_deref()
         && target.starts_with('/')
         && !std::path::Path::new(target).exists()
     {
         return None;
     }
-    let command = tokenize_exec(exec?)?;
-    let name = name?;
-    (application && !hidden).then_some(AppEntry {
+    if entry.kind.as_deref() != Some("Application") || entry.is_hidden() {
+        return None;
+    }
+    let command = entry.command()?;
+    let mut category = None;
+    let mut fallback_category = None;
+    for item in &entry.categories {
+        match item.as_str() {
+            "TerminalEmulator" => category = Some("Terminal"),
+            "FileManager" => category = Some("Files"),
+            "TextEditor" => category = Some("Text Editor"),
+            "WebBrowser" => category = Some("Web Browser"),
+            other => {
+                let fallback = match other {
+                    "Development" => "Development",
+                    "Graphics" => "Graphics",
+                    "AudioVideo" | "Audio" | "Video" => "Media",
+                    "Game" => "Game",
+                    "Office" => "Office",
+                    "Network" => "Internet",
+                    "Settings" => "Settings",
+                    "System" => "System",
+                    "Utility" => "Utility",
+                    _ => continue,
+                };
+                fallback_category.get_or_insert(fallback);
+            }
+        }
+    }
+    Some(AppEntry {
         id: String::new(),
-        name,
+        name: entry.name?,
         kind: category
             .map(str::to_owned)
-            .or(kind)
+            .or(entry.generic_name)
             .or_else(|| fallback_category.map(str::to_owned))
             .unwrap_or_else(|| "App".into()),
         command,
-        icon,
-        terminal,
-        working_dir,
+        icon: entry.icon,
+        terminal: entry.terminal,
+        working_dir: entry.path,
     })
-}
-
-fn tokenize_exec(exec: &str) -> Option<Vec<String>> {
-    let mut arguments = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for character in exec.chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else if quote == Some(character) {
-            quote = None;
-        } else if quote.is_none() && matches!(character, '\'' | '"') {
-            quote = Some(character);
-        } else if quote.is_none() && character.is_whitespace() {
-            if !current.is_empty() {
-                arguments.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(character);
-        }
-    }
-    if quote.is_some() || escaped {
-        return None;
-    }
-    if !current.is_empty() {
-        arguments.push(current);
-    }
-    arguments = arguments
-        .into_iter()
-        .map(|argument| strip_exec_field_codes(&argument))
-        .filter(|argument| !argument.is_empty())
-        .collect();
-    (!arguments.is_empty()).then_some(arguments)
-}
-
-fn strip_exec_field_codes(argument: &str) -> String {
-    let mut output = String::new();
-    let mut characters = argument.chars();
-    while let Some(character) = characters.next() {
-        if character != '%' {
-            output.push(character);
-            continue;
-        }
-        match characters.next() {
-            Some('%') => output.push('%'),
-            Some('f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm') => {}
-            Some(other) => {
-                output.push('%');
-                output.push(other);
-            }
-            None => output.push('%'),
-        }
-    }
-    output
 }
 
 #[cfg(test)]
@@ -430,7 +327,7 @@ mod tests {
                 "/usr/bin/test-app",
                 "--title",
                 "hello world",
-                "--name=",
+                "--name=Crystal Test",
                 "%"
             ]
         );
