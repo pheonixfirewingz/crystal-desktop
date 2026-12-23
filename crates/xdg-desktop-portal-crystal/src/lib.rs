@@ -2552,26 +2552,15 @@ fn send_print_job(
 }
 
 fn current_user_info() -> (String, String, Option<String>) {
-    let username = crystal_sys::auth::current_username()
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "user".into());
-    let display = std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|passwd| {
-            passwd.lines().find_map(|line| {
-                let mut parts = line.split(':');
-                let user = parts.next()?;
-                if user != username {
-                    return None;
-                }
-                let _pw = parts.next()?;
-                let _uid = parts.next()?;
-                let _gid = parts.next()?;
-                let gecos = parts.next()?.split(',').next()?.trim();
-                (!gecos.is_empty()).then(|| gecos.to_owned())
-            })
-        })
-        .unwrap_or_else(|| username.clone());
+    let user = crystal_sys::users::current().ok();
+    let username = user
+        .as_ref()
+        .map(|user| user.name.clone())
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "user".into());
+    let display = user
+        .as_ref()
+        .map_or_else(|| username.clone(), |user| user.display_name().to_owned());
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let avatar =
         crystal_config::avatar_path(&username, home.as_deref()).map(|p| path_to_file_uri(&p));

@@ -2,6 +2,7 @@ mod library;
 mod view;
 
 use crystal_config::{ConfigStore, ConfigWatcher};
+use crystal_sys::fs::write_atomic;
 use crystal_sys::{fd::AsFd, fs};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::event::{Key, KeyEvent};
@@ -18,7 +19,7 @@ use library::{
     SessionTab, default_note_path, delete_note, filename, format_date, highest_scratch_backup,
     home_dir, load_scratch, load_session, lock_session, notes_dir, now_unix_secs, open_note,
     remove_scratch, rename_note, reserve_scratch, save_scratch, save_session, scan_notes,
-    session_dir_path, state_file_path, write_atomic,
+    session_dir_path, state_file_path,
 };
 use std::io;
 use std::ops::Range;
@@ -913,7 +914,9 @@ impl Beryl {
             let name = tab.display_name();
             let mut did_save = false;
             if tab.dirty || explicit {
-                let status = tab.editor.with_text(|text| write_atomic(&dest, text));
+                let status = tab
+                    .editor
+                    .with_text(|text| write_atomic(&dest, text.as_bytes(), None));
                 if let Err(error) = status {
                     self.error = Some(format!("Could not save {name}: {error}"));
                     return false;
@@ -1182,7 +1185,7 @@ impl Beryl {
                 let status = self
                     .current_tab()
                     .editor
-                    .with_text(|text| write_atomic(&target, text));
+                    .with_text(|text| write_atomic(&target, text.as_bytes(), None));
                 match status {
                     Ok(()) => {
                         let resolved = fs::canonicalize(&target).unwrap_or(target.clone());

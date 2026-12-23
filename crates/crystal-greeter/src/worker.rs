@@ -87,7 +87,7 @@ fn run_greeter(
     stream: &mut UnixStream,
     reader: &mut wire::Reader,
 ) -> Result<(), String> {
-    let user = session::user(greeter_user).map_err(|e| e.to_string())?;
+    let user = crystal_sys::users::by_name(greeter_user).map_err(|e| e.to_string())?;
     let tty = tty(vt);
     let mut pam = Pam::start(GREETER_SERVICE, &user.name).map_err(|e| e.to_string())?;
     pam.set_tty(&tty.to_string_lossy())
@@ -154,7 +154,7 @@ fn run_greeter(
 
 fn run_auth(service: &str, user: &str, stream: &mut UnixStream, reader: &mut wire::Reader) {
     let auth = (|| -> Result<(Pam, User), String> {
-        let record = session::user(user).map_err(|_| "Unknown user".to_owned())?;
+        let record = crystal_sys::users::by_name(user).map_err(|_| "Unknown user".to_owned())?;
         let mut pam = Pam::start(service, user).map_err(|e| e.to_string())?;
         let mut converse = |message: Message<'_>| {
             let (prompt, sent) = match message {
@@ -232,7 +232,7 @@ fn run_autologin(
     stream: &mut UnixStream,
     reader: &mut wire::Reader,
 ) -> Result<(), String> {
-    let record = session::user(user).map_err(|e| e.to_string())?;
+    let record = crystal_sys::users::by_name(user).map_err(|e| e.to_string())?;
     let mut pam = Pam::start(AUTOLOGIN_SERVICE, user).map_err(|e| e.to_string())?;
     pam.authenticate(&mut |_| None)?;
     pam.account(&mut |_| None)?;

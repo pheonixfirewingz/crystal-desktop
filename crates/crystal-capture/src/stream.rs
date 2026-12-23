@@ -173,11 +173,12 @@ impl Stream {
         let args = pipeline_args(width, height, &sink);
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(crystal_sys::poll::Waker::new()?);
-        let mut child = Command::new(gst)
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
+        let mut child = crystal_sys::process::spawn(
+            Command::new(gst)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null()),
+        )?;
         let mut stdin = child
             .stdin
             .take()

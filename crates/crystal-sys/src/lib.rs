@@ -189,6 +189,247 @@ pub mod fs {
     pub fn statvfs(path: &std::path::Path) -> std::io::Result<FsSpace> {
         crate::platform::fs::statvfs(path)
     }
+
+    /// Replaces `path` with `bytes` so that readers, and the disk after a
+    /// crash, see the old file or the new one and never a mix: the bytes
+    /// go to a new hidden file beside it, which is flushed to disk, renamed
+    /// over `path`, and then the directory is flushed too. Missing parent
+    /// directories are created. On error the temporary file is removed.
+    ///
+    /// The new file gets `mode` when given, else the old file's
+    /// permissions, else the defaults for new files. An existing `path`
+    /// must be a regular file: a symbolic link, directory or device there
+    /// is an error (`InvalidInput`), so a link is never followed or
+    /// replaced.
+    pub fn write_atomic(
+        path: &std::path::Path,
+        bytes: &[u8],
+        mode: Option<u32>,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind, Write};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static TEMP_ID: AtomicU32 = AtomicU32::new(0);
+
+        let name = path
+            .file_name()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "the path names no file"))?;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => std::path::Path::new("."),
+        };
+        create_dir_all(parent)?;
+        let existing = match symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => Some(metadata),
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "the destination is not a regular file",
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        // A short stem of the name keeps the temporary name within limits.
+        let stem: String = name.to_string_lossy().chars().take(32).collect();
+        let (temp, mut file) = loop {
+            let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let temp = parent.join(format!(".{stem}.{}.{id}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let result = (|| {
+            match (mode, existing) {
+                (Some(mode), _) => set_mode(&temp, mode)?,
+                (None, Some(metadata)) => file.set_permissions(metadata.permissions())?,
+                (None, None) => {}
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            rename(&temp, path)?;
+            File::open(parent)?.sync_all()
+        })();
+        if result.is_err() {
+            let _ = remove_file(&temp);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn writes_atomically_and_keeps_permissions() {
+            let dir =
+                std::env::temp_dir().join(format!("crystal-sys-atomic-{}", std::process::id()));
+            let path = dir.join("nested/note.md");
+            write_atomic(&path, b"one", None).unwrap();
+            assert_eq!(read(&path).unwrap(), b"one");
+            set_mode(&path, 0o600).unwrap();
+            write_atomic(&path, b"two", None).unwrap();
+            assert_eq!(read(&path).unwrap(), b"two");
+            assert!(!is_executable(&metadata(&path).unwrap()));
+            write_atomic(&path, b"three", Some(0o755)).unwrap();
+            assert!(is_executable(&metadata(&path).unwrap()));
+            let link = dir.join("link");
+            symlink(&path, &link).unwrap();
+            let error = write_atomic(&link, b"x", None).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(read(&path).unwrap(), b"three");
+            let left: Vec<_> = read_dir(dir.join("nested")).unwrap().collect();
+            assert_eq!(left.len(), 1, "no temporary file is left behind");
+            remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+/// The XDG base directories and the home folder, from the environment.
+///
+/// One rule for every variable: unset, empty, or not an absolute path all
+/// count as unset, as the XDG Base Directory specification says ("all
+/// paths set in these environment variables must be absolute; if an
+/// implementation encounters a relative path it should consider the path
+/// invalid and ignore it"). The `*_home` directories then fall back to
+/// their place under [`home`]; with no usable `HOME` they are `None`.
+pub mod dirs {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn absolute(value: Option<OsString>) -> Option<PathBuf> {
+        value.map(PathBuf::from).filter(|path| path.is_absolute())
+    }
+
+    fn variable(name: &str) -> Option<PathBuf> {
+        absolute(std::env::var_os(name))
+    }
+
+    fn home_or(name: &str, below_home: &str) -> Option<PathBuf> {
+        variable(name).or_else(|| Some(home()?.join(below_home)))
+    }
+
+    fn list(value: Option<OsString>, default: &str) -> Vec<PathBuf> {
+        let value = value.filter(|value| !value.is_empty());
+        let value = value.as_deref().unwrap_or(default.as_ref());
+        std::env::split_paths(value)
+            .filter(|path| path.is_absolute())
+            .collect()
+    }
+
+    /// `$HOME`.
+    pub fn home() -> Option<PathBuf> {
+        variable("HOME")
+    }
+
+    /// `$XDG_CONFIG_HOME`, else `~/.config`.
+    pub fn config_home() -> Option<PathBuf> {
+        home_or("XDG_CONFIG_HOME", ".config")
+    }
+
+    /// `$XDG_DATA_HOME`, else `~/.local/share`.
+    pub fn data_home() -> Option<PathBuf> {
+        home_or("XDG_DATA_HOME", ".local/share")
+    }
+
+    /// `$XDG_STATE_HOME`, else `~/.local/state`.
+    pub fn state_home() -> Option<PathBuf> {
+        home_or("XDG_STATE_HOME", ".local/state")
+    }
+
+    /// `$XDG_CACHE_HOME`, else `~/.cache`.
+    pub fn cache_home() -> Option<PathBuf> {
+        home_or("XDG_CACHE_HOME", ".cache")
+    }
+
+    /// `$XDG_RUNTIME_DIR`. It has no fallback.
+    pub fn runtime_dir() -> Option<PathBuf> {
+        variable("XDG_RUNTIME_DIR")
+    }
+
+    /// `$XDG_DATA_DIRS` (else `/usr/local/share:/usr/share`), most
+    /// important first, relative entries dropped. [`data_home`] is not in
+    /// it.
+    pub fn data_dirs() -> Vec<PathBuf> {
+        list(
+            std::env::var_os("XDG_DATA_DIRS"),
+            "/usr/local/share:/usr/share",
+        )
+    }
+
+    /// `$XDG_CONFIG_DIRS` (else `/etc/xdg`), most important first,
+    /// relative entries dropped. [`config_home`] is not in it.
+    pub fn config_dirs() -> Vec<PathBuf> {
+        list(std::env::var_os("XDG_CONFIG_DIRS"), "/etc/xdg")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn empty_or_relative_values_count_as_unset() {
+            assert_eq!(absolute(None), None);
+            assert_eq!(absolute(Some("".into())), None);
+            assert_eq!(absolute(Some("relative/dir".into())), None);
+            assert_eq!(absolute(Some("/x".into())), Some(PathBuf::from("/x")));
+            assert_eq!(
+                list(None, "/usr/local/share:/usr/share"),
+                [
+                    PathBuf::from("/usr/local/share"),
+                    PathBuf::from("/usr/share")
+                ]
+            );
+            assert_eq!(
+                list(Some("".into()), "/etc/xdg"),
+                [PathBuf::from("/etc/xdg")]
+            );
+            assert_eq!(
+                list(Some("rel::/opt/share".into()), "/etc/xdg"),
+                [PathBuf::from("/opt/share")]
+            );
+        }
+    }
+}
+
+/// Names handed to package managers.
+pub mod packages {
+    /// Whether `name` is safe to pass to a package manager (pacman,
+    /// apt-get, dnf) or Flatpak as one argument: 1 to 256 ASCII letters,
+    /// digits and `. _ + - : @`, not starting with `-` or `.` (so it cannot
+    /// be read as an option or a hidden path) and without `..`. The root
+    /// helper checks every name with this before running anything.
+    pub fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 256
+            && !name.starts_with(['-', '.'])
+            && !name.contains("..")
+            && name.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'@')
+            })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn accepts_only_plain_package_names() {
+            assert!(valid_name("firefox"));
+            assert!(valid_name("org.mozilla.firefox"));
+            assert!(valid_name("libc6:amd64"));
+            assert!(valid_name("g++"));
+            assert!(!valid_name(""));
+            assert!(!valid_name("-rf"));
+            assert!(!valid_name("--root=/"));
+            assert!(!valid_name(".hidden"));
+            assert!(!valid_name("a..b"));
+            assert!(!valid_name("foo/bar"));
+            assert!(!valid_name("foo bar"));
+            assert!(!valid_name(&"a".repeat(257)));
+        }
+    }
 }
 
 /// Unix-domain sockets and ancillary-data transfer.
@@ -445,6 +686,8 @@ pub mod random {
 
 /// Wiping secrets (typed passwords) from memory.
 pub mod secret {
+    use std::io::{self, Read};
+
     /// Overwrites `bytes` with zeros in a way the compiler may not remove,
     /// even when the buffer is never read again.
     pub fn zeroize(bytes: &mut [u8]) {
@@ -453,6 +696,259 @@ pub mod secret {
             unsafe { std::ptr::write_volatile(byte, 0) };
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Zeroes a buffer's whole allocation, the spare capacity past its
+    /// length included, and empties it.
+    fn wipe(bytes: &mut Vec<u8>) {
+        let start = bytes.as_mut_ptr();
+        for offset in 0..bytes.capacity() {
+            // SAFETY: `offset` is inside the allocation, which `bytes`
+            // owns exclusively; writing `u8`s needs no initialised memory.
+            unsafe { std::ptr::write_volatile(start.add(offset), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        bytes.clear();
+    }
+
+    /// Zeroes the spare capacity past a buffer's length (bytes just
+    /// removed from its end).
+    fn wipe_spare(bytes: &mut Vec<u8>) {
+        let (len, capacity) = (bytes.len(), bytes.capacity());
+        let start = bytes.as_mut_ptr();
+        for offset in len..capacity {
+            // SAFETY: as in `wipe`.
+            unsafe { std::ptr::write_volatile(start.add(offset), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Bytes that are wiped when dropped, for text not yet checked.
+    struct Wiped(Vec<u8>);
+
+    impl Drop for Wiped {
+        fn drop(&mut self) {
+            wipe(&mut self.0);
+        }
+    }
+
+    /// A password or other secret text. Its memory is zeroed when it is
+    /// dropped or cleared, and so is every buffer it outgrows, so no copy
+    /// is left in freed memory. It cannot be cloned, and `Debug` prints no
+    /// contents.
+    ///
+    /// A secret made [`with_limit`](Self::with_limit) holds its whole
+    /// allocation from the start and never moves.
+    pub struct SecretString {
+        text: String,
+        limit: usize,
+    }
+
+    impl SecretString {
+        /// Takes ownership of `text` without copying it.
+        pub fn new(text: String) -> Self {
+            Self {
+                text,
+                limit: usize::MAX,
+            }
+        }
+
+        /// An empty secret that holds at most `limit` bytes, allocated
+        /// once.
+        pub fn with_limit(limit: usize) -> Self {
+            Self {
+                text: String::with_capacity(limit),
+                limit,
+            }
+        }
+
+        pub fn as_str(&self) -> &str {
+            &self.text
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            self.text.as_bytes()
+        }
+
+        /// Length in bytes.
+        pub fn len(&self) -> usize {
+            self.text.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.text.is_empty()
+        }
+
+        /// Length in characters (what a password field draws as dots).
+        pub fn char_count(&self) -> usize {
+            self.text.chars().count()
+        }
+
+        /// Appends `ch`, or returns `false` and changes nothing when that
+        /// would pass the limit.
+        pub fn push(&mut self, ch: char) -> bool {
+            let mut utf8 = [0; 4];
+            self.push_str(ch.encode_utf8(&mut utf8))
+        }
+
+        /// Appends `text`, or returns `false` and changes nothing when that
+        /// would pass the limit.
+        pub fn push_str(&mut self, text: &str) -> bool {
+            if text.len() > self.limit.saturating_sub(self.text.len()) {
+                return false;
+            }
+            self.reserve(text.len());
+            self.text.push_str(text);
+            true
+        }
+
+        /// Makes room for `extra` bytes, moving to a larger buffer and
+        /// wiping the old one rather than letting the allocator copy it.
+        fn reserve(&mut self, extra: usize) {
+            if self.text.capacity() - self.text.len() >= extra {
+                return;
+            }
+            let wanted = (self.text.len() + extra)
+                .max(self.text.capacity() * 2)
+                .max(32)
+                .min(self.limit.max(self.text.len() + extra));
+            let mut grown = String::with_capacity(wanted);
+            grown.push_str(&self.text);
+            let old = std::mem::replace(&mut self.text, grown);
+            drop(Wiped(old.into_bytes()));
+        }
+
+        /// Removes the last character and zeroes its bytes.
+        pub fn pop(&mut self) -> Option<char> {
+            let ch = self.text.pop()?;
+            // SAFETY: only bytes past the end change; the text stays UTF-8.
+            wipe_spare(unsafe { self.text.as_mut_vec() });
+            Some(ch)
+        }
+
+        /// Zeroes and empties the secret, keeping its allocation.
+        pub fn clear(&mut self) {
+            // SAFETY: an empty string is valid UTF-8.
+            wipe(unsafe { self.text.as_mut_vec() });
+        }
+
+        /// Moves the secret out, leaving an empty one with the same limit.
+        pub fn take(&mut self) -> Self {
+            let empty = if self.limit == usize::MAX {
+                Self::default()
+            } else {
+                Self::with_limit(self.limit)
+            };
+            std::mem::replace(self, empty)
+        }
+
+        /// Reads one line of at most `limit` bytes into a buffer allocated
+        /// once, without its line break. Bytes after the line break are
+        /// read (up to the limit) and wiped. `InvalidInput` when the line
+        /// is longer than `limit`, `InvalidData` when it is not UTF-8.
+        pub fn read_line(reader: &mut impl Read, limit: usize) -> io::Result<Self> {
+            let mut buffer = Wiped(vec![0; limit.saturating_add(1)]);
+            let mut filled = 0;
+            while filled < buffer.0.len() && !buffer.0[..filled].contains(&b'\n') {
+                match reader.read(&mut buffer.0[filled..]) {
+                    Ok(0) => break,
+                    Ok(read) => filled += read,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let end = buffer.0[..filled]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .unwrap_or(filled);
+            if end > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the secret is too long",
+                ));
+            }
+            zeroize(&mut buffer.0[end..]);
+            buffer.0.truncate(end);
+            if std::str::from_utf8(&buffer.0).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the secret is not UTF-8 text",
+                ));
+            }
+            let bytes = std::mem::take(&mut buffer.0);
+            // SAFETY: checked to be UTF-8 just above.
+            let text = unsafe { String::from_utf8_unchecked(bytes) };
+            Ok(Self { text, limit })
+        }
+    }
+
+    impl Default for SecretString {
+        fn default() -> Self {
+            Self::new(String::new())
+        }
+    }
+
+    impl std::fmt::Debug for SecretString {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SecretString([redacted])")
+        }
+    }
+
+    impl Drop for SecretString {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn secrets_respect_their_limit_and_hide_in_debug() {
+            let mut secret = SecretString::with_limit(4);
+            let start = secret.as_str().as_ptr();
+            assert!(secret.push('a') && secret.push('é') && secret.push('b'));
+            assert!(!secret.push('c'));
+            assert_eq!(secret.as_str(), "aéb");
+            assert_eq!((secret.len(), secret.char_count()), (4, 3));
+            assert_eq!(secret.as_str().as_ptr(), start, "never reallocated");
+            assert_eq!(secret.pop(), Some('b'));
+            assert_eq!(secret.as_str(), "aé");
+            assert_eq!(format!("{secret:?}"), "SecretString([redacted])");
+            let taken = secret.take();
+            assert_eq!(taken.as_str(), "aé");
+            assert!(secret.is_empty() && secret.push_str("wxyz"));
+            secret.clear();
+            assert!(secret.is_empty());
+        }
+
+        #[test]
+        fn unlimited_secrets_grow() {
+            let mut secret = SecretString::default();
+            for _ in 0..100 {
+                assert!(secret.push('x'));
+            }
+            assert_eq!(secret.len(), 100);
+            assert_eq!(SecretString::new("pw".into()).as_bytes(), b"pw");
+        }
+
+        #[test]
+        fn reads_one_bounded_line() {
+            let read = |input: &[u8], limit| SecretString::read_line(&mut &input[..], limit);
+            assert_eq!(read(b"hunter2\nrest", 16).unwrap().as_str(), "hunter2");
+            assert_eq!(read(b"hunter2", 16).unwrap().as_str(), "hunter2");
+            assert_eq!(read(b"12345\n", 5).unwrap().as_str(), "12345");
+            assert_eq!(read(b"", 5).unwrap().as_str(), "");
+            assert_eq!(
+                read(b"123456\n", 5).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                read(b"\xff\n", 5).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 }
 
@@ -913,25 +1409,12 @@ pub mod gpu {
             }
         }
 
-        /// 8 bits per channel: what the software renderer reads and writes.
-        pub const fn eight_bit(self) -> bool {
-            matches!(
-                self,
-                Self::Argb8888 | Self::Xrgb8888 | Self::Abgr8888 | Self::Xbgr8888
-            )
-        }
-
         /// The alpha channel is padding and must be read as opaque.
         pub const fn opaque(self) -> bool {
             matches!(
                 self,
                 Self::Xrgb8888 | Self::Xbgr8888 | Self::Xrgb2101010 | Self::Xbgr2101010
             )
-        }
-
-        /// Red and blue are swapped relative to Crystal's ARGB words.
-        pub const fn swapped(self) -> bool {
-            matches!(self, Self::Abgr8888 | Self::Xbgr8888)
         }
     }
 
@@ -1363,29 +1846,236 @@ pub mod route {
     }
 }
 
-pub mod auth {
-    pub use crate::platform::auth::{current_username, verify_password};
-}
+/// User accounts and groups, resolved through the system's user database
+/// (NSS on Linux: `/etc/passwd`, systemd-homed, LDAP, SSSD), and which of
+/// them are people rather than system accounts.
+pub mod users {
+    use std::io;
+    use std::path::PathBuf;
 
-/// Login sessions, for the greeter: PAM transactions, user records,
-/// starting a session process on a VT with a user's credentials, and
-/// virtual terminal allocation. Only a root process can use most of it.
-pub mod session {
-    pub use crate::platform::session::{
-        Pam, activate_vt, active_vt, free_vt, release_tty, spawn, user,
-    };
-
-    /// A user record from NSS, with supplementary groups.
+    /// A user record, with every group the user is in (the primary one
+    /// included).
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct User {
         pub name: String,
         pub uid: u32,
         pub gid: u32,
         pub gecos: String,
-        pub home: std::path::PathBuf,
-        pub shell: std::path::PathBuf,
+        pub home: PathBuf,
+        /// `/bin/sh` when the record names none.
+        pub shell: PathBuf,
         pub groups: Vec<u32>,
     }
+
+    impl User {
+        /// The full name: the first comma-separated GECOS field, trimmed.
+        /// Empty when the record has none.
+        pub fn full_name(&self) -> &str {
+            self.gecos.split(',').next().unwrap_or_default().trim()
+        }
+
+        /// The name people see: the full name, else the login name.
+        pub fn display_name(&self) -> &str {
+            match self.full_name() {
+                "" => &self.name,
+                full => full,
+            }
+        }
+
+        /// Whether the shell lets the account log in (not `nologin` or
+        /// `false`).
+        pub fn has_login_shell(&self) -> bool {
+            !(self.shell.ends_with("nologin") || self.shell.ends_with("false"))
+        }
+    }
+
+    /// A group record. `members` lists only those named in the group
+    /// itself; a user whose primary group it is is not repeated there (see
+    /// [`User::groups`]).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Group {
+        pub name: String,
+        pub gid: u32,
+        pub members: Vec<String>,
+    }
+
+    /// Looks up `name`, with its groups. `NotFound` when there is no such
+    /// user.
+    pub fn by_name(name: &str) -> io::Result<User> {
+        crate::platform::users::by_name(name)
+    }
+
+    /// Looks up the account with `uid`, with its groups. `NotFound` when
+    /// there is none.
+    pub fn by_uid(uid: u32) -> io::Result<User> {
+        crate::platform::users::by_uid(uid)
+    }
+
+    /// The account this process runs as (its real user ID). Never `$USER`:
+    /// the environment is not the user database.
+    pub fn current() -> io::Result<User> {
+        by_uid(crate::process::user_id())
+    }
+
+    /// The login name of [`current`].
+    pub fn current_name() -> io::Result<String> {
+        current().map(|user| user.name)
+    }
+
+    /// Looks up the group `name`. `NotFound` when there is none.
+    pub fn group(name: &str) -> io::Result<Group> {
+        crate::platform::users::group(name)
+    }
+
+    /// The groups whose members may administer the computer, in the order
+    /// distributions use them.
+    pub const ADMIN_GROUPS: [&str; 3] = ["wheel", "sudo", "admin"];
+
+    /// The [`ADMIN_GROUPS`] this system has, in that order. The first is
+    /// the one new administrators join.
+    pub fn admin_groups() -> Vec<Group> {
+        ADMIN_GROUPS
+            .into_iter()
+            .filter_map(|name| group(name).ok())
+            .collect()
+    }
+
+    /// People's accounts: every account the user database lists whose UID
+    /// is in [`people_uids`] and whose shell allows logging in, each once,
+    /// at most `limit` of them, in the database's order.
+    ///
+    /// Listing needs the database to enumerate. Local and systemd-homed
+    /// accounts always do; LDAP and SSSD often have enumeration turned off,
+    /// and their accounts then resolve by name ([`by_name`]) but are not
+    /// listed.
+    pub fn people(limit: usize) -> Vec<User> {
+        let range = people_uids();
+        crate::platform::users::list(
+            &mut |user| range.contains(user.uid) && user.has_login_shell(),
+            limit,
+        )
+    }
+
+    /// Where `useradd` reads the UID range of people's accounts.
+    pub const LOGIN_DEFS: &str = "/etc/login.defs";
+
+    /// The UIDs of people's accounts, as opposed to root and system
+    /// (service) accounts.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct UidRange {
+        pub min: u32,
+        pub max: u32,
+    }
+
+    impl UidRange {
+        /// `UID_MIN` and `UID_MAX` when `login.defs` sets neither.
+        pub const DEFAULT: Self = Self {
+            min: 1000,
+            max: 60000,
+        };
+
+        pub fn contains(self, uid: u32) -> bool {
+            (self.min..=self.max).contains(&uid)
+        }
+
+        /// The range `UID_MIN` and `UID_MAX` in `login.defs` text give.
+        ///
+        /// A key set more than once gives the narrowest range: the largest
+        /// `UID_MIN` and the smallest `UID_MAX`. `useradd` itself takes the
+        /// last of each, but this range is the root helper's check that an
+        /// account is a person's, so a file that contradicts itself must
+        /// never widen it. Root (UID 0) is never in the range, whatever
+        /// the file says. Text after `#` is a comment; values that are not
+        /// numbers are ignored.
+        pub fn parse(login_defs: &str) -> Self {
+            let mut min: Option<u32> = None;
+            let mut max: Option<u32> = None;
+            for line in login_defs.lines() {
+                let line = line.split('#').next().unwrap_or_default();
+                let mut words = line.split_whitespace();
+                let (Some(key), Some(value)) = (words.next(), words.next()) else {
+                    continue;
+                };
+                let Ok(value) = value.parse::<u32>() else {
+                    continue;
+                };
+                match key {
+                    "UID_MIN" => min = Some(min.map_or(value, |old| old.max(value))),
+                    "UID_MAX" => max = Some(max.map_or(value, |old| old.min(value))),
+                    _ => {}
+                }
+            }
+            Self {
+                min: min.unwrap_or(Self::DEFAULT.min).max(1),
+                max: max.unwrap_or(Self::DEFAULT.max),
+            }
+        }
+    }
+
+    /// The people range from [`LOGIN_DEFS`] (see [`UidRange::parse`]); the
+    /// defaults when the file is missing.
+    pub fn people_uids() -> UidRange {
+        UidRange::parse(&std::fs::read_to_string(LOGIN_DEFS).unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn repeated_login_defs_keys_narrow_the_range() {
+            assert_eq!(UidRange::parse(""), UidRange::DEFAULT);
+            assert_eq!(
+                UidRange::parse("UID_MIN 500\n# UID_MIN 5\nUID_MAX\t2000 # x\n"),
+                UidRange {
+                    min: 500,
+                    max: 2000
+                }
+            );
+            assert_eq!(
+                UidRange::parse("UID_MIN 1000\nUID_MAX 60000\nUID_MIN 500\nUID_MAX 70000\n"),
+                UidRange {
+                    min: 1000,
+                    max: 60000
+                }
+            );
+            assert_eq!(
+                UidRange::parse("UID_MIN 0\nUID_MAX x\n"),
+                UidRange { min: 1, max: 60000 }
+            );
+            assert!(!UidRange::parse("UID_MIN 0\n").contains(0));
+        }
+
+        #[test]
+        fn names_come_from_gecos() {
+            let mut user = User {
+                name: "ada".into(),
+                uid: 1000,
+                gid: 1000,
+                gecos: " Ada Lovelace ,room 1,,".into(),
+                home: "/home/ada".into(),
+                shell: "/bin/zsh".into(),
+                groups: vec![1000],
+            };
+            assert_eq!(user.full_name(), "Ada Lovelace");
+            assert_eq!(user.display_name(), "Ada Lovelace");
+            assert!(user.has_login_shell());
+            user.gecos.clear();
+            user.shell = "/usr/sbin/nologin".into();
+            assert_eq!(user.display_name(), "ada");
+            assert!(!user.has_login_shell());
+            user.shell = "/bin/false".into();
+            assert!(!user.has_login_shell());
+        }
+    }
+}
+
+/// Login sessions, for the greeter: PAM transactions, starting a session
+/// process on a VT with a user's credentials, and virtual terminal
+/// allocation. Only a root process can use most of it.
+pub mod session {
+    pub use crate::platform::session::{Pam, activate_vt, active_vt, free_vt, release_tty, spawn};
+    pub use crate::users::User;
 
     /// Something PAM says or asks during a conversation. Prompts are
     /// answered with `Some(text)`; `None` cancels.
@@ -1610,13 +2300,6 @@ pub mod system {
     }
 
     impl CpuTimes {
-        /// Percent of CPU time used between `earlier` and `self` (0–100).
-        pub fn percent_since(self, earlier: Self) -> Option<u8> {
-            let total = self.total.checked_sub(earlier.total)?;
-            let busy = self.busy.checked_sub(earlier.busy)?;
-            (total > 0).then(|| (busy.min(total) * 100 / total) as u8)
-        }
-
         /// Fractional CPU usage (0.0–100.0) between `earlier` and `self`.
         pub fn percent_f32_since(self, earlier: Self) -> Option<f32> {
             let total = self.total.checked_sub(earlier.total)?;
@@ -2355,8 +3038,8 @@ pub mod system {
                 total: 1400,
             };
             assert_eq!(
-                later.percent_since(parse_cpu_times(stat).unwrap()),
-                Some(25)
+                later.percent_f32_since(parse_cpu_times(stat).unwrap()),
+                Some(25.0)
             );
             assert_eq!(
                 later.scaled_percent_f32_since(parse_cpu_times(stat).unwrap(), 0.2),
@@ -2681,14 +3364,16 @@ mod parity {
             let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::open;
             let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::links_only;
             let _: fn(&mut b::route::Monitor) -> io::Result<bool> = b::route::Monitor::changed;
-            let _: fn() -> io::Result<String> = b::auth::current_username;
-            let _: fn(&str, &str) -> io::Result<bool> = b::auth::verify_password;
+            let _: fn(&str) -> io::Result<crate::users::User> = b::users::by_name;
+            let _: fn(u32) -> io::Result<crate::users::User> = b::users::by_uid;
+            let _: fn(&mut dyn FnMut(&crate::users::User) -> bool, usize) -> Vec<crate::users::User> =
+                b::users::list;
+            let _: fn(&str) -> io::Result<crate::users::Group> = b::users::group;
             let _: fn(&str, &str) -> io::Result<b::session::Pam> = b::session::Pam::start;
             let _: fn(&mut b::session::Pam, &str) -> io::Result<()> = b::session::Pam::set_tty;
             let _: fn(&mut b::session::Pam, &str, &str) -> io::Result<()> =
                 b::session::Pam::set_env;
             let _: fn(&b::session::Pam) -> Vec<(String, String)> = b::session::Pam::env;
-            let _: fn(&str) -> io::Result<crate::session::User> = b::session::user;
             let _: fn(&crate::session::User, &Path, &[(String, String)], &[String]) -> io::Result<Child> =
                 b::session::spawn;
             let _: fn(&Path) -> io::Result<()> = b::session::release_tty;

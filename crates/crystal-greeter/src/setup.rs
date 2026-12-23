@@ -233,16 +233,17 @@ fn create_account(admin: &Path, account: Account<'_>) -> Result<(), String> {
         .filter(|c| !c.is_control() && *c != ':' && *c != ',')
         .take(64)
         .collect();
-    let mut child = std::process::Command::new(admin)
-        .args(["add-user", account.user, full_name.trim(), "1"])
-        // crystal-admin refuses runs that pkexec did not start. The daemon is
-        // already root, so it vouches for itself as uid 0.
-        .env("PKEXEC_UID", "0")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Cannot create the account: {error}"))?;
+    let mut child = crystal_sys::process::spawn(
+        std::process::Command::new(admin)
+            .args(["add-user", account.user, full_name.trim(), "1"])
+            // crystal-admin refuses runs that pkexec did not start. The daemon is
+            // already root, so it vouches for itself as uid 0.
+            .env("PKEXEC_UID", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .map_err(|error| format!("Cannot create the account: {error}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(account.password.as_bytes());
@@ -289,7 +290,7 @@ fn valid_face(face: &str) -> Option<PathBuf> {
 
 /// The privacy choices and keyboard as the new person's Crystal settings.
 fn write_user_config(account: &Account<'_>) {
-    let Ok(user) = crystal_sys::session::user(account.user) else {
+    let Ok(user) = crystal_sys::users::by_name(account.user) else {
         return;
     };
     let mut config = crystal_config::Config::default();

@@ -1,26 +1,20 @@
 //! Locating, loading, atomically saving, and watching `config.json`.
 
 use crate::{Config, ConfigError};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Where the configuration lives: `$XDG_CONFIG_HOME/crystal/config.json`,
 /// else `$HOME/.config/crystal/config.json`.
 ///
 /// # Errors
 ///
-/// [`ConfigError::Invalid`] when neither variable is set.
+/// [`ConfigError::Invalid`] when neither variable is set
+/// ([`crystal_sys::dirs::config_home`]).
 pub fn config_path() -> Result<PathBuf, ConfigError> {
-    if let Some(directory) = std::env::var_os("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(directory).join("crystal/config.json"));
-    }
-    let home = std::env::var_os("HOME")
-        .ok_or(ConfigError::Invalid("HOME and XDG_CONFIG_HOME are unset"))?;
-    Ok(PathBuf::from(home).join(".config/crystal/config.json"))
+    crystal_sys::dirs::config_home()
+        .map(|directory| directory.join("crystal/config.json"))
+        .ok_or(ConfigError::Invalid("HOME and XDG_CONFIG_HOME are unset"))
 }
 
 /// The configuration file and the last valid [`Config`] read from or
@@ -135,31 +129,10 @@ fn environment_defaults() -> Config {
 /// [`ConfigError::Invalid`] when `path` has no parent directory, and
 /// [`ConfigError::Io`] when creating, writing, syncing, or renaming fails.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
-    let parent = path
-        .parent()
-        .ok_or(ConfigError::Invalid("configuration path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(
-        ".config.json.{}.{}.tmp",
-        std::process::id(),
-        suffix
-    ));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    if path.parent().is_none() {
+        return Err(ConfigError::Invalid("configuration path has no parent"));
     }
-    result.map_err(ConfigError::Io)
+    crystal_sys::fs::write_atomic(path, bytes, None).map_err(ConfigError::Io)
 }
 
 /// Inotify watcher on the configuration file's parent directory.

@@ -29,7 +29,7 @@ fn set(key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>> {
     let value = match (key, value) {
         ("autologin", "none" | "") => None,
         ("autologin", user) if config::valid_user(user) => {
-            crystal_sys::session::user(user).map_err(|_| format!("no user {user}"))?;
+            crystal_sys::users::by_name(user).map_err(|_| format!("no user {user}"))?;
             Some(user)
         }
         ("autologin_session", session)

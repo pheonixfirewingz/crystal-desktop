@@ -38,7 +38,7 @@ pub fn current_user_avatar_path() -> Option<PathBuf> {
     if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
         return None;
     }
-    let user = crystal_sys::auth::current_username()
+    let user = crystal_sys::users::current_name()
         .ok()
         .or_else(|| std::env::var("USER").ok())
         .unwrap_or_default();

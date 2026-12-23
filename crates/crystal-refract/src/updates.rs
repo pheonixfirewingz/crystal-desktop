@@ -1102,17 +1102,6 @@ pub fn terminal_update_command(
     (!parts.is_empty()).then(|| parts.join(" && "))
 }
 
-/// Returns `true` when `id` is a safe package name or Flatpak application ID.
-pub fn is_valid_package_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 256
-        && !id.starts_with(['-', '.'])
-        && !id.contains("..")
-        && id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'@')
-        })
-}
-
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -1123,7 +1112,7 @@ pub fn terminal_uninstall_command(
     id: &str,
     source: PackageSource,
 ) -> Option<String> {
-    if !is_valid_package_id(id) {
+    if !crystal_sys::packages::valid_name(id) {
         return None;
     }
     let quoted = shell_quote(id);
@@ -1168,7 +1157,7 @@ fn execute_uninstall(
     progress: &Arc<Mutex<Option<String>>>,
     waker: &Arc<Waker>,
 ) -> String {
-    if !is_valid_package_id(id) {
+    if !crystal_sys::packages::valid_name(id) {
         return format!("Invalid package identifier: {id}");
     }
     if let Ok(mut slot) = progress.lock() {
@@ -1502,18 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_package_ids_and_redacts_secrets() {
-        assert!(is_valid_package_id("firefox"));
-        assert!(is_valid_package_id("org.mozilla.firefox"));
-        assert!(is_valid_package_id("libc6:amd64"));
-        assert!(is_valid_package_id("g++"));
-        assert!(!is_valid_package_id(""));
-        assert!(!is_valid_package_id("-rf"));
-        assert!(!is_valid_package_id(".hidden"));
-        assert!(!is_valid_package_id("a..b"));
-        assert!(!is_valid_package_id("foo/bar"));
-        assert!(!is_valid_package_id("foo bar"));
-
+    fn redacts_secrets() {
         let secret = SecretString::new("hunter2".into());
         assert_eq!(format!("{secret:?}"), "SecretString([redacted])");
 

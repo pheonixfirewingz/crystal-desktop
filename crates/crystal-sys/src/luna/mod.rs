@@ -1031,13 +1031,20 @@ pub mod system {
     }
 }
 
-pub mod auth {
+pub mod users {
+    use crate::users::{Group, User};
     use std::io;
-    pub fn current_username() -> io::Result<String> {
-        luna_gap!("current login username")
+    pub fn by_name(_name: &str) -> io::Result<User> {
+        luna_gap!("a user database lookup by name, with the user's groups")
     }
-    pub fn verify_password(_username: &str, _password: &str) -> io::Result<bool> {
-        luna_gap!("user password verification for screen lock")
+    pub fn by_uid(_uid: u32) -> io::Result<User> {
+        luna_gap!("a user database lookup by user ID, with the user's groups")
+    }
+    pub fn list(_keep: &mut dyn FnMut(&User) -> bool, _limit: usize) -> Vec<User> {
+        luna_gap!("listing the user database's accounts")
+    }
+    pub fn group(_name: &str) -> io::Result<Group> {
+        luna_gap!("a group database lookup by name")
     }
 }
 
@@ -1508,10 +1515,6 @@ pub mod session {
         pub fn env(&self) -> Vec<(String, String)> {
             luna_gap!("login authority session environment")
         }
-    }
-
-    pub fn user(name: &str) -> io::Result<User> {
-        luna_gap!("a user database lookup")
     }
 
     pub fn spawn(
