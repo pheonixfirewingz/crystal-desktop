@@ -6,8 +6,9 @@
 //! consumers need.
 
 mod avatar;
-mod calendar;
+pub mod calendar;
 mod choices;
+pub mod desktop_entry;
 mod display_color;
 mod error;
 mod proxy;

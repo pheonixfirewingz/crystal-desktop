@@ -416,21 +416,9 @@ pub fn cache_remaining_secs(scanned_at: u64, now: u64) -> u64 {
     CACHE_TTL_SECS.saturating_sub(now.saturating_sub(scanned_at))
 }
 
-/// Formats a cache age in seconds as `Just now`, `14 min ago`, or `1 h 20 min ago`.
+/// Formats a cache age in seconds as `now`, `14 min ago`, or `1 h ago`.
 pub fn format_age(age_secs: u64) -> String {
-    if age_secs < 60 {
-        "Just now".into()
-    } else if age_secs < 3600 {
-        format!("{} min ago", age_secs / 60)
-    } else {
-        let hours = age_secs / 3600;
-        let mins = (age_secs % 3600) / 60;
-        if mins == 0 {
-            format!("{hours} h ago")
-        } else {
-            format!("{hours} h {mins} min ago")
-        }
-    }
+    crystal_config::calendar::relative_time(age_secs)
 }
 
 pub fn save_cache(path: &Path, breakdown: &StorageBreakdown) -> io::Result<()> {
@@ -1052,10 +1040,10 @@ tmpfs /run tmpfs rw,nosuid,nodev 0 0
         assert_eq!(cache_remaining_secs(1_700_000_000, 1_700_003_600), 3600);
         assert_eq!(cache_remaining_secs(1_700_000_000, 1_700_007_200), 0);
         assert_eq!(cache_remaining_secs(1_700_000_500, 1_700_000_000), 0);
-        assert_eq!(format_age(10), "Just now");
+        assert_eq!(format_age(10), "now");
         assert_eq!(format_age(900), "15 min ago");
         assert_eq!(format_age(3600), "1 h ago");
-        assert_eq!(format_age(4500), "1 h 15 min ago");
+        assert_eq!(format_age(4500), "1 h ago");
 
         fs::remove_dir_all(&root).unwrap();
     }

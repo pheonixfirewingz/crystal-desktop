@@ -838,10 +838,7 @@ const fn max_days_in_month(month: u8) -> u8 {
 }
 
 fn format_month_day(month: u8, day: u8) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let name = MONTHS
+    let name = calendar::MONTHS_SHORT
         .get(usize::from(month.saturating_sub(1)))
         .copied()
         .unwrap_or("?");

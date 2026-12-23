@@ -5,6 +5,7 @@
 
 use crate::config::{self, Person, Session};
 use crate::wire;
+use crystal_config::calendar;
 use crystal_sys::fd::AsFd;
 use crystal_sys::net::UnixStream;
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
@@ -185,65 +186,20 @@ pub struct Greeter {
     setup: Option<crate::setup::Setup>,
 }
 
-fn format_time(hour: u32, minute: u32, clock_24h: bool) -> String {
-    if clock_24h {
-        format!("{hour:02}:{minute:02}")
-    } else {
-        format!(
-            "{}:{minute:02} {}",
-            (hour + 11) % 12 + 1,
-            if hour < 12 { "AM" } else { "PM" }
-        )
-    }
-}
-
 fn read_clock(clock_24h: bool) -> ((String, String), Option<Instant>) {
     let Some(time) = crystal_sys::time::local_time() else {
         return ((String::new(), String::new()), None);
     };
-    const DAYS: [&str; 7] = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let weekday = DAYS[weekday(time.year, time.month, time.day)];
-    let month = MONTHS[(time.month.max(1) as usize - 1) % 12];
+    let weekday = calendar::weekday_name(calendar::weekday_of(time.year, time.month, time.day));
+    let month = calendar::month_name(time.month);
     let next = Instant::now() + Duration::from_secs(u64::from(60 - time.second.min(59)));
     (
         (
-            format_time(time.hour, time.minute, clock_24h),
+            calendar::clock_text(time.hour, time.minute, clock_24h),
             format!("{weekday} {} {month}", time.day),
         ),
         Some(next),
     )
-}
-
-/// Day of the week, 0 for Sunday (Sakamoto's method).
-pub fn weekday(year: i32, month: u32, day: u32) -> usize {
-    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let month = month.clamp(1, 12);
-    let year = if month < 3 { year - 1 } else { year };
-    let value =
-        year + year / 4 - year / 100 + year / 400 + OFFSETS[month as usize - 1] + day as i32;
-    value.rem_euclid(7) as usize
 }
 
 /// Friendlier words for PAM's failures.
@@ -1128,22 +1084,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn knows_the_day_of_the_week() {
-        assert_eq!(weekday(2026, 11, 29), 0); // a Sunday
-        assert_eq!(weekday(2000, 1, 1), 6);
-        assert_eq!(weekday(2024, 2, 29), 4);
-    }
-
-    #[test]
-    fn formats_12h_and_24h_clock() {
-        assert_eq!(format_time(0, 5, true), "00:05");
-        assert_eq!(format_time(0, 5, false), "12:05 AM");
-        assert_eq!(format_time(12, 30, false), "12:30 PM");
-        assert_eq!(format_time(22, 45, false), "10:45 PM");
-        assert_eq!(format_time(22, 45, true), "22:45");
-    }
 
     #[test]
     fn cycles_keyboard_layouts_and_picks_battery_icons() {

@@ -33,60 +33,10 @@ const MAX_OCCURRENCES: usize = 2000;
 
 // ── Dates ───────────────────────────────────────────────────────────────
 
-/// Days since 1970-01-01 for a proleptic Gregorian date.
-pub fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let month = i64::from(month);
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The date of `days` since 1970-01-01.
-pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year as i32, month, day)
-}
-
-/// 0 Monday through 6 Sunday.
-pub fn weekday(days: i64) -> u32 {
-    (days + 3).rem_euclid(7) as u32
-}
-
-pub fn days_in_month(year: i32, month: u32) -> u32 {
-    let next = if month == 12 {
-        days_from_civil(year + 1, 1, 1)
-    } else {
-        days_from_civil(year, month + 1, 1)
-    };
-    (next - days_from_civil(year, month, 1)) as u32
-}
-
-pub const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+pub use crystal_config::calendar::days_from_civil;
+use crystal_config::calendar::{
+    MONTHS, WEEKDAYS_SHORT, civil_from_days, days_in_month, weekday, weekday_name,
+};
 
 /// Today as days since the epoch, from the local clock.
 pub fn today() -> i64 {
@@ -190,15 +140,8 @@ pub fn tzif_offset(data: &[u8], unix: i64) -> Option<i64> {
 
 /// "14:05" (or "2:05 PM") for `unix` at `offset`.
 pub fn clock_text(unix: i64, offset: i64, h24: bool) -> String {
-    let seconds = (unix + offset).rem_euclid(86_400);
-    let (hour, minute) = (seconds / 3600, seconds % 3600 / 60);
-    if h24 {
-        format!("{hour:02}:{minute:02}")
-    } else {
-        let h = if hour % 12 == 0 { 12 } else { hour % 12 };
-        let ampm = if hour < 12 { "AM" } else { "PM" };
-        format!("{h}:{minute:02} {ampm}")
-    }
+    let seconds = (unix + offset).rem_euclid(86_400) as u32;
+    crystal_config::calendar::clock_text(seconds / 3600, seconds % 3600 / 60, h24)
 }
 
 /// A world clock row: the city, its time, and how far it is from here.
@@ -770,16 +713,7 @@ pub fn day_label(day: i64, today: i64) -> String {
         1 => "Tomorrow".into(),
         _ => {
             let (_, _, d) = civil_from_days(day);
-            let name = [
-                "Monday",
-                "Tuesday",
-                "Wednesday",
-                "Thursday",
-                "Friday",
-                "Saturday",
-                "Sunday",
-            ][weekday(day) as usize];
-            format!("{name} {d}")
+            format!("{} {d}", weekday_name(weekday(day)))
         }
     }
 }
@@ -879,7 +813,7 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
     };
     rows.push(month_grid(
         &format!("{} {}", MONTHS[(shown.1 - 1) as usize], shown.0),
-        WEEKDAYS,
+        WEEKDAYS_SHORT,
         weeks(shown.0, shown.1, today, events),
         Msg::MonthStep(MonthStep::Previous),
         Msg::MonthStep(MonthStep::Next),

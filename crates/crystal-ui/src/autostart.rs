@@ -9,6 +9,7 @@
 //!   and `TryExec`.
 
 use crate::apps::{AppEntry, launch};
+use crystal_config::desktop_entry::{self, DesktopEntry};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -140,141 +141,30 @@ pub fn discover_in(dirs: &[(PathBuf, AutostartSource)]) -> Vec<AutostartEntry> {
 
 /// Parses one XDG autostart `.desktop` file.
 pub fn parse_desktop(id: &str, contents: &str, source: AutostartSource) -> Option<AutostartEntry> {
-    let mut in_entry = false;
-    let mut name: Option<String> = None;
-    let mut comment = String::new();
-    let mut exec: Option<String> = None;
-    let mut try_exec: Option<String> = None;
-    let mut icon: Option<String> = None;
-    let mut terminal = false;
-    let mut working_dir: Option<String> = None;
-    let mut hidden = false;
-    let mut gnome_enabled = true;
-    let mut only_show_in: Vec<String> = Vec::new();
-    let mut not_show_in: Vec<String> = Vec::new();
-    let mut entry_type: Option<String> = None;
-
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            in_entry = trimmed == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
-            continue;
-        }
-        let Some((key, val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = val.trim();
-        match key {
-            "Type" => entry_type = Some(val.to_owned()),
-            "Name" if name.is_none() => name = Some(val.to_owned()),
-            "Comment" if comment.is_empty() => comment = val.to_owned(),
-            "Exec" => exec = Some(val.to_owned()),
-            "TryExec" => try_exec = Some(val.to_owned()),
-            "Icon" if !val.is_empty() => icon = Some(val.to_owned()),
-            "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
-            "Path" if !val.is_empty() => working_dir = Some(val.to_owned()),
-            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
-            "X-GNOME-Autostart-enabled" => gnome_enabled = !val.eq_ignore_ascii_case("false"),
-            "OnlyShowIn" => {
-                only_show_in = val
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-            }
-            "NotShowIn" => {
-                not_show_in = val
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(ty) = entry_type.as_deref()
-        && ty != "Application"
-    {
+    let entry = DesktopEntry::parse(contents)?;
+    if !entry.is_application() {
         return None;
     }
-
-    let exec_str = exec?;
-    let command = parse_exec(&exec_str);
-    if command.is_empty() {
-        return None;
-    }
-
-    let matches_desktop = (only_show_in.is_empty()
-        || only_show_in
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(DESKTOP_NAME)))
-        && !not_show_in
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(DESKTOP_NAME));
-
-    let try_exec_ok = try_exec.as_deref().is_none_or(executable_exists);
-
-    let hidden_or_disabled = hidden || !gnome_enabled;
+    let command = entry.command()?;
+    let matches_desktop = entry.shows_in(DESKTOP_NAME);
+    let try_exec_ok = entry.try_exec.as_deref().is_none_or(executable_exists);
+    let hidden_or_disabled = entry.hidden || !entry.autostart_enabled;
     let enabled = !hidden_or_disabled && matches_desktop && try_exec_ok;
 
     Some(AutostartEntry {
         id: id.to_owned(),
-        name: name.unwrap_or_else(|| id.to_owned()),
-        comment,
-        exec: exec_str,
+        name: entry.name.unwrap_or_else(|| id.to_owned()),
+        comment: entry.comment.unwrap_or_default(),
+        exec: entry.exec?,
         command,
-        icon,
-        terminal,
-        working_dir,
+        icon: entry.icon,
+        terminal: entry.terminal,
+        working_dir: entry.path,
         source,
         enabled,
         hidden_or_disabled,
         matches_desktop,
     })
-}
-
-fn parse_exec(exec: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = exec.chars();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) if ch == '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
-            Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch.is_whitespace() => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
-                }
-            }
-            None => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    // Strip XDG field codes (%u, %U, %f, %F, %i, %c, %k, etc.).
-    parts
-        .into_iter()
-        .filter(|arg| !(arg.starts_with('%') && arg.len() == 2 && arg != "%%"))
-        .map(|arg| arg.replace("%%", "%"))
-        .collect()
 }
 
 fn executable_exists(name: &str) -> bool {
@@ -345,19 +235,10 @@ pub fn write_user_entry(
     }
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{id}.desktop"));
-    let exec = command
-        .iter()
-        .map(|arg| {
-            if arg.contains(char::is_whitespace) {
-                format!("\"{}\"", arg.replace('"', "\\\""))
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\nHidden={}\nX-GNOME-Autostart-enabled={}\n",
+        "[Desktop Entry]\nType=Application\nName={}\nExec={}\nHidden={}\nX-GNOME-Autostart-enabled={}\n",
+        desktop_entry::escape(name),
+        desktop_entry::exec_line(command),
         if enabled { "false" } else { "true" },
         if enabled { "true" } else { "false" },
     );
@@ -388,46 +269,19 @@ pub fn launch_all() -> Vec<Child> {
 }
 
 fn rewrite_autostart_flags(text: &str, enabled: bool) -> String {
-    let mut out = Vec::new();
-    let mut in_entry = false;
-    let mut saw_entry = false;
-    let mut wrote_flags = false;
-    let push_flags = |out: &mut Vec<String>| {
-        out.push(format!("Hidden={}", if enabled { "false" } else { "true" }));
-        out.push(format!(
+    let flags = [
+        format!("Hidden={}", if enabled { "false" } else { "true" }),
+        format!(
             "X-GNOME-Autostart-enabled={}",
             if enabled { "true" } else { "false" }
-        ));
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            if in_entry && !wrote_flags {
-                push_flags(&mut out);
-                wrote_flags = true;
-            }
-            in_entry = trimmed == "[Desktop Entry]";
-            saw_entry |= in_entry;
-            out.push(line.to_owned());
-            continue;
-        }
-        if in_entry
-            && let Some((key, _)) = trimmed.split_once('=')
-            && matches!(key.trim(), "Hidden" | "X-GNOME-Autostart-enabled")
-        {
-            continue;
-        }
-        out.push(line.to_owned());
-    }
-    if in_entry && !wrote_flags {
-        push_flags(&mut out);
-    } else if !saw_entry {
-        out.push("[Desktop Entry]".into());
-        push_flags(&mut out);
-    }
-    let mut result = out.join("\n");
-    result.push('\n');
-    result
+        ),
+    ];
+    desktop_entry::set_keys(
+        text,
+        "Desktop Entry",
+        &["Hidden", "X-GNOME-Autostart-enabled"],
+        &flags,
+    )
 }
 
 #[cfg(test)]

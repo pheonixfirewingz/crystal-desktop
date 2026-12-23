@@ -343,14 +343,7 @@ pub fn startup_notifications() -> Vec<Notification> {
 
 /// `now`, `5 min ago`, `2 h ago`.
 pub fn ago(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    if seconds < 60 {
-        "now".into()
-    } else if seconds < 3600 {
-        format!("{} min ago", seconds / 60)
-    } else {
-        format!("{} h ago", seconds / 3600)
-    }
+    crystal_config::calendar::relative_time(elapsed.as_secs())
 }
 
 impl Notifications {
