@@ -41,9 +41,9 @@ fn local_stamp() -> String {
 /// The directory in `env`, else `fallback` under `$HOME`, else `.`.
 fn user_dir(env: &str, fallback: &str) -> PathBuf {
     std::env::var_os(env)
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(fallback)))
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| crystal_sys::dirs::home().map(|home| home.join(fallback)))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 

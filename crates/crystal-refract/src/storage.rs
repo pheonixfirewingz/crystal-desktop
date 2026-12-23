@@ -8,6 +8,7 @@
 //! `crystal_sys::poll::Waker`, so the page avoids repeated disk walks and makes
 //! zero wakeups while idle.
 
+use crystal_sys::dirs::{cache_home, data_home, home as home_dir, state_home};
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::fs::{self, FsSpace};
 use crystal_sys::poll::Waker;
@@ -393,31 +394,6 @@ fn unescape_mount_path(raw: &str) -> String {
         i += 1;
     }
     out
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
-fn data_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".local/share")))
-}
-
-fn cache_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".cache")))
-}
-
-fn state_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".local/state")))
 }
 
 fn cache_path() -> Option<PathBuf> {

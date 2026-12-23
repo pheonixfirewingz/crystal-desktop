@@ -1,6 +1,7 @@
 //! Recently opened files for Start: the freedesktop `recently-used.xbel`
 //! list, read only when Start opens and bounded to the newest few entries.
 
+use crystal_sys::dirs::home;
 use crystal_ui::icon::IconName;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -57,10 +58,6 @@ impl RecentFile {
     }
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
 /// The folder name shown under a file ("Home", "Documents").
 pub fn folder_label(path: &Path) -> String {
     let home = home();
@@ -97,10 +94,7 @@ pub fn recent_files() -> Vec<RecentFile> {
             entry(home.join("Pictures/aurora.png"), false),
         ];
     }
-    let Some(list) = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home().map(|home| home.join(".local/share")))
-        .map(|data| data.join("recently-used.xbel"))
+    let Some(list) = crystal_sys::dirs::data_home().map(|data| data.join("recently-used.xbel"))
     else {
         return Vec::new();
     };

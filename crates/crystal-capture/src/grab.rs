@@ -100,7 +100,7 @@ struct Session {
 
 impl Session {
     fn open() -> io::Result<Self> {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        let runtime = crystal_sys::dirs::runtime_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is unset"))?;
         let display = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
         let mut connection = Connection::connect(&std::path::Path::new(&runtime).join(display))?;

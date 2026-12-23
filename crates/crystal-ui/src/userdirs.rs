@@ -131,9 +131,8 @@ pub fn parse(contents: &str, home: &Path) -> Vec<(UserDir, PathBuf)> {
 /// The user directories that exist, canonicalized, read from
 /// `$XDG_CONFIG_HOME/user-dirs.dirs` or the defaults under `home`.
 pub fn load(home: &Path) -> Vec<(UserDir, PathBuf)> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
+    let config =
+        crystal_sys::dirs::variable("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
     let dirs = match std::fs::read_to_string(config.join("user-dirs.dirs")) {
         Ok(contents) => parse(&contents, home),
         Err(_) => UserDir::ALL

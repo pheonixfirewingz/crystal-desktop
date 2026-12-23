@@ -302,7 +302,9 @@ pub mod dirs {
         value.map(PathBuf::from).filter(|path| path.is_absolute())
     }
 
-    fn variable(name: &str) -> Option<PathBuf> {
+    /// The path in the environment variable `name`, by this module's
+    /// rule: `None` when it is unset, empty or relative.
+    pub fn variable(name: &str) -> Option<PathBuf> {
         absolute(std::env::var_os(name))
     }
 

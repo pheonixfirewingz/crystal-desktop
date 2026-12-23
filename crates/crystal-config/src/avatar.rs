@@ -42,8 +42,7 @@ pub fn current_user_avatar_path() -> Option<PathBuf> {
         .ok()
         .or_else(|| std::env::var("USER").ok())
         .unwrap_or_default();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    avatar_path(&user, home.as_deref())
+    avatar_path(&user, crystal_sys::dirs::home().as_deref())
 }
 
 /// Parses the `Icon=` entry from an AccountsService user file

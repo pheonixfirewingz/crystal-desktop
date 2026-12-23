@@ -530,11 +530,7 @@ fn run_capture(program: &str, args: &[&str]) -> io::Result<(i32, String, String)
 }
 
 fn updates_cache_path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(state.join("crystal/updates-check.cache"))
+    Some(crystal_sys::dirs::state_home()?.join("crystal/updates-check.cache"))
 }
 
 pub fn is_cache_fresh(checked_at: u64, now: u64) -> bool {
@@ -701,8 +697,8 @@ pub fn run_login_update_check(automatic_updates: bool) {
     if !automatic_updates {
         return;
     }
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        let marker = PathBuf::from(runtime_dir).join("crystal-update-check-done");
+    if let Some(runtime_dir) = crystal_sys::dirs::runtime_dir() {
+        let marker = runtime_dir.join("crystal-update-check-done");
         let marked = crystal_sys::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

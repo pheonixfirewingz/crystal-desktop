@@ -203,10 +203,8 @@ impl DisplayColor {
 /// Where ICC display profiles are installed, user directory first.
 pub fn icc_profile_directories() -> Vec<PathBuf> {
     let mut directories = Vec::new();
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        directories.push(PathBuf::from(data).join("icc"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        directories.push(PathBuf::from(home).join(".local/share/icc"));
+    if let Some(data) = crystal_sys::dirs::data_home() {
+        directories.push(data.join("icc"));
     }
     directories.push(PathBuf::from("/usr/share/color/icc"));
     directories.push(PathBuf::from("/var/lib/colord/icc"));

@@ -2203,7 +2203,7 @@ impl Refract {
     }
 
     fn pictures_wallpapers_dir() -> Option<std::path::PathBuf> {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+        let home = crystal_sys::dirs::home()?;
         let pictures = crystal_ui::userdirs::load(&home)
             .into_iter()
             .find(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Pictures)

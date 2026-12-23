@@ -124,7 +124,7 @@ impl BerylState {
 }
 
 pub(crate) fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from)
+    crystal_sys::dirs::home().unwrap_or_default()
 }
 
 pub(crate) fn notes_dir() -> PathBuf {
@@ -144,11 +144,9 @@ pub(crate) fn session_dir_path() -> PathBuf {
 }
 
 fn config_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("crystal")
-    } else {
-        home_dir().join(".config").join("crystal")
-    }
+    crystal_sys::dirs::config_home()
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("crystal")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

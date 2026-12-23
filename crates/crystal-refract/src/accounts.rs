@@ -358,9 +358,8 @@ fn set_avatar(source: &Path) -> io::Result<()> {
     // Decoding checks it is an image before anything is replaced.
     Thumbnail::load_square_png(source, AVATAR_PIXELS)
         .map_err(|_| io::Error::other("The picture is not a PNG image"))?;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("Your home folder is unknown"))?;
+    let home =
+        crystal_sys::dirs::home().ok_or_else(|| io::Error::other("Your home folder is unknown"))?;
     let face = home.join(".face");
     let staging = home.join(".face.crystal-new");
     std::fs::copy(source, &staging)?;

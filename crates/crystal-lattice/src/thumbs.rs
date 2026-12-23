@@ -103,11 +103,7 @@ pub fn file_uri(path: &Path) -> String {
 }
 
 fn cache_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .map(|cache| cache.join("thumbnails"))
+    crystal_sys::dirs::cache_home().map(|cache| cache.join("thumbnails"))
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -213,19 +209,8 @@ pub fn parse_thumbnailer(text: &str) -> Option<Thumbnailer> {
 }
 
 fn load_thumbnailers() -> Vec<Thumbnailer> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .into_iter()
-        .collect();
-    let system =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    dirs.extend(
-        system
-            .split(':')
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from),
-    );
+    let mut dirs: Vec<PathBuf> = crystal_sys::dirs::data_home().into_iter().collect();
+    dirs.extend(crystal_sys::dirs::data_dirs());
     dirs.iter()
         .filter_map(|dir| std::fs::read_dir(dir.join("thumbnailers")).ok())
         .flat_map(|entries| entries.flatten())

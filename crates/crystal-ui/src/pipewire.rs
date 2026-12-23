@@ -96,12 +96,14 @@ pub fn socket_path() -> Option<PathBuf> {
             return Some(p);
         }
         let dir = std::env::var_os("PIPEWIRE_RUNTIME_DIR")
-            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))?;
-        return Some(PathBuf::from(dir).join(name));
+            .map(PathBuf::from)
+            .or_else(crystal_sys::dirs::runtime_dir)?;
+        return Some(dir.join(name));
     }
-    let dir =
-        std::env::var_os("PIPEWIRE_RUNTIME_DIR").or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))?;
-    Some(PathBuf::from(dir).join("pipewire-0"))
+    let dir = std::env::var_os("PIPEWIRE_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(crystal_sys::dirs::runtime_dir)?;
+    Some(dir.join("pipewire-0"))
 }
 
 pub fn is_available() -> bool {

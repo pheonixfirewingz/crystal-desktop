@@ -43,20 +43,19 @@ impl PartialEq for AppLogo {
 /// The base directories icon themes live in (the XDG icon theme spec).
 fn icon_bases() -> Vec<PathBuf> {
     let mut bases = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crystal_sys::dirs::home();
     if let Some(home) = &home {
         bases.push(home.join(".icons"));
     }
-    match std::env::var_os("XDG_DATA_HOME") {
-        Some(data) => bases.push(PathBuf::from(data).join("icons")),
-        None => bases.extend(home.as_ref().map(|home| home.join(".local/share/icons"))),
-    }
+    bases.extend(crystal_sys::dirs::data_home().map(|data| data.join("icons")));
     if let Some(home) = &home {
         bases.push(home.join(".local/share/flatpak/exports/share/icons"));
     }
-    let data_dirs =
-        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    bases.extend(std::env::split_paths(&data_dirs).map(|dir| dir.join("icons")));
+    bases.extend(
+        crystal_sys::dirs::data_dirs()
+            .into_iter()
+            .map(|dir| dir.join("icons")),
+    );
     let system_flatpak = PathBuf::from("/var/lib/flatpak/exports/share/icons");
     if !bases.contains(&system_flatpak) {
         bases.push(system_flatpak);
@@ -999,13 +998,7 @@ pub fn from_appdir(appdir: &Path) -> Option<AppLogo> {
 /// Directory holding persisted logos for pinned taskbar items and desktop
 /// programs (`$XDG_DATA_HOME/crystal/pin-logos`).
 pub fn pin_logo_cache_dir() -> Option<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-        })?;
-    Some(data_home.join("crystal/pin-logos"))
+    Some(crystal_sys::dirs::data_home()?.join("crystal/pin-logos"))
 }
 
 /// Stable cache file path for a pinned taskbar app's or desktop program's logo

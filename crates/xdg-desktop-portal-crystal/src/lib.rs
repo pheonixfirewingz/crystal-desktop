@@ -2561,7 +2561,7 @@ fn current_user_info() -> (String, String, Option<String>) {
     let display = user
         .as_ref()
         .map_or_else(|| username.clone(), |user| user.display_name().to_owned());
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crystal_sys::dirs::home();
     let avatar =
         crystal_config::avatar_path(&username, home.as_deref()).map(|p| path_to_file_uri(&p));
     (username, display, avatar)
@@ -2678,7 +2678,7 @@ pub fn build_file_chooser_request(
         .and_then(|o| o.get("current_folder"))
         .and_then(decode_c_path)
         .filter(|p| p.is_dir())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(crystal_sys::dirs::home)
         .unwrap_or_else(|| PathBuf::from("/"));
     let kind = match member {
         "SaveFile" => {

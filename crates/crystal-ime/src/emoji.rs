@@ -201,12 +201,7 @@ pub fn search(groups: &[Group], query: &str) -> Vec<Item> {
 
 /// Where recent picks are kept.
 fn recent_path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-        })?;
+    let state = crystal_sys::dirs::state_home()?;
     Some(state.join("crystal").join("emoji-recent"))
 }
 

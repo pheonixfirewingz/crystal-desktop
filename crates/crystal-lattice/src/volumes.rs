@@ -280,13 +280,13 @@ fn read_phones(sys_usb: &Path, udev_data: &Path) -> Vec<Phone> {
 
 /// Where Crystal mounts phones and SFTP shares.
 pub fn mount_root() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
+    crystal_sys::dirs::runtime_dir()
+        .unwrap_or_else(std::env::temp_dir)
         .join("crystal/mounts")
 }
 
 fn gvfs_root() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("gvfs"))
+    crystal_sys::dirs::runtime_dir().map(|dir| dir.join("gvfs"))
 }
 
 /// The mounts under `root` in `mountinfo` text, with their filesystem types.
