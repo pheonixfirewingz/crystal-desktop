@@ -1,0 +1,4 @@
+# Flatpak apps installed from Flathub on boot, each once
+# (crystal-linux-default-apps.service).
+# Bazaar: the app store.
+io.github.kolunmi.Bazaar
