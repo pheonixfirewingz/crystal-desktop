@@ -145,8 +145,7 @@ impl FileChooser {
         filter: FileFilter,
         start: Option<&Path>,
     ) -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
+        let home = crystal_sys::dirs::home()
             .and_then(|home| crystal_sys::fs::canonicalize(home).ok())
             .unwrap_or_else(|| PathBuf::from("/"));
         let mut places = vec![("Home".to_owned(), IconName::House, home.clone())];

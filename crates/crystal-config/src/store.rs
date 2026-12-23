@@ -128,11 +128,21 @@ fn environment_defaults() -> Config {
 ///
 /// [`ConfigError::Invalid`] when `path` has no parent directory, and
 /// [`ConfigError::Io`] when creating, writing, syncing, or renaming fails.
+///
+/// A symbolic link at `path` (a dotfiles checkout, say) is followed, so the
+/// link stays and its target is replaced. The file belongs to the user, so
+/// following the link gives them nothing they could not write already.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     if path.parent().is_none() {
         return Err(ConfigError::Invalid("configuration path has no parent"));
     }
-    crystal_sys::fs::write_atomic(path, bytes, None).map_err(ConfigError::Io)
+    let target = match crystal_sys::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            crystal_sys::fs::canonicalize(path).map_err(ConfigError::Io)?
+        }
+        _ => path.to_path_buf(),
+    };
+    crystal_sys::fs::write_atomic(&target, bytes, None).map_err(ConfigError::Io)
 }
 
 /// Inotify watcher on the configuration file's parent directory.
@@ -217,6 +227,29 @@ mod tests {
         let serialized = String::from_utf8(changed.to_pretty_json().unwrap()).unwrap();
         assert!(!serialized.contains("\"theme\""));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_keeps_a_symlinked_config() {
+        let dir = test_path("symlink");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let real = dir.join("dotfiles/config.json");
+        let link = dir.join("config.json");
+        ConfigStore::open(real.clone()).unwrap();
+        crystal_sys::fs::symlink(&real, &link).unwrap();
+        let mut store = ConfigStore::open(link.clone()).unwrap();
+        let mut changed = store.current().clone();
+        changed.wallpaper = "midnight".into();
+        store.save(changed.clone()).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(ConfigStore::open(real).unwrap().current(), &changed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

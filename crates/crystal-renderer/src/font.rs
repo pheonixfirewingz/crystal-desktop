@@ -1448,10 +1448,8 @@ const MONO_FALLBACK: &[&str] = &[
 
 fn font_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(xdg).join("fonts"));
-    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(home).join(".local/share/fonts"));
+    if let Some(data) = crystal_sys::dirs::data_home() {
+        roots.push(data.join("fonts"));
     }
     roots.push(PathBuf::from("/usr/local/share/fonts"));
     roots.push(PathBuf::from("/usr/share/fonts"));
