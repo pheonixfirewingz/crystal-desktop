@@ -10,5 +10,9 @@ crystal-sys = { path = "../crystal-sys" }
 png.workspace = true
 ttf-parser.workspace = true
 
+[features]
+# Exposes `test_font`, in-memory fonts for other crates' tests.
+test-fixtures = []
+
 [lints]
 workspace = true

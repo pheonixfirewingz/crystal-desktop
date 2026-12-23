@@ -133,6 +133,7 @@ pub const DEFAULT_SDR_WHITE_NITS: u32 = 203;
 pub const PQ_MAX_NITS: f64 = 10_000.0;
 
 /// sRGB-encoded value to linear light (both 0–1).
+#[cfg(test)]
 pub fn srgb_to_linear(value: f64) -> f64 {
     if value <= 0.040_45 {
         value / 12.92

@@ -1,7 +1,7 @@
 //! Font Awesome Free 6 SVG path parser, analytical rasterizer (via
 //! `crystal_renderer::PathFiller`), and 1 MB per-process LRU icon mask cache.
 
-use crystal_renderer::{AlphaMask, Canvas, Path, PathFiller, Transform2D};
+use crystal_renderer::{AlphaMask, Canvas, Lru, Path, PathFiller, Transform2D};
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
@@ -702,26 +702,9 @@ enum IconKey {
 
 type CacheKey = (IconKey, u16);
 
-struct LruNode {
-    key: CacheKey,
-    mask: CachedIconMask,
-    bytes: usize,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-const ENTRY_OVERHEAD: usize =
-    std::mem::size_of::<Option<LruNode>>() + std::mem::size_of::<(CacheKey, usize)>();
-
 /// Per-process bounded 1 MB LRU cache for Font Awesome icon masks.
 pub struct IconCache {
-    nodes: Vec<Option<LruNode>>,
-    free: Vec<usize>,
-    index: HashMap<CacheKey, usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-    bytes: usize,
-    max_bytes: usize,
+    masks: Lru<CacheKey, CachedIconMask>,
     parsed_paths: HashMap<IconName, ParsedSvg>,
     filler: PathFiller,
     mask_scratch: AlphaMask,
@@ -730,9 +713,9 @@ pub struct IconCache {
 impl std::fmt::Debug for IconCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IconCache")
-            .field("entries", &self.index.len())
-            .field("bytes", &self.bytes)
-            .field("max_bytes", &self.max_bytes)
+            .field("entries", &self.masks.len())
+            .field("bytes", &self.masks.bytes())
+            .field("max_bytes", &self.masks.budget())
             .finish_non_exhaustive()
     }
 }
@@ -750,13 +733,7 @@ impl IconCache {
 
     pub fn with_budget(max_bytes: usize) -> Self {
         Self {
-            nodes: Vec::new(),
-            free: Vec::new(),
-            index: HashMap::new(),
-            head: None,
-            tail: None,
-            bytes: 0,
-            max_bytes,
+            masks: Lru::new(max_bytes),
             parsed_paths: HashMap::new(),
             filler: PathFiller::new(),
             mask_scratch: AlphaMask::default(),
@@ -764,28 +741,19 @@ impl IconCache {
     }
 
     pub fn cache_bytes(&self) -> usize {
-        self.bytes
+        self.masks.bytes()
     }
 
     pub fn cache_budget(&self) -> usize {
-        self.max_bytes
+        self.masks.budget()
     }
 
     pub fn cached_icons(&self) -> usize {
-        self.index.len()
+        self.masks.len()
     }
 
     pub fn set_budget(&mut self, max_bytes: usize) {
-        self.max_bytes = max_bytes;
-        while self.bytes > self.max_bytes {
-            if !self.evict_lru() {
-                break;
-            }
-        }
-        if self.index.is_empty() {
-            self.nodes.clear();
-            self.free.clear();
-        }
+        self.masks.set_budget(max_bytes);
     }
 
     /// Returns (and caches) a square `px_size × px_size` alpha mask for `icon`,
@@ -863,112 +831,12 @@ impl IconCache {
     }
 
     fn get(&mut self, key: &CacheKey) -> Option<CachedIconMask> {
-        let slot = *self.index.get(key)?;
-        self.promote(slot);
-        Some(self.nodes[slot].as_ref()?.mask.clone())
+        self.masks.get(key).cloned()
     }
 
     fn insert(&mut self, key: CacheKey, mask: CachedIconMask) {
-        if let Some(&slot) = self.index.get(&key) {
-            self.promote(slot);
-            return;
-        }
-        let entry_bytes = mask.alpha.len() + ENTRY_OVERHEAD;
-        if entry_bytes > self.max_bytes {
-            return;
-        }
-        while self.bytes + entry_bytes > self.max_bytes {
-            if !self.evict_lru() {
-                break;
-            }
-        }
-        let old_head = self.head;
-        let node = LruNode {
-            key,
-            mask,
-            bytes: entry_bytes,
-            prev: None,
-            next: old_head,
-        };
-        let slot = if let Some(free_slot) = self.free.pop() {
-            self.nodes[free_slot] = Some(node);
-            free_slot
-        } else {
-            let new_slot = self.nodes.len();
-            self.nodes.push(Some(node));
-            new_slot
-        };
-        if let Some(h) = old_head
-            && let Some(head_node) = self.nodes[h].as_mut()
-        {
-            head_node.prev = Some(slot);
-        }
-        self.head = Some(slot);
-        if self.tail.is_none() {
-            self.tail = Some(slot);
-        }
-        self.index.insert(key, slot);
-        self.bytes += entry_bytes;
-    }
-
-    fn promote(&mut self, slot: usize) {
-        if self.head == Some(slot) {
-            return;
-        }
-        let Some(node) = self.nodes[slot].as_ref() else {
-            return;
-        };
-        let prev = node.prev;
-        let next = node.next;
-
-        if let Some(p) = prev
-            && let Some(prev_node) = self.nodes[p].as_mut()
-        {
-            prev_node.next = next;
-        }
-        if let Some(n) = next
-            && let Some(next_node) = self.nodes[n].as_mut()
-        {
-            next_node.prev = prev;
-        } else {
-            self.tail = prev;
-        }
-
-        let old_head = self.head;
-        if let Some(node) = self.nodes[slot].as_mut() {
-            node.prev = None;
-            node.next = old_head;
-        }
-        if let Some(h) = old_head
-            && let Some(head_node) = self.nodes[h].as_mut()
-        {
-            head_node.prev = Some(slot);
-        }
-        self.head = Some(slot);
-        if self.tail.is_none() {
-            self.tail = Some(slot);
-        }
-    }
-
-    fn evict_lru(&mut self) -> bool {
-        let Some(slot) = self.tail else {
-            return false;
-        };
-        let Some(node) = self.nodes[slot].take() else {
-            return false;
-        };
-        self.index.remove(&node.key);
-        self.bytes = self.bytes.saturating_sub(node.bytes);
-        self.free.push(slot);
-        self.tail = node.prev;
-        if let Some(p) = node.prev
-            && let Some(prev_node) = self.nodes[p].as_mut()
-        {
-            prev_node.next = None;
-        } else {
-            self.head = None;
-        }
-        true
+        let bytes = mask.alpha.len();
+        self.masks.insert(key, mask, bytes);
     }
 }
 
@@ -1033,7 +901,7 @@ mod tests {
 
         let mut mask = AlphaMask::new(80, 60);
         let mut filler = PathFiller::new();
-        filler.fill_mask(&path, &mut mask);
+        filler.fill_mask_transformed(&path, Transform2D::IDENTITY, &mut mask);
         assert!(mask.pixels().iter().any(|&a| a > 0));
 
         // Verify compact scientific notation and negative numbers without whitespace.
@@ -1057,7 +925,7 @@ mod tests {
     #[test]
     fn icon_cache_enforces_one_megabyte_budget_and_lru_order() {
         // Tight budget test for LRU eviction order.
-        let entry_size = 32 * 32 + ENTRY_OVERHEAD;
+        let entry_size = 32 * 32 + Lru::<CacheKey, CachedIconMask>::ENTRY_OVERHEAD;
         let mut tight = IconCache::with_budget(entry_size * 2);
         tight.rasterize(IconName::Folder, 32);
         tight.rasterize(IconName::Terminal, 32);
@@ -1068,18 +936,18 @@ mod tests {
         assert_eq!(tight.cached_icons(), 2);
         assert!(
             tight
-                .index
-                .contains_key(&(IconKey::Builtin(IconName::Folder), 32))
+                .masks
+                .contains(&(IconKey::Builtin(IconName::Folder), 32))
         );
         assert!(
             tight
-                .index
-                .contains_key(&(IconKey::Builtin(IconName::Gear), 32))
+                .masks
+                .contains(&(IconKey::Builtin(IconName::Gear), 32))
         );
         assert!(
             !tight
-                .index
-                .contains_key(&(IconKey::Builtin(IconName::Terminal), 32))
+                .masks
+                .contains(&(IconKey::Builtin(IconName::Terminal), 32))
         );
 
         // Stress full budget with large sizes across all icons.

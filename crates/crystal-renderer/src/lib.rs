@@ -13,11 +13,15 @@ mod font;
 mod glass;
 mod image;
 mod jpeg;
+mod lru;
+pub mod motion;
 mod path;
 mod picture;
 mod rect;
 mod shape;
 mod shaper;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_font;
 mod theme;
 pub use bidi::BaseDirection;
 pub(crate) use blend::{
@@ -27,7 +31,7 @@ pub(crate) use blend::{
 pub use blend::{over, rgba};
 pub use blur_cache::BlurCache;
 pub(crate) use blur_cache::HARD_BLUR_CACHE_ENTRIES;
-pub use canvas::{Axis, Canvas};
+pub use canvas::Canvas;
 pub(crate) use coverage::{CornerMask, full_span, rounded_coverage};
 pub use decoration::{DecorationControl, DecorationLayout, WindowState};
 pub use font::{
@@ -42,6 +46,7 @@ pub use image::{
     ArgbImage, Frame, decode_png, downscale_argb_box, encode_png, frame_delay, open_png,
     scale_argb_contain, scale_argb_cover, scale_pixels,
 };
+pub use lru::Lru;
 pub use path::{AlphaMask, CornerRadii, InnerStroke, Path, PathFiller, Transform2D};
 pub use picture::{Orientation, Picture, PictureFormat, Placement, decode_picture};
 pub use rect::Rect;

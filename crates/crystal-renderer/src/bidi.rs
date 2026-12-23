@@ -3,6 +3,7 @@
 //! Computes paragraph base direction, resolves embedding levels, reorders visual
 //! runs, and mirrors paired brackets in RTL runs. Pure-LTR strings take a fast
 //! path with no extra work.
+use crate::shaper::is_nonspacing_mark;
 
 /// Requested paragraph base direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -236,46 +237,8 @@ pub(crate) fn bidi_class(ch: char) -> BidiClass {
         0x2028 => BidiClass::WS,
         0x2029 => BidiClass::B,
 
-        // Combining Diacritical Marks & Variation Selectors (NSM)
-        0x0300..=0x036F
-        | 0x0483..=0x0489
-        | 0x0591..=0x05BD
-        | 0x05BF
-        | 0x05C1..=0x05C2
-        | 0x05C4..=0x05C5
-        | 0x05C7
-        | 0x0610..=0x061A
-        | 0x064B..=0x065F
-        | 0x0670
-        | 0x06D6..=0x06DC
-        | 0x06DF..=0x06E4
-        | 0x06E7..=0x06E8
-        | 0x06EA..=0x06ED
-        | 0x0711
-        | 0x0730..=0x074A
-        | 0x07A6..=0x07B0
-        | 0x0816..=0x0819
-        | 0x081B..=0x0823
-        | 0x0825..=0x0827
-        | 0x0829..=0x082D
-        | 0x0859..=0x085B
-        | 0x08D3..=0x08E1
-        | 0x08E3..=0x0902
-        | 0x093A
-        | 0x093C
-        | 0x0941..=0x0948
-        | 0x094D
-        | 0x0951..=0x0957
-        | 0x0962..=0x0963
-        | 0x0E31
-        | 0x0E34..=0x0E3A
-        | 0x0E47..=0x0E4E
-        | 0x1AB0..=0x1AFF
-        | 0x1DC0..=0x1DFF
-        | 0x20D0..=0x20FF
-        | 0xFE00..=0xFE0F
-        | 0xFE20..=0xFE2F
-        | 0xE0100..=0xE01EF => BidiClass::NSM,
+        // Combining marks and variation selectors.
+        _ if is_nonspacing_mark(ch) => BidiClass::NSM,
 
         // Hebrew (R)
         0x0590..=0x05FF | 0xFB1D..=0xFB4F => BidiClass::R,

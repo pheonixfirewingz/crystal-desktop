@@ -584,184 +584,28 @@ impl TextEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crystal_renderer::test_font::{TestFont, single_substitution_gsub};
 
     fn test_ttf_with_tnum() -> Vec<u8> {
-        fn u16_be(out: &mut Vec<u8>, v: u16) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-        fn i16_be(out: &mut Vec<u8>, v: i16) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-        fn u32_be(out: &mut Vec<u8>, v: u32) {
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-
-        // Codepoints: ' ' (0x20 -> 1), '0' (0x30 -> 2), '1' (0x31 -> 3),
-        // 'a' (0x61 -> 4), 'b' (0x62 -> 5), 'w' (0x77 -> 6), '…' (0x2026 -> 7),
-        // tabular '0' -> 8, tabular '1' -> 9.
-        let mut cmap = Vec::new();
-        u16_be(&mut cmap, 0);
-        u16_be(&mut cmap, 1);
-        u16_be(&mut cmap, 3);
-        u16_be(&mut cmap, 1);
-        u32_be(&mut cmap, 12);
-        let codes: [(u16, u16); 8] = [
-            (0x0020, 1),
-            (0x0030, 2),
-            (0x0031, 3),
-            (0x0061, 4),
-            (0x0062, 5),
-            (0x0077, 6),
-            (0x2026, 7),
-            (0xFFFF, 0),
-        ];
-        let seg_count = codes.len() as u16;
-        u16_be(&mut cmap, 4);
-        u16_be(&mut cmap, 16 + seg_count * 8);
-        u16_be(&mut cmap, 0);
-        u16_be(&mut cmap, seg_count * 2);
-        u16_be(&mut cmap, 16);
-        u16_be(&mut cmap, 3);
-        u16_be(&mut cmap, seg_count * 2 - 16);
-        for &(cp, _) in &codes {
-            u16_be(&mut cmap, cp);
-        }
-        u16_be(&mut cmap, 0);
-        for &(cp, _) in &codes {
-            u16_be(&mut cmap, cp);
-        }
-        for &(cp, gid) in &codes {
-            let delta = if cp == 0xFFFF {
-                1i16
-            } else {
-                (gid as i32 - cp as i32) as i16
-            };
-            i16_be(&mut cmap, delta);
-        }
-        for _ in &codes {
-            u16_be(&mut cmap, 0);
-        }
-
-        let mut head = Vec::new();
-        u16_be(&mut head, 1);
-        u16_be(&mut head, 0);
-        u32_be(&mut head, 0x0001_0000);
-        u32_be(&mut head, 0);
-        u32_be(&mut head, 0x5F0F_3CF5);
-        u16_be(&mut head, 0x0003);
-        u16_be(&mut head, 1000);
-        head.extend_from_slice(&[0; 16]);
-        i16_be(&mut head, 0);
-        i16_be(&mut head, 0);
-        i16_be(&mut head, 700);
-        i16_be(&mut head, 700);
-        u16_be(&mut head, 0);
-        u16_be(&mut head, 8);
-        i16_be(&mut head, 2);
-        i16_be(&mut head, 1);
-        i16_be(&mut head, 0);
-
-        let mut hhea = Vec::new();
-        u16_be(&mut hhea, 1);
-        u16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 800);
-        i16_be(&mut hhea, -200);
-        i16_be(&mut hhea, 0);
-        u16_be(&mut hhea, 900);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 900);
-        i16_be(&mut hhea, 1);
-        i16_be(&mut hhea, 0);
-        i16_be(&mut hhea, 0);
-        hhea.extend_from_slice(&[0; 8]);
-        i16_be(&mut hhea, 0);
-        u16_be(&mut hhea, 10);
-
-        let mut hmtx = Vec::new();
-        // 0:.notdef(500), 1:' '(300), 2:'0'(650), 3:'1'(350), 4:'a'(500), 5:'b'(500),
-        // 6:'w'(800), 7:'…'(800), 8:tnum0(550), 9:tnum1(550)
-        for adv in [500u16, 300, 650, 350, 500, 500, 800, 800, 550, 550] {
-            u16_be(&mut hmtx, adv);
-            i16_be(&mut hmtx, 0);
-        }
-
-        let mut maxp = Vec::new();
-        u32_be(&mut maxp, 0x0001_0000);
-        u16_be(&mut maxp, 10);
-        maxp.resize(32, 0);
-
-        let loca = vec![0u8; 11 * 4];
-        let glyf = vec![0u8; 4];
-
-        let mut gsub = Vec::new();
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 0);
-        u16_be(&mut gsub, 10);
-        u16_be(&mut gsub, 30);
-        u16_be(&mut gsub, 44);
-        u16_be(&mut gsub, 1);
-        gsub.extend_from_slice(b"DFLT");
-        u16_be(&mut gsub, 8);
-        u16_be(&mut gsub, 4);
-        u16_be(&mut gsub, 0);
-        u16_be(&mut gsub, 0);
-        u16_be(&mut gsub, 0xFFFF);
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 0);
-        u16_be(&mut gsub, 1);
-        gsub.extend_from_slice(b"tnum");
-        u16_be(&mut gsub, 8);
-        u16_be(&mut gsub, 0);
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 0);
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 4);
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 0);
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 8);
-        u16_be(&mut gsub, 2);
-        u16_be(&mut gsub, 10);
-        u16_be(&mut gsub, 2);
-        u16_be(&mut gsub, 8);
-        u16_be(&mut gsub, 9);
-        u16_be(&mut gsub, 1);
-        u16_be(&mut gsub, 2);
-        u16_be(&mut gsub, 2);
-        u16_be(&mut gsub, 3);
-
-        let tables: [(&[u8; 4], Vec<u8>); 8] = [
-            (b"GSUB", gsub),
-            (b"cmap", cmap),
-            (b"glyf", glyf),
-            (b"head", head),
-            (b"hhea", hhea),
-            (b"hmtx", hmtx),
-            (b"loca", loca),
-            (b"maxp", maxp),
-        ];
-        let mut sfnt = Vec::new();
-        u32_be(&mut sfnt, 0x0001_0000);
-        u16_be(&mut sfnt, tables.len() as u16);
-        u16_be(&mut sfnt, 128);
-        u16_be(&mut sfnt, 3);
-        u16_be(&mut sfnt, 0);
-        let mut offset = 12 + tables.len() * 16;
-        for (tag, data) in &tables {
-            sfnt.extend_from_slice(*tag);
-            u32_be(&mut sfnt, 0);
-            u32_be(&mut sfnt, offset as u32);
-            u32_be(&mut sfnt, data.len() as u32);
-            offset += (data.len() + 3) & !3;
-        }
-        for (_, data) in &tables {
-            sfnt.extend_from_slice(data);
-            while sfnt.len() % 4 != 0 {
-                sfnt.push(0);
-            }
-        }
-        sfnt
+        // Glyphs: ' ' 1, '0' 2, '1' 3, 'a' 4, 'b' 5, 'w' 6, '…' 7,
+        // tabular '0' 8, tabular '1' 9.
+        TestFont::new(
+            &[
+                (0x0020, 1),
+                (0x0030, 2),
+                (0x0031, 3),
+                (0x0061, 4),
+                (0x0062, 5),
+                (0x0077, 6),
+                (0x2026, 7),
+            ],
+            &[500, 300, 650, 350, 500, 500, 800, 800, 550, 550],
+        )
+        .with_table(
+            *b"GSUB",
+            single_substitution_gsub(*b"tnum", &[(2, 8), (3, 9)]),
+        )
+        .build()
     }
 
     #[test]
