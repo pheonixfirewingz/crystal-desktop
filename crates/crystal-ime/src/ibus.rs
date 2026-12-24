@@ -8,10 +8,10 @@ use crate::engine::{
     Candidates, ContentType, Engine, Event, HINT_AUTO_CAPITALIZATION, HINT_COMPLETION,
     HINT_LOWERCASE, HINT_SENSITIVE_DATA, HINT_SPELLCHECK, HINT_TITLECASE, HINT_UPPERCASE,
     PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_TERMINAL, PURPOSE_TIME, PageDirection, Preedit, Reply,
-    byte_of_char, chars_before, owner_changed,
+    byte_of_char, chars_before, context_path, engine_bus, not_running, owner_changed,
 };
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
-use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
+use crystal_ui::dbus::{Bus, Kind, Message, Value};
 use std::io;
 use std::time::Duration;
 
@@ -320,13 +320,7 @@ fn ibus_address() -> io::Result<String> {
 
 impl Ibus {
     pub fn open() -> io::Result<Self> {
-        let mut bus = Bus::open(BusKind::Session)?;
-        bus.add_match(&format!(
-            "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{SERVICE}'"
-        ))?;
-        bus.add_match(&format!(
-            "type='signal',sender='{SERVICE}',interface='{CONTEXT_INTERFACE}'"
-        ))?;
+        let bus = engine_bus(SERVICE, CONTEXT_INTERFACE)?;
         let mut ibus = Self {
             bus,
             context: None,
@@ -349,11 +343,7 @@ impl Ibus {
     }
 
     fn created(&mut self, reply: &Message) -> io::Result<()> {
-        let path =
-            reply.args.first().and_then(Value::as_str).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "no input context path")
-            })?;
-        self.context = Some(path.to_owned());
+        self.context = Some(context_path(reply)?);
         self.shown = Shown::default();
         self.call("SetCapabilities", &[Value::U32(CAPABILITIES)])
     }
@@ -428,10 +418,7 @@ impl Engine for Ibus {
         release: bool,
     ) -> io::Result<u32> {
         let Some(path) = self.context.as_deref() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "IBus is not running",
-            ));
+            return Err(not_running("IBus"));
         };
         let state = if release { state | RELEASE_MASK } else { state };
         self.bus.call(

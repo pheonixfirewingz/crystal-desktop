@@ -419,10 +419,18 @@ fn from_file(path: &Path) -> Option<AppLogo> {
 /// installed. Returns `None` cleanly if `rsvg-convert` is unavailable.
 fn from_svg_file(path: &Path) -> Option<AppLogo> {
     let size = LOGO_PIXELS.to_string();
-    let mut child = crystal_sys::process::spawn(
+    logo_from_helper(
         Command::new("rsvg-convert")
             .args(["-w", &size, "-h", &size, "--keep-aspect-ratio"])
-            .arg(path)
+            .arg(path),
+    )
+}
+
+/// Runs `command` and decodes the image it writes to stdout, or `None`
+/// when it fails, is missing, or writes more than [`MAX_ICON_BYTES`].
+fn logo_from_helper(command: &mut Command) -> Option<AppLogo> {
+    let mut child = crystal_sys::process::spawn(
+        command
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped()),
@@ -876,29 +884,14 @@ fn from_appimage(path: &Path) -> Option<AppLogo> {
 }
 
 fn unsquashfs_cat_logo(path: &Path, offset: u64, member: &str) -> Option<AppLogo> {
-    let mut child = crystal_sys::process::spawn(
+    logo_from_helper(
         Command::new("unsquashfs")
             .arg("-o")
             .arg(offset.to_string())
             .arg("-cat")
             .arg(path)
-            .arg(member)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped()),
+            .arg(member),
     )
-    .ok()?;
-    let mut bytes = Vec::new();
-    let stdout = child.stdout.take()?;
-    let read_ok = stdout
-        .take(MAX_ICON_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .is_ok();
-    let status = child.wait().ok()?;
-    if !read_ok || !status.success() || bytes.len() > MAX_ICON_BYTES {
-        return None;
-    }
-    from_bytes(&bytes)
 }
 
 fn unsquashfs_symlink_target(path: &Path, offset: u64, member: &str) -> Option<String> {

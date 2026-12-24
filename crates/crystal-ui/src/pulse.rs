@@ -376,14 +376,30 @@ fn set_default(command: u32, name: &str) -> io::Result<()> {
 /// Sets a source's loudest channel to `percent` (0–150) of normal volume,
 /// keeping its balance.
 pub fn set_source_volume(source: &AudioDevice, percent: u32) -> io::Result<()> {
-    let volumes = scaled_volumes(&source.volumes, percent);
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_node_volumes(source.index, &volumes).is_ok()
+    set_device_percent(
+        COMMAND_SET_SOURCE_VOLUME,
+        source.index,
+        &source.volumes,
+        percent,
+        crystal_sys::alsa::set_capture_volume,
+    )
+}
+
+/// Scales a sink's or source's channels so the loudest is at `percent`,
+/// through PipeWire, else PulseAudio `command`, else `alsa`.
+fn set_device_percent(
+    command: u32,
+    index: u32,
+    volumes: &[u32],
+    percent: u32,
+    alsa: fn(u32, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    let volumes = scaled_volumes(volumes, percent);
+    if crate::pipewire::is_available() && crate::pipewire::set_node_volumes(index, &volumes).is_ok()
     {
         return Ok(());
     }
-    set_device_volumes(COMMAND_SET_SOURCE_VOLUME, source.index, &volumes)
-        .or_else(|_| crystal_sys::alsa::set_capture_volume(source.index, percent))
+    set_device_volumes(command, index, &volumes).or_else(|_| alsa(index, percent))
 }
 
 /// Moves a sink's balance to `balance` (−100 left … 100 right). A sink
@@ -464,35 +480,42 @@ pub fn set_card_profile(card: &Card, profile: &str) -> io::Result<()> {
 }
 
 pub fn set_source_muted(source: &AudioDevice, muted: bool) -> io::Result<()> {
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_node_muted(source.index, muted).is_ok()
-    {
-        return Ok(());
-    }
-    with_control(|client| {
-        let mut request = Tags::command(COMMAND_SET_SOURCE_MUTE, client.next_tag());
-        request.u32(source.index);
-        request.null_string();
-        request.boolean(muted);
-        client.request_ack(request)
-    })
-    .or_else(|_| crystal_sys::alsa::set_capture_muted(source.index, muted))
+    set_device_muted(
+        COMMAND_SET_SOURCE_MUTE,
+        source.index,
+        muted,
+        crystal_sys::alsa::set_capture_muted,
+    )
 }
 
 pub fn set_muted(state: &SinkState, muted: bool) -> io::Result<()> {
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_node_muted(state.index, muted).is_ok()
-    {
+    set_device_muted(
+        COMMAND_SET_SINK_MUTE,
+        state.index,
+        muted,
+        crystal_sys::alsa::set_playback_muted,
+    )
+}
+
+/// Mutes a sink or source through PipeWire, else PulseAudio `command`,
+/// else `alsa`.
+fn set_device_muted(
+    command: u32,
+    index: u32,
+    muted: bool,
+    alsa: fn(u32, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    if crate::pipewire::is_available() && crate::pipewire::set_node_muted(index, muted).is_ok() {
         return Ok(());
     }
     with_control(|client| {
-        let mut request = Tags::command(COMMAND_SET_SINK_MUTE, client.next_tag());
-        request.u32(state.index);
+        let mut request = Tags::command(command, client.next_tag());
+        request.u32(index);
         request.null_string();
         request.boolean(muted);
         client.request_ack(request)
     })
-    .or_else(|_| crystal_sys::alsa::set_playback_muted(state.index, muted))
+    .or_else(|_| alsa(index, muted))
 }
 
 /// The raw channel volume for `percent` (0–150) of normal.
@@ -504,14 +527,13 @@ pub fn percent_volume(percent: u32) -> u32 {
 /// Sets the sink's loudest channel to `percent` (0–150) of normal volume,
 /// keeping its balance.
 pub fn set_volume(state: &SinkState, percent: u32) -> io::Result<()> {
-    let volumes = scaled_volumes(&state.volumes, percent);
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_node_volumes(state.index, &volumes).is_ok()
-    {
-        return Ok(());
-    }
-    set_device_volumes(COMMAND_SET_SINK_VOLUME, state.index, &volumes)
-        .or_else(|_| crystal_sys::alsa::set_playback_volume(state.index, percent))
+    set_device_percent(
+        COMMAND_SET_SINK_VOLUME,
+        state.index,
+        &state.volumes,
+        percent,
+        crystal_sys::alsa::set_playback_volume,
+    )
 }
 
 /// Plays the cached sample `name` on the default sink, first uploading

@@ -135,10 +135,24 @@ fn is_appimage_fuse_helper(cmd_bytes: &[u8]) -> bool {
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("appimage"))
 }
 
+/// Most processes a sample lists.
+const MAX_PROCESSES: usize = 4096;
+
+/// Each `/proc/<pid>` directory and its pid, from at most twice
+/// [`MAX_PROCESSES`] entries.
+fn proc_dirs() -> io::Result<impl Iterator<Item = (u32, std::path::PathBuf)>> {
+    Ok(std::fs::read_dir("/proc")?
+        .flatten()
+        .take(MAX_PROCESSES * 2)
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            Some((pid, entry.path()))
+        }))
+}
+
 /// The calling user's processes. Bounded: a sample never reads more than
 /// `MAX_PROCESSES` entries, and processes that exit mid-scan are skipped.
 pub fn processes() -> io::Result<Vec<ProcessUsage>> {
-    const MAX_PROCESSES: usize = 4096;
     let uid = super::process::user_id().to_string();
     let mut list = Vec::new();
     let mut buf = String::with_capacity(2048);
@@ -146,18 +160,7 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
     let mut rollup_buf = String::with_capacity(512);
     let mut cmd_bytes = Vec::with_capacity(256);
 
-    for entry in std::fs::read_dir("/proc")?
-        .flatten()
-        .take(MAX_PROCESSES * 2)
-    {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let path = entry.path();
+    for (pid, path) in proc_dirs()? {
         if read_into_string(&path.join("status"), &mut buf).is_err() {
             continue;
         }
@@ -225,7 +228,6 @@ fn format_cmdline(bytes: &[u8]) -> String {
 /// across `/proc` entries and only opens `/proc/<pid>/io` for the current
 /// user's processes (avoiding hundreds of guaranteed `EACCES` syscalls).
 pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
-    const MAX_PROCESSES: usize = 4096;
     let my_uid = super::process::user_id();
     let mut list = Vec::with_capacity(256);
     let mut status_buf = String::with_capacity(2048);
@@ -235,18 +237,7 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
     let mut cgroup_buf = String::with_capacity(128);
     let mut cmd_bytes = Vec::with_capacity(256);
 
-    for entry in std::fs::read_dir("/proc")?
-        .flatten()
-        .take(MAX_PROCESSES * 2)
-    {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let path = entry.path();
+    for (pid, path) in proc_dirs()? {
         if read_into_string(&path.join("status"), &mut status_buf).is_err() {
             continue;
         }

@@ -111,7 +111,8 @@ pub(super) fn send_nonblocking(stream: &UnixStream, bytes: &[u8]) -> io::Result<
     unsafe { send_message(stream, bytes, std::ptr::null_mut(), 0, flags) }
 }
 
-pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
+/// The peer's credentials (`SO_PEERCRED`), when it has a process.
+fn peer_cred(stream: &UnixStream) -> Option<ffi::Ucred> {
     let mut cred = ffi::Ucred {
         pid: 0,
         uid: 0,
@@ -129,28 +130,15 @@ pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
         )
     }
     .is_ok();
-    (ok && len as usize == size_of::<ffi::Ucred>() && cred.pid > 0).then_some(cred.pid as u32)
+    (ok && len as usize == size_of::<ffi::Ucred>() && cred.pid > 0).then_some(cred)
+}
+
+pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    peer_cred(stream).map(|cred| cred.pid as u32)
 }
 
 pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
-    let mut cred = ffi::Ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = size_of::<ffi::Ucred>() as u32;
-    // SAFETY: cred is writable and len holds its byte size.
-    let ok = unsafe {
-        ffi::getsockopt(
-            stream.as_raw_fd(),
-            ffi::SOL_SOCKET,
-            ffi::SO_PEERCRED,
-            (&mut cred as *mut ffi::Ucred).cast(),
-            &mut len,
-        )
-    }
-    .is_ok();
-    (ok && len as usize == size_of::<ffi::Ucred>() && cred.pid > 0).then_some(cred.uid)
+    peer_cred(stream).map(|cred| cred.uid)
 }
 
 pub fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<usize> {

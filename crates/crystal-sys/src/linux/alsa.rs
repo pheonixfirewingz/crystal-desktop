@@ -337,40 +337,48 @@ pub fn cards() -> io::Result<Vec<MixerCard>> {
     Ok(out)
 }
 
-pub fn set_playback_volume(card: u32, percent: u32) -> io::Result<()> {
+/// Opens `card` for writing and gives `write` its first mixer element
+/// among `preferred` (or else named `* {suffix}`).
+fn write_elem(
+    card: u32,
+    preferred: &[&str],
+    suffix: &str,
+    write: impl FnOnce(i32, ElemId) -> io::Result<()>,
+) -> io::Result<()> {
     let file = open_control(card, true)?;
     let fd = file.as_raw_fd();
     let elems = list_mixer_elems(fd)?;
-    let id = pick_elem(&elems, PLAYBACK_VOLUMES, "Playback Volume")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ALSA playback volume"))?;
-    write_volume_percent(fd, id, percent)
+    let id = pick_elem(&elems, preferred, suffix).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no ALSA {}", suffix.to_lowercase()),
+        )
+    })?;
+    write(fd, id)
+}
+
+pub fn set_playback_volume(card: u32, percent: u32) -> io::Result<()> {
+    write_elem(card, PLAYBACK_VOLUMES, "Playback Volume", |fd, id| {
+        write_volume_percent(fd, id, percent)
+    })
 }
 
 pub fn set_playback_muted(card: u32, muted: bool) -> io::Result<()> {
-    let file = open_control(card, true)?;
-    let fd = file.as_raw_fd();
-    let elems = list_mixer_elems(fd)?;
-    let id = pick_elem(&elems, PLAYBACK_SWITCHES, "Playback Switch")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ALSA playback switch"))?;
-    write_muted(fd, id, muted)
+    write_elem(card, PLAYBACK_SWITCHES, "Playback Switch", |fd, id| {
+        write_muted(fd, id, muted)
+    })
 }
 
 pub fn set_capture_volume(card: u32, percent: u32) -> io::Result<()> {
-    let file = open_control(card, true)?;
-    let fd = file.as_raw_fd();
-    let elems = list_mixer_elems(fd)?;
-    let id = pick_elem(&elems, CAPTURE_VOLUMES, "Capture Volume")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ALSA capture volume"))?;
-    write_volume_percent(fd, id, percent)
+    write_elem(card, CAPTURE_VOLUMES, "Capture Volume", |fd, id| {
+        write_volume_percent(fd, id, percent)
+    })
 }
 
 pub fn set_capture_muted(card: u32, muted: bool) -> io::Result<()> {
-    let file = open_control(card, true)?;
-    let fd = file.as_raw_fd();
-    let elems = list_mixer_elems(fd)?;
-    let id = pick_elem(&elems, CAPTURE_SWITCHES, "Capture Switch")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no ALSA capture switch"))?;
-    write_muted(fd, id, muted)
+    write_elem(card, CAPTURE_SWITCHES, "Capture Switch", |fd, id| {
+        write_muted(fd, id, muted)
+    })
 }
 
 /// Pollable ALSA control event subscription (`SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS`).

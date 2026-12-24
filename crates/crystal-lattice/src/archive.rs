@@ -499,7 +499,17 @@ struct Progress<'a> {
     reported: u64,
 }
 
-impl Progress<'_> {
+impl<'a> Progress<'a> {
+    fn new(shared: &'a Shared, wake: &'a mut File) -> Self {
+        Self {
+            shared,
+            wake,
+            done_files: 0,
+            done_bytes: 0,
+            reported: 0,
+        }
+    }
+
     fn publish(&mut self, current: Option<&str>) {
         if let Ok(mut snap) = self.shared.snapshot.lock() {
             snap.done_files = self.done_files;
@@ -594,11 +604,12 @@ impl<W: Write> Write for Counted<'_, W> {
     }
 }
 
-/// Copies a file into an archive writer, checksumming and reporting it.
+/// Copies a file into an archive writer, reporting it and checksumming it
+/// into `crc` when given; returns the bytes copied.
 fn copy_file(
-    input: &mut File,
+    input: &mut impl Read,
     output: &mut dyn Write,
-    crc: &mut Crc,
+    mut crc: Option<&mut Crc>,
     progress: &mut Progress<'_>,
 ) -> io::Result<u64> {
     let mut buffer = vec![0u8; 32 * 1024];
@@ -609,7 +620,9 @@ fn copy_file(
         if n == 0 {
             return Ok(size);
         }
-        crc.update(&buffer[..n]);
+        if let Some(crc) = crc.as_deref_mut() {
+            crc.update(&buffer[..n]);
+        }
         output.write_all(&buffer[..n])?;
         size += n as u64;
         progress.bytes(n);
@@ -637,13 +650,7 @@ fn compress_zip(
     let mut offset: u64 = 0;
     let mut central = Vec::new();
     let mut count: u16 = 0;
-    let mut progress = Progress {
-        shared,
-        wake,
-        done_files: 0,
-        done_bytes: 0,
-        reported: 0,
-    };
+    let mut progress = Progress::new(shared, wake);
     walk(
         source,
         super::view::basename(source),
@@ -692,11 +699,11 @@ fn compress_zip(
                 };
                 let size = if deflate {
                     let mut deflater = Deflater::new(&mut sink);
-                    let size = copy_file(&mut input, &mut deflater, &mut crc, &mut progress)?;
+                    let size = copy_file(&mut input, &mut deflater, Some(&mut crc), &mut progress)?;
                     deflater.finish()?;
                     size
                 } else {
-                    copy_file(&mut input, &mut sink, &mut crc, &mut progress)?
+                    copy_file(&mut input, &mut sink, Some(&mut crc), &mut progress)?
                 };
                 let compressed = sink.written;
                 let crc = crc.value();
@@ -812,13 +819,7 @@ fn compress_tar_gz(
         .write(true)
         .open(destination)?;
     let mut gzip = GzipWriter::new(io::BufWriter::new(file))?;
-    let mut progress = Progress {
-        shared,
-        wake,
-        done_files: 0,
-        done_bytes: 0,
-        reported: 0,
-    };
+    let mut progress = Progress::new(shared, wake);
     walk(
         source,
         super::view::basename(source),
@@ -844,18 +845,7 @@ fn compress_tar_gz(
             let size = meta.len();
             gzip.write_all(&tar_header(name, size, mode, mtime, b'0'))?;
             let mut input = File::open(path)?.take(size);
-            let mut buffer = vec![0u8; 32 * 1024];
-            let mut written = 0u64;
-            loop {
-                check_cancelled(progress.shared)?;
-                let n = input.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                gzip.write_all(&buffer[..n])?;
-                written += n as u64;
-                progress.bytes(n);
-            }
+            let written = copy_file(&mut input, &mut gzip, None, &mut progress)?;
             // A file that shrank while being read is padded to its header.
             let pad = (size - written) + (size.div_ceil(512) * 512 - size);
             io::copy(&mut io::repeat(0).take(pad), &mut gzip)?;
@@ -1161,13 +1151,7 @@ fn extract_zip(
         snap.total_bytes = entries.iter().map(|e| e.size).sum();
     }
     wake_ui(wake);
-    let mut progress = Progress {
-        shared,
-        wake,
-        done_files: 0,
-        done_bytes: 0,
-        reported: 0,
-    };
+    let mut progress = Progress::new(shared, wake);
     let mut remaining = limit;
     let mut skipped = 0;
     for entry in entries {

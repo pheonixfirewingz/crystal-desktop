@@ -522,6 +522,71 @@ fn scan_breakdown(cancel: &AtomicBool) -> StorageBreakdown {
     breakdown
 }
 
+/// A regular file or folder [`walk`] found.
+enum Found<'a> {
+    File(&'a Path, &'a fs::Metadata),
+    Dir(&'a Path),
+}
+
+/// Visits regular files and folders under `root` without following
+/// symlinks: at most `max_entries` entries, and folders at most `max_depth`
+/// below `root`. Top-level entries named by `skip` are left out. Returns
+/// whether the walk stopped short (cancelled, too many entries, or folders
+/// too deep), or the error reading `root`.
+fn walk(
+    root: &Path,
+    cancel: &AtomicBool,
+    max_depth: usize,
+    max_entries: usize,
+    skip: impl Fn(&std::ffi::OsStr) -> bool,
+    mut visit: impl FnMut(Found<'_>),
+) -> io::Result<bool> {
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if depth == 0 => return Err(error),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
+            visited += 1;
+            if visited > max_entries {
+                return Ok(true);
+            }
+            if depth == 0 && skip(&entry.file_name()) {
+                continue;
+            }
+            let path = entry.path();
+            // The entry's type needs no `stat`; a file's size does.
+            let meta = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => continue,
+                Ok(kind) if kind.is_dir() => None,
+                Ok(kind) if !kind.is_file() => continue,
+                _ => match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() || meta.is_dir() => Some(meta),
+                    _ => continue,
+                },
+            };
+            if meta.as_ref().is_none_or(fs::Metadata::is_dir) {
+                if depth < max_depth {
+                    visit(Found::Dir(&path));
+                    stack.push((path, depth + 1));
+                } else {
+                    truncated = true;
+                }
+            } else if let Some(meta) = &meta {
+                visit(Found::File(&path, meta));
+            }
+        }
+    }
+    Ok(truncated)
+}
+
 /// Sums regular file sizes under `root` without following symlinks.
 /// Returns `(bytes, truncated)`.
 pub fn dir_size(
@@ -531,66 +596,19 @@ pub fn dir_size(
     max_entries: usize,
 ) -> (u64, bool) {
     let mut total = 0u64;
-    let mut visited = 0usize;
-    let mut truncated = false;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-
-    while let Some((path, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return (total, true);
-        }
-        let Ok(entries) = fs::read_dir(&path) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return (total, true);
-            }
-            visited += 1;
-            if visited > max_entries {
-                truncated = true;
-                return (total, truncated);
-            }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_symlink() {
-                    continue;
-                }
-                if ft.is_dir() {
-                    if depth < max_depth {
-                        stack.push((entry.path(), depth + 1));
-                    } else {
-                        truncated = true;
-                    }
-                    continue;
-                }
-                if ft.is_file() {
-                    if let Ok(meta) = entry.metadata() {
-                        total = total.saturating_add(meta.len());
-                    }
-                    continue;
-                }
-                continue;
-            }
-            let entry_path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_file() {
+    let truncated = walk(
+        root,
+        cancel,
+        max_depth,
+        max_entries,
+        |_| false,
+        |found| {
+            if let Found::File(_, meta) = found {
                 total = total.saturating_add(meta.len());
-            } else if ft.is_dir() {
-                if depth < max_depth {
-                    stack.push((entry_path, depth + 1));
-                } else {
-                    truncated = true;
-                }
             }
-        }
-    }
-    (total, truncated)
+        },
+    );
+    (total, truncated.unwrap_or(false))
 }
 
 /// Permanently removes every item in the user's FreeDesktop Trash.
@@ -707,88 +725,25 @@ pub fn scan_cleanable_temp(cache_root: &Path, cancel: &AtomicBool, now: SystemTi
     let canonical = fs::canonicalize(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
     let in_use = in_use_paths_under(&canonical);
     let mut total = 0u64;
-    let mut visited = 0usize;
-    let mut truncated = false;
-    let mut stack = Vec::new();
-
-    let Ok(top_entries) = fs::read_dir(&canonical) else {
-        return (0, false);
-    };
-    for entry in top_entries.flatten() {
-        if is_protected_cache_entry(&entry.file_name()) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_file() {
-            if is_stale_file(&meta, now) && !in_use.contains(&path) {
+    let truncated = walk(
+        &canonical,
+        cancel,
+        MAX_WALK_DEPTH,
+        MAX_WALK_ENTRIES,
+        is_protected_cache_entry,
+        |found| {
+            if let Found::File(path, meta) = found
+                && is_stale_file(meta, now)
+                && !in_use.contains(path)
+            {
                 total = total.saturating_add(meta.len());
             }
-        } else if ft.is_dir() {
-            stack.push((path, 1usize));
-        }
+        },
+    );
+    match truncated {
+        Ok(truncated) => (total, truncated),
+        Err(_) => (0, false),
     }
-
-    while let Some((dir, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return (total, true);
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return (total, true);
-            }
-            visited += 1;
-            if visited > MAX_WALK_ENTRIES {
-                truncated = true;
-                return (total, truncated);
-            }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_symlink() {
-                    continue;
-                }
-                if ft.is_dir() {
-                    if depth < MAX_WALK_DEPTH {
-                        stack.push((entry.path(), depth + 1));
-                    } else {
-                        truncated = true;
-                    }
-                    continue;
-                }
-                if !ft.is_file() {
-                    continue;
-                }
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_file() {
-                if is_stale_file(&meta, now) && !in_use.contains(&path) {
-                    total = total.saturating_add(meta.len());
-                }
-            } else if ft.is_dir() {
-                if depth < MAX_WALK_DEPTH {
-                    stack.push((path, depth + 1));
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-    }
-    (total, truncated)
 }
 
 /// Removes stale, unused regular files under `cache_root` and prunes empty
@@ -801,70 +756,25 @@ pub fn clean_stale_temp_at(
     let mut removed = 0usize;
     let mut freed = 0u64;
     let mut dirs_to_prune = Vec::new();
-    let mut stack = Vec::new();
-
-    for entry in fs::read_dir(cache_root)? {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if is_protected_cache_entry(&entry.file_name()) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_file() {
-            if is_stale_file(&meta, now)
-                && !in_use.contains(&path)
-                && fs::remove_file(&path).is_ok()
-            {
-                removed += 1;
-                freed = freed.saturating_add(meta.len());
-            }
-        } else if ft.is_dir() {
-            stack.push((path.clone(), 1usize));
-            dirs_to_prune.push(path);
-        }
-    }
-
-    let mut visited = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > MAX_WALK_ENTRIES {
-                break;
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_file() {
-                if is_stale_file(&meta, now)
-                    && !in_use.contains(&path)
-                    && fs::remove_file(&path).is_ok()
+    walk(
+        cache_root,
+        &AtomicBool::new(false),
+        MAX_WALK_DEPTH,
+        MAX_WALK_ENTRIES,
+        is_protected_cache_entry,
+        |found| match found {
+            Found::File(path, meta) => {
+                if is_stale_file(meta, now)
+                    && !in_use.contains(path)
+                    && fs::remove_file(path).is_ok()
                 {
                     removed += 1;
                     freed = freed.saturating_add(meta.len());
                 }
-            } else if ft.is_dir() && depth < MAX_WALK_DEPTH {
-                stack.push((path.clone(), depth + 1));
-                dirs_to_prune.push(path);
             }
-        }
-    }
-
+            Found::Dir(path) => dirs_to_prune.push(path.to_path_buf()),
+        },
+    )?;
     // Remove now-empty subdirectories bottom-up (`remove_dir` fails harmlessly
     // if any live/recent file remains inside).
     for dir in dirs_to_prune.into_iter().rev() {
