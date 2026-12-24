@@ -43,15 +43,17 @@ use crystal_sys::poll::{PollFd, Waker};
 use crystal_ui::apps::AppEntry;
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use crystal_ui::event::{Breakpoint, Key, KeyEvent};
-use crystal_ui::geom::{Insets, Radii, Size};
+use crystal_ui::geom::Size;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row};
+use crystal_ui::layout::{Align, Justify, Row};
 use crystal_ui::text::TextStyle;
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Button, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, Icon, Label,
+    Button, EditorPointer, FieldBox, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter,
+    Icon, Label, TextField,
 };
+use crystal_ui::{Redraw, UpdateCx};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -315,6 +317,8 @@ enum PortalCommand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PortalDialogMsg {
     File(FileChooserMsg),
+    /// A click or drag in a save dialog's name field.
+    SaveName(EditorPointer),
     AppChooser(AppChooserMsg),
     AccessGrant,
     AccessDeny,
@@ -327,7 +331,8 @@ pub enum PortalDialog {
         handle: String,
         chooser: Box<FileChooser>,
         kind: FileChooserKind,
-        save_name: String,
+        /// The typed file name (save dialogs only).
+        save_name: TextField,
     },
     AppChooser(Box<AppChooserDialog>),
     Access(AccessRequest),
@@ -337,8 +342,8 @@ pub enum PortalDialog {
 impl PortalDialog {
     pub fn from_file_request(req: FileChooserRequest) -> Self {
         let save_name = match &req.kind {
-            FileChooserKind::Save { current_name } => current_name.clone(),
-            _ => String::new(),
+            FileChooserKind::Save { current_name } => save_name_field(current_name),
+            _ => TextField::new(String::new()).with_limit(0),
         };
         let chooser = Box::new(FileChooser::new(
             req.title,
@@ -367,7 +372,9 @@ impl PortalDialog {
         } = self
         {
             chooser.set_ready(match kind {
-                FileChooserKind::Save { .. } => Some(!save_name.trim().is_empty()),
+                FileChooserKind::Save { .. } => {
+                    Some(!save_name.with_text(|name| name.trim().is_empty()))
+                }
                 FileChooserKind::SaveFiles { .. } | FileChooserKind::Open { directory: true } => {
                     Some(true)
                 }
@@ -426,29 +433,28 @@ impl PortalDialog {
                 save_name,
                 ..
             } => {
-                let mut changed = false;
-                for ch in text.chars() {
-                    if !ch.is_control() && ch != '/' && save_name.len() < 255 {
-                        save_name.push(ch);
-                        changed = true;
-                    }
-                }
-                changed
+                let line = text.split(['\r', '\n']).next().unwrap_or_default();
+                let name: String = line
+                    .chars()
+                    .filter(|&ch| !ch.is_control() && ch != '/')
+                    .collect();
+                save_name.paste(&name).changed
             }
             _ => false,
         }
     }
 
-    pub fn key(&mut self, event: &KeyEvent) -> DialogOutcome {
-        let outcome = self.key_inner(event);
+    /// `cx` carries the clipboard for the text fields.
+    pub fn key(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> DialogOutcome {
+        let outcome = self.key_inner(event, cx);
         self.sync_ready();
         outcome
     }
 
-    fn key_inner(&mut self, event: &KeyEvent) -> DialogOutcome {
+    fn key_inner(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> DialogOutcome {
         match self {
             Self::AppChooser(dialog) => {
-                let outcome = dialog.key(event);
+                let outcome = dialog.key(event, cx);
                 app_chooser_outcome(dialog, outcome)
             }
             Self::Print(dialog) => {
@@ -472,33 +478,33 @@ impl PortalDialog {
                 kind,
                 save_name,
             } => {
-                if matches!(kind, FileChooserKind::Save { .. })
-                    && event.key == Key::Backspace
-                    && save_name.pop().is_some()
-                {
-                    return DialogOutcome::Changed;
-                }
-                if matches!(kind, FileChooserKind::Save { .. })
-                    && !event.modifiers.ctrl
-                    && !event.modifiers.alt
-                    && let Some(ch) = event.text
-                    && !ch.is_control()
-                    && ch != '/'
-                    && save_name.len() < 255
-                {
-                    save_name.push(ch);
-                    return DialogOutcome::Changed;
-                }
-                if matches!(kind, FileChooserKind::Save { .. }) && event.key == Key::Enter {
-                    let name = if save_name.trim().is_empty() {
-                        "untitled"
-                    } else {
-                        save_name.trim()
-                    };
-                    return DialogOutcome::FilePicked {
-                        handle: handle.clone(),
-                        paths: Some(vec![chooser.dir().join(name)]),
-                    };
+                if matches!(kind, FileChooserKind::Save { .. }) {
+                    if event.key == Key::Enter {
+                        return DialogOutcome::FilePicked {
+                            handle: handle.clone(),
+                            paths: Some(vec![save_path(chooser, save_name)]),
+                        };
+                    }
+                    // A slash would leave the chosen folder.
+                    if event.text == Some('/') && !event.modifiers.ctrl {
+                        return DialogOutcome::Unchanged;
+                    }
+                    // The list keeps Up, Down, paging, Escape and Ctrl+H,
+                    // and Backspace on an empty name (up a folder).
+                    let list_key = matches!(
+                        event.key,
+                        Key::Escape | Key::Up | Key::Down | Key::PageUp | Key::PageDown
+                    ) || (event.modifiers.ctrl
+                        && event.mapped.is_some_and(|c| c.eq_ignore_ascii_case(&'h')))
+                        || (event.key == Key::Backspace && save_name.with_text(str::is_empty));
+                    if !list_key {
+                        let result = save_name.key(event, cx);
+                        return if result.redraw {
+                            DialogOutcome::Changed
+                        } else {
+                            DialogOutcome::Unchanged
+                        };
+                    }
                 }
                 if matches!(kind, FileChooserKind::Open { directory: true })
                     && event.key == Key::Enter
@@ -545,14 +551,9 @@ impl PortalDialog {
                             };
                         }
                         FileChooserKind::Save { .. } => {
-                            let name = if save_name.trim().is_empty() {
-                                "untitled"
-                            } else {
-                                save_name.trim()
-                            };
                             return DialogOutcome::FilePicked {
                                 handle: handle.clone(),
-                                paths: Some(vec![chooser.dir().join(name)]),
+                                paths: Some(vec![save_path(chooser, save_name)]),
                             };
                         }
                         FileChooserKind::SaveFiles { files } => {
@@ -581,6 +582,20 @@ impl PortalDialog {
                 let ev = chooser.update(fmsg);
                 map_chooser_event(handle, chooser, kind, save_name, ev)
             }
+            (
+                Self::FileChooser {
+                    kind: FileChooserKind::Save { .. },
+                    save_name,
+                    ..
+                },
+                PortalDialogMsg::SaveName(event),
+            ) => {
+                if save_name.pointer(event, false) == Redraw::None {
+                    DialogOutcome::Unchanged
+                } else {
+                    DialogOutcome::Changed
+                }
+            }
             (Self::AppChooser(dialog), PortalDialogMsg::AppChooser(msg)) => {
                 let outcome = dialog.update(msg);
                 app_chooser_outcome(dialog, outcome)
@@ -607,9 +622,11 @@ impl PortalDialog {
         breakpoint: Breakpoint,
     ) -> Node<M> {
         match self {
-            Self::AppChooser(dialog) => {
-                dialog.view(viewport, |msg| M::from(PortalDialogMsg::AppChooser(msg)))
-            }
+            Self::AppChooser(dialog) => dialog.view(
+                viewport,
+                |msg| M::from(PortalDialogMsg::AppChooser(msg)),
+                |event| M::from(PortalDialogMsg::AppChooser(AppChooserMsg::Query(event))),
+            ),
             Self::Print(dialog) => {
                 dialog.view(viewport, |msg| M::from(PortalDialogMsg::Print(msg)))
             }
@@ -619,47 +636,15 @@ impl PortalDialog {
                 save_name,
                 ..
             } => {
-                let inner: Node<M> = chooser.view(viewport, breakpoint);
-                if matches!(kind, FileChooserKind::Save { .. }) {
-                    let display = if save_name.is_empty() {
-                        "Type filename…"
-                    } else {
-                        save_name.as_str()
-                    };
-                    let color = if save_name.is_empty() {
-                        ColorToken::Text3
-                    } else {
-                        ColorToken::Text
-                    };
-                    let bar = Node::panel_box(
-                        PanelBox::new(Node::row(
-                            Row::new(vec![
-                                Node::label(
-                                    Label::new("Save as:")
-                                        .with_style(TextStyle::body())
-                                        .with_color(ColorToken::Text2),
-                                ),
-                                Node::label(
-                                    Label::new(display)
-                                        .with_style(TextStyle::body())
-                                        .with_color(color),
-                                ),
-                            ])
-                            .with_gap(10.0)
-                            .with_align(Align::Center),
-                        ))
-                        .with_glass(WidgetGlass::Glass { floating: true })
-                        .with_radii(Radii::uniform(12.0))
-                        .with_padding(Insets::xy(14.0, 10.0)),
-                    );
-                    Node::column(
-                        Column::new(vec![inner, bar])
-                            .with_gap(8.0)
-                            .with_align(Align::Center),
+                let name = matches!(kind, FileChooserKind::Save { .. }).then(|| {
+                    FieldBox::new(
+                        save_name.node_with(|event| M::from(PortalDialogMsg::SaveName(event))),
                     )
-                } else {
-                    inner
-                }
+                    .placeholder(save_name, "untitled")
+                    .focused(true)
+                    .node()
+                });
+                chooser.view_with(viewport, breakpoint, name)
             }
             Self::Access(req) => {
                 let mut rows: Vec<Node<M>> = vec![
@@ -750,11 +735,34 @@ fn print_outcome(dialog: &PrintDialog, outcome: PrintOutcome) -> DialogOutcome {
     }
 }
 
+/// Longest file name a save dialog takes, in bytes (Linux `NAME_MAX`).
+const MAX_SAVE_NAME: usize = 255;
+
+/// A focused name field holding `name`, with the caret at its end.
+fn save_name_field(name: &str) -> TextField {
+    let field = TextField::new(name.to_owned()).with_limit(MAX_SAVE_NAME);
+    let end = field.with_text(str::len);
+    let _ = field.set_selection(end, end);
+    field.set_focus(true);
+    field
+}
+
+/// Where a save dialog saves: the typed name (or "untitled") in the
+/// chooser's folder.
+fn save_path(chooser: &FileChooser, save_name: &TextField) -> PathBuf {
+    save_name.with_text(|name| {
+        let name = name.trim();
+        chooser
+            .dir()
+            .join(if name.is_empty() { "untitled" } else { name })
+    })
+}
+
 fn map_chooser_event(
     handle: &str,
     chooser: &FileChooser,
     kind: &FileChooserKind,
-    save_name: &mut String,
+    save_name: &mut TextField,
     event: FileChooserEvent,
 ) -> DialogOutcome {
     match event {
@@ -764,7 +772,7 @@ fn map_chooser_event(
                 && let Some(sel) = chooser.selection()
                 && let Some(name) = sel.file_name().and_then(|n| n.to_str())
             {
-                *save_name = name.to_owned();
+                *save_name = save_name_field(name);
             }
             DialogOutcome::Changed
         }
@@ -3035,8 +3043,9 @@ mod tests {
         }));
         assert!(ready(&save));
         let backspace = KeyEvent::new(14, true, Default::default());
+        let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
         for _ in 0.."a.pdf".len() {
-            save.key(&backspace);
+            save.key(&backspace, &mut cx);
         }
         assert!(!ready(&save));
         assert!(save.type_text("b"));
@@ -3047,5 +3056,50 @@ mod tests {
         let open =
             PortalDialog::from_file_request(request(FileChooserKind::Open { directory: false }));
         assert!(!ready(&open));
+    }
+
+    #[test]
+    fn save_name_edits_at_the_caret_and_refuses_slashes() {
+        let mut save = PortalDialog::from_file_request(FileChooserRequest {
+            handle: "/request/2".into(),
+            title: "Save File".into(),
+            accept_label: "Save".into(),
+            start_dir: std::env::temp_dir(),
+            kind: FileChooserKind::Save {
+                current_name: "a.pdf".into(),
+            },
+        });
+        let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
+        let key = |key: Key, text: Option<char>| KeyEvent {
+            code: 0,
+            key,
+            text,
+            pressed: true,
+            mapped: text,
+            modifiers: Default::default(),
+        };
+        let picked = |save: &mut PortalDialog, cx: &mut UpdateCx| match save
+            .key(&key(Key::Enter, None), cx)
+        {
+            DialogOutcome::FilePicked {
+                paths: Some(paths), ..
+            } => paths[0].clone(),
+            other => panic!("{other:?}"),
+        };
+        // The caret starts after the name; Home moves it to the front.
+        assert_eq!(
+            save.key(&key(Key::Home, None), &mut cx),
+            DialogOutcome::Changed
+        );
+        save.key(&key(Key::Raw(0), Some('b')), &mut cx);
+        assert_eq!(
+            save.key(&key(Key::Raw(0), Some('/')), &mut cx),
+            DialogOutcome::Unchanged
+        );
+        assert!(save.type_text("c/d\nignored"));
+        assert_eq!(
+            picked(&mut save, &mut cx),
+            std::env::temp_dir().join("bcda.pdf")
+        );
     }
 }

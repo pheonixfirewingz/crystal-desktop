@@ -52,19 +52,7 @@ pub fn logind_blockers() -> Vec<Blocker> {
     let Ok(mut bus) = Bus::open(BusKind::System) else {
         return Vec::new();
     };
-    let Ok(reply) = bus.call_wait(
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-        "ListInhibitors",
-        &[],
-        Duration::from_secs(1),
-    ) else {
-        return Vec::new();
-    };
-    reply
-        .args
-        .first()
+    crystal_ui::dbus::system::login_inhibitors(&mut bus, Duration::from_secs(1))
         .map(|list| blockers_from_inhibitors(list.items()))
         .unwrap_or_default()
 }

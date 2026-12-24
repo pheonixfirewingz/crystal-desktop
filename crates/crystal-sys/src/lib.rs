@@ -725,6 +725,20 @@ pub mod secret {
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Zeroes `text`'s whole allocation, the spare capacity included, and
+    /// empties it. For callers that may not use `unsafe`.
+    pub fn wipe_text(text: &mut String) {
+        // SAFETY: an empty string is valid UTF-8.
+        wipe(unsafe { text.as_mut_vec() });
+    }
+
+    /// Zeroes the spare capacity past `text`'s length: the bytes an edit
+    /// just shifted out of it.
+    pub fn wipe_spare_text(text: &mut String) {
+        // SAFETY: only bytes past the end change; the text stays UTF-8.
+        wipe_spare(unsafe { text.as_mut_vec() });
+    }
+
     /// Bytes that are wiped when dropped, for text not yet checked.
     struct Wiped(Vec<u8>);
 
@@ -923,6 +937,27 @@ pub mod secret {
             assert!(secret.is_empty() && secret.push_str("wxyz"));
             secret.clear();
             assert!(secret.is_empty());
+        }
+
+        #[test]
+        fn wiping_text_zeroes_its_whole_allocation() {
+            let mut text = String::with_capacity(16);
+            text.push_str("hunter2");
+            text.truncate(3);
+            wipe_spare_text(&mut text);
+            let spare = |text: &mut String| {
+                let (len, capacity, start) = (text.len(), text.capacity(), text.as_ptr());
+                (len..capacity)
+                    // SAFETY: inside the allocation, and every byte past the
+                    // length was just written by a wipe.
+                    .map(|i| unsafe { *start.add(i) })
+                    .collect::<Vec<u8>>()
+            };
+            assert_eq!(text, "hun");
+            assert!(spare(&mut text).iter().all(|&b| b == 0));
+            wipe_text(&mut text);
+            assert!(text.is_empty() && text.capacity() >= 16);
+            assert!(spare(&mut text).iter().all(|&b| b == 0));
         }
 
         #[test]

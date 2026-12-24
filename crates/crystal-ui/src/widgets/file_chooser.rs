@@ -679,6 +679,19 @@ impl FileChooser {
         viewport: Size,
         breakpoint: Breakpoint,
     ) -> Node<M> {
+        self.view_with(viewport, breakpoint, None)
+    }
+
+    /// [`view`](Self::view) with a row above the buttons for a save
+    /// dialog's file name: `name` is the name field (a [`FieldBox`]).
+    ///
+    /// [`FieldBox`]: crate::widgets::FieldBox
+    pub fn view_with<M: Clone + From<FileChooserMsg>>(
+        &self,
+        viewport: Size,
+        breakpoint: Breakpoint,
+        name: Option<Node<M>>,
+    ) -> Node<M> {
         let compact = breakpoint == Breakpoint::Compact;
         let close = Node::icon_button(IconButton::new(IconName::Xmark, "Cancel").with_size(28.0))
             .on_click(M::from(FileChooserMsg::Cancel));
@@ -716,8 +729,11 @@ impl FileChooser {
                 12.0,
             )
         };
-        // Title, toolbar, (compact places,) body, footer, and the gaps.
-        let fixed = 36.0 + 32.0 + 36.0 + if compact { 36.0 + 4.0 * gap } else { 3.0 * gap };
+        // Title, toolbar, (compact places,) body, (name,) footer, and the
+        // gaps.
+        let name_height = if name.is_some() { 36.0 + gap } else { 0.0 };
+        let fixed =
+            36.0 + 32.0 + 36.0 + name_height + if compact { 36.0 + 4.0 * gap } else { 3.0 * gap };
         let body_height = (height - 2.0 * padding - fixed).max(0.0);
         let list = Node::panel_box(
             PanelBox::new(self.list::<M>(body_height - 8.0))
@@ -740,6 +756,20 @@ impl FileChooser {
             )
         };
         children.push(body.fill_width().height_px(body_height));
+        if let Some(name) = name {
+            children.push(
+                Node::row(
+                    Row::new(vec![
+                        Node::label(Label::new("Name").secondary().with_style(TextStyle::body())),
+                        name.grow(1.0),
+                    ])
+                    .with_gap(10.0)
+                    .with_align(Align::Center),
+                )
+                .fill_width()
+                .height_px(36.0),
+            );
+        }
         children.push(self.footer(compact));
         let radius = if compact { 0.0 } else { 18.0 };
         let card = Node::panel_box(
@@ -957,7 +987,7 @@ impl CustomWidget for ThumbnailView {
             height,
         );
         let px = scale.to_physical_rect(shown);
-        canvas.blit_scaled_rounded(
+        canvas.blit_scaled(
             px.x,
             px.y,
             px.width,
@@ -967,6 +997,7 @@ impl CustomWidget for ThumbnailView {
             &t.pixels,
             true,
             scale.to_physical_u32(self.radius),
+            crystal_renderer::RoundCorners::All,
             None,
         );
     }

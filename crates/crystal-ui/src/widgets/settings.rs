@@ -260,14 +260,31 @@ pub fn category<M>(
     .on_click(msg)
 }
 
-pub fn sidebar<M>(content: Node<M>) -> Node<M> {
-    Node::row(Row::new(vec![
-        Node::scroll(Scroll::vertical(content))
+/// Width of a settings-style sidebar (Refract).
+pub const SIDEBAR_WIDTH: f32 = 220.0;
+
+/// A `width`-wide sidebar glass: `content` scrolls, and a vertical divider
+/// closes its trailing edge.
+pub fn sidebar<M>(content: Node<M>, width: f32) -> Node<M> {
+    sidebar_with_footer(content, None, width)
+}
+
+/// [`sidebar`] with `footer` pinned under the scrolling `content`.
+pub fn sidebar_with_footer<M>(content: Node<M>, footer: Option<Node<M>>, width: f32) -> Node<M> {
+    let scroll = Node::scroll(Scroll::vertical(content))
+        .grow(1.0)
+        .fill_height();
+    let rail = match footer {
+        Some(footer) => Node::column(Column::new(vec![scroll, footer]))
             .grow(1.0)
             .fill_height(),
+        None => scroll,
+    };
+    Node::row(Row::new(vec![
+        rail,
         Node::divider(Divider::vertical()).fill_height(),
     ]))
-    .width_px(220.0)
+    .width_px(width)
     .fill_height()
     .glass(WidgetGlass::Sidebar)
 }
@@ -585,7 +602,7 @@ impl crate::widgets::CustomWidget for WallpaperPreview {
     ) {
         let (pixels, tokens) = self.sample();
         let px = scale.to_physical_rect(rect);
-        canvas.blit_scaled_rounded(
+        canvas.blit_scaled(
             px.x,
             px.y,
             px.width,
@@ -595,6 +612,7 @@ impl crate::widgets::CustomWidget for WallpaperPreview {
             pixels,
             false,
             scale.to_physical_u32(10.0),
+            crystal_renderer::RoundCorners::All,
             None,
         );
         if !self.label.is_empty() {

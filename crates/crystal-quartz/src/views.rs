@@ -21,7 +21,7 @@ use crystal_ui::layout::{Align, Column, Grid, Justify, PanelBox, PressStyle, Row
 use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::settings::{category, group, switch, usage_bar};
+use crystal_ui::widgets::settings::{category, group, sidebar_with_footer, switch, usage_bar};
 use crystal_ui::widgets::{
     Button, Chip, Divider, FieldBox, Icon, IconButton, Label, LineGraph, Logo, TextField,
 };
@@ -148,28 +148,13 @@ fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
     let mut content = vec![header];
     content.extend(nav_items);
 
-    let rail = Node::column(Column::new(vec![
-        Node::scroll(Scroll::vertical(
-            Node::column(Column::new(content).with_gap(3.0))
-                .padding(Insets::xy(8.0, 4.0))
-                .fill_width(),
-        ))
-        .grow(1.0)
-        .fill_height(),
-        Node::column(Column::new(vec![crystal_note]))
-            .padding(Insets::all(8.0))
-            .fill_width(),
-    ]))
-    .grow(1.0)
-    .fill_height();
-
-    Node::row(Row::new(vec![
-        rail,
-        Node::divider(Divider::vertical()).fill_height(),
-    ]))
-    .width_px(width)
-    .fill_height()
-    .glass(WidgetGlass::Sidebar)
+    let content = Node::column(Column::new(content).with_gap(3.0))
+        .padding(Insets::xy(8.0, 4.0))
+        .fill_width();
+    let footer = Node::column(Column::new(vec![crystal_note]))
+        .padding(Insets::all(8.0))
+        .fill_width();
+    sidebar_with_footer(content, Some(footer), width)
 }
 
 fn compact_tabs(app: &Quartz) -> Node<Msg> {

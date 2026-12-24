@@ -14,8 +14,8 @@ use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::settings::{
-    PushStack, category, footnote, group, row, sidebar, switch_animated, toolbar, toolbar_back,
-    value,
+    PushStack, SIDEBAR_WIDTH, category, footnote, group, row, sidebar, switch_animated, toolbar,
+    toolbar_back, value,
 };
 use crystal_ui::widgets::{
     Avatar, AvatarCache, Button, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg,
@@ -2581,7 +2581,7 @@ impl App for Refract {
             }
         } else {
             Node::row(Row::new(vec![
-                sidebar(self.navigation(false)).key(ID_SIDEBAR),
+                sidebar(self.navigation(false), SIDEBAR_WIDTH).key(ID_SIDEBAR),
                 detail,
             ]))
             .fill_width()
