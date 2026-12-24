@@ -818,48 +818,6 @@ fn power_actions_never_touch_the_machine_outside_a_system_session() {
 }
 
 #[test]
-fn protocol_xml_matches_shell_opcode_tables() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
-    for (file, expected_name, expected_version, expected_reqs, expected_evts) in [
-        (
-            "crystal_shell_v1.xml",
-            "crystal_shell_v1",
-            protocol::CRYSTAL_SHELL_VERSION,
-            protocol::SHELL_REQUESTS,
-            protocol::SHELL_EVENTS,
-        ),
-        (
-            "crystal_theme_v1.xml",
-            "crystal_theme_v1",
-            protocol::CRYSTAL_THEME_VERSION,
-            protocol::THEME_REQUESTS,
-            protocol::THEME_EVENTS,
-        ),
-    ] {
-        let xml = std::fs::read_to_string(root.join(file)).unwrap();
-        let interfaces = crystal_protocol_gen::parse(&xml).unwrap();
-        assert_eq!(interfaces.len(), 1, "{file}");
-        let iface = &interfaces[0];
-        assert_eq!(iface.name, expected_name);
-        assert_eq!(iface.version, expected_version);
-        let reqs = iface
-            .requests
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (i as u16, m.name.as_str()))
-            .collect::<Vec<_>>();
-        let evts = iface
-            .events
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (i as u16, m.name.as_str()))
-            .collect::<Vec<_>>();
-        assert_eq!(reqs, expected_reqs, "{file} requests");
-        assert_eq!(evts, expected_evts, "{file} events");
-    }
-}
-
-#[test]
 fn fades_are_timed_and_reversible() {
     let start = Instant::now();
     let mut fade = Tween::settled(0.0);

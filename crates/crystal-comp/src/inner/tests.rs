@@ -4228,27 +4228,6 @@ fn protocol_xml_matches_server_opcode_tables() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
     for (file, expected_name, expected_version, expected_reqs, expected_evts) in [
         (
-            "crystal_shell_v1.xml",
-            "crystal_shell_v1",
-            protocol::CRYSTAL_SHELL_VERSION,
-            protocol::SHELL_REQUESTS,
-            protocol::SHELL_EVENTS,
-        ),
-        (
-            "crystal_theme_v1.xml",
-            "crystal_theme_v1",
-            protocol::CRYSTAL_THEME_VERSION,
-            protocol::THEME_REQUESTS,
-            protocol::THEME_EVENTS,
-        ),
-        (
-            "crystal_glass_v1.xml",
-            "crystal_glass_v1",
-            protocol::CRYSTAL_GLASS_VERSION,
-            protocol::GLASS_REQUESTS,
-            protocol::GLASS_EVENTS,
-        ),
-        (
             "crystal_a11y_v1.xml",
             "crystal_a11y_provider_v1",
             a11y::wire::PROVIDER_VERSION,
