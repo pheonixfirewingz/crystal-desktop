@@ -3,6 +3,7 @@
 //! socket that carries frames and descriptors.
 
 pub mod a11y;
+pub mod protocol;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

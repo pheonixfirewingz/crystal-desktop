@@ -7,7 +7,7 @@
 //! claims it just long enough to wipe your prints. Login and unlock use the
 //! prints through `pam_fprintd` (`session/greeter/crystal-fingerprint.pam`).
 
-use crate::admin::Task;
+use crate::page_tasks::PageTasks;
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::{PollFd, Waker};
 use crystal_ui::dbus::{Bus, BusKind, Value};
@@ -124,9 +124,8 @@ struct Enrolment {
 pub struct Fingerprint {
     /// `None` until read; `Some(None)` when there is no reader.
     pub reader: Option<Option<Reader>>,
-    loader: Option<Task<Option<Reader>>>,
+    tasks: PageTasks<Option<Reader>, Result<String, String>>,
     enrolment: Option<Enrolment>,
-    job: Option<Task<Result<String, String>>>,
     pub status: Option<String>,
 }
 
@@ -134,9 +133,8 @@ impl Fingerprint {
     pub fn open() -> Self {
         let mut this = Self {
             reader: None,
-            loader: None,
             enrolment: None,
-            job: None,
+            tasks: PageTasks::new(),
             status: None,
         };
         this.reload();
@@ -144,11 +142,11 @@ impl Fingerprint {
     }
 
     fn reload(&mut self) {
-        self.loader = Task::spawn("refract-fprint", read_reader).ok();
+        self.tasks.load("refract-fprint", read_reader);
     }
 
     pub fn busy(&self) -> bool {
-        self.enrolment.is_some() || self.job.is_some()
+        self.enrolment.is_some() || self.tasks.busy()
     }
 
     /// The running enrolment's progress.
@@ -219,29 +217,27 @@ impl Fingerprint {
         if self.busy() {
             return;
         }
-        self.job = Task::spawn("refract-fprint-delete", || {
+        self.tasks.start("refract-fprint-delete", || {
             delete_all().map_err(|error| error.to_string())
-        })
-        .ok();
+        });
     }
 
     pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 3] {
+        let [loader, job] = self.tasks.fds();
         [
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
+            loader,
+            job,
             self.enrolment.as_ref().map(|e| e.waker.as_fd()),
         ]
     }
 
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(reader) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(reader) = self.tasks.loaded() {
             self.reader = Some(reader);
-            self.loader = None;
             changed = true;
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             self.status = Some(result.unwrap_or_else(|error| error));
             self.reload();
             changed = true;

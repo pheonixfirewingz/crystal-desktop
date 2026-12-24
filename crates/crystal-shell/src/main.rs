@@ -65,123 +65,11 @@ use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub mod protocol {
-    pub const CRYSTAL_SHELL_VERSION: u32 = 1;
-    pub const SHELL_REQ_ACTIVATE: u16 = 0;
-    pub const SHELL_REQ_MINIMIZE: u16 = 1;
-    pub const SHELL_REQ_CLOSE: u16 = 2;
-    pub const SHELL_REQ_MOVE_TO_WORKSPACE: u16 = 3;
-    pub const SHELL_REQ_SET_MAXIMIZED: u16 = 4;
-    pub const SHELL_REQ_SET_FULLSCREEN: u16 = 5;
-    pub const SHELL_REQ_SET_ROLE: u16 = 6;
-    pub const SHELL_REQ_RESERVE_EDGE: u16 = 7;
-    pub const SHELL_REQ_READY: u16 = 8;
-    pub const SHELL_REQ_SET_WORKSPACE: u16 = 9;
-    pub const SHELL_REQ_SET_ACTIVE_PANEL: u16 = 10;
-    pub const SHELL_REQ_SET_POSITION: u16 = 11;
-    pub const SHELL_REQ_LOGOUT: u16 = 12;
-    pub const SHELL_REQ_SET_LAYOUT_MODE: u16 = 13;
-    pub const SHELL_REQ_SET_FLOATING: u16 = 14;
-    pub const SHELL_REQ_CLIPBOARD_PASTE: u16 = 15;
-    pub const SHELL_REQ_CLIPBOARD_PIN: u16 = 16;
-    pub const SHELL_REQ_CLIPBOARD_DELETE: u16 = 17;
-    pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
-    pub const SHELL_REQ_LOCK: u16 = 19;
-    pub const SHELL_REQ_SET_PORTAL_INHIBIT: u16 = 20;
-    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 21;
-    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 22;
-    pub const SHELL_REQ_OPEN_OVERVIEW: u16 = 23;
-    pub const SHELL_REQ_SHOW_DESKTOP: u16 = 24;
-    pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 25;
-    pub const SHELL_REQ_SET_PIP: u16 = 26;
-    pub const SHELL_REQ_SNAP_WINDOW: u16 = 27;
-    pub const SHELL_REQ_SET_LOCK_INFO: u16 = 28;
-
-    pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
-    pub const SHELL_EVT_WINDOW: u16 = 1;
-    pub const SHELL_EVT_STATE: u16 = 2;
-    pub const SHELL_EVT_OPEN_PANEL: u16 = 3;
-    pub const SHELL_EVT_WINDOW_MENU: u16 = 4;
-    pub const SHELL_EVT_CLIPBOARD_CLEAR: u16 = 5;
-    pub const SHELL_EVT_CLIPBOARD_ITEM: u16 = 6;
-    pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
-    pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
-    pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
-    /// Which accessibility consumers read windows (I8 reading indicator).
-    pub const SHELL_EVT_A11Y_READING: u16 = 10;
-    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
-    pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
-    pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
-    pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
-
-    pub const SHELL_REQUESTS: &[(u16, &str)] = &[
-        (SHELL_REQ_ACTIVATE, "activate"),
-        (SHELL_REQ_MINIMIZE, "minimize"),
-        (SHELL_REQ_CLOSE, "close"),
-        (SHELL_REQ_MOVE_TO_WORKSPACE, "move_to_workspace"),
-        (SHELL_REQ_SET_MAXIMIZED, "set_maximized"),
-        (SHELL_REQ_SET_FULLSCREEN, "set_fullscreen"),
-        (SHELL_REQ_SET_ROLE, "set_role"),
-        (SHELL_REQ_RESERVE_EDGE, "reserve_edge"),
-        (SHELL_REQ_READY, "ready"),
-        (SHELL_REQ_SET_WORKSPACE, "set_workspace"),
-        (SHELL_REQ_SET_ACTIVE_PANEL, "set_active_panel"),
-        (SHELL_REQ_SET_POSITION, "set_position"),
-        (SHELL_REQ_LOGOUT, "logout"),
-        (SHELL_REQ_SET_LAYOUT_MODE, "set_layout_mode"),
-        (SHELL_REQ_SET_FLOATING, "set_floating"),
-        (SHELL_REQ_CLIPBOARD_PASTE, "clipboard_paste"),
-        (SHELL_REQ_CLIPBOARD_PIN, "clipboard_pin"),
-        (SHELL_REQ_CLIPBOARD_DELETE, "clipboard_delete"),
-        (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
-        (SHELL_REQ_LOCK, "lock"),
-        (SHELL_REQ_SET_PORTAL_INHIBIT, "set_portal_inhibit"),
-        (SHELL_REQ_REGISTER_SHORTCUT, "register_shortcut"),
-        (SHELL_REQ_UNREGISTER_SHORTCUT, "unregister_shortcut"),
-        (SHELL_REQ_OPEN_OVERVIEW, "open_overview"),
-        (SHELL_REQ_SHOW_DESKTOP, "show_desktop"),
-        (SHELL_REQ_SET_ALWAYS_ON_TOP, "set_always_on_top"),
-        (SHELL_REQ_SET_PIP, "set_pip"),
-        (SHELL_REQ_SNAP_WINDOW, "snap_window"),
-        (SHELL_REQ_SET_LOCK_INFO, "set_lock_info"),
-    ];
-    pub const SHELL_EVENTS: &[(u16, &str)] = &[
-        (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
-        (SHELL_EVT_WINDOW, "window"),
-        (SHELL_EVT_STATE, "state"),
-        (SHELL_EVT_OPEN_PANEL, "open_panel"),
-        (SHELL_EVT_WINDOW_MENU, "window_menu"),
-        (SHELL_EVT_CLIPBOARD_CLEAR, "clipboard_clear"),
-        (SHELL_EVT_CLIPBOARD_ITEM, "clipboard_item"),
-        (SHELL_EVT_WINDOW_ICON, "window_icon"),
-        (SHELL_EVT_MEDIA_KEY, "media_key"),
-        (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
-        (SHELL_EVT_A11Y_READING, "a11y_reading"),
-        (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
-        (SHELL_EVT_SYSTEM_BELL, "system_bell"),
-        (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
-        (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
-    ];
-
-    /// `open_panel` / `set_active_panel` panel numbers.
-    pub const PANEL_START: u32 = 0;
-    pub const PANEL_START_SEARCH: u32 = 1;
-    pub const PANEL_QUICK_SETTINGS: u32 = 2;
-    pub const PANEL_NOTIFICATION_CENTRE: u32 = 3;
-    pub const PANEL_SWITCHER: u32 = 4;
-    pub const PANEL_CLOSE: u32 = 5;
-    pub const PANEL_MENU: u32 = 6;
-    pub const PANEL_USAGE: u32 = 7;
-    pub const PANEL_CLIPBOARD: u32 = 8;
-    pub const PANEL_MODAL: u32 = 9;
+    pub use crystal_wayland::protocol::*;
 
     /// `state.layout` modes.
     pub const LAYOUT_TILING: u32 = 0;
     pub const LAYOUT_FLOATING: u32 = 1;
-
-    /// `state.phone` modes.
-    pub const PHONE_OFF: u32 = 0;
-    pub const PHONE_APP: u32 = 1;
-    pub const PHONE_HOME: u32 = 2;
 
     /// `crystal_shell_v1` surface roles.
     pub const ROLE_WALLPAPER: u32 = 0;
@@ -192,18 +80,6 @@ pub mod protocol {
 
     /// `reserve_edge` edges.
     pub const EDGE_BOTTOM: u32 = 3;
-
-    pub const CRYSTAL_THEME_VERSION: u32 = 2;
-    pub const THEME_REQ_DESTROY: u16 = 0;
-    pub const THEME_EVT_TOKENS: u16 = 0;
-    pub const THEME_EVT_SURFACE_TOKENS: u16 = 1;
-    pub const THEME_EVT_LAYOUT: u16 = 2;
-    pub const THEME_REQUESTS: &[(u16, &str)] = &[(THEME_REQ_DESTROY, "destroy")];
-    pub const THEME_EVENTS: &[(u16, &str)] = &[
-        (THEME_EVT_TOKENS, "tokens"),
-        (THEME_EVT_SURFACE_TOKENS, "surface_tokens"),
-        (THEME_EVT_LAYOUT, "layout"),
-    ];
 }
 
 /// Shell surfaces. The taskbar is the run loop's primary surface.

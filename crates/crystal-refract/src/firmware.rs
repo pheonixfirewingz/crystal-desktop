@@ -7,7 +7,7 @@
 //! downloads the release and the daemon asks Polkit (Crystal's agent) for an
 //! administrator. `--json` turns off every prompt, so no report is uploaded.
 
-use crate::admin::Task;
+use crate::page_tasks::PageTasks;
 use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::{Bus, BusKind, Value};
 use std::process::{Command, Stdio};
@@ -52,8 +52,7 @@ pub struct Snapshot {
 
 pub struct Firmware {
     pub snapshot: Option<Snapshot>,
-    loader: Option<Task<Snapshot>>,
-    job: Option<Task<String>>,
+    tasks: PageTasks<Snapshot, String>,
     /// The device being updated.
     pub installing: Option<String>,
     pub status: Option<String>,
@@ -63,8 +62,7 @@ impl Firmware {
     pub fn open() -> Self {
         let mut this = Self {
             snapshot: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             installing: None,
             status: None,
         };
@@ -74,23 +72,22 @@ impl Firmware {
 
     /// Reads devices and releases; `refresh` fetches new metadata first.
     pub fn load(&mut self, refresh: bool) {
-        if self.loader.is_some() || self.job.is_some() {
+        if self.busy() {
             return;
         }
         if refresh && !self.snapshot.as_ref().is_some_and(|s| s.available) {
             return;
         }
-        self.loader = Task::spawn("refract-fwupd", move || {
+        self.tasks.load("refract-fwupd", move || {
             if refresh {
                 let _ = fwupdmgr(&["refresh"]);
             }
             read_snapshot()
-        })
-        .ok();
+        });
     }
 
     pub fn busy(&self) -> bool {
-        self.loader.is_some() || self.job.is_some()
+        self.tasks.loading() || self.tasks.busy()
     }
 
     pub fn install(&mut self, device_id: String) {
@@ -106,25 +103,21 @@ impl Firmware {
             return;
         };
         self.installing = Some(device_id);
-        self.job = Task::spawn("refract-fwupd-install", move || install(&update)).ok();
+        self.tasks
+            .start("refract-fwupd-install", move || install(&update));
     }
 
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
-        )
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        self.tasks.fds()
     }
 
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(snapshot) = self.tasks.loaded() {
             self.snapshot = Some(snapshot);
-            self.loader = None;
             changed = true;
         }
-        if let Some(message) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(message) = self.tasks.finished() {
             self.installing = None;
             // Empty when the authentication dialog was dismissed.
             self.status = (!message.is_empty()).then_some(message);

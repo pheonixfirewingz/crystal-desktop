@@ -7,11 +7,11 @@
 //! child process is waited on and reaped.
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
-use crystal_sys::poll::Waker;
+use crystal_sys::poll::{PollFd, Waker};
 use crystal_sys::time::now_unix_secs;
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -876,10 +876,16 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
     snapshot
 }
 
+/// Most of a command's stderr kept: its tail, where the error is.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Longest stdout line kept for the progress text; the rest is dropped.
+const MAX_PROGRESS_LINE_BYTES: usize = 4096;
+
 /// Runs a prepared `Command` via `crystal_sys::process::spawn`, optionally
 /// writing one line to stdin (e.g. a `sudo -S` password) before closing it,
 /// streams stdout lines into `progress` (throttled to avoid repaint storms),
-/// captures stderr, and reaps the child process.
+/// captures the tail of stderr, and reaps the child process. Both pipes are
+/// read on this worker, waiting on them together.
 fn run_command_streaming(
     cmd: &mut Command,
     stdin_line: Option<&str>,
@@ -902,35 +908,86 @@ fn run_command_streaming(
         let _ = stdin.write_all(b"\n");
         let _ = stdin.flush();
     }
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = io::Read::read_to_string(&mut stderr, &mut buf);
-            buf
-        })
-    });
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        let mut last_wake: Option<Instant> = None;
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+    let mut stdout = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stderr = Vec::new();
+    let mut line = Vec::new();
+    let mut buffer = vec![0u8; 8192];
+    let mut last_wake: Option<Instant> = None;
+    let mut show = |line: &[u8]| {
+        let line = String::from_utf8_lossy(line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = progress.lock() {
+            *slot = Some(trimmed.chars().take(120).collect());
+        }
+        if last_wake.is_none_or(|woke| woke.elapsed() >= PROGRESS_WAKE_INTERVAL) {
+            waker.wake();
+            last_wake = Some(Instant::now());
+        }
+    };
+    while stdout.is_some() || stderr_pipe.is_some() {
+        let (out_ready, err_ready) = {
+            let mut fds = Vec::with_capacity(2);
+            fds.extend(stdout.as_ref().map(|pipe| PollFd::readable(pipe.as_fd())));
+            fds.extend(
+                stderr_pipe
+                    .as_ref()
+                    .map(|pipe| PollFd::readable(pipe.as_fd())),
+            );
+            crystal_sys::poll::wait(&mut fds, None)?;
+            let mut ready = fds.iter().map(PollFd::is_ready);
+            (
+                stdout.is_some() && ready.next() == Some(true),
+                stderr_pipe.is_some() && ready.next() == Some(true),
+            )
+        };
+        if out_ready && let Some(pipe) = &mut stdout {
+            match read_some(pipe, &mut buffer) {
+                Some(0) | None => {
+                    show(&line);
+                    stdout = None;
+                }
+                Some(n) => {
+                    for &byte in &buffer[..n] {
+                        if byte == b'\n' {
+                            show(&line);
+                            line.clear();
+                        } else if line.len() < MAX_PROGRESS_LINE_BYTES {
+                            line.push(byte);
+                        }
+                    }
+                }
             }
-            if let Ok(mut slot) = progress.lock() {
-                *slot = Some(trimmed.chars().take(120).collect());
-            }
-            if last_wake.is_none_or(|woke| woke.elapsed() >= PROGRESS_WAKE_INTERVAL) {
-                waker.wake();
-                last_wake = Some(Instant::now());
+        }
+        if err_ready && let Some(pipe) = &mut stderr_pipe {
+            match read_some(pipe, &mut buffer) {
+                Some(0) | None => stderr_pipe = None,
+                Some(n) => {
+                    stderr.extend_from_slice(&buffer[..n]);
+                    let excess = stderr.len().saturating_sub(MAX_STDERR_BYTES);
+                    stderr.drain(..excess);
+                }
             }
         }
     }
     let status = child.wait()?;
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     Ok((status.code().unwrap_or(-1), stderr))
+}
+
+/// One read from a pipe poll found ready: the byte count (0 at its end),
+/// or `None` once it failed.
+fn read_some(pipe: &mut impl io::Read, buffer: &mut [u8]) -> Option<usize> {
+    loop {
+        match pipe.read(buffer) {
+            Ok(n) => return Some(n),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 fn run_streaming(
@@ -1353,6 +1410,23 @@ pub fn parse_flatpak_updates(output: &str) -> Vec<PendingUpdate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streams_stdout_and_keeps_the_tail_of_stderr() {
+        let progress = Arc::new(Mutex::new(None));
+        let waker = Arc::new(Waker::new().unwrap());
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "head -c 70000 /dev/zero | tr '\\0' x >&2; echo first; \
+             echo ' last ' ; echo done >&2; exit 3",
+        ]);
+        let (code, stderr) = run_command_streaming(&mut command, None, &progress, &waker).unwrap();
+        assert_eq!(code, 3);
+        assert_eq!(stderr.len(), MAX_STDERR_BYTES);
+        assert!(stderr.ends_with("xxdone\n"));
+        assert_eq!(progress.lock().unwrap().as_deref(), Some("last"));
+    }
 
     #[test]
     fn parses_pacman_installed_and_updates() {

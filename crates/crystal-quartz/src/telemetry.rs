@@ -659,12 +659,10 @@ impl TelemetryState {
         for stat in raw {
             let prev = self.last_disks.get(&stat.name);
             let (read_bps, write_bps, active_percent) = if let Some(prev) = prev {
-                let dr = stat.read_bytes.saturating_sub(prev.read_bytes);
-                let dw = stat.write_bytes.saturating_sub(prev.write_bytes);
                 let dio = stat.io_ms.saturating_sub(prev.io_ms);
                 (
-                    (dr as f64 / elapsed_secs) as u64,
-                    (dw as f64 / elapsed_secs) as u64,
+                    rate(stat.read_bytes, prev.read_bytes, elapsed_secs),
+                    rate(stat.write_bytes, prev.write_bytes, elapsed_secs),
                     ((dio as f64 / (elapsed_secs * 1000.0)) * 100.0).clamp(0.0, 100.0) as f32,
                 )
             } else {
@@ -685,14 +683,10 @@ impl TelemetryState {
             entry.total_read = stat.read_bytes;
             entry.total_write = stat.write_bytes;
             entry.active_percent = active_percent;
-            // Normalize graph against 100 MB/s ceiling or active%
-            let scale_max = (100.0 * 1024.0 * 1024.0) as f32;
-            entry
-                .read_history
-                .push((read_bps as f32 / scale_max).clamp(0.0, 1.0));
-            entry
-                .write_history
-                .push((write_bps as f32 / scale_max).clamp(0.0, 1.0));
+            // Graphs top out at 100 MB/s.
+            let ceiling = 100.0 * 1024.0 * 1024.0;
+            entry.read_history.push(graph_level(read_bps, ceiling));
+            entry.write_history.push(graph_level(write_bps, ceiling));
         }
         self.last_disks = raw.iter().map(|d| (d.name.clone(), d.clone())).collect();
         self.total_disk_bps = total_bps;
@@ -703,11 +697,9 @@ impl TelemetryState {
         for stat in raw {
             let prev = self.last_nets.get(&stat.name);
             let (rx_bps, tx_bps) = if let Some(prev) = prev {
-                let drx = stat.rx_bytes.saturating_sub(prev.rx_bytes);
-                let dtx = stat.tx_bytes.saturating_sub(prev.tx_bytes);
                 (
-                    (drx as f64 / elapsed_secs) as u64,
-                    (dtx as f64 / elapsed_secs) as u64,
+                    rate(stat.rx_bytes, prev.rx_bytes, elapsed_secs),
+                    rate(stat.tx_bytes, prev.tx_bytes, elapsed_secs),
                 )
             } else {
                 (0, 0)
@@ -735,14 +727,10 @@ impl TelemetryState {
             entry.tx_bps = tx_bps;
             entry.total_rx = stat.rx_bytes;
             entry.total_tx = stat.tx_bytes;
-            // Normalize graph against 12.5 MB/s (100 Mbps) dynamic ceiling
-            let scale_max = (12.5 * 1024.0 * 1024.0) as f32;
-            entry
-                .rx_history
-                .push((rx_bps as f32 / scale_max).clamp(0.0, 1.0));
-            entry
-                .tx_history
-                .push((tx_bps as f32 / scale_max).clamp(0.0, 1.0));
+            // Graphs top out at 12.5 MB/s (100 Mbps).
+            let ceiling = 12.5 * 1024.0 * 1024.0;
+            entry.rx_history.push(graph_level(rx_bps, ceiling));
+            entry.tx_history.push(graph_level(tx_bps, ceiling));
         }
         self.last_nets = raw.iter().map(|n| (n.name.clone(), n.clone())).collect();
         self.total_net_bps = total_bps;
@@ -893,6 +881,16 @@ impl TelemetryState {
 
 /// Whether a lower-cased command line is an AppImage's background FUSE mount
 /// daemon (`arg0` ends in `.appimage` and has not `exec`ed into `/.mount_`).
+/// Bytes per second between two readings of a byte counter.
+fn rate(now: u64, before: u64, elapsed_secs: f64) -> u64 {
+    (now.saturating_sub(before) as f64 / elapsed_secs) as u64
+}
+
+/// `bps` as a graph level, full at `ceiling` bytes per second.
+fn graph_level(bps: u64, ceiling: f32) -> f32 {
+    (bps as f32 / ceiling).clamp(0.0, 1.0)
+}
+
 fn is_appimage_mount(lower_cmd: &str) -> bool {
     !lower_cmd.contains("/.mount_")
         && lower_cmd

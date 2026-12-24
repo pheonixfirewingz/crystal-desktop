@@ -12,6 +12,7 @@ mod firmware;
 mod gui;
 mod hardware;
 mod live;
+mod page_tasks;
 mod pages;
 mod power;
 mod printing;

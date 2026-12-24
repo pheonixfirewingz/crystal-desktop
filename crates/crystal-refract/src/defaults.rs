@@ -15,7 +15,8 @@
 //! Defaults are written to `$XDG_CONFIG_HOME/mimeapps.list`, the file every
 //! toolkit and `xdg-open` (and so Lattice) read.
 
-use crate::admin::{self, Task};
+use crate::admin;
+use crate::page_tasks::PageTasks;
 use crystal_config::desktop_entry::{self, DesktopEntry};
 use crystal_sys::fd::BorrowedFd;
 use std::path::PathBuf;
@@ -280,8 +281,7 @@ fn install(role: usize) -> Result<String, String> {
 /// The Default Apps page's live state.
 pub struct Defaults {
     pub snapshot: Option<Snapshot>,
-    loader: Option<Task<Snapshot>>,
-    job: Option<Task<Result<String, String>>>,
+    tasks: PageTasks<Snapshot, Result<String, String>>,
     /// The role being installed.
     pub installing: Option<usize>,
     pub status: Option<String>,
@@ -291,8 +291,7 @@ impl Defaults {
     pub fn open() -> Self {
         let mut this = Self {
             snapshot: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             installing: None,
             status: None,
         };
@@ -301,7 +300,7 @@ impl Defaults {
     }
 
     fn reload(&mut self) {
-        self.loader = Task::spawn("refract-defaults", read_snapshot).ok();
+        self.tasks.load("refract-defaults", read_snapshot);
     }
 
     pub fn set(&mut self, role: usize, app: &str) {
@@ -319,30 +318,25 @@ impl Defaults {
     }
 
     pub fn install(&mut self, role: usize) {
-        if self.job.is_some() || role >= ROLES.len() {
+        if self.tasks.busy() || role >= ROLES.len() {
             return;
         }
         self.installing = Some(role);
         self.status = Some(format!("Installing {}…", ROLES[role].recommended.1));
-        self.job = Task::spawn("refract-install", move || install(role)).ok();
+        self.tasks.start("refract-install", move || install(role));
     }
 
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
-        )
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        self.tasks.fds()
     }
 
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(snapshot) = self.tasks.loaded() {
             self.snapshot = Some(snapshot);
-            self.loader = None;
             changed = true;
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             self.installing = None;
             changed = true;
             self.status = Some(result.unwrap_or_else(|message| message));
