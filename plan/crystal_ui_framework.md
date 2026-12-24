@@ -254,7 +254,8 @@ Built in the order the apps need them:
 | Containers | Group (bubble), Row with label/value/control, Footnote, Card, Hero | Refract |
 | Inputs | Switch, Slider, Select (popup list), Segmented, RadioCards, TextField, TextArea, Swatches | Refract, Beryl |
 | Data | Grid view, List view, SubGroup header (Windows 11 style, collapsible), Gauge, UsageBar, SegmentedBar, SignalBars | Lattice, Refract |
-| Navigation | Sidebar, Toolbar (back/forward, title), Breadcrumb, Tabs (pills and attached), Drawer, PushStack (iOS list → detail) | Lattice, Refract |
+| Navigation | Sidebar, Toolbar (back/forward, title), Breadcrumb, Tabs (pills and attached) and the TabSet model, Drawer, PushStack (iOS list → detail) | Lattice, Refract |
+| Find | FindBar (query, `n / m` count, previous/next/close, optional replace row) | Beryl, Onyx |
 | Overlays | ContextMenu (strip + rows + flyouts), ActionSheet, Popover, Dialog (Properties), Tooltip, Toast/OSD | Lattice |
 | Choosers | FileChooser (Places, breadcrumb, filtered list, image preview), Thumbnail | Refract |
 | Feedback | Focus ring, scroll bars that auto-hide, pressed and hover states | all |
@@ -275,6 +276,29 @@ pub struct Action { label, icon, shortcut, checked, disabled, danger, in_strip, 
   grouped rows, and a separate Cancel. Submenus push with a back row.
 - Long-press (480ms, 8px slop) opens the compact form. The tap that follows
   is swallowed.
+- `MenuState` holds the open menu; the app keeps it as an overlay layer
+  over its view, sends `MenuEvent`s back to it, and acts on the
+  `MenuResult`. The menu is laid out inside the window: it moves to stay
+  in view and scrolls when the window is shorter than it.
+
+### Tabs and find
+
+- `TabSet<T>` holds an app's open tabs: at least one, at most a limit,
+  the active one, and the hovered one. It derefs to a slice, so only
+  `open` and `close` change the count; both keep the active index on the
+  right tab and drop the hover. Closing the last tab is the app's choice
+  (Onyx quits, Beryl opens a fresh scratch tab, Lattice keeps it).
+  `switch_key` maps Ctrl+Tab and Ctrl+PageDown to the next tab and
+  Ctrl+Shift+Tab and Ctrl+PageUp to the previous one. Apps draw the strip
+  with `Tabs`.
+- `FindBar<M>` holds a find bar's query and replace `TextField`s, whether
+  the replace row and match case are on, and the app's matches of any
+  type `M` with the active one. The app finds the matches; the bar steps
+  through them with wrap-around, shows `n / m`, and maps Escape (close),
+  Enter and Shift+Enter (next, previous), Enter in the replace field, and
+  Tab between the fields (`FindBar::key`). `FindBar::view` adds the
+  match-case chip and replace row when asked; `inline` draws it on the
+  window's own glass (Onyx) instead of a panel layer.
 
 ### Navigation patterns
 

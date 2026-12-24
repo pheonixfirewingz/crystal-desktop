@@ -34,7 +34,7 @@ Beryl is a Notepad++-style tabbed text and notes editor.
 | Ctrl+N, Ctrl+T | New scratch tab |
 | Ctrl+O | Open a file with the file chooser, in a tab |
 | Ctrl+W | Close the find bar, else the tab |
-| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab (also Ctrl+PageDown, Ctrl+PageUp) |
 | Ctrl+S | Save (Save As for a scratch tab), with a "Note saved" notification |
 | Ctrl+Shift+S | Save As |
 | Ctrl+F, Ctrl+H | Find, Find and Replace (F3 and Shift+F3 move between matches) |

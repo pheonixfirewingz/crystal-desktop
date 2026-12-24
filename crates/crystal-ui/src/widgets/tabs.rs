@@ -1,8 +1,8 @@
 //! Floating glass pill [`Tabs`] widget (`plan/onyx_design_spec.md`,
-//! "Tab Management").
+//! "Tab Management") and the [`TabSet`] model behind it.
 
 use crate::a11y::{Role, Semantics};
-use crate::event::Breakpoint;
+use crate::event::{Breakpoint, Key, KeyEvent};
 use crate::geom::{Insets, Radii};
 use crate::icon::IconName;
 use crate::layout::{Align, PanelBox, PressStyle, Row, Scroll};
@@ -325,6 +325,176 @@ impl<Msg: Clone> Tabs<Msg> {
     }
 }
 
+/// The open tabs behind a [`Tabs`] strip: at least one and at most
+/// `limit` tabs, the active one, and the hovered one.
+///
+/// It derefs to a slice, so apps index and change tabs in place but only
+/// [`Self::open`] and [`Self::close`] change how many there are. Those
+/// keep the active index on the same tab, or on its neighbour once it is
+/// closed, and drop the hover, whose index may now name another tab.
+#[derive(Clone, Debug)]
+pub struct TabSet<T> {
+    tabs: Vec<T>,
+    active: usize,
+    hovered: Option<usize>,
+    limit: usize,
+}
+
+impl<T> TabSet<T> {
+    /// One tab, the active one. `limit` is at least 1.
+    pub fn new(first: T, limit: usize) -> Self {
+        let limit = limit.max(1);
+        let mut tabs = Vec::with_capacity(limit.min(8));
+        tabs.push(first);
+        Self {
+            tabs,
+            active: 0,
+            hovered: None,
+            limit,
+        }
+    }
+
+    /// Restored tabs, past `limit` dropped, with `active` clamped to them.
+    /// `None` when there are none.
+    pub fn from_vec(mut tabs: Vec<T>, active: usize, limit: usize) -> Option<Self> {
+        let limit = limit.max(1);
+        tabs.truncate(limit);
+        let last = tabs.len().checked_sub(1)?;
+        Some(Self {
+            tabs,
+            active: active.min(last),
+            hovered: None,
+            limit,
+        })
+    }
+
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    pub fn current(&self) -> &T {
+        &self.tabs[self.active]
+    }
+
+    pub fn current_mut(&mut self) -> &mut T {
+        &mut self.tabs[self.active]
+    }
+
+    /// The tab under the pointer, which shows its close button.
+    pub fn hovered(&self) -> Option<usize> {
+        self.hovered
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.tabs.len() >= self.limit
+    }
+
+    /// Adds `tab` after the others and selects it, or hands it back when
+    /// the set is full.
+    pub fn open(&mut self, tab: T) -> Result<usize, T> {
+        if self.is_full() {
+            return Err(tab);
+        }
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.hovered = None;
+        Ok(self.active)
+    }
+
+    /// Selects tab `index`. False when it is already active or not a tab.
+    pub fn select(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() || index == self.active {
+            return false;
+        }
+        self.active = index;
+        true
+    }
+
+    /// Removes tab `index`. The last tab stays: closing it is the app's
+    /// choice (quit, or put a fresh tab in its place).
+    pub fn close(&mut self, index: usize) -> Option<T> {
+        if index >= self.tabs.len() || self.tabs.len() == 1 {
+            return None;
+        }
+        let removed = self.tabs.remove(index);
+        if index < self.active || self.active == self.tabs.len() {
+            self.active -= 1;
+        }
+        self.hovered = None;
+        Some(removed)
+    }
+
+    /// Records the tab under the pointer. True when that changed.
+    pub fn set_hovered(&mut self, hovered: Option<usize>) -> bool {
+        let hovered = hovered.filter(|&index| index < self.tabs.len());
+        if self.hovered == hovered {
+            return false;
+        }
+        self.hovered = hovered;
+        true
+    }
+
+    /// The tab after (or before) the active one, wrapping around.
+    pub fn neighbour(&self, forward: bool) -> usize {
+        let len = self.tabs.len();
+        if forward {
+            (self.active + 1) % len
+        } else {
+            (self.active + len - 1) % len
+        }
+    }
+
+    /// The tab a tab-switching shortcut moves to: Ctrl+Tab and
+    /// Ctrl+PageDown the next, Ctrl+Shift+Tab and Ctrl+PageUp the
+    /// previous, wrapping around. `None` for any other key. With one tab
+    /// it is the active tab, so the shortcut is still taken.
+    pub fn switch_key(&self, key: &KeyEvent) -> Option<usize> {
+        let mods = key.modifiers;
+        if !key.pressed || !mods.ctrl || mods.alt || mods.super_key {
+            return None;
+        }
+        let forward = match key.key {
+            Key::Tab => !mods.shift,
+            Key::PageDown if !mods.shift => true,
+            Key::PageUp if !mods.shift => false,
+            _ => return None,
+        };
+        Some(self.neighbour(forward))
+    }
+}
+
+impl<T> std::ops::Deref for TabSet<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.tabs
+    }
+}
+
+impl<T> std::ops::DerefMut for TabSet<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.tabs
+    }
+}
+
+impl<'a, T> IntoIterator for &'a TabSet<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.tabs.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut TabSet<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.tabs.iter_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +695,64 @@ mod tests {
             assert_eq!(s.pointer_button(PointerButton::Left, false), vec![Msg::New]);
             let _ = Point::ZERO;
         }
+    }
+
+    #[test]
+    fn tab_set_keeps_the_active_tab_through_open_close_and_switch_keys() {
+        use crate::event::Modifiers;
+        let mut set = TabSet::new('a', 3);
+        assert_eq!(set.open('b'), Ok(1));
+        assert_eq!(set.open('c'), Ok(2));
+        assert!(set.is_full());
+        assert_eq!(set.open('d'), Err('d'));
+        assert_eq!((set.active(), *set.current()), (2, 'c'));
+
+        // Closing a tab before the active one keeps the same tab active.
+        assert!(set.select(1));
+        assert!(!set.select(1));
+        assert!(!set.select(9));
+        assert!(set.set_hovered(Some(2)));
+        assert!(!set.set_hovered(Some(2)));
+        assert_eq!(set.close(0), Some('a'));
+        assert_eq!(
+            (set.active(), *set.current(), set.hovered()),
+            (0, 'b', None)
+        );
+        // Closing the active last tab moves to its left neighbour.
+        set.select(1);
+        assert_eq!(set.close(1), Some('c'));
+        assert_eq!((set.active(), *set.current()), (0, 'b'));
+        // The last tab stays.
+        assert_eq!(set.close(0), None);
+        assert_eq!(&*set, &['b']);
+
+        let key = |code, ctrl, shift| {
+            KeyEvent::new(
+                code,
+                true,
+                Modifiers {
+                    ctrl,
+                    shift,
+                    ..Modifiers::default()
+                },
+            )
+        };
+        const TAB: u32 = 15;
+        const PAGE_UP: u32 = 104;
+        const PAGE_DOWN: u32 = 109;
+        assert_eq!(set.switch_key(&key(TAB, true, false)), Some(0));
+        set.open('x').unwrap();
+        set.open('y').unwrap();
+        set.select(0);
+        assert_eq!(set.switch_key(&key(TAB, true, false)), Some(1));
+        assert_eq!(set.switch_key(&key(PAGE_DOWN, true, false)), Some(1));
+        assert_eq!(set.switch_key(&key(TAB, true, true)), Some(2));
+        assert_eq!(set.switch_key(&key(PAGE_UP, true, false)), Some(2));
+        assert_eq!(set.switch_key(&key(TAB, false, false)), None);
+        assert_eq!(set.switch_key(&key(PAGE_UP, true, true)), None);
+
+        let restored = TabSet::from_vec(vec![1, 2, 3, 4], 7, 3).unwrap();
+        assert_eq!((restored.len(), restored.active()), (3, 2));
+        assert!(TabSet::<u8>::from_vec(Vec::new(), 0, 3).is_none());
     }
 }
