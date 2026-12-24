@@ -26,7 +26,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const PREVIEW_SOURCE: u32 = 10;
+/// The window's own sources, numbered clear of [`crate::hardware`]'s.
+const PREVIEW_SOURCE: u32 = 100;
+/// One source per running engine settings window, from here up.
+const ENGINE_SOURCE: u32 = 101;
+/// Engine settings windows open at once.
+const MAX_ENGINE_WINDOWS: usize = 4;
 const SWITCH_DURATION: Duration = Duration::from_millis(150);
 const PAGE_DURATION: Duration = Duration::from_millis(160);
 const PHONE_PUSH_DURATION: Duration = Duration::from_millis(200);
@@ -558,6 +563,9 @@ pub struct Refract {
     /// The active custom wallpaper's thumbnail, held only on the Wallpaper page.
     pub custom_preview: Option<(String, Arc<Thumbnail>)>,
     preview_loader: Option<PreviewLoader>,
+    /// Engine settings windows started from the Keyboard page, each with
+    /// the descriptor that wakes the loop when it exits, to reap it.
+    engine_windows: Vec<(std::process::Child, Option<crystal_sys::fd::OwnedFd>)>,
     dialog: Option<Dialog>,
     /// The dialog's text field (a password field for Wi-Fi).
     field: Option<TextField>,
@@ -632,6 +640,7 @@ impl Refract {
             chooser_target: ChooserTarget::DefaultWallpaper,
             custom_preview: None,
             preview_loader: None,
+            engine_windows: Vec::new(),
             dialog: None,
             field: None,
             form: Vec::new(),
@@ -930,6 +939,12 @@ impl Refract {
         if let Some(power) = &mut self.hardware.power {
             power.start(job);
         }
+    }
+
+    /// Reaps the engine settings windows that closed.
+    fn reap_engine_windows(&mut self) {
+        self.engine_windows
+            .retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
     }
 
     fn sync_power(&mut self) {
@@ -3000,11 +3015,16 @@ impl App for Refract {
                 }
             }
             Msg::OpenEngineSettings(program) => {
+                self.reap_engine_windows();
+                if self.engine_windows.len() >= MAX_ENGINE_WINDOWS {
+                    self.status = Some("Close an open settings window first".into());
+                    return Redraw::View;
+                }
                 let mut command = std::process::Command::new(program);
                 match crystal_sys::process::spawn(&mut command) {
-                    // Reaped when it closes, off the event loop.
-                    Ok(mut child) => {
-                        std::thread::spawn(move || child.wait());
+                    Ok(child) => {
+                        let exited = crystal_sys::process::exit_notifier(&child).ok();
+                        self.engine_windows.push((child, exited));
                     }
                     Err(error) => self.status = Some(format!("Could not open {program}: {error}")),
                 }
@@ -3292,10 +3312,19 @@ impl App for Refract {
         if let Some(loader) = &self.preview_loader {
             sources.push(Source::new(PREVIEW_SOURCE, loader.task.as_fd()));
         }
+        for (id, (_, exited)) in (ENGINE_SOURCE..).zip(&self.engine_windows) {
+            if let Some(exited) = exited {
+                sources.push(Source::new(id, crystal_sys::fd::AsFd::as_fd(exited)));
+            }
+        }
         sources
     }
 
     fn on_source(&mut self, id: u32, _: &mut UpdateCx) -> Redraw {
+        if (ENGINE_SOURCE..ENGINE_SOURCE + MAX_ENGINE_WINDOWS as u32).contains(&id) {
+            self.reap_engine_windows();
+            return Redraw::None;
+        }
         if id == PREVIEW_SOURCE {
             if let Some(thumb) = self.preview_loader.as_ref().and_then(|l| l.task.take())
                 && let Some(loader) = self.preview_loader.take()
