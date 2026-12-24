@@ -7,7 +7,7 @@
 //! it ask again. boltd asks Polkit (Crystal's agent) when it needs an
 //! administrator. Without boltd or Thunderbolt hardware the section hides.
 
-use crate::admin::Task;
+use crate::page_tasks::PageTasks;
 use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::{Bus, BusKind, Value};
 use std::time::Duration;
@@ -68,8 +68,7 @@ pub enum Job {
 pub struct Thunderbolt {
     /// `None` until read; empty without boltd or devices.
     pub devices: Option<Vec<Device>>,
-    loader: Option<Task<Vec<Device>>>,
-    job: Option<Task<Result<String, String>>>,
+    tasks: PageTasks<Vec<Device>, Result<String, String>>,
     pub status: Option<String>,
 }
 
@@ -77,8 +76,7 @@ impl Thunderbolt {
     pub fn open() -> Self {
         let mut this = Self {
             devices: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             status: None,
         };
         this.reload();
@@ -86,44 +84,35 @@ impl Thunderbolt {
     }
 
     fn reload(&mut self) {
-        self.loader = Task::spawn("refract-bolt", read_devices).ok();
+        self.tasks.load("refract-bolt", read_devices);
     }
 
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.tasks.busy()
     }
 
     pub fn start(&mut self, job: Job) {
-        if self.busy() {
-            return;
-        }
-        self.job = Task::spawn("refract-bolt-job", move || {
+        self.tasks.start("refract-bolt-job", move || {
             run_job(job).map_err(|error| match error.kind() {
                 std::io::ErrorKind::PermissionDenied => {
                     "Your account is not allowed to authorize devices".to_owned()
                 }
                 _ => error.to_string(),
             })
-        })
-        .ok();
+        });
     }
 
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
-        )
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        self.tasks.fds()
     }
 
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(devices) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(devices) = self.tasks.loaded() {
             self.devices = Some(devices);
-            self.loader = None;
             changed = true;
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             self.status = Some(result.unwrap_or_else(|error| error));
             self.reload();
             changed = true;

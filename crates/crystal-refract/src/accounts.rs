@@ -7,7 +7,8 @@
 //! promoting accounts, and setting someone else's password, run Crystal's
 //! root helper through Polkit ([`crate::admin::elevate`]).
 
-use crate::admin::{self, Outcome, SecretString, Task};
+use crate::admin::{self, Outcome, SecretString};
+use crate::page_tasks::PageTasks;
 use crystal_sys::fd::BorrowedFd;
 use crystal_sys::users::User;
 use crystal_ui::widgets::Thumbnail;
@@ -380,8 +381,7 @@ fn set_avatar(source: &Path) -> io::Result<()> {
 /// The Users page's live state.
 pub struct Accounts {
     pub snapshot: Option<Snapshot>,
-    loader: Option<Task<Snapshot>>,
-    job: Option<Task<JobResult>>,
+    tasks: PageTasks<Snapshot, JobResult>,
     pub status: Option<String>,
 }
 
@@ -389,8 +389,7 @@ impl Accounts {
     pub fn open() -> Self {
         let mut this = Self {
             snapshot: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             status: None,
         };
         this.reload();
@@ -398,15 +397,15 @@ impl Accounts {
     }
 
     fn reload(&mut self) {
-        self.loader = Task::spawn("refract-accounts", read_snapshot).ok();
+        self.tasks.load("refract-accounts", read_snapshot);
     }
 
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.tasks.busy()
     }
 
     pub fn start(&mut self, job: Job) {
-        if self.job.is_some() {
+        if self.tasks.busy() {
             return;
         }
         if job.needs_admin() && !admin::can_elevate() {
@@ -414,27 +413,23 @@ impl Accounts {
             return;
         }
         self.status = Some("Working…".into());
-        self.job = Task::spawn("refract-account-job", move || run_job(&job)).ok();
+        self.tasks
+            .start("refract-account-job", move || run_job(&job));
     }
 
     /// The loader's and the running job's wakers.
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
-        )
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        self.tasks.fds()
     }
 
     /// Picks up finished work; returns whether anything changed.
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(snapshot) = self.tasks.loaded() {
             self.snapshot = Some(snapshot);
-            self.loader = None;
             changed = true;
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             changed = true;
             match result {
                 JobResult::Done(message) => {

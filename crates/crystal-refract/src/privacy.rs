@@ -9,7 +9,8 @@
 //! flips, and forgets them over the session bus. Everything is read once
 //! when the page opens.
 
-use crate::admin::{self, Reply, SecretString, Task};
+use crate::admin::{self, Reply, SecretString};
+use crate::page_tasks::PageTasks;
 use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::{Bus, BusKind, Value};
 use std::path::{Path, PathBuf};
@@ -432,8 +433,7 @@ pub fn app_label(app: &str) -> String {
 /// The Privacy page's live state.
 pub struct Privacy {
     pub snapshot: Option<Snapshot>,
-    loader: Option<Task<Snapshot>>,
-    job: Option<Task<Result<String, String>>>,
+    tasks: PageTasks<Snapshot, Result<String, String>>,
     pub status: Option<String>,
 }
 
@@ -441,8 +441,7 @@ impl Privacy {
     pub fn open() -> Self {
         let mut this = Self {
             snapshot: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             status: None,
         };
         this.reload();
@@ -450,39 +449,34 @@ impl Privacy {
     }
 
     fn reload(&mut self) {
-        self.loader = Task::spawn("refract-privacy", || Snapshot {
+        self.tasks.load("refract-privacy", || Snapshot {
             volumes: read_volumes(),
             records: read_records(),
-        })
-        .ok();
+        });
     }
 
     pub fn start(&mut self, job: Job) {
-        if self.job.is_some() {
+        if self.tasks.busy() {
             return;
         }
         if matches!(job, Job::DiskPassword { .. }) {
             self.status = Some("Changing the disk password…".into());
         }
-        self.job = Task::spawn("refract-privacy-job", move || run_job(job)).ok();
+        self.tasks
+            .start("refract-privacy-job", move || run_job(job));
     }
 
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
-        )
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        self.tasks.fds()
     }
 
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(snapshot) = self.tasks.loaded() {
             self.snapshot = Some(snapshot);
-            self.loader = None;
             changed = true;
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             changed = true;
             match result {
                 Ok(message) => {
