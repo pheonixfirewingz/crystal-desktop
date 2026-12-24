@@ -984,7 +984,10 @@ mod tests {
 
     #[test]
     fn composite_menus_tabs_and_switches_carry_roles() {
-        use crate::widgets::{TabItem, Tabs, menu, menu_item, settings};
+        use crate::anim::MotionPolicy;
+        use crate::widgets::{
+            MenuAction, MenuAnchor, MenuSpec, MenuState, TabItem, Tabs, settings,
+        };
         let tabs = Tabs::pills(
             vec![
                 TabItem::new(WidgetId::from_str("t1"), "One", Msg::Open),
@@ -995,16 +998,18 @@ mod tests {
         .build(Breakpoint::Desktop)
         .unwrap();
         let tree = tree_of(Node::column(Column::new(vec![
-            menu(
-                vec![menu_item(
-                    Some(IconName::Gear),
-                    "Copy",
-                    Some("Ctrl+C"),
-                    false,
-                    Msg::Save,
-                )],
-                200.0,
-            ),
+            MenuState::new(
+                MenuSpec::new(vec![
+                    MenuAction::new("Copy", Some(IconName::Gear), Msg::Save)
+                        .with_shortcut("Ctrl+C")
+                        .into(),
+                ]),
+                Breakpoint::Desktop,
+                MenuAnchor::Point(Point::ZERO),
+                std::time::Instant::now(),
+                MotionPolicy::default(),
+            )
+            .view(Size::new(400.0, 300.0), |_| Msg::Open),
             tabs,
             settings::switch(true, Msg::Wifi),
         ])));

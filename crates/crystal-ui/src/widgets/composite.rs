@@ -1,7 +1,7 @@
 //! Composite widgets built from pressable [`PanelBox`]es, leaves, and the
 //! layout containers: the popover, Quick Settings toggle tiles and sliders,
-//! layout radio cards, tile grids, list rows, menu rows, and the taskbar's
-//! items.
+//! layout radio cards, tile grids, list rows, the menu separator, and the
+//! taskbar's items.
 
 use crate::a11y::{Role, Semantics};
 use crate::geom::{Insets, Radii, Size};
@@ -14,8 +14,6 @@ use crate::widgets::{AppLogoView, Diagram, DiagramKind, Icon, Indicator, Label, 
 
 /// Popover radius (Start, Quick Settings).
 pub const POPOVER_RADIUS: f32 = 18.0;
-/// Menu radius (context and power menus).
-pub const MENU_RADIUS: f32 = 14.0;
 
 /// A floating glass panel (`.pop.glass`): 18px radius, shadow, and
 /// `padding` on every side. Opening motion (fade with an 8px rise) belongs
@@ -48,64 +46,6 @@ pub fn dialog_card<Msg>(rows: Vec<Node<Msg>>, gap: f32, width: f32, viewport: Si
     )
     .width_px(viewport.width)
     .height_px(viewport.height)
-}
-
-/// A glass context or power menu (`.ctx`): 14px radius, 6px padding, rows
-/// from [`menu_item`].
-pub fn menu<Msg>(rows: Vec<Node<Msg>>, width: f32) -> Node<Msg> {
-    Node::panel_box(
-        PanelBox::new(Node::column(Column::new(rows)))
-            .with_radii(Radii::uniform(MENU_RADIUS))
-            .with_padding(Insets::all(6.0))
-            .with_glass(WidgetGlass::Glass { floating: true }),
-    )
-    .width_px(width)
-    .semantics(Semantics::role(Role::Menu))
-}
-
-/// One 32px menu row: a 16px icon, the label, and an optional shortcut hint
-/// in `text 3`. Destructive rows use `error`.
-pub fn menu_item<Msg>(
-    icon: Option<IconName>,
-    label: &str,
-    hint: Option<&str>,
-    danger: bool,
-    msg: Msg,
-) -> Node<Msg> {
-    let color = if danger {
-        ColorToken::Error
-    } else {
-        ColorToken::Text
-    };
-    let mut children = Vec::new();
-    if let Some(icon) = icon {
-        children.push(Node::icon(
-            Icon::new(icon)
-                .with_size(14.0)
-                .with_box_size(16.0)
-                .with_color(color),
-        ));
-    }
-    children.push(Node::label(Label::new(label).with_color(color)).grow(1.0));
-    if let Some(hint) = hint {
-        children.push(Node::label(
-            Label::new(hint)
-                .with_style(TextStyle::caption())
-                .with_color(ColorToken::Text3),
-        ));
-    }
-    Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(children).with_gap(10.0).with_align(Align::Center),
-        ))
-        .pressable(PressStyle::Hover)
-        .with_radii(Radii::uniform(8.0))
-        .with_padding(Insets::xy(10.0, 0.0)),
-    )
-    .height_px(32.0)
-    .fill_width()
-    .on_click(msg)
-    .semantics(Semantics::role(Role::MenuItem))
 }
 
 /// A thin `edge` rule between menu rows.

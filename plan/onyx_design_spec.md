@@ -26,7 +26,8 @@ Onyx is the official terminal emulator for the Crystal Desktop environment.
 - Each tab owns a Linux pseudoterminal running the configured shell, its own terminal state, and bounded scrollback. Window resizes reach the PTY through `TIOCSWINSZ`.
 - Onyx polls its PTYs in the app's one poll set, with no reader threads, and redraws at most once per compositor frame.
 - Dragging selects cells. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste through the Wayland clipboard; `Ctrl+Shift+F` opens incremental search with highlighted matches.
-- `Ctrl+Shift+T` opens a tab, `Ctrl+Shift+W` closes one, and `Ctrl+Tab` cycles.
+- `Ctrl+Shift+T` opens a tab (at most 16), `Ctrl+Shift+W` closes one, and `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle. `Ctrl+PageUp` and `Ctrl+PageDown` stay with the programs in the terminal.
+- The right-click menu is the shared context menu (an action sheet on phones), drawn inside the window.
 - `--command COMMAND` and `--tabs 1..8` give deterministic sessions for debugging and goldens.
 
 ## Phone

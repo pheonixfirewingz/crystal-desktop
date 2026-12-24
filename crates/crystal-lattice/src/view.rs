@@ -694,9 +694,9 @@ impl Lattice {
                     item
                 })
                 .collect(),
-            self.active,
+            self.tabs.active(),
         )
-        .hovered(self.hovered_tab)
+        .hovered(self.tabs.hovered())
         .drop_target(drop_tab)
         .hide_single(false)
         .on_new(Msg::NewTab(None));

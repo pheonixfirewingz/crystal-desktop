@@ -1,8 +1,8 @@
 //! The `crystal-ui` widgets: leaf widgets (`Label`, `Icon`, `Button`,
 //! `IconButton`, `Chip`, `Divider`, `TextField`, `TextArea`, `LineGraph`,
 //! `PictureView`, `QrView`, `Scrollbar`) and composites built from them
-//! (menus, overlays, notification cards, settings rows, tabs, the file
-//! chooser). Widget families are added here as the apps need them.
+//! (menus, overlays, notification cards, settings rows, tabs, the find
+//! bar, the file chooser). Widget families are added here as the apps need them.
 
 pub mod button;
 pub mod chip;
@@ -12,6 +12,7 @@ pub mod custom;
 pub mod divider;
 mod editor;
 pub mod file_chooser;
+pub mod find_bar;
 pub mod graph;
 pub mod icon;
 pub mod icon_button;
@@ -29,9 +30,9 @@ pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
 pub use composite::{
     AppIcon, MediaControls, MonthDay, app_tile, dialog_card, file_icon, folder_icon,
-    folder_icon_with_halo, icon_chip, list_row, media_card, menu, menu_item, menu_separator,
-    month_grid, popover, radio_cards, section_header, slider_row, status_strip,
-    status_strip_button, taskbar_app, taskbar_button, tile_grid, toggle_tile, workspace_pill,
+    folder_icon_with_halo, icon_chip, list_row, media_card, menu_separator, month_grid, popover,
+    radio_cards, section_header, slider_row, status_strip, status_strip_button, taskbar_app,
+    taskbar_button, tile_grid, toggle_tile, workspace_pill,
 };
 pub use controls::{
     AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,
@@ -43,6 +44,7 @@ pub use editor::{EditResult, EditorPointer, TextArea, TextField, TextStats};
 pub(crate) use editor::{FieldInput, input_field, set_steady_caret};
 pub(crate) use editor::{editor_masked, editor_semantics};
 pub use file_chooser::{FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, Thumbnail};
+pub use find_bar::{FindBar, FindField, FindKey, FindMsgs, FindView, ReplaceMsgs};
 pub use graph::LineGraph;
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonVariant};
@@ -59,7 +61,7 @@ pub use overlays::{Dialog, Drawer, FieldBox, Prompt, Tooltip, prompt_field, reve
 pub use picture::{MAX_ZOOM, MIN_ZOOM, PictureView, Zoom};
 pub use qr::{QrCode, QrView, wifi_join_text};
 pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};
-pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabStyle, Tabs};
+pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabSet, TabStyle, Tabs};
 
 use crate::event::Breakpoint;
 use crate::geom::{Constraints, Point, Rect, Scale, Size};

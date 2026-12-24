@@ -24,7 +24,7 @@ use crystal_ui::{
     userdirs::{self, UserDir},
     widgets::{
         Dialog, Drawer, EditorPointer, InlineRename, MenuAnchor, MenuEvent, MenuResult, MenuState,
-        TextField,
+        TabSet, TextField,
     },
 };
 use files::{Entry, data_home, unique_destination};
@@ -303,9 +303,7 @@ struct Lattice {
     trash: PathBuf,
     /// The XDG user directories that exist, for Places and folder emblems.
     user_dirs: Vec<(UserDir, PathBuf)>,
-    tabs: Vec<TabState>,
-    active: usize,
-    hovered_tab: Option<usize>,
+    tabs: TabSet<TabState>,
     entries: Vec<Entry>,
     selected: Option<PathBuf>,
     layout: Layout,
@@ -355,7 +353,7 @@ struct Lattice {
 
 impl Lattice {
     fn path(&self) -> &Path {
-        &self.tabs[self.active].path
+        &self.tabs.current().path
     }
 
     fn in_trash(&self) -> bool {
@@ -363,15 +361,14 @@ impl Lattice {
     }
 
     fn save_active_tab_state(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.selected = self.selected.clone();
-            tab.scroll = self.scroll;
-            tab.collapsed = self.collapsed;
-        }
+        let tab = self.tabs.current_mut();
+        tab.selected = self.selected.clone();
+        tab.scroll = self.scroll;
+        tab.collapsed = self.collapsed;
     }
 
     fn restore_active_tab(&mut self) -> io::Result<()> {
-        let tab = self.tabs[self.active].clone();
+        let tab = self.tabs.current().clone();
         self.arm_watch();
         self.selected = tab.selected;
         self.reveal = None;
@@ -410,7 +407,7 @@ impl Lattice {
         if self.layout != Layout::Grid {
             return;
         }
-        let folder = self.tabs[self.active].path.clone();
+        let folder = self.tabs.current().path.clone();
         if let Some(thumbs) = &mut self.thumbs {
             thumbs.show(
                 &folder,
@@ -427,14 +424,15 @@ impl Lattice {
             return Err(io::ErrorKind::NotADirectory.into());
         }
         if tab {
-            if self.tabs.len() >= MAX_TABS {
+            if self.tabs.is_full() {
                 return Ok(());
             }
             self.save_active_tab_state();
-            self.tabs.push(TabState::new(path));
-            self.active = self.tabs.len() - 1;
+            if self.tabs.open(TabState::new(path)).is_err() {
+                return Ok(());
+            }
         } else {
-            self.tabs[self.active].path = path;
+            self.tabs.current_mut().path = path;
         }
         self.enter_tab()
     }
@@ -964,27 +962,20 @@ impl Lattice {
             Msg::CompressFormat(format) => self.set_compress_format(format),
             Msg::Select(path) => self.selected = path.filter(|p| p.parent() == Some(self.path())),
             Msg::NewTab(path) => self.navigate(path.unwrap_or_else(|| self.path().into()), true)?,
-            Msg::Tab(index) if index < self.tabs.len() && index != self.active => {
+            Msg::Tab(index) if index < self.tabs.len() && index != self.tabs.active() => {
                 self.save_active_tab_state();
-                self.active = index;
-                self.hovered_tab = None;
+                self.tabs.select(index);
                 self.restore_active_tab()?;
             }
             Msg::CloseTab(index) if self.tabs.len() > 1 && index < self.tabs.len() => {
                 self.save_active_tab_state();
-                self.tabs.remove(index);
-                self.active = self
-                    .active
-                    .saturating_sub(usize::from(index < self.active))
-                    .min(self.tabs.len() - 1);
-                self.hovered_tab = None;
+                self.tabs.close(index);
                 self.restore_active_tab()?;
             }
             Msg::HoverTab(hovered) => {
-                if self.hovered_tab == hovered {
+                if !self.tabs.set_hovered(hovered) {
                     return Ok(Redraw::None);
                 }
-                self.hovered_tab = hovered;
             }
             Msg::DragDown(point) => {
                 if self.rename.is_some() || self.in_trash() {
@@ -1405,6 +1396,11 @@ impl Lattice {
         let modifiers = key.modifiers;
         let selected = self.selected.clone();
         let action = Msg::Action;
+        if self.desktop.is_none()
+            && let Some(next) = self.tabs.switch_key(key)
+        {
+            return Some(Msg::Tab(next));
+        }
         match (key.key, modifiers.ctrl, modifiers.shift, modifiers.alt) {
             (Key::Escape, ..) => Some(Msg::Dismiss),
             (Key::Backspace, false, false, false) if self.desktop.is_none() => {
@@ -1413,19 +1409,7 @@ impl Lattice {
             (Key::Raw(KEY_T), true, false, false) if self.desktop.is_none() => {
                 Some(Msg::NewTab(None))
             }
-            (Key::Raw(KEY_W), true, false, false) => Some(Msg::CloseTab(self.active)),
-            (Key::Tab, true, false, false) | (Key::PageDown, true, false, false)
-                if self.desktop.is_none() && self.tabs.len() > 1 =>
-            {
-                Some(Msg::Tab((self.active + 1) % self.tabs.len()))
-            }
-            (Key::Tab, true, true, false) | (Key::PageUp, true, false, false)
-                if self.desktop.is_none() && self.tabs.len() > 1 =>
-            {
-                Some(Msg::Tab(
-                    (self.active + self.tabs.len() - 1) % self.tabs.len(),
-                ))
-            }
+            (Key::Raw(KEY_W), true, false, false) => Some(Msg::CloseTab(self.tabs.active())),
             (Key::Raw(code @ KEY_1..=KEY_9), true, false, false)
                 if self.desktop.is_none() && !self.tabs.is_empty() =>
             {
@@ -1789,9 +1773,7 @@ fn main() -> io::Result<()> {
         home,
         trash,
         user_dirs,
-        tabs: vec![TabState::new(initial)],
-        active: 0,
-        hovered_tab: None,
+        tabs: TabSet::new(TabState::new(initial), MAX_TABS),
         entries: Vec::new(),
         selected: None,
         layout: Layout::Grid,
@@ -1904,9 +1886,7 @@ mod tests {
             home: home.clone(),
             trash,
             user_dirs: Vec::new(),
-            tabs: vec![TabState::new(home)],
-            active: 0,
-            hovered_tab: None,
+            tabs: TabSet::new(TabState::new(home), MAX_TABS),
             entries: Vec::new(),
             selected: None,
             layout: Layout::Grid,
@@ -2079,7 +2059,7 @@ mod tests {
         app.update(Msg::Group(0), &mut cx);
         app.update(Msg::NewTab(Some(dir_b.clone())), &mut cx);
         assert_eq!(app.tabs.len(), 3);
-        assert_eq!(app.active, 2);
+        assert_eq!(app.tabs.active(), 2);
         assert_eq!(app.path(), dir_b);
 
         // Ctrl+Shift+Tab goes back to tab 1 (dir_a) and restores its scroll, selection, and collapsed state.
@@ -2093,7 +2073,7 @@ mod tests {
             &KeyEvent::new(15, true, ctrl_shift),
             &mut cx,
         );
-        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs.active(), 1);
         assert_eq!(app.path(), dir_a);
         assert_eq!(app.selected, Some(file_a));
         assert_eq!(app.scroll, 42.0);
@@ -2105,14 +2085,14 @@ mod tests {
             ..Modifiers::default()
         };
         app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(2, true, ctrl), &mut cx);
-        assert_eq!(app.active, 0);
+        assert_eq!(app.tabs.active(), 0);
         app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(15, true, ctrl), &mut cx);
-        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs.active(), 1);
 
         // Ctrl+W closes active tab.
         app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(17, true, ctrl), &mut cx);
         assert_eq!(app.tabs.len(), 2);
-        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs.active(), 1);
         assert_eq!(app.path(), dir_b);
 
         let _ = fs::remove_dir_all(&root);
