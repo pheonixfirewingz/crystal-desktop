@@ -2063,11 +2063,19 @@ pub fn run_with_options<A: App>(
             }
         }
 
-        // The focused field's caret blinks without the app.
+        // The focused field's caret blinks without the app. Only the
+        // surface the text input entered is redrawn, when it is known.
         if let Some(field) = widgets::input_field()
             && field.deadline().is_some_and(|due| now >= due)
         {
-            app_redraw = app_redraw.max(field.tick(now));
+            let redraw = field.tick(now);
+            match runtime
+                .text_input_surface()
+                .and_then(|sid| surfaces.get_mut(&sid))
+            {
+                Some(st) => mark_one(st, redraw),
+                None => app_redraw = app_redraw.max(redraw),
+            }
         }
 
         // A configuration read from disk or saved by the app this turn.

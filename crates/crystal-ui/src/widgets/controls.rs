@@ -700,7 +700,7 @@ impl Avatar {
         let disc_px = scale.to_physical_rect(disc);
         if let Some(image) = &self.image {
             let radius = (disc_px.width.min(disc_px.height) / 2).max(1);
-            canvas.blit_scaled_rounded(
+            canvas.blit_scaled(
                 disc_px.x,
                 disc_px.y,
                 disc_px.width,
@@ -710,6 +710,7 @@ impl Avatar {
                 image.pixels(),
                 true,
                 radius,
+                crystal_renderer::RoundCorners::All,
                 None,
             );
             return;

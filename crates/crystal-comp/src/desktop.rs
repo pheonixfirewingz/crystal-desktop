@@ -3533,8 +3533,18 @@ fn draw_titlebar(
             if icon_size == 16 {
                 canvas.blit_argb(glyph_x, glyph_y, 16, 16, pixels);
             } else {
-                canvas.blit_scaled_rounded(
-                    glyph_x, glyph_y, icon_size, icon_size, 16, 16, pixels, true, 0, None,
+                canvas.blit_scaled(
+                    glyph_x,
+                    glyph_y,
+                    icon_size,
+                    icon_size,
+                    16,
+                    16,
+                    pixels,
+                    true,
+                    0,
+                    crystal_renderer::RoundCorners::All,
+                    None,
                 );
             }
         }

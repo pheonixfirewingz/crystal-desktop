@@ -220,6 +220,9 @@ anything themselves.
   come from the font's `tnum` alternates where present.
 - Editing (`TextField`, `TextArea`): caret, selection, clipboard through
   `crystal-ui::client`, word and line motion, undo for the last 100 edits.
+  A password field (`TextField::password`) keeps no undo history, takes
+  no composed text even while shown, and zeroes every buffer it frees;
+  `take_secret` moves its text into a `SecretString` without a copy.
   `node_with(fn(EditorPointer) -> Msg)` builds an editor's node with one
   message for presses and drags (and, multi-line only, the wheel).
   `FieldBox` draws a single-line field's box: the `Window2` fill, an
@@ -328,7 +331,7 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
 - **Composed input and the emoji picker** (`zwp_text_input_v3`): the
   focused `TextArea` or `TextField` (the one last given `set_focus(true)`
   or typed into) is enabled with its caret, its text around the caret, and
-  its kind (multiline; masked fields are passwords and share no text).
+  its kind (multiline; password fields, shown or not, share no text).
   The input method's committed text reaches the app as typed characters
   through `on_key` (deletions as Backspace and Delete), so the app's own
   change handling runs; composed text is drawn underlined at the caret.
@@ -355,8 +358,8 @@ app side.
   The shared builders set it on menus (`Menu`, `MenuItem`), tabs (`TabList`,
   `Tab`), dialogs and prompts (`Dialog`), the scrim (`Dismiss`), switches,
   and toggle tiles (`Toggle`).
-- `Sensitivity::Secret` applies to the whole subtree, and a masked
-  `TextField` is secret automatically. A secret node exports its role, its
+- `Sensitivity::Secret` applies to the whole subtree, and a password
+  `TextField` is secret automatically, also while shown. A secret node exports its role, its
   explicit `Semantics::label`, and its flags. Its widget text is never read
   into a `String`. `Private` is flagged for the compositor to enforce.
 - `CustomWidget::describe` (default `None`) gives a custom widget a label.

@@ -5,11 +5,11 @@
 
 use crate::grab::{Frame, Window};
 use crystal_ui::event::{Key, KeyEvent};
-use crystal_ui::geom::{Insets, Point, Radii, Size};
+use crystal_ui::geom::{Insets, Point, Size};
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row};
+use crystal_ui::layout::{Align, Column, Justify, Row};
 use crystal_ui::text::{FontWeight, TextStyle};
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{Button, Icon, Label, Thumbnail, pill_button};
 use crystal_ui::{App, Redraw, UpdateCx, ViewCx};
@@ -107,27 +107,10 @@ impl Prompt {
     }
 }
 
-fn card(rows: Vec<Node<Msg>>) -> Node<Msg> {
-    Node::column(
-        Column::new(vec![
-            Node::panel_box(
-                PanelBox::new(Node::column(Column::new(rows).with_gap(14.0)).fill_width())
-                    .with_glass(WidgetGlass::Glass { floating: true })
-                    .with_radii(Radii::uniform(16.0))
-                    .with_padding(Insets::all(20.0)),
-            )
-            .fill_width(),
-        ])
-        .with_padding(Insets::all(12.0)),
-    )
-    .fill_width()
-    .fill_height()
-}
-
 impl App for Prompt {
     type Msg = Msg;
 
-    fn view(&self, _: &mut ViewCx<'_, Msg>) -> Node<Msg> {
+    fn view(&self, cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
         let (body, allow) = self.request.wording();
         let mut rows = vec![
             Node::row(
@@ -191,7 +174,9 @@ impl App for Prompt {
             )
             .fill_width(),
         );
-        card(rows)
+        // The window is the dialog: the card spans it less the margin.
+        let viewport = cx.viewport();
+        crystal_ui::widgets::dialog_card(rows, 14.0, viewport.width, viewport)
     }
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {

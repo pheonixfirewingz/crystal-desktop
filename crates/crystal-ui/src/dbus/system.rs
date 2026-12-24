@@ -1,10 +1,13 @@
-//! Small system-bus services: backlight fallback through logind when sysfs
-//! is not writable, and the time zone and network time through timedated.
+//! Small system-bus services: logind (the backlight fallback when sysfs is
+//! not writable, its manager properties, `Can*` answers, inhibitors and
+//! sessions), and the time zone and network time through timedated.
 use super::bus::{Bus, Kind, Message, PROPERTIES, error_of};
 use super::value::Value;
 use std::io;
 
 const LOGIN: &str = "org.freedesktop.login1";
+const LOGIN_PATH: &str = "/org/freedesktop/login1";
+const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
 const TIMEDATE: &str = "org.freedesktop.timedate1";
 const TIMEDATE_PATH: &str = "/org/freedesktop/timedate1";
@@ -41,6 +44,75 @@ pub fn set_brightness(bus: Option<&mut Bus>, percent: u8) -> io::Result<()> {
             .map(|_| ())
         }
     }
+}
+
+/// logind's manager properties (`GetAll`), a dictionary such as
+/// `HandleLidSwitch`. Waits up to `timeout`.
+pub fn login_properties(bus: &mut Bus, timeout: std::time::Duration) -> io::Result<Value> {
+    let reply = bus.call_wait(
+        LOGIN,
+        LOGIN_PATH,
+        PROPERTIES,
+        "GetAll",
+        &[Value::str(MANAGER)],
+        timeout,
+    )?;
+    first_arg(reply)
+}
+
+/// Whether logind answers "yes" to `member`, such as `CanHibernate`.
+/// `false` on "no", "challenge", "na", and on any error.
+pub fn login_can(bus: &mut Bus, member: &str, timeout: std::time::Duration) -> bool {
+    bus.call_wait(LOGIN, LOGIN_PATH, MANAGER, member, &[], timeout)
+        .ok()
+        .and_then(|reply| reply.args.first()?.as_str().map(|answer| answer == "yes"))
+        .unwrap_or(false)
+}
+
+/// logind's `ListInhibitors`: an `a(ssssuu)` array of what, who, why,
+/// mode, uid and pid. Waits up to `timeout`.
+pub fn login_inhibitors(bus: &mut Bus, timeout: std::time::Duration) -> io::Result<Value> {
+    let reply = bus.call_wait(LOGIN, LOGIN_PATH, MANAGER, "ListInhibitors", &[], timeout)?;
+    first_arg(reply)
+}
+
+/// The logind session ID (`Session.Id`) of process `pid`, waiting up to
+/// `timeout` for each of the two calls. `None` when it has none.
+pub fn login_session_id(bus: &mut Bus, pid: u32, timeout: std::time::Duration) -> Option<String> {
+    let reply = bus
+        .call_wait(
+            LOGIN,
+            LOGIN_PATH,
+            MANAGER,
+            "GetSessionByPID",
+            &[Value::U32(pid)],
+            timeout,
+        )
+        .ok()?;
+    let session = reply.args.first().and_then(Value::as_str)?;
+    let id = bus
+        .call_wait(
+            LOGIN,
+            session,
+            PROPERTIES,
+            "Get",
+            &[Value::str(SESSION), Value::str("Id")],
+            timeout,
+        )
+        .ok()?;
+    id.args
+        .first()
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn first_arg(reply: Message) -> io::Result<Value> {
+    reply
+        .args
+        .into_iter()
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty logind reply"))
 }
 
 /// Sets the system time zone through timedated on a connection of its

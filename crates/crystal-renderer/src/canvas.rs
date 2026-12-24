@@ -991,83 +991,14 @@ impl<'a> Canvas<'a> {
 
     /// Draws `source` (`source_width`×`source_height`) scaled into the
     /// `target_width`×`target_height` rectangle at `(x, y)` with bilinear
-    /// sampling and all four corners rounded by `radius`. Opaque (XRGB)
+    /// sampling and the `corners` rounded by `radius`. Opaque (XRGB)
     /// sources are drawn solid; translucent (ARGB) sources composite over
     /// `backdrop` when given. At equal sizes the copy is exact.
     #[expect(
         clippy::too_many_arguments,
         reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
     )]
-    pub fn blit_scaled_rounded(
-        &mut self,
-        x: i32,
-        y: i32,
-        target_width: u32,
-        target_height: u32,
-        source_width: u32,
-        source_height: u32,
-        source: &[u32],
-        argb: bool,
-        radius: u32,
-        backdrop: Option<u32>,
-    ) {
-        self.blit_scaled(
-            x,
-            y,
-            target_width,
-            target_height,
-            source_width,
-            source_height,
-            source,
-            argb,
-            radius,
-            RoundCorners::All,
-            backdrop,
-        );
-    }
-
-    /// Bilinearly scales `source` (`source_width`×`source_height`) into
-    /// `(x, y, target_width, target_height)` with only the bottom corners
-    /// rounded by `radius` (for window buffers scaled to a HiDPI output).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
-    )]
-    pub fn blit_scaled_bottom_rounded(
-        &mut self,
-        x: i32,
-        y: i32,
-        target_width: u32,
-        target_height: u32,
-        source_width: u32,
-        source_height: u32,
-        source: &[u32],
-        argb: bool,
-        radius: u32,
-        backdrop: Option<u32>,
-    ) {
-        self.blit_scaled(
-            x,
-            y,
-            target_width,
-            target_height,
-            source_width,
-            source_height,
-            source,
-            argb,
-            radius,
-            RoundCorners::Bottom,
-            backdrop,
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
-    )]
-    /// The scaled blits: `source` bilinearly scaled into the target
-    /// rectangle with the `corners` rounded by `radius`.
-    fn blit_scaled(
+    pub fn blit_scaled(
         &mut self,
         x: i32,
         y: i32,
@@ -1209,9 +1140,9 @@ impl<'a> Canvas<'a> {
     }
 }
 
-/// Which corners of a scaled blit are rounded.
-#[derive(Clone, Copy)]
-enum RoundCorners {
+/// Which corners of a scaled blit ([`Canvas::blit_scaled`]) are rounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundCorners {
     All,
     /// Window content: the title bar above covers the top corners.
     Bottom,
@@ -1308,7 +1239,7 @@ mod tests {
                             }
                             6 => canvas.blit_resampled_argb(x, y, 7, 5, 13, 9, &source),
                             7 => canvas.blit_scaled_argb(x, y, 21, 15, 13, 9, &source),
-                            8 => canvas.blit_scaled_rounded(
+                            8 => canvas.blit_scaled(
                                 x,
                                 y,
                                 21,
@@ -1318,14 +1249,36 @@ mod tests {
                                 &source,
                                 true,
                                 5,
+                                RoundCorners::All,
                                 Some(0xff_ff_ff_ff),
                             ),
-                            9 => canvas
-                                .blit_scaled_rounded(x, y, 13, 9, 13, 9, &source, false, 4, None),
-                            10 => canvas.blit_scaled_bottom_rounded(
-                                x, y, 21, 15, 13, 9, &source, true, 5, None,
+                            9 => canvas.blit_scaled(
+                                x,
+                                y,
+                                13,
+                                9,
+                                13,
+                                9,
+                                &source,
+                                false,
+                                4,
+                                RoundCorners::All,
+                                None,
                             ),
-                            _ => canvas.blit_scaled_bottom_rounded(
+                            10 => canvas.blit_scaled(
+                                x,
+                                y,
+                                21,
+                                15,
+                                13,
+                                9,
+                                &source,
+                                true,
+                                5,
+                                RoundCorners::Bottom,
+                                None,
+                            ),
+                            _ => canvas.blit_scaled(
                                 x,
                                 y,
                                 9,
@@ -1335,6 +1288,7 @@ mod tests {
                                 &source,
                                 false,
                                 3,
+                                RoundCorners::Bottom,
                                 Some(0x80_40_40_40),
                             ),
                         }

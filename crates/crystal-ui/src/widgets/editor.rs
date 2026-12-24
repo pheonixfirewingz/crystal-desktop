@@ -10,6 +10,7 @@ use crate::theme::{Theme, WidgetGlass, with_alpha_factor};
 use crate::tree::{Node, WidgetState};
 use crate::{Redraw, UpdateCx};
 use crystal_renderer::{Canvas, FontFace, FontMeasure};
+use crystal_sys::secret::SecretString;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
@@ -166,6 +167,9 @@ struct State {
     line_numbers: bool,
     /// Shows every character as a bullet and refuses to copy (passwords).
     masked: bool,
+    /// Holds a secret (a password field, shown or not): keeps no undo
+    /// history, takes no composed text, and zeroes every buffer it frees.
+    secret: bool,
     selection: Selection,
     row_hint: Option<usize>,
     preferred_x: Option<i32>,
@@ -211,6 +215,7 @@ impl State {
             multiline,
             line_numbers: false,
             masked: false,
+            secret: false,
             selection: Selection::default(),
             row_hint: None,
             preferred_x: None,
@@ -452,6 +457,11 @@ impl State {
             self.history_bytes -= redo.bytes();
         }
         self.apply(&change, false);
+        if self.secret {
+            let mut change = change;
+            wipe_change(&mut change);
+            return true;
+        }
         self.history_bytes += change.bytes();
         self.undo.push_back(change);
         // Retain at least the newest edit, including a whole-document replacement.
@@ -480,10 +490,23 @@ impl State {
             let capacity = (self.text.len().saturating_mul(2))
                 .min(self.limit)
                 .max(next_len);
-            self.text.reserve_exact(capacity - self.text.len());
+            if self.secret {
+                // Move to the larger buffer by hand and wipe the old one,
+                // rather than letting the allocator copy and free it.
+                let mut grown = String::with_capacity(capacity.max(32).min(self.limit));
+                grown.push_str(&self.text);
+                let mut old = std::mem::replace(&mut self.text, grown);
+                crystal_sys::secret::wipe_text(&mut old);
+            } else {
+                self.text.reserve_exact(capacity - self.text.len());
+            }
         }
         self.text
             .replace_range(start..start + removed.len(), inserted);
+        if self.secret {
+            // A deletion shifts bytes past the end; zero them.
+            crystal_sys::secret::wipe_spare_text(&mut self.text);
+        }
         // A word may now fit on the preceding visual row.
         let keep = self.checkpoints.partition_point(|&offset| offset < start);
         self.checkpoints.truncate(keep.saturating_sub(1).max(1));
@@ -699,7 +722,7 @@ impl TextArea {
             return Vec::new();
         }
         let state = self.state();
-        if state.masked {
+        if state.masked || state.secret {
             return Vec::new();
         }
         find_matches_in(&state.text, query, case_sensitive)
@@ -746,7 +769,7 @@ impl TextArea {
             return (0, EditResult::default());
         }
         let mut state = self.state();
-        if state.masked {
+        if state.masked || state.secret {
             return (0, EditResult::default());
         }
         let matches = find_matches_in(&state.text, query, case_sensitive);
@@ -1164,7 +1187,7 @@ impl TextArea {
         FieldInput {
             revision: state.revision,
             selection: (state.selection.anchor, state.selection.caret),
-            masked: state.masked,
+            masked: state.masked || state.secret,
             multiline: state.multiline,
             caret: state.caret_surface,
         }
@@ -1201,7 +1224,8 @@ impl TextArea {
     /// whether it changed.
     pub(crate) fn set_preedit(&self, preedit: Option<(String, Option<usize>)>) -> bool {
         let mut state = self.state();
-        let preedit = preedit.filter(|(text, _)| !text.is_empty() && !state.masked);
+        let preedit =
+            preedit.filter(|(text, _)| !text.is_empty() && !state.masked && !state.secret);
         if state.preedit == preedit {
             return false;
         }
@@ -1272,11 +1296,34 @@ impl TextField {
     }
 
     /// A field that shows bullets instead of its text and cannot be copied
-    /// from. The text is cleared from memory when the field is dropped.
+    /// from. It keeps no undo history and takes no composed text (also
+    /// while [shown](Self::set_masked)), and zeroes every buffer it frees:
+    /// on edits, on [`take_secret`](Self::take_secret), and when dropped.
     pub fn password() -> Self {
         let field = Self::new(String::new());
-        field.0.state().masked = true;
+        {
+            let mut state = field.0.state();
+            state.masked = true;
+            state.secret = true;
+        }
         field
+    }
+
+    /// Lowers the byte limit (at most 4096), cutting the text to fit.
+    pub fn with_limit(self, byte_limit: usize) -> Self {
+        {
+            let mut state = self.0.state();
+            state.limit = byte_limit.min(state.limit);
+            if state.text.len() > state.limit {
+                let end = state.text.floor_char_boundary(state.limit);
+                state.text.truncate(end);
+                if state.secret {
+                    crystal_sys::secret::wipe_spare_text(&mut state.text);
+                }
+                state.selection = Selection::default();
+            }
+        }
+        self
     }
 
     /// Toggles bullet masking (for a password show/hide button).
@@ -1293,17 +1340,15 @@ impl TextField {
         self.0.state().masked
     }
 
-    /// Takes the text out, leaving the field empty.
+    /// Takes the text out, leaving the field empty. For a password field
+    /// prefer [`take_secret`](Self::take_secret), which zeroes the text when
+    /// it is dropped.
     pub fn take_text(&self) -> String {
         let mut guard = self.0.state();
         let state = &mut *guard;
-        if state.masked {
+        if state.masked || state.secret {
             for change in state.undo.iter_mut().chain(state.redo.iter_mut()) {
-                for text in [&mut change.removed, &mut change.inserted] {
-                    let mut bytes = std::mem::take(text).into_bytes();
-                    bytes.iter_mut().for_each(|byte| *byte = 0);
-                    std::hint::black_box(&bytes);
-                }
+                wipe_change(change);
             }
         }
         state.undo.clear();
@@ -1314,21 +1359,31 @@ impl TextField {
         state.revision = state.revision.wrapping_add(1);
         std::mem::take(&mut state.text)
     }
+
+    /// Takes the text out as a [`SecretString`] without copying it, leaving
+    /// the field empty. The secret zeroes its bytes when dropped.
+    pub fn take_secret(&self) -> SecretString {
+        SecretString::new(self.take_text())
+    }
+}
+
+/// Zeroes both texts of an undo step.
+fn wipe_change(change: &mut Change) {
+    crystal_sys::secret::wipe_text(&mut change.removed);
+    crystal_sys::secret::wipe_text(&mut change.inserted);
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        if self.masked {
-            // Overwrite secrets before the allocator reuses the memory.
-            let mut bytes = std::mem::take(&mut self.text).into_bytes();
-            bytes.iter_mut().for_each(|byte| *byte = 0);
-            std::hint::black_box(&bytes);
+        if self.masked || self.secret {
+            // Overwrite secrets, spare capacity included, before the
+            // allocator reuses the memory.
+            crystal_sys::secret::wipe_text(&mut self.text);
             for change in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-                for text in [&mut change.removed, &mut change.inserted] {
-                    let mut bytes = std::mem::take(text).into_bytes();
-                    bytes.iter_mut().for_each(|byte| *byte = 0);
-                    std::hint::black_box(&bytes);
-                }
+                wipe_change(change);
+            }
+            if let Some((preedit, _)) = &mut self.preedit {
+                crystal_sys::secret::wipe_text(preedit);
             }
         }
     }
@@ -1363,7 +1418,10 @@ pub(crate) fn editor_masked(widget: &dyn CustomWidget) -> bool {
     widget
         .as_any()
         .downcast_ref::<EditorPaint>()
-        .and_then(|paint| paint.editor.0.lock().ok().map(|state| state.masked))
+        .and_then(|paint| {
+            let state = paint.editor.0.lock().ok()?;
+            Some(state.masked || state.secret)
+        })
         .unwrap_or(false)
 }
 
@@ -1379,7 +1437,8 @@ pub(crate) fn editor_semantics(
     let state = paint.editor.0.lock().ok()?;
     let mut cut = false;
     let mut selection = None;
-    let value = (read_value && !state.masked).then(|| {
+    let masked = state.masked || state.secret;
+    let value = (read_value && !masked).then(|| {
         let text = state.text.as_str();
         let caret = text.floor_char_boundary(state.selection.caret.min(text.len()));
         let anchor = text.floor_char_boundary(state.selection.anchor.min(text.len()));
@@ -1391,7 +1450,7 @@ pub(crate) fn editor_semantics(
     });
     Some(EditorSemantics {
         multiline: state.multiline,
-        masked: state.masked,
+        masked,
         focused: state.focused,
         value,
         selection,
@@ -1993,6 +2052,35 @@ mod tests {
             assert_eq!(state.offset(line, two), "pä".len());
         }
         assert_eq!(field.take_text(), "pässwörd");
+        assert_eq!(field.with_text(str::len), 0);
+    }
+
+    #[test]
+    fn password_fields_keep_no_copies() {
+        let field = TextField::password().with_limit(8);
+        field.set_masked(false);
+        for ch in "secret".chars() {
+            assert!(field.paste(&ch.to_string()).changed);
+        }
+        assert!(!field.paste("toolong").changed, "the limit holds");
+        {
+            let state = field.0.state();
+            assert!(state.undo.is_empty() && state.history_bytes == 0);
+            assert!(state.text.capacity() <= 32, "grew by hand, at most once");
+        }
+        assert!(!field.undo().changed);
+        // Shown or not, it takes no composed text and offers none.
+        assert!(!field.set_preedit(Some(("ü".into(), None))));
+        assert!(field.input_state().masked);
+        assert!(field.find_all("sec", true).is_empty());
+        // Deleting keeps no undo step either (the bytes shifted past the
+        // end are zeroed by `wipe_spare_text`, tested in crystal-sys).
+        field.set_selection(0, 3);
+        assert!(field.paste("").changed);
+        assert_eq!(field.with_text(str::to_owned), "ret");
+        assert!(field.0.state().undo.is_empty());
+        let secret = field.take_secret();
+        assert_eq!(secret.as_str(), "ret");
         assert_eq!(field.with_text(str::len), 0);
     }
 

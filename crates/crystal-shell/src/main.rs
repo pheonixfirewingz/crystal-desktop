@@ -2421,7 +2421,7 @@ impl Shell {
                 {
                     let cookie = modal.request.cookie.clone();
                     let username = modal.username().to_owned();
-                    let password = modal.password.take();
+                    let password = modal.take_password();
                     modal.busy = true;
                     modal.error = None;
                     if let Some(agent) = &self.polkit {
@@ -2442,6 +2442,20 @@ impl Shell {
                 if let Some(modal) = &mut self.polkit_modal {
                     modal.next_identity();
                     cx.invalidate_surface(MODAL, Redraw::View);
+                }
+            }
+            polkit::PolkitMsg::ToggleReveal => {
+                if let Some(modal) = &mut self.polkit_modal {
+                    modal.toggle_reveal();
+                    cx.invalidate_surface(MODAL, Redraw::View);
+                }
+            }
+            polkit::PolkitMsg::Field(event) => {
+                if let Some(modal) = &mut self.polkit_modal {
+                    let redraw = modal.pointer(event, cx.modifiers().shift);
+                    if redraw != Redraw::None {
+                        cx.invalidate_surface(MODAL, redraw);
+                    }
                 }
             }
         }
@@ -3876,12 +3890,6 @@ impl App for Shell {
             surrounding: Some((text.to_owned(), text.len() as u32, text.len() as u32)),
             ..crystal_ui::TextEntry::default()
         };
-        if surface == MODAL && self.polkit_modal.is_some() {
-            return Some(crystal_ui::TextEntry {
-                masked: true,
-                ..crystal_ui::TextEntry::default()
-            });
-        }
         if surface == START && self.panel() == Some(Panel::Start) {
             return Some(entry(&self.start.query));
         }
@@ -4627,11 +4635,11 @@ impl App for Shell {
         let policy = self.motion_policy();
         if surface == MODAL {
             if let Some(modal) = &mut self.polkit_modal {
-                let (changed, msg) = modal.key(key);
+                let (redraw, msg) = modal.key(key, cx);
                 if let Some(msg) = msg {
                     self.handle_polkit_msg(msg, cx);
-                } else if changed {
-                    cx.invalidate_surface(MODAL, Redraw::View);
+                } else if redraw != Redraw::None {
+                    cx.invalidate_surface(MODAL, redraw);
                 }
                 return Some(Redraw::None);
             }
@@ -4643,7 +4651,7 @@ impl App for Shell {
                 return Some(Redraw::None);
             }
             if let Some(dialog) = &mut self.portal_dialog {
-                let outcome = dialog.key(key);
+                let outcome = dialog.key(key, cx);
                 self.apply_portal_dialog_outcome(outcome, cx);
                 return Some(Redraw::None);
             }

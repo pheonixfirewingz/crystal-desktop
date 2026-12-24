@@ -8,8 +8,10 @@
 //! Verification delegates to the system's `polkit-agent-helper-1` (never
 //! handling `/etc/shadow` directly): through polkitd's socket-activated
 //! service ([`HELPER_SOCKET`], polkit 126 and later, where the binary is no
-//! longer setuid), else the setuid binary. It zeroizes the password buffer
-//! as soon as it is written, and sleeps in `crystal_sys::poll::wait` with
+//! longer setuid), else the setuid binary. The password lives in a
+//! password [`TextField`], which zeroes every buffer it frees, then moves
+//! without a copy into a [`SecretString`] that is zeroed once the helper has
+//! read it. The agent thread sleeps in `crystal_sys::poll::wait` with
 //! `None` when idle (zero idle wakeups).
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
@@ -17,13 +19,16 @@ use crystal_sys::poll::{PollFd, Waker};
 use crystal_sys::secret::SecretString;
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use crystal_ui::event::{Key, KeyEvent};
-use crystal_ui::geom::{Insets, Radii, Size};
+use crystal_ui::geom::Size;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Justify, PanelBox, Row};
+use crystal_ui::layout::{Align, Justify, Row};
 use crystal_ui::text::TextStyle;
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{Button, Icon, Label};
+use crystal_ui::widgets::{
+    Button, EditorPointer, Icon, Label, TextField, prompt_field, reveal_field,
+};
+use crystal_ui::{Redraw, UpdateCx};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -89,20 +94,29 @@ struct HelperResult {
 const MAX_PASSWORD: usize = 256;
 
 /// Messages produced by the Polkit modal UI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PolkitMsg {
     Submit,
     Cancel,
     NextIdentity,
+    ToggleReveal,
+    Field(EditorPointer),
 }
 
 /// Interactive state for the active Polkit modal dialog in `crystal-shell`.
 pub struct PolkitModal {
     pub request: AuthRequest,
     pub identity_index: usize,
-    pub password: SecretString,
+    password: TextField,
     pub error: Option<String>,
     pub busy: bool,
+}
+
+/// An empty password field holding at most [`MAX_PASSWORD`] bytes.
+fn password_field() -> TextField {
+    let field = TextField::password().with_limit(MAX_PASSWORD);
+    field.set_focus(true);
+    field
 }
 
 impl PolkitModal {
@@ -110,10 +124,32 @@ impl PolkitModal {
         Self {
             request,
             identity_index: 0,
-            password: SecretString::with_limit(MAX_PASSWORD),
+            password: password_field(),
             error: None,
             busy: false,
         }
+    }
+
+    /// Moves the typed password out (no copy), leaving the field empty.
+    pub fn take_password(&mut self) -> SecretString {
+        self.password.take_secret()
+    }
+
+    /// Empties the field, zeroing the old one, and keeps it shown or hidden.
+    fn clear_password(&mut self) {
+        let masked = self.password.is_masked();
+        self.password = password_field();
+        self.password.set_masked(masked);
+    }
+
+    /// Flips between bullets and plain text.
+    pub fn toggle_reveal(&mut self) {
+        self.password.set_masked(!self.password.is_masked());
+    }
+
+    /// Forwards a click or drag in the field.
+    pub fn pointer(&mut self, event: EditorPointer, extend: bool) -> Redraw {
+        self.password.pointer(event, extend)
     }
 
     pub fn username(&self) -> &str {
@@ -124,45 +160,31 @@ impl PolkitModal {
             .unwrap_or("root")
     }
 
+    /// Pastes `text` (its first line) at the caret.
     pub fn type_text(&mut self, text: &str) -> bool {
         if self.busy {
             return false;
         }
-        let mut changed = false;
-        for ch in text.chars() {
-            if !ch.is_control() {
-                self.password.push(ch);
-                changed = true;
-            }
-        }
+        let changed = self.password.paste(text).changed;
         if changed {
             self.error = None;
         }
         changed
     }
 
-    /// Handles a key event; returns `Some(PolkitMsg)` when Enter or Escape fires.
-    pub fn key(&mut self, event: &KeyEvent) -> (bool, Option<PolkitMsg>) {
+    /// Handles a key event; returns `Some(PolkitMsg)` when Enter or Escape
+    /// fires, else whether the field needs a redraw.
+    pub fn key(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> (Redraw, Option<PolkitMsg>) {
         match event.key {
-            Key::Escape => (false, Some(PolkitMsg::Cancel)),
-            Key::Enter if !self.busy => (false, Some(PolkitMsg::Submit)),
-            Key::Backspace if !self.busy && !self.password.is_empty() => {
-                self.password.pop();
-                self.error = None;
-                (true, None)
-            }
+            Key::Escape => (Redraw::None, Some(PolkitMsg::Cancel)),
+            Key::Enter if !self.busy => (Redraw::None, Some(PolkitMsg::Submit)),
+            _ if self.busy => (Redraw::None, None),
             _ => {
-                if !self.busy
-                    && !event.modifiers.ctrl
-                    && !event.modifiers.alt
-                    && let Some(ch) = event.text
-                    && !ch.is_control()
-                {
-                    self.password.push(ch);
+                let result = self.password.key(event, cx);
+                if result.changed {
                     self.error = None;
-                    return (true, None);
                 }
-                (false, None)
+                (result.redraw(), None)
             }
         }
     }
@@ -170,14 +192,14 @@ impl PolkitModal {
     pub fn next_identity(&mut self) {
         if !self.busy && self.request.identities.len() > 1 {
             self.identity_index = (self.identity_index + 1) % self.request.identities.len();
-            self.password.clear();
+            self.clear_password();
             self.error = None;
         }
     }
 
     pub fn fail(&mut self, error: String) {
         self.busy = false;
-        self.password.clear();
+        self.clear_password();
         self.error = Some(error);
     }
 
@@ -250,33 +272,17 @@ impl PolkitModal {
             .fill_width(),
         );
 
-        // Masked password box
-        let dots = if self.password.is_empty() {
-            "Password".to_owned()
-        } else {
-            "•".repeat(self.password.char_count())
-        };
-        let dots_color = if self.password.is_empty() {
-            ColorToken::Text3
-        } else {
-            ColorToken::Text
-        };
-        let password_box = Node::panel_box(
-            PanelBox::new(
-                Node::label(
-                    Label::new(dots)
-                        .with_style(TextStyle::body())
-                        .with_color(dots_color),
-                )
-                .fill_width(),
-            )
-            .with_glass(WidgetGlass::Panel)
-            .with_radii(Radii::uniform(10.0))
-            .with_padding(Insets::xy(12.0, 10.0)),
-        )
-        .fill_width()
-        .height_px(40.0);
-        children.push(password_box);
+        // Password field with a show/hide button
+        let field = self
+            .password
+            .node_with(|event| M::from(PolkitMsg::Field(event)))
+            .fill_height();
+        let field = reveal_field(
+            field,
+            !self.password.is_masked(),
+            M::from(PolkitMsg::ToggleReveal),
+        );
+        children.push(prompt_field("Password", field, true));
 
         // Error or verifying status
         if let Some(err) = &self.error {
@@ -626,40 +632,11 @@ fn detect_subject(bus: &mut Bus) -> Value {
 }
 
 fn query_logind_session_id(bus: &mut Bus) -> Option<String> {
-    let pid = std::process::id();
-    let reply = bus
-        .call_wait(
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            "GetSessionByPID",
-            &[Value::U32(pid)],
-            std::time::Duration::from_secs(2),
-        )
-        .ok()?;
-    let session_path = reply.args.first().and_then(Value::as_str)?;
-    let id_reply = bus
-        .call_wait(
-            "org.freedesktop.login1",
-            session_path,
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            &[
-                Value::str("org.freedesktop.login1.Session"),
-                Value::str("Id"),
-            ],
-            std::time::Duration::from_secs(2),
-        )
-        .ok()?;
-    id_reply
-        .args
-        .first()
-        .and_then(|v| match v {
-            Value::Variant(inner) => inner.as_str(),
-            other => other.as_str(),
-        })
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    crystal_ui::dbus::system::login_session_id(
+        bus,
+        std::process::id(),
+        std::time::Duration::from_secs(2),
+    )
 }
 
 fn default_identities() -> Vec<String> {
@@ -862,33 +839,44 @@ mod tests {
             cookie: "c1".into(),
             identities: vec!["alice".into(), "root".into()],
         });
+        let typed = |modal: &PolkitModal| modal.password.with_text(|text| text.to_owned());
+        let key = |key: Key, code: u32, text: Option<char>| KeyEvent {
+            code,
+            key,
+            text,
+            pressed: true,
+            mapped: text,
+            modifiers: Default::default(),
+        };
+        let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
         assert_eq!(modal.username(), "alice");
-        assert!(modal.type_text("pass"));
-        assert_eq!(modal.password.char_count(), 4);
-        let (changed, msg) = modal.key(&KeyEvent {
-            code: 14,
-            key: Key::Backspace,
-            text: None,
-            pressed: true,
-            mapped: None,
-            modifiers: Default::default(),
-        });
-        assert!(changed);
+        assert!(modal.password.is_masked());
+        assert!(modal.type_text("pass\nignored"));
+        assert_eq!(typed(&modal), "pass");
+        let (redraw, msg) = modal.key(&key(Key::Backspace, 14, None), &mut cx);
+        assert_eq!((redraw, msg), (Redraw::View, None));
+        assert_eq!(typed(&modal), "pas");
+        let (_, msg) = modal.key(&key(Key::Raw(0), 0, Some('s')), &mut cx);
         assert_eq!(msg, None);
-        assert_eq!(modal.password.char_count(), 3);
+        assert_eq!(typed(&modal), "pass");
 
-        let (_, msg) = modal.key(&KeyEvent {
-            code: 28,
-            key: Key::Enter,
-            text: None,
-            pressed: true,
-            mapped: None,
-            modifiers: Default::default(),
-        });
+        // The field holds at most MAX_PASSWORD bytes.
+        assert!(!modal.type_text(&"x".repeat(MAX_PASSWORD)));
+        assert!(modal.type_text(&"x".repeat(MAX_PASSWORD - 4)));
+        assert!(!modal.type_text("x"));
+        assert_eq!(typed(&modal).len(), MAX_PASSWORD);
+
+        let (_, msg) = modal.key(&key(Key::Enter, 28, None), &mut cx);
         assert_eq!(msg, Some(PolkitMsg::Submit));
+        let secret = modal.take_password();
+        assert_eq!(secret.len(), MAX_PASSWORD);
+        assert_eq!(typed(&modal), "");
 
+        modal.toggle_reveal();
+        assert!(modal.type_text("again"));
         modal.fail("Incorrect password".into());
-        assert!(modal.password.is_empty());
+        assert_eq!(typed(&modal), "");
+        assert!(!modal.password.is_masked(), "a retry keeps the field shown");
         assert_eq!(modal.error.as_deref(), Some("Incorrect password"));
 
         modal.next_identity();
