@@ -768,7 +768,7 @@ impl Shell {
                     &path.display().to_string(),
                 );
             }
-            Ok(Some(Launch::Confirm(_))) => self.launch_id(
+            Ok(Some(Launch::Confirm { .. })) => self.launch_id(
                 "crystal.lattice",
                 &[std::ffi::OsStr::new("--run"), path.as_os_str()],
             ),

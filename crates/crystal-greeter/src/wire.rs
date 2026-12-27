@@ -19,16 +19,27 @@ pub fn encode(fields: &[&str]) -> io::Result<Vec<u8>> {
             "separator in a field",
         ));
     }
-    let body = fields.join(&SEPARATOR.to_string());
-    if body.len() > MAX_MESSAGE {
+    // Written straight into one buffer of the final size: a password field
+    // is copied once, into bytes `send` zeroes, never into a temporary.
+    let separators = fields.len().saturating_sub(1) * SEPARATOR.len_utf8();
+    let length = fields.iter().map(|field| field.len()).sum::<usize>() + separators;
+    if length > MAX_MESSAGE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "message too long",
         ));
     }
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(body.as_bytes());
+    let mut out = Vec::with_capacity(4 + length);
+    out.extend_from_slice(&(length as u32).to_le_bytes());
+    let mut separator = [0; 4];
+    let separator = SEPARATOR.encode_utf8(&mut separator).as_bytes();
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            out.extend_from_slice(separator);
+        }
+        out.extend_from_slice(field.as_bytes());
+    }
+    debug_assert_eq!(out.len(), out.capacity());
     Ok(out)
 }
 
@@ -36,7 +47,8 @@ pub fn send(stream: &mut impl Write, fields: &[&str]) -> io::Result<()> {
     let mut bytes = encode(fields)?;
     let result = stream.write_all(&bytes);
     // Answers may carry a password.
-    bytes.fill(0);
+    // `encode` allocates exactly the message, so this covers the buffer.
+    crystal_sys::secret::zeroize(&mut bytes);
     result
 }
 

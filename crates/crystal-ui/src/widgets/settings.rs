@@ -34,12 +34,14 @@ pub fn value<M>(value: impl Into<String>) -> Node<M> {
     )
 }
 
+/// A labelled row; a switch or slider in it is named by `label` for
+/// assistive technology ([`Node::named`]).
 pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
     Node::row(
         Row::new(vec![
             Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true)))
                 .grow(1.0),
-            control,
+            control.named(label),
         ])
         .with_align(Align::Center)
         .with_gap(10.0),
@@ -49,11 +51,12 @@ pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
     .fill_width()
 }
 
+/// A label over its control, named as in [`row`].
 pub fn stacked_row<M>(label: &str, control: Node<M>) -> Node<M> {
     Node::column(
         Column::new(vec![
             Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))),
-            control,
+            control.named(label),
         ])
         .with_gap(8.0),
     )

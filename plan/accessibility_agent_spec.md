@@ -180,7 +180,11 @@ once and drops its subscriptions.
 Each widget reports a default `Role` and label from what it already holds.
 For example, `Button.label` becomes a button and `IconButton`'s accessible
 label becomes a button. Apps may override with
-`Node::semantics(Semantics { .. })`.
+`Node::semantics(Semantics { .. })`. A control with no text of its own (a
+switch, a slider, a custom widget) takes its name from the caption beside it
+through `Node::named`: `settings::row` and `stacked_row`, the dialog toggles,
+and Quick Settings' brightness and volume sliders do this, so the reader says
+"Bluetooth, toggle, on", not "toggle, on".
 
 ```rust
 pub enum Role { Window, Group, Button, Toggle, Label, Heading, Image, TextField,

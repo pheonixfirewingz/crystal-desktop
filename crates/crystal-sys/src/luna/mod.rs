@@ -1460,6 +1460,10 @@ pub mod xkb {
         pub fn key_utf8(&self, _evdev_key: u32) -> Option<String> {
             luna_gap!("XKB UTF-8 key lookup")
         }
+
+        pub fn key_level_char(&self, _evdev_key: u32, _layout: u32, _level: u32) -> Option<char> {
+            luna_gap!("XKB per-layout key lookup")
+        }
     }
 
     impl ComposeState {

@@ -1074,24 +1074,25 @@ impl TextArea {
         let caret = state.selection.caret;
         let mut changed = false;
         let mut vertical = false;
+        let letter = if ctrl { key.shortcut } else { None };
         match key.key {
-            Key::Raw(30) if ctrl => {
+            _ if letter == Some('a') => {
                 state.selection.anchor = 0;
                 let end = state.text.len();
                 state.select(end, true, None);
             }
-            Key::Raw(46 | 45) if ctrl => {
+            _ if matches!(letter, Some('c' | 'x')) => {
                 if range.is_empty() || state.masked {
                     return EditResult::default();
                 }
                 cx.set_clipboard(&state.text[range.clone()]);
-                if key.code == 45 {
+                if letter == Some('x') {
                     changed = state.replace(range, "");
                 }
             }
-            Key::Raw(47) if ctrl => cx.request_clipboard(),
-            Key::Raw(44) if ctrl => changed = state.history(shift),
-            Key::Raw(21) if ctrl => changed = state.history(true),
+            _ if letter == Some('v') => cx.request_clipboard(),
+            _ if letter == Some('z') => changed = state.history(shift),
+            _ if letter == Some('y') => changed = state.history(true),
             Key::Left | Key::Right => {
                 let right = key.key == Key::Right;
                 let offset = if !shift && !range.is_empty() {

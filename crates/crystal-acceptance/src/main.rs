@@ -292,7 +292,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if options.audit_lock {
-        audit_cargo_lock(Path::new("Cargo.lock"))?;
+        let members = workspace_members(Path::new("."))?;
+        audit_cargo_lock(&fs::read_to_string("Cargo.lock")?, &members)?;
         println!("Cargo.lock registry package allowlist verified");
         return Ok(());
     }
@@ -684,16 +685,53 @@ struct LockPackage {
     dependencies: Vec<String>,
 }
 
-fn audit_cargo_lock(path: &Path) -> io::Result<()> {
+/// The one package source allowed besides the workspace: crates.io.
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// The package names of the workspace rooted at `root`: each `members`
+/// entry of its `Cargo.toml` (globs are refused), read from that member's
+/// own manifest.
+fn workspace_members(root: &Path) -> io::Result<std::collections::BTreeSet<String>> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let manifest = fs::read_to_string(root.join("Cargo.toml"))?;
+    let list = manifest
+        .split_once("\nmembers = [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(list, _)| list)
+        .ok_or_else(|| invalid("Cargo.toml has no workspace members list".into()))?;
+    let mut members = std::collections::BTreeSet::new();
+    for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let dir = entry
+            .strip_prefix('"')
+            .and_then(|e| e.strip_suffix('"'))
+            .filter(|dir| !dir.contains(['*', '?', '[']))
+            .ok_or_else(|| invalid(format!("unsupported workspace member {entry}")))?;
+        let member = fs::read_to_string(root.join(dir).join("Cargo.toml"))?;
+        let name = member
+            .split_once("[package]")
+            .and_then(|(_, package)| package.lines().find_map(|line| lock_value(line, "name")))
+            .ok_or_else(|| invalid(format!("{dir}/Cargo.toml names no package")))?;
+        members.insert(name);
+    }
+    Ok(members)
+}
+
+/// Checks `lock` (a `Cargo.lock`): every package is a workspace member
+/// (no source) or comes from crates.io, the crates.io set is exactly the
+/// allowlist, and only Opal reaches the Opal-only packages. A git source,
+/// another registry, or a path package that is not a workspace member (a
+/// vendored crate) fails.
+fn audit_cargo_lock(lock: &str, members: &std::collections::BTreeSet<String>) -> io::Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
-    let lock = fs::read_to_string(path)?;
     // Every package: its version, whether it comes from the registry, and
     // its dependencies as written ("name" or "name version").
     let mut packages: Vec<LockPackage> = Vec::new();
+    let mut local: BTreeSet<String> = BTreeSet::new();
     for package in lock.split("[[package]]").skip(1) {
         let mut name = None;
         let mut version = None;
+        let mut source = None;
         let mut registry = false;
         let mut dependencies = Vec::new();
         let mut in_dependencies = false;
@@ -714,13 +752,34 @@ fn audit_cargo_lock(path: &Path) -> io::Result<()> {
             } else if let Some(value) = lock_value(line, "version") {
                 version = Some(value);
             } else if let Some(value) = lock_value(line, "source") {
-                registry = value.starts_with("registry+");
+                registry = value == CRATES_IO;
+                source = Some(value);
             } else if line.starts_with("dependencies = [") {
                 in_dependencies = true;
             }
         }
+        let name = name.ok_or_else(|| invalid("package has no name".into()))?;
+        match source {
+            Some(source) if source != CRATES_IO => {
+                return Err(invalid(format!(
+                    "Cargo.lock package {name} comes from {source}, not crates.io"
+                )));
+            }
+            Some(_) => {}
+            None if !members.contains(&name) => {
+                return Err(invalid(format!(
+                    "Cargo.lock path package {name} is not a workspace member"
+                )));
+            }
+            None if !local.insert(name.clone()) => {
+                return Err(invalid(format!(
+                    "Cargo.lock has two path packages named {name}"
+                )));
+            }
+            None => {}
+        }
         packages.push(LockPackage {
-            name: name.ok_or_else(|| invalid("package has no name".into()))?,
+            name,
             version: version.ok_or_else(|| invalid("package has no version".into()))?,
             registry,
             dependencies,
@@ -848,10 +907,7 @@ mod tests {
             1,
         );
         assert_ne!(tampered, lock);
-        let path = std::env::temp_dir().join(format!("crystal-lock-audit-{}", std::process::id()));
-        fs::write(&path, tampered).unwrap();
-        let error = audit_cargo_lock(&path).unwrap_err();
-        let _ = fs::remove_file(&path);
+        let error = audit_cargo_lock(&tampered, &members()).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -859,9 +915,56 @@ mod tests {
         );
     }
 
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn members() -> std::collections::BTreeSet<String> {
+        workspace_members(&root()).unwrap()
+    }
+
     #[test]
     fn committed_lockfile_matches_exact_dependency_allowlist() {
-        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
-        audit_cargo_lock(&lock).unwrap();
+        let members = members();
+        assert!(members.contains("crystal-sys") && members.contains("xdg-desktop-portal-crystal"));
+        let lock = fs::read_to_string(root().join("Cargo.lock")).unwrap();
+        audit_cargo_lock(&lock, &members).unwrap();
+    }
+
+    #[test]
+    fn git_registry_and_vendored_packages_fail_the_audit() {
+        let lock = fs::read_to_string(root().join("Cargo.lock")).unwrap();
+        let members = members();
+        let with = |package: &str| format!("{lock}\n[[package]]\n{package}");
+        // A crate from git, even one named like an allowed crate.
+        let git = with(
+            "name = \"memchr\"\nversion = \"9.9.9\"\n\
+             source = \"git+https://example.org/memchr#0123\"\n",
+        );
+        let error = audit_cargo_lock(&git, &members).unwrap_err().to_string();
+        assert!(error.contains("comes from git+https"), "{error}");
+        // Another registry.
+        let other = with(
+            "name = \"evil\"\nversion = \"1.0.0\"\n\
+             source = \"registry+https://example.org/index\"\n",
+        );
+        let error = audit_cargo_lock(&other, &members).unwrap_err().to_string();
+        assert!(error.contains("not crates.io"), "{error}");
+        // A path dependency outside the workspace has no source at all.
+        let vendored = with("name = \"vendored\"\nversion = \"0.1.0\"\n");
+        let error = audit_cargo_lock(&vendored, &members)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("vendored is not a workspace member"),
+            "{error}"
+        );
+        // Nor may one take a member's name.
+        let shadow = with("name = \"crystal-sys\"\nversion = \"0.1.0\"\n");
+        let error = audit_cargo_lock(&shadow, &members).unwrap_err().to_string();
+        assert!(
+            error.contains("two path packages named crystal-sys"),
+            "{error}"
+        );
     }
 }

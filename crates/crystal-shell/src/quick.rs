@@ -128,6 +128,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     let min = f32::from(crystal_config::MIN_BRIGHTNESS);
     let brightness = slider_row(
         IconName::Sun,
+        "Brightness",
         Slider::new((f32::from(shell.brightness()) - min) / (100.0 - min))
             .on_change(Msg::Brightness)
             .on_release(Msg::BrightnessDone)
@@ -140,6 +141,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     };
     let volume = slider_row(
         volume_icon,
+        "Volume",
         Slider::new(f32::from(shell.volume()) / 100.0)
             .on_change(Msg::Volume)
             .on_release(Msg::VolumeDone)

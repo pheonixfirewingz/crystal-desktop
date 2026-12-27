@@ -34,7 +34,7 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 
 ### Desktop Mode
 - **Architecture**: A special borderless, transparent instance of Lattice runs full-screen pinned to the bottom of the window stack (just above the wallpaper layer) to render the desktop icons and handle drag-and-drop / lasso selection.
-- **Clicks**: a click selects an icon; pressing an icon selects it, and dragging it moves it (the whole selection when the icon is part of one). A double click within the double-click time (Refract › Mouse & Touchpad) opens it: a folder in a Lattice window; a program (an executable file, an AppImage, a `.desktop` or `.flatpakref` file) runs (an AppImage after a one-time confirmation); any other file opens in its default app. A file without the executable bit (other than an AppImage) never runs. On phones one tap opens.
+- **Clicks**: a click selects an icon; pressing an icon selects it, and dragging it moves it (the whole selection when the icon is part of one). A double click within the double-click time (Refract › Mouse & Touchpad) opens it: a folder in a Lattice window; a program (an executable file, an AppImage, a `.desktop` or `.flatpakref` file) runs (an AppImage, launcher, or Flatpak reference after a one-time confirmation); any other file opens in its default app. A file without the executable bit (other than an AppImage, launcher, or Flatpak reference, which always ask first) never runs. On phones one tap opens.
 - **Placement Logic**: Icon placement supports a hybrid mode. By default, icons can be placed freely, but a "Snap to Grid" toggle is available in Refract (Settings) and via the desktop context menu to force strict grid alignment.
   - **Free (Snap to Grid off)**: icons not placed freely fill the grid in order. Dropping an icon on a cell that shows a grid icon (or Trash) moves it to that place in the order, as below, and takes it out of free placement. Dropping it on empty space places it freely, where it stays. Grid icons have "Move earlier" and "Move later"; freely placed ones do not.
   - **Ordered grid (Snap to Grid on)**: icons fill the grid column by column, Trash first. Dropping an icon on any cell moves it to that place in the order and the icons after it shift along. The icon menu adds "Move earlier" and "Move later". Moving an icon switches Sort by to **Custom**; choosing Name or Date modified leaves it, and Custom returns to the saved order. Files the custom order does not list yet follow it, as sorted.
@@ -98,9 +98,14 @@ here · Properties.
   (`config.json` `runners`, for example Wine for `.exe`), then an AppImage
   (ELF with an `.AppImage` name or the `AI` magic), then a native ELF whose
   execute bit is set. An ELF without the bit opens like any other file.
-  AppImages, and configured runners unless they set `"confirm": false`,
-  ask first: a "Run “name”?" card with Cancel and Run (Enter runs, Escape
-  cancels). Confirmed files are kept in `$XDG_DATA_HOME/crystal/trusted-apps`
+  AppImages, `.desktop` launchers, `.flatpakref` references, and configured
+  runners unless they set `"confirm": false`, ask first: a "Run “name”?"
+  card with Cancel and Run (Enter runs, Escape cancels). A launcher or
+  reference needs no execute bit, so one saved from a browser would
+  otherwise run its `Exec` on a double-click; its card shows the command it
+  runs (control and bidi-override characters shown as `?`). A launcher or
+  reference only root can have written (`/usr/share/applications`) runs
+  without asking. Confirmed files are kept in `$XDG_DATA_HOME/crystal/trusted-apps`
   (at most 256). Replacing or editing the file asks again. An AppImage
   without its execute bit gets one when it runs. Programs start in their
   own folder.

@@ -350,6 +350,14 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
   Arrow keys move within lists, menus, and grids.
 - Keyboard shortcuts are declared per window and shown in menus. Global
   shortcuts (Super) belong to the compositor, never to apps.
+- Letter and digit shortcuts match `KeyEvent::shortcut`, the base-level
+  character of the active XKB layout, not the key's US position: Ctrl+Z is
+  the key marked Z on QWERTZ and AZERTY alike. A key whose active layout is
+  not Latin (Cyrillic, Greek) uses the first configured Latin layout, then
+  the US position, as GTK and Qt do; a digit-row key whose base level is a
+  symbol (AZERTY) gives its digit. With Ctrl or Alt held, `mapped` follows
+  the same rule, so terminals send the layout's control characters.
+  Function and navigation keys still match by position.
 - Text size and bold text from Refract › Accessibility scale the type
   tokens.
 - **Composed input and the emoji picker** (`zwp_text_input_v3`): the

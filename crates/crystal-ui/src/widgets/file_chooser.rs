@@ -349,7 +349,7 @@ impl FileChooser {
                 .map_or(Some(0), |i| Some((i + page).min(last.unwrap_or(0)))),
             Key::Home => Some(0),
             Key::End => last,
-            _ if key.modifiers.ctrl && key.mapped.is_some_and(|c| c.eq_ignore_ascii_case(&'h')) => {
+            _ if key.modifiers.ctrl && key.is_shortcut('h') => {
                 self.show_hidden = !self.show_hidden;
                 let selected = self.selection();
                 let _ = self.enter(self.dir.clone());
@@ -1034,6 +1034,7 @@ mod tests {
             modifiers: Default::default(),
             text: None,
             mapped: None,
+            shortcut: None,
         }
     }
 

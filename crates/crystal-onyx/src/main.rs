@@ -39,13 +39,6 @@ const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 /// hyperlink openers and the runner's own descriptors.
 const MAX_TABS: usize = 16;
 
-/// Linux evdev keycodes for `Ctrl+Shift+<key>` shortcuts.
-const KEY_W: u32 = 17;
-const KEY_T: u32 = 20;
-const KEY_F: u32 = 33;
-const KEY_C: u32 = 46;
-const KEY_V: u32 = 47;
-
 #[derive(Clone, Copy)]
 enum ScrollDirection {
     Up,
@@ -754,10 +747,10 @@ impl App for OnyxApp {
 
         let ctrl = key.modifiers.ctrl;
         let shift = key.modifiers.shift;
-        if ctrl && shift && key.code == KEY_T {
+        if ctrl && shift && key.is_shortcut('t') {
             return Some(self.add_tab());
         }
-        if ctrl && shift && key.code == KEY_W {
+        if ctrl && shift && key.is_shortcut('w') {
             return Some(self.close_tab(self.sessions.active(), cx));
         }
         // Ctrl+PageUp and Ctrl+PageDown stay with the terminal's programs.
@@ -766,7 +759,7 @@ impl App for OnyxApp {
         {
             return Some(self.select_tab(next));
         }
-        if ctrl && shift && key.code == KEY_C {
+        if ctrl && shift && key.is_shortcut('c') {
             if let Some(text) = self
                 .sessions
                 .current()
@@ -777,11 +770,11 @@ impl App for OnyxApp {
             }
             return Some(Redraw::None);
         }
-        if ctrl && shift && key.code == KEY_V {
+        if ctrl && shift && key.is_shortcut('v') {
             self.request_paste(cx);
             return Some(Redraw::None);
         }
-        if ctrl && shift && key.code == KEY_F {
+        if ctrl && shift && key.is_shortcut('f') {
             self.open_find();
             return Some(Redraw::View);
         }
