@@ -5,8 +5,8 @@ use super::commit::{
     send_toplevel_configure, unpack_size,
 };
 use super::{
-    ClientContext, DEFAULT_REFRESH_MHZ, DESKTOP_CLIENT, Keymap, MAX_CLIPBOARD_WIRE_BYTES, Object,
-    RoutedInput, SHELL_CLIENT, ShellState, SurfaceKind, Timed, WindowInfo, capture_wire,
+    ClientContext, Contact, DEFAULT_REFRESH_MHZ, DESKTOP_CLIENT, Keymap, MAX_CLIPBOARD_WIRE_BYTES,
+    Object, RoutedInput, SHELL_CLIENT, ShellState, SurfaceKind, Timed, WindowInfo, capture_wire,
     color_management, configure_window, input_method, next_serial, protocol,
     send_primary_selection_offer, send_selection_offer, sync_surfaces_into_wm, to_buffer_space,
     to_fixed, truncate_utf8,
@@ -1046,8 +1046,15 @@ pub(super) fn send_pending_input(
                 if !objects.contains_key(&surface) {
                     continue;
                 }
+                // The hub holds 16 points at once, so this stays bounded. An
+                // id may come back while still listed: a window drag took
+                // its point over.
+                if !context.touch_ids.contains(&id) {
+                    context.touch_ids.push(id);
+                }
                 let (x, y) = to_buffer_space(context, Some(surface), x, y);
                 let serial = next_serial(context);
+                context.last_contact_serial = Some((serial, Contact::Touch(id)));
                 for touch in touches(objects) {
                     connection.send(
                         touch,
@@ -1063,6 +1070,9 @@ pub(super) fn send_pending_input(
                 }
             }
             RoutedInput::TouchMotion { id, surface, x, y } => {
+                if !context.touch_ids.contains(&id) {
+                    continue;
+                }
                 let (x, y) = to_buffer_space(context, Some(surface), x, y);
                 for touch in touches(objects) {
                     connection.send(
@@ -1077,6 +1087,10 @@ pub(super) fn send_pending_input(
                 }
             }
             RoutedInput::TouchUp { id } => {
+                let Some(index) = context.touch_ids.iter().position(|&known| known == id) else {
+                    continue;
+                };
+                context.touch_ids.swap_remove(index);
                 let serial = next_serial(context);
                 for touch in touches(objects) {
                     connection.send(touch, 1, Arguments::new().uint(serial).uint(time).int(id))?;
@@ -1086,6 +1100,7 @@ pub(super) fn send_pending_input(
                 let opcode = if matches!(event, RoutedInput::TouchFrame) {
                     3
                 } else {
+                    context.touch_ids.clear();
                     4
                 };
                 for touch in touches(objects) {

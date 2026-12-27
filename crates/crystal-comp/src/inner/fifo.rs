@@ -75,14 +75,15 @@ impl Fifo {
         })
     }
 
-    /// When the first update waiting for its time may go.
+    /// When the first update waiting for its time may go. A time too far
+    /// off to represent is never.
     pub(super) fn deadline(&self) -> Option<Instant> {
         let at = self
             .queues
             .values()
             .filter_map(|queue| queue.front()?.constraints.not_before)
             .min()?;
-        Some(Instant::now() + at.saturating_sub(crystal_sys::time::monotonic()))
+        Instant::now().checked_add(at.saturating_sub(crystal_sys::time::monotonic()))
     }
 }
 
@@ -338,4 +339,23 @@ pub(super) fn ensure_unique(
         }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_time_past_what_instant_holds_is_never() {
+        let mut fifo = Fifo::default();
+        let update = Queued {
+            state: SurfaceState::default(),
+            constraints: Constraints {
+                not_before: Some(Duration::new(u64::MAX, 999_999_999)),
+                ..Constraints::default()
+            },
+        };
+        fifo.queues.insert(1, VecDeque::from([update]));
+        assert_eq!(fifo.deadline(), None);
+    }
 }

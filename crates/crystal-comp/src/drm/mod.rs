@@ -22,8 +22,10 @@
 //! - the pointer lives on the cursor plane, so moving it renders nothing;
 //! - after an idle timeout the CRTC is switched off (panel and backlight
 //!   power down) and no frames are produced until input arrives;
-//! - while another VT is active the backend releases the display and drops
-//!   all input, so Crystal and its clients stop drawing entirely;
+//! - while another VT is active the backend releases the display and
+//!   closes every input device (libinput suspended, or the evdev fallback's
+//!   devices closed), so Crystal and its clients stop drawing entirely and
+//!   cannot read the other session's input;
 //! - Night Light and ICC calibration live in the CRTC's gamma table, which
 //!   the display applies for free: no frame is drawn to change them.
 //!
@@ -624,6 +626,10 @@ impl DrmBackend {
     }
 
     fn rescan_devices(&mut self) {
+        // Another session's devices stay closed until this VT is back.
+        if !self.session_active {
+            return;
+        }
         let leds = self.keyboard_leds();
         let InputSource::Evdev { devices, .. } = &mut self.input else {
             return;
@@ -683,8 +689,11 @@ impl DrmBackend {
             // That frame is never shown; redraw everything on return.
             self.full_redraw = true;
         }
-        if let InputSource::Session(session) = &mut self.input {
-            session.suspend();
+        // Devices are closed, not just left unread: what the next session
+        // types never reaches this process.
+        match &mut self.input {
+            InputSource::Session(session) => session.suspend(),
+            InputSource::Evdev { devices, .. } => devices.clear(),
         }
         // The next VT gets an SDR signal and the console's own gamma.
         if self.color.hdr_active {
@@ -709,13 +718,7 @@ impl DrmBackend {
                     eprintln!("crystal-drm: libinput resume failed: {error}");
                 }
             }
-            InputSource::Evdev { devices, .. } => {
-                let mut discard = Vec::new();
-                let mut frame = Frame::default();
-                for device in devices {
-                    let _ = device.read(&mut discard, &mut frame, None, Instant::now());
-                }
-            }
+            InputSource::Evdev { .. } => self.rescan_devices(),
         }
         self.sync_leds();
         if self.color.hdr_active

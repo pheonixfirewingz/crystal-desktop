@@ -1523,7 +1523,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if frame_tick_wanted && !backend.frame_pending() && backend.output_active() {
             let at = last_presented + frame_interval;
             if Instant::now() >= at {
-                inner.presented();
+                // What those commits show is on screen already: their
+                // presentation feedback goes out with this tick.
+                let frame = inner.presented();
+                awaiting_shown = None;
+                inner.frame_shown(frame, PresentedFrame::now(), backend.refresh_mhz());
                 last_presented = Instant::now();
                 frame_tick_wanted = false;
             } else {
