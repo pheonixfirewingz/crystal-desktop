@@ -401,6 +401,7 @@ pub mod fs {
         unsafe {
             command.pre_exec(move || {
                 super::process::reset_signal_mask();
+                super::process::inherit_none_from(3);
                 if !same_groups {
                     ffi::setgroups(&groups)?;
                 }
@@ -1012,6 +1013,17 @@ pub mod process {
         Ok(raised.cur)
     }
 
+    /// Marks every descriptor from `first` up close-on-exec in a freshly
+    /// forked child, so one a library opened without `O_CLOEXEC` (Mesa,
+    /// lavapipe, PAM, xkeyboard-config) never reaches the program. Marking
+    /// instead of closing keeps the standard library's own exec-error pipe
+    /// working. Best effort: kernels before 5.11 lack the flag.
+    /// Async-signal-safe (one syscall).
+    pub(super) unsafe fn inherit_none_from(first: RawFd) {
+        // SAFETY: with `CLOSE_RANGE_CLOEXEC` no descriptor is closed.
+        let _ = unsafe { ffi::close_range(first as u32, u32::MAX, ffi::CLOSE_RANGE_CLOEXEC) };
+    }
+
     /// Restores the soft `RLIMIT_NOFILE` from before
     /// [`raise_open_file_limit`] in a freshly forked child before `exec`, so
     /// programs that still use `select` keep the limit they expect.
@@ -1048,6 +1060,7 @@ pub mod process {
                 reset_signal_mask();
                 reset_cpu_affinity();
                 reset_open_file_limit();
+                inherit_none_from(3);
                 Ok(())
             });
         }
@@ -1067,6 +1080,7 @@ pub mod process {
                 reset_signal_mask();
                 reset_cpu_affinity();
                 reset_open_file_limit();
+                inherit_none_from(3);
                 // SAFETY: source is live and target is private to the
                 // not-yet-executed child process. dup2 onto itself is a
                 // no-op that keeps close-on-exec, so clear it explicitly.
@@ -1091,6 +1105,7 @@ pub mod process {
                 reset_signal_mask();
                 reset_cpu_affinity();
                 reset_open_file_limit();
+                inherit_none_from(3);
                 // Move every source above the targets first, so placing one
                 // never overwrites another that is still to be placed.
                 let mut moved = [0 as RawFd; 16];
@@ -1159,6 +1174,7 @@ pub mod process {
             command.pre_exec(move || {
                 reset_signal_mask();
                 reset_cpu_affinity();
+                inherit_none_from(3);
                 // No controlling terminal, so the child cannot push input
                 // into one (TIOCSTI).
                 let _ = ffi::setsid();
@@ -2138,6 +2154,37 @@ mod tests {
             .wait()
             .unwrap();
         assert!(status.success(), "descriptors 3 and 4 were not passed");
+    }
+
+    #[test]
+    fn spawn_helpers_pass_no_leaked_inheritable_descriptor() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        // What a library opening a file without O_CLOEXEC leaves behind.
+        // SAFETY: `a` is open; F_DUPFD returns a new, inheritable descriptor.
+        let leaked = unsafe {
+            ffi::fcntl(a.as_raw_fd(), 0 /* F_DUPFD */, 100)
+        }
+        .unwrap();
+        // SAFETY: `leaked` was just created and is owned only here.
+        let leaked = unsafe { OwnedFd::from_raw_fd(leaked) };
+        let script = format!("! [ -e /proc/self/fd/{} ]", leaked.as_raw_fd());
+        let run =
+            |spawn: &dyn Fn(&mut std::process::Command) -> std::io::Result<std::process::Child>| {
+                let mut command = std::process::Command::new("/bin/sh");
+                command.arg("-c").arg(&script);
+                spawn(&mut command).unwrap().wait().unwrap().success()
+            };
+        assert!(run(&|command| process::spawn(command)), "spawn");
+        assert!(
+            run(&|command| process::spawn_with_fd(command, fd::AsFd::as_fd(&a), 3)),
+            "spawn_with_fd"
+        );
+        assert!(
+            run(&|command| process::spawn_with_fds(command, &[fd::AsFd::as_fd(&a)])),
+            "spawn_with_fds"
+        );
+        drop(leaked);
     }
 
     #[test]

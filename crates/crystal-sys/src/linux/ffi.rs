@@ -173,6 +173,9 @@ const SYS_GETRANDOM: usize = 318;
 const SYS_MEMFD_CREATE: usize = 319;
 const SYS_PIDFD_OPEN: usize = 434;
 const SYS_PIDFD_SEND_SIGNAL: usize = 424;
+const SYS_CLOSE_RANGE: usize = 436;
+/// `close_range` marks the descriptors close-on-exec instead of closing them.
+pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
 #[repr(C)]
 pub struct Iovec {
@@ -952,6 +955,24 @@ pub unsafe fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()>
 pub const fn cmsg_align(length: usize) -> usize {
     let align = std::mem::size_of::<usize>();
     (length + align - 1) & !(align - 1)
+}
+
+/// `close_range(first, last, flags)`.
+///
+/// # Safety
+///
+/// Without `CLOSE_RANGE_CLOEXEC` this closes descriptors that `OwnedFd`s
+/// elsewhere may still own; with it, it only changes their flags.
+pub unsafe fn close_range(first: u32, last: u32, flags: u32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_close_range`; it takes no pointer.
+    cvt_i32(unsafe {
+        syscall3(
+            SYS_CLOSE_RANGE,
+            first as usize,
+            last as usize,
+            flags as usize,
+        )
+    })
 }
 
 /// `pidfd_send_signal(pidfd, signal, NULL, 0)`.

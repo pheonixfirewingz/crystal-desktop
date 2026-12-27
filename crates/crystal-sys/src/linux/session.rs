@@ -480,6 +480,7 @@ pub fn spawn(
             if fd > 2 {
                 let _ = ffi::close(fd);
             }
+            super::process::inherit_none_from(if inherit.is_some() { 4 } else { 3 });
             ffi::setgroups(&groups)?;
             ffi::setresgid(gid)?;
             ffi::setresuid(uid)?;

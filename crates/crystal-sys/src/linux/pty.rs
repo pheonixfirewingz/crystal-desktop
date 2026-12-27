@@ -103,6 +103,7 @@ impl Pty {
                     let _ = ffi::close(slave);
                 }
                 let _ = ffi::close(raw_master);
+                super::process::inherit_none_from(3);
                 Ok(())
             });
         }
