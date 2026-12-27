@@ -7,8 +7,8 @@ use crate::engine::{
     HINT_HIDDEN_TEXT, HINT_LOWERCASE, HINT_MULTILINE, HINT_SENSITIVE_DATA, HINT_SPELLCHECK,
     HINT_TITLECASE, HINT_UPPERCASE, PURPOSE_ALPHA, PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_DIGITS,
     PURPOSE_EMAIL, PURPOSE_NAME, PURPOSE_NUMBER, PURPOSE_PASSWORD, PURPOSE_PHONE, PURPOSE_PIN,
-    PURPOSE_TERMINAL, PURPOSE_TIME, PURPOSE_URL, PageDirection, Preedit, Reply, chars_before,
-    context_path, engine_bus, not_running, owner_changed,
+    PURPOSE_TERMINAL, PURPOSE_TIME, PURPOSE_URL, PageDirection, Preedit, Reply, changed_owner,
+    chars_before, context_path, engine_bus, not_running, owner_changed, trusted_owner,
 };
 use crystal_ui::dbus::{Bus, Kind, Message, Value};
 use std::io;
@@ -18,6 +18,8 @@ const SERVICE: &str = "org.fcitx.Fcitx5";
 const METHOD_PATH: &str = "/org/freedesktop/portal/inputmethod";
 const METHOD_INTERFACE: &str = "org.fcitx.Fcitx.InputMethod1";
 const CONTEXT_INTERFACE: &str = "org.fcitx.Fcitx.InputContext1";
+/// The binary that may own [`SERVICE`].
+const BINARIES: &[&str] = &["fcitx5"];
 
 // fcitx::CapabilityFlag.
 const CAP_PREEDIT: u64 = 1 << 1;
@@ -92,6 +94,8 @@ pub fn capabilities(content: ContentType) -> u64 {
 
 pub struct Fcitx {
     bus: Bus,
+    /// The unique name of [`SERVICE`]'s owner, once checked to be Fcitx5.
+    owner: Option<String>,
     /// The input context's object path, once made.
     context: Option<String>,
     /// The serial of a `CreateInputContext` in flight.
@@ -101,22 +105,26 @@ pub struct Fcitx {
 
 impl Fcitx {
     pub fn open() -> io::Result<Self> {
-        let bus = engine_bus(SERVICE, CONTEXT_INTERFACE)?;
+        let mut bus = engine_bus(SERVICE, CONTEXT_INTERFACE)?;
+        let owner = trusted_owner(&mut bus, SERVICE, BINARIES, false);
         let mut fcitx = Self {
             bus,
+            owner,
             context: None,
             creating: None,
             capabilities: BASE_CAPABILITIES,
         };
         // Fcitx may not run yet: its context is made when it appears.
-        if let Ok(reply) = fcitx.bus.call_wait(
-            SERVICE,
-            METHOD_PATH,
-            METHOD_INTERFACE,
-            "CreateInputContext",
-            &[create_args()],
-            Duration::from_secs(2),
-        ) {
+        if let Some(owner) = fcitx.owner.clone()
+            && let Ok(reply) = fcitx.bus.call_wait(
+                &owner,
+                METHOD_PATH,
+                METHOD_INTERFACE,
+                "CreateInputContext",
+                &[create_args()],
+                Duration::from_secs(2),
+            )
+        {
             fcitx.created(&reply)?;
         }
         Ok(fcitx)
@@ -129,11 +137,11 @@ impl Fcitx {
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> io::Result<()> {
-        let Some(path) = self.context.as_deref() else {
+        let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.as_deref()) else {
             return Ok(());
         };
         self.bus
-            .call_no_reply(SERVICE, path, CONTEXT_INTERFACE, member, args)
+            .call_no_reply(owner, path, CONTEXT_INTERFACE, member, args)
     }
 }
 
@@ -263,11 +271,11 @@ impl Engine for Fcitx {
         state: u32,
         release: bool,
     ) -> io::Result<u32> {
-        let Some(path) = self.context.as_deref() else {
+        let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.as_deref()) else {
             return Err(not_running("Fcitx5"));
         };
         self.bus.call(
-            SERVICE,
+            owner,
             path,
             CONTEXT_INTERFACE,
             "ProcessKeyEvent",
@@ -299,8 +307,11 @@ impl Engine for Fcitx {
 
     fn serve_x11(&mut self, display: &str) -> io::Result<()> {
         // Fcitx's XCB addon opens the display and serves XIM there.
+        let Some(owner) = self.owner.as_deref() else {
+            return Err(not_running("Fcitx5"));
+        };
         self.bus.call_no_reply(
-            SERVICE,
+            owner,
             "/controller",
             "org.fcitx.Fcitx.Controller1",
             "OpenX11Connection",
@@ -313,10 +324,11 @@ impl Engine for Fcitx {
         for message in self.bus.receive()? {
             if owner_changed(&message, SERVICE) {
                 self.context = None;
-                let new_owner = message.args.get(2).and_then(Value::as_str).unwrap_or("");
-                if !new_owner.is_empty() {
+                self.creating = None;
+                self.owner = changed_owner(&mut self.bus, &message, BINARIES);
+                if let Some(owner) = self.owner.clone() {
                     self.creating = Some(self.bus.call(
-                        SERVICE,
+                        &owner,
                         METHOD_PATH,
                         METHOD_INTERFACE,
                         "CreateInputContext",
@@ -344,6 +356,7 @@ impl Engine for Fcitx {
                 }
                 Some(Kind::Signal)
                     if message.interface == CONTEXT_INTERFACE
+                        && self.owner.as_deref() == Some(message.sender.as_str())
                         && self.context.as_deref() == Some(message.path.as_str()) =>
                 {
                     if let Some(event) = event_of(&message) {

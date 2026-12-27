@@ -3,6 +3,12 @@
 //! configured them; `crystal-ime` only relays keys to them and draws what
 //! they answer (inline preedit through the app, candidates in its popup).
 //!
+//! Keys go only to a checked owner: the process that owns the engine's
+//! well-known name must run the engine's own binary from a root-owned
+//! install (as `crystal-capture` checks `xdg-desktop-portal`), and every
+//! call is addressed to that owner's unique name, so a process that takes
+//! the name first, or later, never receives a key.
+//!
 //! Calls are sent without waiting; a key's answer comes back through
 //! [`Engine::read`] as [`Reply::Key`] with the serial [`Engine::process_key`]
 //! returned.
@@ -10,6 +16,8 @@
 use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::{Bus, BusKind, Message, Value};
 use std::io;
+use std::path::Path;
+use std::time::Duration;
 
 pub use crate::fcitx::Fcitx;
 pub use crate::ibus::Ibus;
@@ -226,6 +234,108 @@ pub fn engine_bus(service: &str, context_interface: &str) -> io::Result<Bus> {
     Ok(bus)
 }
 
+/// Whether process `pid` runs one of `binaries` (file names) from a
+/// root-owned install.
+fn runs_trusted_binary(pid: u32, binaries: &[&str]) -> bool {
+    let Some(exe) = crystal_sys::process::launch_origin(pid).executable else {
+        return false;
+    };
+    trusted_executable(Path::new(&exe), binaries)
+}
+
+/// Whether `exe` is named one of `binaries` and installed root-owned.
+fn trusted_executable(exe: &Path, binaries: &[&str]) -> bool {
+    exe.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| binaries.contains(&name))
+        && crystal_sys::fs::root_owned_file(exe).is_ok()
+}
+
+fn bus_daemon_call(bus: &mut Bus, member: &str, args: &[Value], wait: Duration) -> Option<Message> {
+    bus.call_wait(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        member,
+        args,
+        wait,
+    )
+    .ok()
+}
+
+/// Whether the connection `unique` (a unique bus name) belongs to a
+/// process running one of `binaries` from a root-owned install. Logs a
+/// refusal.
+pub fn owner_is_trusted(bus: &mut Bus, unique: &str, binaries: &[&str]) -> bool {
+    let trusted = bus_daemon_call(
+        bus,
+        "GetConnectionUnixProcessID",
+        &[Value::str(unique)],
+        Duration::from_secs(2),
+    )
+    .and_then(|reply| reply.args.first().and_then(Value::as_u32))
+    .is_some_and(|pid| runs_trusted_binary(pid, binaries));
+    if !trusted {
+        eprintln!(
+            "crystal-ime: not sending keys to {unique}: it is not a root-owned {}",
+            binaries.join(" or ")
+        );
+    }
+    trusted
+}
+
+/// The unique name of `service`'s owner when it is trusted (see
+/// [`owner_is_trusted`]). With `activate`, a service nobody owns is
+/// started through D-Bus activation first (the bus daemon runs the
+/// installed service file, never a peer's choice).
+pub fn trusted_owner(
+    bus: &mut Bus,
+    service: &str,
+    binaries: &[&str],
+    activate: bool,
+) -> Option<String> {
+    let owner = |bus: &mut Bus| {
+        bus_daemon_call(
+            bus,
+            "GetNameOwner",
+            &[Value::str(service)],
+            Duration::from_secs(2),
+        )
+        .and_then(|reply| {
+            reply
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+    };
+    let unique = match owner(bus) {
+        Some(unique) => unique,
+        None if activate => {
+            bus_daemon_call(
+                bus,
+                "StartServiceByName",
+                &[Value::str(service), Value::U32(0)],
+                Duration::from_secs(5),
+            )?;
+            owner(bus)?
+        }
+        None => return None,
+    };
+    owner_is_trusted(bus, &unique, binaries).then_some(unique)
+}
+
+/// The new owner a `NameOwnerChanged` names, when trusted; `None` when
+/// the name was released or the new owner is not trusted.
+pub fn changed_owner(bus: &mut Bus, message: &Message, binaries: &[&str]) -> Option<String> {
+    let new_owner = message.args.get(2).and_then(Value::as_str)?;
+    if new_owner.is_empty() {
+        return None;
+    }
+    let new_owner = new_owner.to_owned();
+    owner_is_trusted(bus, &new_owner, binaries).then_some(new_owner)
+}
+
 /// The object path a `CreateInputContext` reply names.
 pub fn context_path(reply: &Message) -> io::Result<String> {
     reply
@@ -253,6 +363,19 @@ pub fn owner_changed(message: &Message, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_root_owned_engine_binaries_are_trusted() {
+        // `/usr/bin/env` is root-owned on every host this runs on.
+        assert!(trusted_executable(Path::new("/usr/bin/env"), &["env"]));
+        assert!(!trusted_executable(Path::new("/usr/bin/env"), &["fcitx5"]));
+        let own = std::env::current_exe().unwrap();
+        let name = own.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(
+            !trusted_executable(&own, &[name.as_str()]),
+            "a user-owned build is not trusted"
+        );
+    }
 
     #[test]
     fn character_offsets_convert_to_bytes() {

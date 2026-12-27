@@ -583,7 +583,10 @@ keys go straight to the app and their text is never shown to it.
 - **Engines:** `crystal-ime` relays keys to Fcitx5 (its D-Bus frontend,
   client-side input panel) or IBus (its portal on the session bus), chosen
   by the `input_method` preference (`auto` takes whichever is installed,
-  Fcitx5 first; `fcitx5`, `ibus`, `none`). The engine's composition shows
+  Fcitx5 first; `fcitx5`, `ibus`, `none`). Keys go only to an engine
+  whose bus name is owned by its own binary (`fcitx5`, `ibus-portal`)
+  installed root-owned, addressed by that owner's unique name; another
+  owner gets nothing. The engine's composition shows
   inline in the app; its candidates show in a glass popup under the text
   cursor (above it near the bottom of the screen): the candidate with its
   label key, the selected one highlighted, page arrows, and the engine's

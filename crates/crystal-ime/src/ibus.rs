@@ -8,7 +8,8 @@ use crate::engine::{
     Candidates, ContentType, Engine, Event, HINT_AUTO_CAPITALIZATION, HINT_COMPLETION,
     HINT_LOWERCASE, HINT_SENSITIVE_DATA, HINT_SPELLCHECK, HINT_TITLECASE, HINT_UPPERCASE,
     PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_TERMINAL, PURPOSE_TIME, PageDirection, Preedit, Reply,
-    byte_of_char, chars_before, context_path, engine_bus, not_running, owner_changed,
+    byte_of_char, changed_owner, chars_before, context_path, engine_bus, not_running,
+    owner_changed, trusted_owner,
 };
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_ui::dbus::{Bus, Kind, Message, Value};
@@ -20,6 +21,8 @@ const PORTAL_PATH: &str = "/org/freedesktop/IBus";
 const PORTAL_INTERFACE: &str = "org.freedesktop.IBus.Portal";
 const CONTEXT_INTERFACE: &str = "org.freedesktop.IBus.InputContext";
 const SERVICE_INTERFACE: &str = "org.freedesktop.IBus.Service";
+/// The binary that may own [`SERVICE`].
+const BINARIES: &[&str] = &["ibus-portal"];
 
 // IBusCapabilite.
 const CAP_PREEDIT_TEXT: u32 = 1 << 0;
@@ -281,6 +284,9 @@ impl Drop for X11Server {
 
 pub struct Ibus {
     bus: Bus,
+    /// The unique name of [`SERVICE`]'s owner, once checked to be
+    /// `ibus-portal`.
+    owner: Option<String>,
     context: Option<String>,
     creating: Option<u32>,
     shown: Shown,
@@ -320,18 +326,25 @@ fn ibus_address() -> io::Result<String> {
 
 impl Ibus {
     pub fn open() -> io::Result<Self> {
-        let bus = engine_bus(SERVICE, CONTEXT_INTERFACE)?;
+        let mut bus = engine_bus(SERVICE, CONTEXT_INTERFACE)?;
+        // D-Bus activation starts the portal (and IBus with it).
+        let owner = trusted_owner(&mut bus, SERVICE, BINARIES, true).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IBus's portal is not running from a root-owned ibus-portal",
+            )
+        })?;
         let mut ibus = Self {
             bus,
+            owner: Some(owner.clone()),
             context: None,
             creating: None,
             shown: Shown::default(),
             own_keys: Vec::new(),
             x11: None,
         };
-        // D-Bus activation starts the portal (and IBus with it).
         let reply = ibus.bus.call_wait(
-            SERVICE,
+            &owner,
             PORTAL_PATH,
             PORTAL_INTERFACE,
             "CreateInputContext",
@@ -349,11 +362,11 @@ impl Ibus {
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> io::Result<()> {
-        let Some(path) = self.context.as_deref() else {
+        let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.as_deref()) else {
             return Ok(());
         };
         self.bus
-            .call_no_reply(SERVICE, path, CONTEXT_INTERFACE, member, args)
+            .call_no_reply(owner, path, CONTEXT_INTERFACE, member, args)
     }
 
     /// Presses and releases a key the engine reads as a command.
@@ -372,10 +385,10 @@ impl Ibus {
 impl Drop for Ibus {
     fn drop(&mut self) {
         self.x11 = None;
-        if let Some(path) = self.context.take() {
+        if let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.take()) {
             let _ = self
                 .bus
-                .call_no_reply(SERVICE, &path, SERVICE_INTERFACE, "Destroy", &[]);
+                .call_no_reply(owner, &path, SERVICE_INTERFACE, "Destroy", &[]);
         }
     }
 }
@@ -417,12 +430,12 @@ impl Engine for Ibus {
         state: u32,
         release: bool,
     ) -> io::Result<u32> {
-        let Some(path) = self.context.as_deref() else {
+        let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.as_deref()) else {
             return Err(not_running("IBus"));
         };
         let state = if release { state | RELEASE_MASK } else { state };
         self.bus.call(
-            SERVICE,
+            owner,
             path,
             CONTEXT_INTERFACE,
             "ProcessKeyEvent",
@@ -484,10 +497,11 @@ impl Engine for Ibus {
             if owner_changed(&message, SERVICE) {
                 self.context = None;
                 self.shown = Shown::default();
-                let new_owner = message.args.get(2).and_then(Value::as_str).unwrap_or("");
-                if !new_owner.is_empty() {
+                self.creating = None;
+                self.owner = changed_owner(&mut self.bus, &message, BINARIES);
+                if let Some(owner) = self.owner.clone() {
                     self.creating = Some(self.bus.call(
-                        SERVICE,
+                        &owner,
                         PORTAL_PATH,
                         PORTAL_INTERFACE,
                         "CreateInputContext",
@@ -520,6 +534,7 @@ impl Engine for Ibus {
                 }
                 Some(Kind::Signal)
                     if message.interface == CONTEXT_INTERFACE
+                        && self.owner.as_deref() == Some(message.sender.as_str())
                         && self.context.as_deref() == Some(message.path.as_str()) =>
                 {
                     if let Some(event) = self.shown.apply(&message) {
