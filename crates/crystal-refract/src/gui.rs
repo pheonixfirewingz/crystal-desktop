@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 
 /// The window's own sources, numbered clear of [`crate::hardware`]'s.
 const PREVIEW_SOURCE: u32 = 100;
+/// The file chooser's folder or preview reader finished.
+const CHOOSER_SOURCE: u32 = 99;
 /// One source per running engine settings window, from here up.
 const ENGINE_SOURCE: u32 = 101;
 /// Engine settings windows open at once.
@@ -3464,6 +3466,9 @@ impl App for Refract {
         if let Some(loader) = &self.preview_loader {
             sources.push(Source::new(PREVIEW_SOURCE, loader.task.as_fd()));
         }
+        if let Some(fd) = self.chooser.as_ref().and_then(FileChooser::source) {
+            sources.push(Source::new(CHOOSER_SOURCE, fd));
+        }
         for (id, (_, exited)) in (ENGINE_SOURCE..).zip(&self.engine_windows) {
             if let Some(exited) = exited {
                 sources.push(Source::new(id, crystal_sys::fd::AsFd::as_fd(exited)));
@@ -3476,6 +3481,13 @@ impl App for Refract {
         if (ENGINE_SOURCE..ENGINE_SOURCE + MAX_ENGINE_WINDOWS as u32).contains(&id) {
             self.reap_engine_windows();
             return Redraw::None;
+        }
+        if id == CHOOSER_SOURCE {
+            let Some(chooser) = &mut self.chooser else {
+                return Redraw::None;
+            };
+            let event = chooser.poll();
+            return self.chooser_event(event);
         }
         if id == PREVIEW_SOURCE {
             if let Some(thumb) = self.preview_loader.as_ref().and_then(|l| l.task.take())

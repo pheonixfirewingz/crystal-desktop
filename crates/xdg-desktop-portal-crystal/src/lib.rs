@@ -410,6 +410,28 @@ impl PortalDialog {
         Self::Print(Box::new(PrintDialog::new(req)))
     }
 
+    /// The descriptor to poll while the file chooser reads a folder or a
+    /// preview elsewhere; call [`Self::poll`] when it is readable.
+    pub fn source(&self) -> Option<BorrowedFd<'_>> {
+        match self {
+            Self::FileChooser { chooser, .. } => chooser.source(),
+            _ => None,
+        }
+    }
+
+    /// Shows what the file chooser's reader finished.
+    pub fn poll(&mut self) -> DialogOutcome {
+        let Self::FileChooser { chooser, .. } = self else {
+            return DialogOutcome::Unchanged;
+        };
+        let outcome = match chooser.poll() {
+            FileChooserEvent::Changed => DialogOutcome::Changed,
+            _ => DialogOutcome::Unchanged,
+        };
+        self.sync_ready();
+        outcome
+    }
+
     pub fn handle(&self) -> &str {
         match self {
             Self::FileChooser { handle, .. } => handle,

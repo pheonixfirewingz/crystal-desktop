@@ -170,6 +170,8 @@ const SOURCE_CRASH: u32 = 14;
 const SOURCE_CRASH_REPORT: u32 = 15;
 const SOURCE_MEDIA: u32 = 16;
 const SOURCE_TODAY: u32 = 17;
+/// The portal file chooser's folder or preview reader finished.
+const SOURCE_PORTAL_DIALOG: u32 = 18;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 /// Kept at 12 so the shell's fixed sources (17) plus watched children stay
@@ -4728,6 +4730,13 @@ impl App for Shell {
         if let Some(portal) = &self.portal {
             sources.push(Source::new(SOURCE_PORTAL, portal.fd()));
         }
+        if let Some(fd) = self
+            .portal_dialog
+            .as_ref()
+            .and_then(portal::PortalDialog::source)
+        {
+            sources.push(Source::new(SOURCE_PORTAL_DIALOG, fd));
+        }
         if let Some(fd) = self.radios.as_ref().and_then(|r| r.geo_agent.fd()) {
             sources.push(Source::new(SOURCE_GEO_AGENT, fd));
         }
@@ -4816,6 +4825,13 @@ impl App for Shell {
             }
             SOURCE_PORTAL => {
                 self.drain_portal(cx);
+                Redraw::None
+            }
+            SOURCE_PORTAL_DIALOG => {
+                if let Some(dialog) = &mut self.portal_dialog {
+                    let outcome = dialog.poll();
+                    self.apply_portal_dialog_outcome(outcome, cx);
+                }
                 Redraw::None
             }
             SOURCE_GEO_AGENT => {

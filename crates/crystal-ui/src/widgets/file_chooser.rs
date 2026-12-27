@@ -6,6 +6,12 @@
 //! window, and routes [`FileChooserMsg`]s (through `From`) and keys back.
 //! Folders are read once when entered and never watched, so an open chooser
 //! makes no wakeups. Only one preview is held at a time.
+//!
+//! Folders are read and previews decoded on short-lived worker threads, so
+//! a hung network mount cannot freeze the app. The chooser waits briefly
+//! ([`GRACE`]) for the result so local folders show at once; a slower one
+//! arrives later: the host polls [`FileChooser::source`] and calls
+//! [`FileChooser::poll`] when it is ready.
 
 use crate::event::{Breakpoint, Key, KeyEvent};
 use crate::format::{basename, format_bytes, natural_cmp};
@@ -21,13 +27,28 @@ use crate::widgets::{
     Breadcrumb, Button, CustomDiff, CustomWidget, Icon, IconButton, Label, empty_state,
 };
 use crystal_renderer::Canvas;
+use crystal_sys::fd::{AsFd, BorrowedFd};
+use crystal_sys::poll::Waker;
 use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Folders with more entries show only the first ones, sorted.
 pub const MAX_ENTRIES: usize = 4096;
+/// How long the UI waits for a folder or preview before showing that it
+/// is still reading. Local folders take far less.
+#[cfg(not(test))]
+const GRACE: Option<Duration> = Some(Duration::from_millis(150));
+/// Tests wait for every result, so they never race the worker.
+#[cfg(test)]
+const GRACE: Option<Duration> = None;
+/// Worker threads that may be left blocked (a hung mount) across every
+/// chooser; past this, new reads are refused until one returns.
+const MAX_WORKERS: usize = 8;
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
 const ROW_HEIGHT: f32 = 36.0;
 /// The preview is decoded at twice its logical size so it stays sharp on
 /// 2× outputs; one preview is at most 440×280 pixels (480 KiB).
@@ -104,6 +125,104 @@ struct Entry {
     size: u64,
 }
 
+impl Entry {
+    /// Folders first, then by name without case.
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .directory
+            .cmp(&self.directory)
+            .then_with(|| natural_cmp(&self.name, &other.name))
+    }
+}
+
+/// [`Entry`] in list order, for the bounded heap in [`read_folder`].
+struct Ranked(Entry);
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Ranked {}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.order(&other.0)
+    }
+}
+
+/// A folder as read: its first [`MAX_ENTRIES`] entries in list order, and
+/// how many matched in all.
+struct Listing {
+    entries: Vec<Entry>,
+    total: usize,
+}
+
+/// A folder read on a worker, and what to do with it.
+struct FolderJob {
+    dir: PathBuf,
+    /// The entry to select once it is shown.
+    select: Option<String>,
+    /// Open the home folder instead when this one cannot be read.
+    fall_back_home: bool,
+    result: Job<io::Result<Listing>>,
+}
+
+/// A preview decoded on a worker, for entry `index` of the folder shown.
+struct PreviewJob {
+    index: usize,
+    result: Job<io::Result<Arc<Thumbnail>>>,
+}
+
+/// The result slot of one worker thread.
+struct Job<T>(Arc<Mutex<Option<T>>>);
+
+impl<T: Send + 'static> Job<T> {
+    /// Runs `work` on a new thread, which fills the slot and wakes
+    /// `waker`. Dropping the job abandons the result. Without a waker the
+    /// work runs here and now.
+    fn spawn(
+        waker: Option<&Arc<Waker>>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<Self> {
+        let Some(waker) = waker else {
+            return Ok(Self(Arc::new(Mutex::new(Some(work())))));
+        };
+        if WORKERS.fetch_add(1, Ordering::AcqRel) >= MAX_WORKERS {
+            WORKERS.fetch_sub(1, Ordering::AcqRel);
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "still waiting for earlier reads",
+            ));
+        }
+        let slot = Arc::new(Mutex::new(None));
+        let (slot_bg, waker) = (Arc::clone(&slot), Arc::clone(waker));
+        let spawned = std::thread::Builder::new()
+            .name("file-chooser".into())
+            .spawn(move || {
+                let value = work();
+                WORKERS.fetch_sub(1, Ordering::AcqRel);
+                if let Ok(mut slot) = slot_bg.lock() {
+                    *slot = Some(value);
+                }
+                waker.wake();
+            });
+        if let Err(error) = spawned {
+            WORKERS.fetch_sub(1, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(Self(slot))
+    }
+
+    fn take(&self) -> Option<T> {
+        self.0.lock().ok()?.take()
+    }
+}
+
 pub struct FileChooser {
     title: String,
     accept: String,
@@ -112,10 +231,16 @@ pub struct FileChooser {
     places: Vec<(String, IconName, PathBuf)>,
     dir: PathBuf,
     entries: Vec<Entry>,
-    truncated: bool,
+    /// Matching entries in the folder, when more than [`MAX_ENTRIES`].
+    truncated: Option<usize>,
     show_hidden: bool,
     selected: Option<usize>,
     preview: Option<Arc<Thumbnail>>,
+    /// Wakes the host when a worker finishes (`None` if no eventfd could
+    /// be made: then reads run on the caller's thread).
+    waker: Option<Arc<Waker>>,
+    folder_job: Option<FolderJob>,
+    preview_job: Option<PreviewJob>,
     error: Option<String>,
     offset: f32,
     /// The list's visible height from the last view, for keyboard reveal.
@@ -163,10 +288,13 @@ impl FileChooser {
             places,
             dir: home.clone(),
             entries: Vec::new(),
-            truncated: false,
+            truncated: None,
             show_hidden: false,
             selected: None,
             preview: None,
+            waker: Waker::new().ok().map(Arc::new),
+            folder_job: None,
+            preview_job: None,
             error: None,
             offset: 0.0,
             ready: None,
@@ -183,15 +311,76 @@ impl FileChooser {
             ),
             None => (home.clone(), None),
         };
-        if chooser.enter(dir).is_err() {
-            let _ = chooser.enter(home);
-        }
-        if let Some(name) = file
-            && let Some(index) = chooser.entries.iter().position(|e| e.name == name)
-        {
-            chooser.select(index);
-        }
+        chooser.read(dir, file, true);
         chooser
+    }
+
+    /// The descriptor to poll while a folder or preview is being read
+    /// elsewhere; call [`Self::poll`] when it is readable.
+    pub fn source(&self) -> Option<BorrowedFd<'_>> {
+        let waker = self.waker.as_ref()?;
+        (self.folder_job.is_some() || self.preview_job.is_some()).then(|| waker.as_fd())
+    }
+
+    /// Shows what the workers finished.
+    pub fn poll(&mut self) -> FileChooserEvent {
+        if let Some(waker) = &self.waker {
+            let _ = waker.drain();
+        }
+        let mut changed = false;
+        if let Some(job) = &self.folder_job
+            && let Some(result) = job.result.take()
+        {
+            let job = self.folder_job.take().expect("checked above");
+            self.show_folder(job, result);
+            changed = true;
+        }
+        if let Some(job) = &self.preview_job
+            && let Some(result) = job.result.take()
+        {
+            let index = job.index;
+            self.preview_job = None;
+            if self.selected == Some(index) {
+                match result {
+                    Ok(thumbnail) => self.preview = Some(thumbnail),
+                    Err(error) => self.error = Some(format!("Cannot read this image: {error}")),
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            FileChooserEvent::Changed
+        } else {
+            FileChooserEvent::Unchanged
+        }
+    }
+
+    /// Waits for the workers, for at most `timeout` (`None`: until they
+    /// finish), and shows what they read.
+    fn wait(&mut self, timeout: Option<Duration>) {
+        let Some(waker) = self.waker.clone() else {
+            // The work already ran inline.
+            self.poll();
+            return;
+        };
+        while self.source().is_some() {
+            let mut fds = [crystal_sys::poll::PollFd::readable(waker.as_fd())];
+            if !matches!(crystal_sys::poll::wait(&mut fds, timeout), Ok(ready) if ready > 0) {
+                return;
+            }
+            self.poll();
+        }
+    }
+
+    /// Waits until every folder and preview asked for has been read, as
+    /// goldens and other scripted runs need.
+    pub fn settle(&mut self) {
+        self.wait(None);
+    }
+
+    /// Whether a folder is still being read.
+    pub fn reading(&self) -> bool {
+        self.folder_job.is_some()
     }
 
     /// The folder being shown.
@@ -224,23 +413,56 @@ impl FileChooser {
         self.preview.as_ref()
     }
 
-    /// Reads `dir` and shows it. On failure the chooser stays where it was.
-    fn enter(&mut self, dir: PathBuf) -> io::Result<()> {
-        let (entries, truncated) = match read_folder(&dir, self.filter, self.show_hidden) {
-            Ok(read) => read,
+    /// Starts reading `dir`; it shows once read, with `select` selected.
+    /// On failure the chooser stays where it was (or, with
+    /// `fall_back_home`, opens the home folder).
+    fn enter(&mut self, dir: PathBuf) {
+        self.read(dir, None, false);
+    }
+
+    fn read(&mut self, dir: PathBuf, select: Option<String>, fall_back_home: bool) {
+        let (filter, hidden, target) = (self.filter, self.show_hidden, dir.clone());
+        match Job::spawn(self.waker.as_ref(), move || {
+            read_folder(&target, filter, hidden)
+        }) {
+            Ok(result) => {
+                self.folder_job = Some(FolderJob {
+                    dir,
+                    select,
+                    fall_back_home,
+                    result,
+                });
+                self.wait(GRACE);
+            }
+            Err(error) => self.error = Some(format!("Cannot open {}: {error}", basename(&dir))),
+        }
+    }
+
+    fn show_folder(&mut self, job: FolderJob, result: io::Result<Listing>) {
+        let listing = match result {
+            Ok(listing) => listing,
             Err(error) => {
-                self.error = Some(format!("Cannot open {}: {error}", basename(&dir)));
-                return Err(error);
+                self.error = Some(format!("Cannot open {}: {error}", basename(&job.dir)));
+                if job.fall_back_home && job.dir != self.home {
+                    self.read(self.home.clone(), None, false);
+                }
+                return;
             }
         };
-        self.dir = dir;
-        self.entries = entries;
-        self.truncated = truncated;
+        self.dir = job.dir;
+        self.truncated = (listing.total > listing.entries.len()).then_some(listing.total);
+        self.entries = listing.entries;
         self.selected = None;
         self.preview = None;
+        self.preview_job = None;
         self.error = None;
         self.offset = 0.0;
-        Ok(())
+        if let Some(name) = job.select
+            && let Some(index) = self.entries.iter().position(|e| e.name == name)
+        {
+            self.select(index);
+            self.reveal(index);
+        }
     }
 
     fn select(&mut self, index: usize) {
@@ -249,14 +471,21 @@ impl FileChooser {
         }
         self.selected = Some(index);
         self.preview = None;
+        self.preview_job = None;
         self.error = None;
         if let Some(path) = self.selection().filter(|_| self.filter.is_image()) {
-            match Thumbnail::load_png(
-                &path,
-                (PREVIEW_WIDTH * 2.0) as u32,
-                (PREVIEW_HEIGHT * 2.0) as u32,
-            ) {
-                Ok(thumbnail) => self.preview = Some(thumbnail),
+            let work = move || {
+                Thumbnail::load_png(
+                    &path,
+                    (PREVIEW_WIDTH * 2.0) as u32,
+                    (PREVIEW_HEIGHT * 2.0) as u32,
+                )
+            };
+            match Job::spawn(self.waker.as_ref(), work) {
+                Ok(result) => {
+                    self.preview_job = Some(PreviewJob { index, result });
+                    self.wait(GRACE);
+                }
                 Err(error) => self.error = Some(format!("Cannot read this image: {error}")),
             }
         }
@@ -274,7 +503,7 @@ impl FileChooser {
         };
         if entry.directory {
             let dir = self.dir.join(&entry.name);
-            let _ = self.enter(dir);
+            self.enter(dir);
             FileChooserEvent::Changed
         } else {
             self.select(index);
@@ -299,9 +528,7 @@ impl FileChooser {
 
     pub fn update(&mut self, msg: FileChooserMsg) -> FileChooserEvent {
         match msg {
-            FileChooserMsg::Go(dir) => {
-                let _ = self.enter(dir);
-            }
+            FileChooserMsg::Go(dir) => self.enter(dir),
             FileChooserMsg::Click(index) => match self.entries.get(index) {
                 Some(entry) if entry.directory => return self.activate(index),
                 Some(_) => self.select(index),
@@ -351,14 +578,8 @@ impl FileChooser {
             Key::End => last,
             _ if key.modifiers.ctrl && key.is_shortcut('h') => {
                 self.show_hidden = !self.show_hidden;
-                let selected = self.selection();
-                let _ = self.enter(self.dir.clone());
-                if let Some(name) = selected.as_deref().map(basename)
-                    && let Some(index) = self.entries.iter().position(|e| e.name == name)
-                {
-                    self.select(index);
-                    self.reveal(index);
-                }
+                let selected = self.selection().as_deref().map(basename);
+                self.read(self.dir.clone(), selected, false);
                 return FileChooserEvent::Changed;
             }
             _ => key.text.filter(|c| !c.is_control()).and_then(|typed| {
@@ -393,12 +614,7 @@ impl FileChooser {
             return FileChooserEvent::Unchanged;
         };
         let child = basename(&self.dir);
-        if self.enter(parent).is_ok()
-            && let Some(index) = self.entries.iter().position(|e| e.name == child)
-        {
-            self.select(index);
-            self.reveal(index);
-        }
+        self.read(parent, Some(child), false);
         FileChooserEvent::Changed
     }
 
@@ -551,7 +767,9 @@ impl FileChooser {
     fn list<M: From<FileChooserMsg>>(&self, height: f32) -> Node<M> {
         self.visible.set(height);
         if self.entries.is_empty() {
-            let text = if self.error.is_some() {
+            let text = if self.reading() {
+                "Reading this folder…"
+            } else if self.error.is_some() {
                 "This folder cannot be read"
             } else {
                 "No folders or matching files"
@@ -648,8 +866,14 @@ impl FileChooser {
             Label::new(error).with_color(ColorToken::Error)
         } else if compact && let Some(path) = self.selection() {
             Label::new(basename(&path))
-        } else if self.truncated {
-            Label::new(format!("Showing the first {MAX_ENTRIES} items")).secondary()
+        } else if let Some(folder) = self
+            .folder_job
+            .as_ref()
+            .filter(|_| !self.entries.is_empty())
+        {
+            Label::new(format!("Reading {}…", basename(&folder.dir))).secondary()
+        } else if let Some(total) = self.truncated {
+            Label::new(format!("Showing the first {MAX_ENTRIES} of {total} items")).secondary()
         } else {
             Label::new(self.filter.name).secondary()
         };
@@ -797,10 +1021,13 @@ impl FileChooser {
     }
 }
 
-/// Folders, then files that pass `filter`, each sorted by name without case.
-fn read_folder(dir: &Path, filter: FileFilter, hidden: bool) -> io::Result<(Vec<Entry>, bool)> {
-    let mut entries = Vec::new();
-    let mut truncated = false;
+/// Folders, then files that pass `filter`, each sorted by name without
+/// case. Every entry is looked at, but only the first [`MAX_ENTRIES`] in
+/// that order are kept (a bounded heap), so a huge folder shows its first
+/// items rather than a random readdir-order cut.
+fn read_folder(dir: &Path, filter: FileFilter, hidden: bool) -> io::Result<Listing> {
+    let mut kept = std::collections::BinaryHeap::with_capacity(MAX_ENTRIES + 1);
+    let mut total = 0;
     for entry in crystal_sys::fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -816,22 +1043,18 @@ fn read_folder(dir: &Path, filter: FileFilter, hidden: bool) -> io::Result<(Vec<
         if !directory && !(metadata.is_file() && filter.matches(&path)) {
             continue;
         }
-        if entries.len() == MAX_ENTRIES {
-            truncated = true;
-            break;
-        }
-        entries.push(Entry {
+        total += 1;
+        kept.push(Ranked(Entry {
             name,
             directory,
             size: metadata.len(),
-        });
+        }));
+        if kept.len() > MAX_ENTRIES {
+            kept.pop();
+        }
     }
-    entries.sort_by(|a, b| {
-        b.directory
-            .cmp(&a.directory)
-            .then_with(|| natural_cmp(&a.name, &b.name))
-    });
-    Ok((entries, truncated))
+    let entries = kept.into_sorted_vec().into_iter().map(|r| r.0).collect();
+    Ok(Listing { entries, total })
 }
 
 /// A small, decoded copy of an image. The full image is dropped as soon as
@@ -1102,6 +1325,26 @@ mod tests {
         typed.text = Some('T');
         chooser.key(&typed);
         assert_eq!(chooser.selection(), Some(chooser.dir().join("three.png")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn huge_folders_keep_their_first_entries_in_order_and_say_so() {
+        let dir = temp("huge");
+        let count = MAX_ENTRIES + 5;
+        // Created last-first, so readdir order is not list order.
+        for index in (0..count).rev() {
+            std::fs::create_dir(dir.join(format!("folder-{index:05}"))).unwrap();
+        }
+        let chooser = FileChooser::new("Choose", "Open", FileFilter::PNG, Some(&dir));
+        assert_eq!(chooser.entries.len(), MAX_ENTRIES);
+        assert_eq!(chooser.truncated, Some(count));
+        assert_eq!(chooser.entries[0].name, "folder-00000");
+        assert_eq!(
+            chooser.entries[MAX_ENTRIES - 1].name,
+            format!("folder-{:05}", MAX_ENTRIES - 1)
+        );
+        assert!(chooser.source().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
