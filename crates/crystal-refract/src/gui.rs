@@ -1,5 +1,5 @@
 use crate::admin::SecretString;
-use crate::updates::{PackageManager, PackageSource};
+use crate::updates::{FlatpakScope, PackageManager, PackageSource};
 use crystal_config::{Config, ConfigError};
 use crystal_ui::anim::{MotionPolicy, POPOVER_DURATION, Tween};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
@@ -114,7 +114,7 @@ const ID_STATUS: WidgetId = WidgetId::from_str("refract.status");
 const ID_CONTENT: WidgetId = WidgetId::from_str("refract.content");
 const ID_OVERLAY: WidgetId = WidgetId::from_str("refract.overlay");
 
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -383,10 +383,19 @@ pub enum Msg {
         name: String,
         id: String,
         source: PackageSource,
+        scope: Option<FlatpakScope>,
+    },
+    /// Update one Flatpak ref on its own.
+    UpdateFlatpak {
+        name: String,
+        id: String,
+        scope: FlatpakScope,
     },
     UpdatesPage(usize),
     InstalledPage(usize),
     InstalledFilter(Option<PackageSource>),
+    /// Put the keyboard in the Installed packages search field.
+    SearchInstalled,
     ChangeOwnPassword,
     ChangeAvatar,
     /// Enrol the next finger on the fingerprint reader.
@@ -486,6 +495,7 @@ enum Dialog {
         name: String,
         id: String,
         source: PackageSource,
+        scope: Option<FlatpakScope>,
     },
     /// Change your own password: current, new, and again.
     OwnPassword { error: Option<String> },
@@ -561,6 +571,10 @@ pub struct Refract {
     pub updates_page: usize,
     pub installed_page: usize,
     pub installed_filter: Option<PackageSource>,
+    /// Text filtering the Installed packages list by name or ID.
+    pub installed_query: String,
+    /// Whether typing goes to `installed_query`.
+    pub installed_searching: bool,
     pub slider: Option<(&'static str, u8)>,
     pub selected: Option<&'static str>,
     pub selected_rule_span: Option<usize>,
@@ -643,6 +657,8 @@ impl Refract {
             updates_page: 0,
             installed_page: 0,
             installed_filter: None,
+            installed_query: String::new(),
+            installed_searching: false,
             chooser: None,
             chooser_target: ChooserTarget::DefaultWallpaper,
             custom_preview: None,
@@ -795,6 +811,8 @@ impl Refract {
         self.updates_page = 0;
         self.installed_page = 0;
         self.installed_filter = None;
+        self.installed_query.clear();
+        self.installed_searching = false;
         self.selected = None;
         self.selected_rule_span = None;
         self.searching = false;
@@ -1388,10 +1406,15 @@ impl Refract {
                     Err(error) => self.status = Some(format!("Could not restart: {error}")),
                 }
             }
-            Dialog::UninstallPackage { name, id, source } => {
+            Dialog::UninstallPackage {
+                name,
+                id,
+                source,
+                scope,
+            } => {
                 if let Some(updates) = &mut self.hardware.updates {
                     self.status = None;
-                    updates.uninstall_package(name, id, source);
+                    updates.uninstall_package(name, id, source, scope);
                 }
             }
             Dialog::OwnPassword { .. } => {
@@ -1848,10 +1871,18 @@ impl Refract {
                     IconName::ArrowsRotate,
                     Some("Restart"),
                 ),
-                Dialog::UninstallPackage { name, source, .. } => (
+                Dialog::UninstallPackage {
+                    name,
+                    source,
+                    scope,
+                    ..
+                } => (
                     format!("Uninstall “{name}”?"),
                     Some(if *source == PackageSource::Flatpak {
-                        "Remove this Flatpak app from your system?".into()
+                        match scope {
+                            Some(FlatpakScope::System) => "Remove this app for every account, with the runtimes only it used? Its settings and files stay.".into(),
+                            _ => "Remove this app, with the runtimes only it used? Its settings and files stay.".into(),
+                        }
                     } else {
                         "Remove this package and its unused dependencies? An administrator approves it."
                             .into()
@@ -2700,7 +2731,14 @@ impl App for Refract {
                 self.start_page_motion(-1.0, PHONE_PUSH_DURATION);
                 needs_sync = true;
             }
-            Msg::Search => self.searching = true,
+            Msg::Search => {
+                self.searching = true;
+                self.installed_searching = false;
+            }
+            Msg::SearchInstalled => {
+                self.installed_searching = true;
+                self.searching = false;
+            }
             Msg::Select(key) => {
                 self.selected_rule_span = None;
                 self.selected = (self.selected != Some(key)).then_some(key);
@@ -3107,9 +3145,30 @@ impl App for Refract {
                     updates.run_updates_in_terminal();
                 }
             }
-            Msg::UninstallPackage { name, id, source } => {
+            Msg::UninstallPackage {
+                name,
+                id,
+                source,
+                scope,
+            } => {
                 if self.hardware.updates.as_ref().is_some_and(|u| !u.busy()) {
-                    self.open_dialog(Dialog::UninstallPackage { name, id, source }, None);
+                    self.open_dialog(
+                        Dialog::UninstallPackage {
+                            name,
+                            id,
+                            source,
+                            scope,
+                        },
+                        None,
+                    );
+                }
+            }
+            Msg::UpdateFlatpak { name, id, scope } => {
+                if let Some(updates) = &mut self.hardware.updates
+                    && !updates.busy()
+                {
+                    self.status = None;
+                    updates.update_flatpak(name, id, scope);
                 }
             }
             Msg::ChangeOwnPassword => self.open_own_password(None),
@@ -3350,6 +3409,24 @@ impl App for Refract {
                     return Some(field.key(key, cx).redraw());
                 }
             }
+        }
+        if self.installed_searching {
+            match key.key {
+                // The first Escape clears the search, the next leaves it.
+                Key::Escape if self.installed_query.is_empty() => {
+                    self.installed_searching = false;
+                }
+                Key::Escape => self.installed_query.clear(),
+                Key::Enter => self.installed_searching = false,
+                Key::Backspace => {
+                    self.installed_query.pop();
+                }
+                _ => self
+                    .installed_query
+                    .push(key.text.filter(|_| self.installed_query.len() < 128)?),
+            }
+            self.installed_page = 0;
+            return Some(Redraw::View);
         }
         if self.searching {
             match key.key {
