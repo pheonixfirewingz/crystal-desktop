@@ -8,7 +8,8 @@
 //! short-lived worker; the document streams through one small buffer, so
 //! its content never matters (pipe, memfd, or a file inside the sandbox).
 
-use crystal_sys::fd::OwnedFd;
+use crystal_sys::fd::{AsFd, OwnedFd};
+use crystal_sys::poll::{PollFd, Waker};
 use crystal_ui::dbus::Value;
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::Size;
@@ -19,6 +20,8 @@ use crystal_ui::text::TextStyle;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{Button, Icon, Label, settings};
+use std::io::{self, Read};
+use std::time::{Duration, Instant};
 
 /// Printers listed in the dialog; CUPS may know more.
 const MAX_LISTED: usize = 8;
@@ -99,6 +102,22 @@ pub fn parse_page_ranges(text: &str) -> Vec<(i32, i32)> {
         })
         .take(32)
         .collect()
+}
+
+/// Zero-based page ranges as the user counts them: "1–3, 5".
+pub fn pages_label(ranges: &[(i32, i32)]) -> String {
+    let mut label = String::new();
+    for (index, &(first, last)) in ranges.iter().enumerate() {
+        if index > 0 {
+            label.push_str(", ");
+        }
+        if first == last {
+            label.push_str(&(first + 1).to_string());
+        } else {
+            label.push_str(&format!("{}–{}", first + 1, last + 1));
+        }
+    }
+    label
 }
 
 impl PrintSettings {
@@ -221,12 +240,58 @@ pub fn load_printers() -> Result<Vec<Printer>, String> {
     ipp::read_printers(&ipp::user()).map_err(|error| error.to_string())
 }
 
-/// Sends the document in `fd` to CUPS. Blocks until it is queued.
-pub fn submit(settings: &PrintSettings, title: &str, fd: OwnedFd) -> Result<i32, String> {
+/// Longest the app may take to hand over a whole document.
+const DOCUMENT_DEADLINE: Duration = Duration::from_secs(600);
+
+/// The app's document, read only while `cancel` is quiet and before the
+/// deadline: an app that never closes its pipe cannot keep the worker.
+struct Document<'a> {
+    file: std::fs::File,
+    cancel: &'a Waker,
+    deadline: Instant,
+}
+
+impl Read for Document<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        let (readable, cancelled) = {
+            let mut fds = [
+                PollFd::readable(self.file.as_fd()),
+                PollFd::readable(self.cancel.as_fd()),
+            ];
+            crystal_sys::poll::wait(&mut fds, Some(left))?;
+            (fds[0].is_ready(), fds[1].is_ready())
+        };
+        if cancelled {
+            // Not `Interrupted`: copy loops retry that.
+            return Err(io::Error::other("the print request was closed"));
+        }
+        if !readable {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the app did not finish sending the document",
+            ));
+        }
+        self.file.read(buf)
+    }
+}
+
+/// Sends the document in `fd` to CUPS. Blocks until it is queued, the
+/// app stalls past [`DOCUMENT_DEADLINE`], or `cancel` wakes.
+pub fn submit(
+    settings: &PrintSettings,
+    title: &str,
+    fd: OwnedFd,
+    cancel: &Waker,
+) -> Result<i32, String> {
     if settings.printer.is_empty() {
         return Err("No printer was chosen.".into());
     }
-    let mut document = std::fs::File::from(fd);
+    let mut document = Document {
+        file: std::fs::File::from(fd),
+        cancel,
+        deadline: Instant::now() + DOCUMENT_DEADLINE,
+    };
     let title = if title.trim().is_empty() {
         "Document"
     } else {
@@ -426,8 +491,16 @@ impl PrintDialog {
                 .with_gap(10.0)
                 .with_align(Align::Center),
             );
-            rows.push(settings::group(vec![
-                settings::row("Copies", copies),
+            let mut group = vec![settings::row("Copies", copies)];
+            // The app chooses the pages; the user sees which before
+            // printing.
+            if !settings.page_ranges.is_empty() {
+                group.push(settings::row(
+                    "Pages",
+                    settings::value(pages_label(&settings.page_ranges)),
+                ));
+            }
+            group.extend([
                 settings::stacked_row(
                     "Orientation",
                     settings::segmented([
@@ -465,7 +538,8 @@ impl PrintDialog {
                         wrap(PrintMsg::TwoSided(!settings.two_sided)),
                     ),
                 ),
-            ]));
+            ]);
+            rows.push(settings::group(group));
         }
         rows.push(
             Node::row(
@@ -491,6 +565,40 @@ impl PrintDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn page_ranges_read_as_the_user_counts() {
+        assert_eq!(pages_label(&[(0, 2), (4, 4)]), "1–3, 5");
+        assert_eq!(pages_label(&[]), "");
+    }
+
+    #[test]
+    fn a_stalled_document_stops_on_cancel_and_deadline() {
+        let (ours, theirs) = crystal_sys::net::UnixStream::pair().unwrap();
+        let cancel = Waker::new().unwrap();
+        let mut document = Document {
+            file: std::fs::File::from(OwnedFd::from(ours)),
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        let mut buf = [0; 8];
+        (&theirs).write_all(b"%PDF").unwrap();
+        assert_eq!(document.read(&mut buf).unwrap(), 4);
+        // The app holds its end open and sends nothing more.
+        cancel.wake();
+        assert_eq!(
+            document.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        let _ = cancel.drain();
+        document.deadline = Instant::now();
+        assert_eq!(
+            document.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(theirs);
+    }
 
     #[test]
     fn reads_and_writes_gtk_print_settings() {
