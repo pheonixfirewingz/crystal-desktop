@@ -753,6 +753,22 @@ pub fn clamp_floating_frame_with_limits(
     };
     let width = frame.width.clamp(min_w, max_w).max(1);
     let height = frame.height.clamp(min_h, max_h).max(1);
+    reachable_frame(
+        area,
+        Rect {
+            width,
+            height,
+            ..frame
+        },
+    )
+}
+
+/// Moves `frame`, keeping its size, so it can still be grabbed: its title
+/// bar stays inside `area` (never under a reserved edge such as the
+/// taskbar) and 120 px of its width stays on screen.
+pub fn reachable_frame(area: Rect, frame: Rect) -> Rect {
+    let width = frame.width.max(1);
+    let height = frame.height.max(1);
     let min_x = area.x - width as i32 + 120.min(width as i32);
     let max_x = (area.x + area.width as i32 - 120.min(width as i32)).max(min_x);
     let min_y = area.y;
@@ -760,8 +776,7 @@ pub fn clamp_floating_frame_with_limits(
     Rect {
         x: frame.x.clamp(min_x, max_x),
         y: frame.y.clamp(min_y, max_y),
-        width,
-        height,
+        ..frame
     }
 }
 
