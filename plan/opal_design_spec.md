@@ -24,12 +24,24 @@ cabochon framing a landscape, with a glint), in `#a855f7`; its app ID is `crysta
   never turned in memory.
 - SVG text uses the system fonts (read once, only when a drawing has text),
   with `sans-serif`, `serif`, and `monospace` mapped to DejaVu, Noto, or
-  Liberation. Embedded raster images and external files are not loaded, so
-  an SVG cannot make Opal read other files. An SVG is drawn with its longer
+  Liberation. Embedded raster images and external files are not loaded
+  (an `href` naming any path, absolute ones included, resolves to
+  nothing), so an SVG cannot make Opal read other files. An SVG is drawn with its longer
   side between 2048 and 4096 pixels so it stays sharp when shown large.
 - Limits: 256 MB files and 64 megapixels (256 MiB decoded). All frames of
   an animation share that budget; a longer animation shows its first frame
   only.
+- Only regular files are read: a FIFO or device named like a picture is
+  refused without blocking.
+- A JPEG at least twice the picture area (in the side that fits) is
+  decoded reduced by ½, ¼ or ⅛ through DCT scaling, at the largest
+  reduction that still keeps it twice the area. The info line still gives
+  its own size, and 100% still means one of its pixels per screen pixel:
+  zooming in until reduced pixels would be enlarged decodes it at full
+  size (a window grown past the reduced size decodes it less reduced).
+  Copy copies the pixels shown. Baseline files then use 1/4 to 1/64 of
+  the memory; progressive ones still hold full-size coefficients while
+  decoding.
 
 ## Animation
 - Animated PNG, WebP, and JPEG XL play with their own frame delays and
@@ -69,6 +81,8 @@ cabochon framing a landscape, with a glint), in `#a855f7`; its app ID is `crysta
 - Rotating fits the picture again.
 
 ## Navigation
+- The folder is listed on a short-lived thread, so the picture starts
+  decoding at once and a large or hung folder never holds up the window.
 - Previous and Next walk the picture's folder in natural name order
   (`IMG_9` before `IMG_10`, case-insensitive), wrapping around. Hidden files
   are skipped; at most 10,000 entries are listed.

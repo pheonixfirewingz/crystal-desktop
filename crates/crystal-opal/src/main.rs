@@ -36,7 +36,9 @@ use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Point, Scale, Size};
 use crystal_ui::text::TextEngine;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, PictureView};
+use crystal_ui::widgets::{
+    FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, PictureView, Zoom,
+};
 use crystal_ui::{
     App, Breakpoint, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options,
 };
@@ -97,6 +99,21 @@ pub struct Shown {
     pub vector_size: Option<(f32, f32)>,
     /// Frames of an animated picture.
     pub playback: Option<Playback>,
+    /// A large JPEG shown at 1/`reduced` of its size; 1 when full size.
+    pub reduced: u32,
+    /// The picture's own size, before turning.
+    pub full_size: (u32, u32),
+    /// A sharper decode of this picture has been asked for.
+    pub upgrading: bool,
+}
+
+/// What a folder helper found for [`Opal::open_path`].
+struct Listed {
+    /// The folder was opened (show its first picture), not a file in it.
+    folder: bool,
+    entries: Vec<PathBuf>,
+    index: usize,
+    path: PathBuf,
 }
 
 /// One decode at a time on a thread that lives only while there is work.
@@ -106,11 +123,17 @@ struct Worker {
     generation: u64,
 }
 
+/// A decode asked for: its generation, the picture, and the physical area
+/// for a reduced decode (`None`: full size).
+type Request = (u64, PathBuf, Option<(u32, u32)>);
+
 #[derive(Default)]
 struct Slots {
-    request: Option<(u64, PathBuf)>,
+    request: Option<Request>,
     done: Option<(u64, PathBuf, io::Result<Decoded>)>,
     running: bool,
+    /// The latest folder listing, by its generation.
+    listed: Option<(u64, Listed)>,
 }
 
 /// Clears `Slots::running` if the decode thread unwinds; disarmed under the
@@ -158,13 +181,46 @@ impl Worker {
         })
     }
 
-    /// Asks for `path`, replacing any request not yet started.
-    fn request(&mut self, path: PathBuf) {
+    /// Lists the folder of `path` (or `path` itself, a folder) on a
+    /// short-lived thread, so a large or hung folder never holds up the
+    /// window. The result arrives through the decode waker.
+    fn list(&mut self, path: PathBuf, list_generation: u64) {
+        let (shared, waker) = (Arc::clone(&self.shared), Arc::clone(&self.waker));
+        let _ = std::thread::Builder::new()
+            .name("opal-folder".into())
+            .spawn(move || {
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
+                let listed = if path.is_dir() {
+                    Listed {
+                        folder: true,
+                        entries: folder::pictures_in_dir(&path),
+                        index: 0,
+                        path,
+                    }
+                } else {
+                    let (entries, index) = folder::siblings(&path);
+                    Listed {
+                        folder: false,
+                        entries,
+                        index,
+                        path,
+                    }
+                };
+                if let Ok(mut slots) = shared.lock() {
+                    slots.listed = Some((list_generation, listed));
+                }
+                waker.wake();
+            });
+    }
+
+    /// Asks for `path` (reduced to fit `area`, when given), replacing any
+    /// request not yet started.
+    fn request(&mut self, path: PathBuf, area: Option<(u32, u32)>) {
         self.generation += 1;
         let Ok(mut slots) = self.shared.lock() else {
             return;
         };
-        slots.request = Some((self.generation, path));
+        slots.request = Some((self.generation, path, area));
         if slots.running {
             return;
         }
@@ -190,10 +246,10 @@ impl Worker {
                             None
                         }
                     };
-                    let Some((generation, path)) = next else {
+                    let Some((generation, path, area)) = next else {
                         break;
                     };
-                    let result = decode::decode_file(&path);
+                    let result = decode::decode_file(&path, area);
                     if let Ok(mut slots) = shared.lock() {
                         // A newer result replaces an unread older one.
                         slots.done = Some((generation, path, result));
@@ -213,6 +269,12 @@ impl Worker {
         let _ = self.waker.drain();
         let (generation, path, result) = self.shared.lock().ok()?.done.take()?;
         (generation == self.generation).then_some((path, result))
+    }
+
+    /// The latest folder listing, if it is for `list_generation`.
+    fn take_listed(&mut self, list_generation: u64) -> Option<Listed> {
+        let (generation, listed) = self.shared.lock().ok()?.listed.take()?;
+        (generation == list_generation).then_some(listed)
     }
 }
 
@@ -238,6 +300,10 @@ pub struct Opal {
     /// A copy being encoded as PNG on its own short-lived thread.
     copy: Arc<Mutex<Option<io::Result<Vec<u8>>>>>,
     copying: bool,
+    /// The folder listing being waited for.
+    list_generation: u64,
+    /// A folder listing has been asked for and not taken yet.
+    listing: bool,
 }
 
 impl Opal {
@@ -259,6 +325,8 @@ impl Opal {
             autoplay: crystal_ui::config::motion_policy(None).enabled(),
             copy: Arc::default(),
             copying: false,
+            list_generation: 0,
+            listing: false,
         };
         if let Some(path) = path {
             opal.open_path(path);
@@ -267,30 +335,91 @@ impl Opal {
     }
 
     /// Opens a picture (or the first picture of a folder) and lists its
-    /// folder.
+    /// folder. Both happen off the UI thread: a picture starts decoding at
+    /// once, and the folder listing arrives later (see [`Self::listed`]).
     fn open_path(&mut self, path: PathBuf) {
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        if path.is_dir() {
-            let pictures = folder::pictures_in_dir(&path);
-            let Some(first) = pictures.first().cloned() else {
-                self.error = Some(format!("There are no pictures in {}.", path.display()));
+        self.list_generation += 1;
+        self.listing = true;
+        self.entries = vec![path.clone()];
+        self.index = 0;
+        if decode::is_picture_path(&path) {
+            self.load(path.clone());
+        } else {
+            self.error = None;
+            self.loading = Some(path.clone());
+        }
+        self.worker.list(path, self.list_generation);
+    }
+
+    /// Takes the folder listing [`Self::open_path`] asked for.
+    fn listed(&mut self, listed: Listed) {
+        if listed.folder {
+            let Some(first) = listed.entries.first().cloned() else {
+                self.loading = None;
+                self.error = Some(format!(
+                    "There are no pictures in {}.",
+                    listed.path.display()
+                ));
                 return;
             };
-            self.entries = pictures;
+            self.entries = listed.entries;
             self.index = 0;
             self.load(first);
             return;
         }
-        let (entries, index) = folder::siblings(&path);
-        self.entries = entries;
-        self.index = index;
-        self.load(path);
+        let requested = self.loading.is_none() && self.shown.is_none() && self.error.is_none();
+        self.entries = listed.entries;
+        self.index = listed.index;
+        // A file with an unusual extension was not decoded yet.
+        if requested
+            || self
+                .loading
+                .as_deref()
+                .is_some_and(|p| !decode::is_picture_path(p))
+        {
+            self.load(listed.path);
+        }
+    }
+
+    /// The physical size of the picture area, for a reduced decode.
+    fn decode_area(&self) -> (u32, u32) {
+        let area = self.picture_area();
+        let factor = self.scale.factor();
+        (
+            (area.width * factor).round().max(1.0) as u32,
+            (area.height * factor).round().max(1.0) as u32,
+        )
     }
 
     fn load(&mut self, path: PathBuf) {
         self.error = None;
         self.loading = Some(path.clone());
-        self.worker.request(path);
+        let area = self.decode_area();
+        self.worker.request(path, Some(area));
+    }
+
+    /// Asks for a sharper decode when a reduced picture is shown at or
+    /// past one of its pixels per screen pixel: the full picture when
+    /// zoomed, or a smaller reduction when the window grew.
+    fn check_resolution(&mut self) {
+        let (area, scale, decode_area) = (self.picture_area(), self.scale, self.decode_area());
+        let Some(shown) = &mut self.shown else {
+            return;
+        };
+        if shown.reduced <= 1 || shown.upgrading || shown.view.scale(area, scale) < 0.999 {
+            return;
+        }
+        let target = match shown.view.zoom {
+            Zoom::Fit => Some(decode_area)
+                .filter(|&area| decode::reduction_for(shown.full_size, area) < shown.reduced),
+            Zoom::Scale(_) => None,
+        };
+        if matches!(shown.view.zoom, Zoom::Fit) && target.is_none() {
+            return;
+        }
+        shown.upgrading = true;
+        let path = shown.path.clone();
+        self.worker.request(path, target);
     }
 
     /// Steps one picture backward or forward through the folder, wrapping around.
@@ -389,7 +518,8 @@ impl Opal {
                 vector_size: Some((width, _)),
                 ..
             }) => width / view.image.width.max(1) as f32 * self.scale.factor(),
-            _ => 1.0,
+            Some(shown) => shown.reduced as f32,
+            None => 1.0,
         }
     }
 
@@ -404,11 +534,9 @@ impl Opal {
         let Some(shown) = &mut self.shown else {
             return Redraw::None;
         };
-        if f(&mut shown.view, area, scale) {
-            Redraw::View
-        } else {
-            Redraw::None
-        }
+        let changed = f(&mut shown.view, area, scale);
+        self.check_resolution();
+        if changed { Redraw::View } else { Redraw::None }
     }
 
     fn zoom(&mut self, factor: f32, anchor: Option<Point>) -> Redraw {
@@ -440,6 +568,24 @@ impl Opal {
     }
 
     fn decoded(&mut self, path: PathBuf, result: io::Result<Decoded>, cx: &mut UpdateCx) {
+        // A sharper decode of the picture on screen replaces its pixels
+        // and keeps the view.
+        if let Some(shown) = &mut self.shown
+            && shown.upgrading
+            && self.loading.is_none()
+            && shown.path == path
+        {
+            if let Ok(decoded) = result
+                && decoded.picture.frames.len() == 1
+                && let Some(frame) = decoded.picture.frames.into_iter().next()
+            {
+                shown.view.replace_image(Arc::new(frame.image));
+                shown.reduced = decoded.reduced;
+                shown.upgrading = false;
+                self.check_resolution();
+            }
+            return;
+        }
         self.loading = None;
         match result {
             Ok(decoded) => {
@@ -483,8 +629,12 @@ impl Opal {
                     format: decoded.format,
                     vector_size: decoded.vector_size,
                     playback,
+                    reduced: decoded.reduced,
+                    full_size: decoded.full_size,
+                    upgrading: false,
                 });
                 self.error = None;
+                self.check_resolution();
             }
             Err(error) => {
                 self.shown = None;
@@ -590,6 +740,7 @@ impl App for Opal {
         if surface == SurfaceId::PRIMARY {
             self.viewport = viewport;
             self.scale = scale;
+            self.check_resolution();
         }
         Redraw::None
     }
@@ -607,6 +758,12 @@ impl App for Opal {
             return Redraw::None;
         }
         let mut redraw = Redraw::None;
+        if let Some(listed) = self.worker.take_listed(self.list_generation) {
+            self.listing = false;
+            self.listed(listed);
+            cx.set_title(self.title());
+            redraw = Redraw::View;
+        }
         if let Some((path, result)) = self.worker.take() {
             self.decoded(path, result, cx);
             redraw = Redraw::View;
@@ -845,7 +1002,6 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crystal_ui::widgets::Zoom;
 
     fn write_png(path: &Path, width: u32, height: u32) {
         let pixels = vec![0xff20_4060; (width * height) as usize];
@@ -859,12 +1015,12 @@ mod tests {
     /// Waits (blocking, test only) for the worker and applies its result.
     fn settle(opal: &mut Opal, cx: &mut UpdateCx) {
         for _ in 0..500 {
-            if opal.worker.shared.lock().unwrap().done.is_some() {
+            opal.on_source(DECODE_SOURCE, cx);
+            if opal.loading.is_none() && !opal.listing {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        opal.on_source(DECODE_SOURCE, cx);
     }
 
     #[test]
@@ -909,6 +1065,36 @@ mod tests {
         settle(&mut opal, &mut cx);
         assert_eq!(opal.index, 0);
         assert!(opal.shown.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_large_jpeg_opens_reduced_and_sharpens_at_100_percent() {
+        let dir = std::env::temp_dir().join(format!("crystal-opal-reduce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wide.jpg");
+        std::fs::write(&path, include_bytes!("../testdata/wide.jpg")).unwrap();
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        let mut opal = Opal::new(Some(path)).unwrap();
+        settle(&mut opal, &mut cx);
+        let shown = opal.shown.as_ref().unwrap();
+        assert_eq!((shown.reduced, shown.view.image.width), (2, 2000));
+        assert_eq!(shown.full_size, (4000, 48));
+        assert!(opal.info().contains("4000 × 48"));
+        opal.update(Message::ToggleActualSize, &mut cx);
+        assert_eq!(opal.zoom_percent(), Some(100));
+        assert!(opal.shown.as_ref().unwrap().upgrading);
+        for _ in 0..500 {
+            opal.on_source(DECODE_SOURCE, &mut cx);
+            if !opal.shown.as_ref().unwrap().upgrading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let shown = opal.shown.as_ref().unwrap();
+        assert_eq!((shown.reduced, shown.view.image.width), (1, 4000));
+        assert_eq!(opal.zoom_percent(), Some(100));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

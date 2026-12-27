@@ -133,6 +133,13 @@ pub mod fs {
         crate::platform::fs::create_private_file(path)
     }
 
+    /// Opens `path` for reading only if it is a regular file. The open does
+    /// not block, so a FIFO or device with a matching name cannot hang the
+    /// caller; anything but a regular file is refused (`InvalidInput`).
+    pub fn open_regular(path: &std::path::Path) -> std::io::Result<File> {
+        crate::platform::fs::open_regular(path)
+    }
+
     /// Writes everything pending on the filesystem that holds `file` to its
     /// disk, and reports errors. For a tree of new files this is one disk
     /// flush where [`File::sync_all`] needs one per file.
@@ -3734,6 +3741,7 @@ mod parity {
             let _: fn(&Path, u32) -> io::Result<()> = b::fs::set_mode;
             let _: fn(&Path) -> io::Result<()> = b::fs::create_private_dir;
             let _: fn(&Path) -> io::Result<File> = b::fs::create_private_file;
+            let _: fn(&Path) -> io::Result<File> = b::fs::open_regular;
             let _: fn(&File) -> io::Result<()> = b::fs::sync_filesystem;
             let _: fn(&Path, u32, u32) -> io::Result<()> = b::fs::chown;
             let _: fn(&Path, &crate::session::User, u64, &mut b::fs::StuckReads) -> io::Result<Vec<u8>> =

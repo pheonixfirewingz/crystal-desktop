@@ -259,6 +259,23 @@ pub mod fs {
             .open(path)
     }
 
+    pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK makes opening a FIFO with no writer return at once;
+        // it has no effect on reads from a regular file.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::ffi::O_NONBLOCK | super::ffi::O_NOCTTY)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+
     pub fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         super::ffi::syncfs(file.as_raw_fd())

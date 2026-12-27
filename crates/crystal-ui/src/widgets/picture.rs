@@ -156,6 +156,18 @@ impl PictureView {
         self.zoom_to(current * factor, anchor, area, scale);
     }
 
+    /// Swaps in the same picture at another resolution (a full-size decode
+    /// of a picture shown reduced), keeping what is on screen: the zoom
+    /// and centre are rescaled by the change in width.
+    pub fn replace_image(&mut self, image: Arc<ArgbImage>) {
+        let ratio = image.width.max(1) as f32 / self.image.width.max(1) as f32;
+        self.image = image;
+        if let Zoom::Scale(zoom) = self.zoom {
+            self.zoom = Zoom::Scale((zoom / ratio).clamp(MIN_ZOOM, MAX_ZOOM));
+        }
+        self.center = (self.center.0 * ratio, self.center.1 * ratio);
+    }
+
     /// Fits the picture to the area again.
     pub fn fit(&mut self) {
         self.zoom = Zoom::Fit;

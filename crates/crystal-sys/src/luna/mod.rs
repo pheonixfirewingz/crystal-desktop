@@ -106,6 +106,11 @@ pub mod fs {
         luna_gap!("creating a file with given POSIX permission bits")
     }
 
+    pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let _ = path;
+        luna_gap!("opening a file without blocking and checking it is a regular file")
+    }
+
     pub fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
         luna_gap!("flushing one filesystem to its disk (syncfs)")
     }
