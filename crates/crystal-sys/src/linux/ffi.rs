@@ -31,6 +31,15 @@ pub const EINVAL: i32 = 22;
 pub const ENOSYS: i32 = 38;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ENOBUFS: i32 = 105;
+pub const RLIMIT_NOFILE: u32 = 7;
+
+/// `struct rlimit64`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rlimit {
+    pub cur: u64,
+    pub max: u64,
+}
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_ATTACH_FILTER: i32 = 26;
 
@@ -145,6 +154,7 @@ const SYS_SIGNALFD4: usize = 289;
 const SYS_EVENTFD2: usize = 290;
 const SYS_PIPE2: usize = 293;
 const SYS_INOTIFY_INIT1: usize = 294;
+const SYS_PRLIMIT64: usize = 302;
 const SYS_SYNCFS: usize = 306;
 const SYS_RENAMEAT2: usize = 316;
 const SYS_GETRANDOM: usize = 318;
@@ -746,6 +756,22 @@ pub unsafe fn prctl(
 ) -> io::Result<i32> {
     // SAFETY: forwarded to `SYS_prctl`.
     cvt_i32(unsafe { syscall5(SYS_PRCTL, option as usize, arg2, arg3, arg4, arg5) })
+}
+
+/// `prlimit64` on the calling process: sets `new` when given, and stores the
+/// limit from before in `old` when given.
+pub unsafe fn prlimit64(resource: u32, new: *const Rlimit, old: *mut Rlimit) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_prlimit64` for pid 0 (this process).
+    cvt_i32(unsafe {
+        syscall4(
+            SYS_PRLIMIT64,
+            0,
+            resource as usize,
+            new as usize,
+            old as usize,
+        )
+    })
+    .map(|_| ())
 }
 
 pub unsafe fn sched_getaffinity(

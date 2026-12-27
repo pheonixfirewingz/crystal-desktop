@@ -1,10 +1,13 @@
 //! `wl_shm`, `wl_shm_pool`, and `wl_buffer` requests.
 
-use super::{Buffer, MAX_BUFFER_BYTES, Object, ensure_new_id, protocol_error};
+use super::{
+    Buffer, MAX_BUFFER_BYTES, Object, ensure_descriptor_room, ensure_new_id, protocol_error,
+};
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
+use std::sync::Arc;
 
 pub(super) fn dispatch(
     connection: &mut Connection,
@@ -21,6 +24,7 @@ pub(super) fn dispatch(
                 let id = reader.uint()?;
                 let size = reader.int()?;
                 ensure_new_id(objects, id)?;
+                ensure_descriptor_room(objects)?;
                 if size <= 0 || size as usize > MAX_BUFFER_BYTES {
                     return Err(protocol_error("invalid SHM pool size"));
                 }
@@ -32,7 +36,7 @@ pub(super) fn dispatch(
                 objects.insert(
                     id,
                     Object::Pool {
-                        file: File::from(fd),
+                        file: Arc::new(File::from(fd)),
                         size: size as usize,
                     },
                 );
@@ -45,7 +49,7 @@ pub(super) fn dispatch(
         },
         Object::Pool { file, size } => match message.opcode {
             0 => {
-                let pool_file = file.try_clone()?;
+                let pool_file = Arc::clone(file);
                 let pool_size = *size;
                 let mut reader = Reader::new(&message.body);
                 let id = reader.uint()?;
@@ -55,6 +59,7 @@ pub(super) fn dispatch(
                 let stride = reader.int()?;
                 let format = reader.uint()?;
                 ensure_new_id(objects, id)?;
+                ensure_descriptor_room(objects)?;
                 // 64-bit: `width * 4` must not wrap to pass a short stride.
                 if offset < 0
                     || width <= 0

@@ -1,9 +1,9 @@
 //! `crystal_shell_v1` requests from the trusted shell and the desktop.
 
 use super::{
-    ClientContext, DESKTOP_CLIENT, Object, RoutedInput, SurfaceKind, SurfaceRole, close_view,
-    is_terminal_app_id, open_overview, open_switcher, protocol, protocol_error, queue_input,
-    set_keyboard_focus, set_keyboard_grab, sync_surfaces_into_wm,
+    ClientContext, DESKTOP_CLIENT, Object, RoutedInput, SurfaceKind, SurfaceRole, activate_window,
+    close_view, is_terminal_app_id, minimize_window, open_overview, open_switcher, protocol,
+    protocol_error, queue_input, set_keyboard_focus, set_keyboard_grab, sync_surfaces_into_wm,
     sync_wm_to_surfaces_and_configure, unpack_size,
 };
 use crate::sync::Locked;
@@ -351,7 +351,9 @@ pub(super) fn dispatch(
                 .iter()
                 .position(|window| window.client_id == client && window.surface_id == surface)
             else {
-                return Err(protocol_error("shell action targets an unknown window"));
+                // The window may have closed while the request was in
+                // flight; the shell learns of that from its own events.
+                return Ok(());
             };
             let mut input = context.input.locked();
             sync_surfaces_into_wm(&mut input, &surfaces);
@@ -359,40 +361,10 @@ pub(super) fn dispatch(
             let id = (client, surface);
             match message.opcode {
                 protocol::SHELL_REQ_ACTIVATE => {
-                    input.switcher = None;
-                    let was_minimized = surfaces[index].minimized;
-                    surfaces[index].minimized = false;
-                    if let Some(w) = input.wm.window_mut(id) {
-                        w.minimized = false;
-                    }
-                    let ws = surfaces[index].workspace;
-                    let switched = input.wm.set_workspace(ws, output, reserved, now);
-                    input.active_workspace = input.wm.active_workspace();
-                    if was_minimized && !switched {
-                        input.wm.relayout_workspace(ws, output, reserved, now, true);
-                    }
-                    input.wm.set_focused(Some(id));
-                    let window = surfaces.remove(index);
-                    surfaces.push(window);
-                    set_keyboard_focus(&mut input, Some(id));
-                    sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
+                    activate_window(&mut input, &mut surfaces, index, output, now);
                 }
                 protocol::SHELL_REQ_MINIMIZE => {
-                    surfaces[index].minimized = true;
-                    if let Some(w) = input.wm.window_mut(id) {
-                        w.minimized = true;
-                    }
-                    let ws = surfaces[index].workspace;
-                    let active_ws = input.active_workspace;
-                    input
-                        .wm
-                        .relayout_workspace(ws, output, reserved, now, ws == active_ws);
-                    if input.keyboard_focus == Some(id) {
-                        let next = input.wm.top_window(input.active_workspace);
-                        input.wm.set_focused(next);
-                        set_keyboard_focus(&mut input, next);
-                    }
-                    sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
+                    minimize_window(&mut input, &mut surfaces, index, output, now);
                 }
                 protocol::SHELL_REQ_CLOSE => {
                     queue_input(&mut input, client, RoutedInput::Close { surface });

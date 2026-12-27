@@ -1,5 +1,6 @@
 //! `wp_viewporter` and `wp_viewport` requests.
 
+use super::surface::NO_SURFACE;
 use super::{ClientContext, Object, ensure_new_id, protocol_error};
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
@@ -45,12 +46,15 @@ pub(super) fn dispatch(
             _ => return Err(protocol_error("invalid wp_viewporter opcode")),
         },
         Object::Viewport {
-            surface: _,
+            surface,
             source,
             destination,
         } => match message.opcode {
             0 => {
                 objects.remove(&message.sender_id);
+            }
+            1 | 2 if *surface == NO_SURFACE => {
+                return Err(protocol_error("no_surface: the viewport's surface is gone"));
             }
             1 => {
                 // `wl_fixed` (24.8) values: all -1.0 unsets the source.

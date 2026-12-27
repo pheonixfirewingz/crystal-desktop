@@ -455,6 +455,7 @@ pub fn spawn(
         command.pre_exec(move || {
             super::process::reset_signal_mask();
             super::process::reset_cpu_affinity();
+            super::process::reset_open_file_limit();
             ffi::setsid()?;
             let fd = ffi::openat(ffi::AT_FDCWD, tty_path.as_ptr(), ffi::O_RDWR, 0)?;
             ffi::ioctl_int(fd, ffi::TIOCSCTTY, 1)?;

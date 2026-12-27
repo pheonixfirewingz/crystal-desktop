@@ -2138,7 +2138,148 @@ fn color_representation_offers_premultiplied_rgb_only() {
         .unwrap();
     client.send(SURFACE, 6, Arguments::new()).unwrap();
     sync(&mut client, 63);
+    // Destroying it hands the ID back, so the client can make another.
+    client.send(51, 0, Arguments::new()).unwrap();
+    let deleted = sync(&mut client, 64)
+        .into_iter()
+        .any(|e| (e.sender_id, e.opcode, e.body) == (1, 1, 51u32.to_ne_bytes().to_vec()));
+    assert!(deleted, "no delete_id for the colour representation");
+    client
+        .send(50, 1, Arguments::new().new_id(51).object(SURFACE))
+        .unwrap();
+    sync(&mut client, 65);
     // Straight alpha was not offered.
     client.send(51, 1, Arguments::new().uint(2)).unwrap();
     assert!(thread.join().unwrap().is_err());
+}
+
+/// A shell action naming a window that has just closed is ignored, not a
+/// protocol error that would take the taskbar down.
+#[test]
+fn a_shell_action_on_a_closed_window_keeps_the_shell_connected() {
+    let server = test_server(Vec::new());
+    let (mut shell, thread) = connect(&server, SHELL_CLIENT);
+    let names = globals(&mut shell);
+    bind(
+        &mut shell,
+        &names,
+        "crystal_shell_v1",
+        protocol::CRYSTAL_SHELL_VERSION,
+        20,
+    );
+    for opcode in [
+        protocol::SHELL_REQ_ACTIVATE,
+        protocol::SHELL_REQ_MINIMIZE,
+        protocol::SHELL_REQ_CLOSE,
+    ] {
+        shell
+            .send(
+                20,
+                opcode,
+                Arguments::new().uint(APP as u32).uint(0).uint(1),
+            )
+            .unwrap();
+    }
+    // A protocol error would end the connection before the sync reply.
+    let events = sync(&mut shell, 21);
+    let error = |event: &&Message| (event.sender_id, event.opcode) == (1, 0);
+    assert!(!events.iter().any(|event| error(&event)), "{events:?}");
+    drop(shell);
+    let _ = thread.join().unwrap();
+}
+
+/// A client cannot pile up descriptors: past the cap, one more pool ends
+/// its connection. Buffers share their pool's descriptor.
+#[test]
+fn a_client_cannot_hold_unbounded_descriptors() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    bind_more(&mut client, &[("wl_shm", 1, 50)]);
+    let file = super::tests::memfd().unwrap();
+    file.set_len(64).unwrap();
+    let first = 1000;
+    let pools = MAX_DESCRIPTOR_OBJECTS as u32 - 1;
+    for pool in 0..pools {
+        let args = Arguments::new().new_id(first + pool).int(64);
+        client.send_fd(50, 0, args, file.as_fd()).unwrap();
+        if pool % 64 == 63 {
+            sync(&mut client, 900);
+        }
+    }
+    // The last one allowed is a buffer of the first pool.
+    let args = Arguments::new()
+        .new_id(first + pools)
+        .int(0)
+        .int(4)
+        .int(4)
+        .int(16)
+        .uint(0);
+    client.send(first, 0, args).unwrap();
+    sync(&mut client, 901);
+    let args = Arguments::new().new_id(first + pools + 1).int(64);
+    client.send_fd(50, 0, args, file.as_fd()).unwrap();
+    client.send(1, 0, Arguments::new().new_id(902)).unwrap();
+    while let Ok(event) = client.receive() {
+        assert_ne!(event.sender_id, 902, "the pool past the cap was accepted");
+    }
+    let error = thread.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("descriptor limit"), "{error}");
+}
+
+/// A destroyed surface's per-surface objects go inert: a new surface that
+/// reuses its ID gets fresh ones without "already has" errors, and the old
+/// viewport refuses requests.
+#[test]
+fn per_surface_objects_die_with_their_surface() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    bind_more(
+        &mut client,
+        &[
+            ("wp_viewporter", 1, 50),
+            ("wp_fractional_scale_manager_v1", 1, 51),
+            ("zwp_keyboard_shortcuts_inhibit_manager_v1", 1, 52),
+            ("wp_color_manager_v1", 1, 53),
+            ("zwp_pointer_constraints_v1", 1, 54),
+        ],
+    );
+    let attach_all = |client: &mut Connection, first: u32| {
+        let on_surface = |id: u32| Arguments::new().new_id(id).object(SURFACE);
+        client.send(50, 1, on_surface(first)).unwrap();
+        client.send(51, 1, on_surface(first + 1)).unwrap();
+        client
+            .send(52, 1, on_surface(first + 2).object(SEAT))
+            .unwrap();
+        client.send(53, 2, on_surface(first + 3)).unwrap();
+        let lock = on_surface(first + 4).object(POINTER).object(0).uint(2);
+        client.send(54, 1, lock).unwrap();
+    };
+    attach_all(&mut client, 70);
+    sync(&mut client, 90);
+    client.send(SURFACE, 0, Arguments::new()).unwrap();
+    sync(&mut client, 91);
+    // libwayland hands the freed ID to the next surface.
+    client
+        .send(COMPOSITOR, 0, Arguments::new().new_id(SURFACE))
+        .unwrap();
+    attach_all(&mut client, 80);
+    let events = sync(&mut client, 92);
+    assert!(
+        !events.iter().any(|e| (e.sender_id, e.opcode) == (1, 0)),
+        "{events:?}"
+    );
+    {
+        let hub = server.input.locked();
+        assert!(hub.shortcut_inhibitors.contains(&(APP, SURFACE)));
+    }
+    // The old viewport has no surface left to act on.
+    client
+        .send(70, 2, Arguments::new().int(10).int(10))
+        .unwrap();
+    client.send(1, 0, Arguments::new().new_id(93)).unwrap();
+    while let Ok(event) = client.receive() {
+        assert_ne!(event.sender_id, 93, "the inert viewport was used");
+    }
+    let error = thread.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("no_surface"), "{error}");
 }

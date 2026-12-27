@@ -14,6 +14,65 @@ use std::io;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+/// The `surface` of a per-surface object whose surface was destroyed: no
+/// object has ID 0, so the object is inert and never matches a new surface
+/// that reuses the old ID.
+pub(super) const NO_SURFACE: u32 = 0;
+
+/// Makes the per-surface objects of destroyed `surface` inert, so a new
+/// surface given the same ID inherits none of them: viewports, fractional
+/// scales, syncobj surfaces, pointer constraints (ended first), shortcut
+/// inhibitors, colour management surfaces and feedback, and input-method
+/// popups.
+fn detach_surface_objects(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+    surface: u32,
+) -> io::Result<()> {
+    super::constraints::deactivate(connection, objects, context, surface)?;
+    let mut popups = Vec::new();
+    for (&id, object) in objects.iter_mut() {
+        match object {
+            Object::Viewport { surface: s, .. }
+            | Object::FractionalScale { surface: s }
+            | Object::SyncobjSurface { surface: s, .. }
+            | Object::KeyboardShortcutsInhibitor { surface: s }
+            | Object::ColorSurface { surface: s }
+            | Object::ColorFeedback { surface: s, .. }
+                if *s == surface =>
+            {
+                *s = NO_SURFACE;
+            }
+            Object::LockedPointer {
+                surface: s,
+                lifetime,
+                ..
+            }
+            | Object::ConfinedPointer {
+                surface: s,
+                lifetime,
+                ..
+            } if *s == surface => {
+                *s = NO_SURFACE;
+                *lifetime = super::ONESHOT_SPENT;
+            }
+            Object::InputPopup { surface: s } if *s == surface => {
+                *s = NO_SURFACE;
+                popups.push(id);
+            }
+            _ => {}
+        }
+    }
+    if !popups.is_empty() {
+        let mut hub = context.input.locked();
+        for popup in popups {
+            hub.ime.popup_gone(popup);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
@@ -145,6 +204,7 @@ pub(super) fn dispatch(
                 context.buffer_transforms.remove(&id);
                 super::fifo::surface_gone(connection, objects, context, id)?;
                 super::foreign::surface_gone(context, id);
+                detach_surface_objects(connection, objects, context, id)?;
                 for object in objects.values_mut() {
                     if let Object::BackgroundEffect { surface }
                     | Object::ColorRepresentation { surface } = object

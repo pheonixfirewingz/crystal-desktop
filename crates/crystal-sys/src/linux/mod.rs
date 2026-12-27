@@ -819,6 +819,9 @@ pub mod process {
     /// can restore full P+E core access in an async-signal-safe `pre_exec`.
     static ORIGINAL_AFFINITY_SAVED: AtomicBool = AtomicBool::new(false);
     static ORIGINAL_AFFINITY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+    /// The soft `RLIMIT_NOFILE` before [`raise_open_file_limit`] raised it,
+    /// plus one (0: not raised), restored in children before `exec`.
+    pub(super) static ORIGINAL_NOFILE: AtomicU64 = AtomicU64::new(0);
 
     /// Clears the calling thread's blocked signal mask in a freshly forked
     /// child before `exec`, so children never inherit [`super::signal::SignalStream`]'s
@@ -970,6 +973,48 @@ pub mod process {
         Ok(true)
     }
 
+    pub fn raise_open_file_limit() -> io::Result<u64> {
+        let mut limit = ffi::Rlimit::default();
+        // SAFETY: `limit` is a valid `rlimit64` to read into.
+        unsafe { ffi::prlimit64(ffi::RLIMIT_NOFILE, std::ptr::null(), &mut limit) }?;
+        if limit.cur >= limit.max {
+            return Ok(limit.cur);
+        }
+        let raised = ffi::Rlimit {
+            cur: limit.max,
+            max: limit.max,
+        };
+        // SAFETY: `raised` is a valid `rlimit64`; the soft limit may rise to
+        // the hard limit without privilege.
+        unsafe { ffi::prlimit64(ffi::RLIMIT_NOFILE, &raised, std::ptr::null_mut()) }?;
+        let _ = ORIGINAL_NOFILE.compare_exchange(
+            0,
+            limit.cur.saturating_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        Ok(raised.cur)
+    }
+
+    /// Restores the soft `RLIMIT_NOFILE` from before
+    /// [`raise_open_file_limit`] in a freshly forked child before `exec`, so
+    /// programs that still use `select` keep the limit they expect.
+    /// Async-signal-safe (atomic load + syscalls).
+    pub(super) unsafe fn reset_open_file_limit() {
+        let saved = ORIGINAL_NOFILE.load(Ordering::Acquire);
+        if saved == 0 {
+            return;
+        }
+        let mut limit = ffi::Rlimit::default();
+        // SAFETY: `limit` is a valid `rlimit64`; both calls are direct syscalls.
+        unsafe {
+            if ffi::prlimit64(ffi::RLIMIT_NOFILE, std::ptr::null(), &mut limit).is_ok() {
+                limit.cur = (saved - 1).min(limit.max);
+                let _ = ffi::prlimit64(ffi::RLIMIT_NOFILE, &limit, std::ptr::null_mut());
+            }
+        }
+    }
+
     pub fn set_timer_slack(slack: Duration) -> io::Result<()> {
         let nanos = usize::try_from(slack.as_nanos())
             .unwrap_or(usize::MAX)
@@ -986,6 +1031,7 @@ pub mod process {
             command.pre_exec(|| {
                 reset_signal_mask();
                 reset_cpu_affinity();
+                reset_open_file_limit();
                 Ok(())
             });
         }
@@ -1004,6 +1050,7 @@ pub mod process {
             command.pre_exec(move || {
                 reset_signal_mask();
                 reset_cpu_affinity();
+                reset_open_file_limit();
                 // SAFETY: source is live and target is private to the
                 // not-yet-executed child process. dup2 onto itself is a
                 // no-op that keeps close-on-exec, so clear it explicitly.
@@ -1027,6 +1074,7 @@ pub mod process {
             command.pre_exec(move || {
                 reset_signal_mask();
                 reset_cpu_affinity();
+                reset_open_file_limit();
                 // Move every source above the targets first, so placing one
                 // never overwrites another that is still to be placed.
                 let mut moved = [0 as RawFd; 16];
@@ -2171,6 +2219,42 @@ mod tests {
         let second = time::monotonic();
         assert!(second >= first && first > std::time::Duration::ZERO);
         assert_eq!(time::MONOTONIC_CLOCK_ID, 1);
+    }
+
+    #[test]
+    fn raise_open_file_limit_reaches_the_hard_limit_and_children_get_the_old_one() {
+        let read = || {
+            let mut limit = ffi::Rlimit::default();
+            // SAFETY: `limit` is a valid `rlimit64` to read into.
+            unsafe { ffi::prlimit64(ffi::RLIMIT_NOFILE, std::ptr::null(), &mut limit) }.unwrap();
+            limit
+        };
+        let before = read();
+        let raised = process::raise_open_file_limit().unwrap();
+        let after = read();
+        assert_eq!(
+            (raised, after.cur, after.max),
+            (after.max, after.max, before.max)
+        );
+        let saved = process::ORIGINAL_NOFILE.load(std::sync::atomic::Ordering::Acquire);
+        if saved == 0 {
+            // Already at the hard limit: nothing to restore.
+            assert_eq!(before.cur, before.max);
+            return;
+        }
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "ulimit -Sn"])
+            .stdout(std::process::Stdio::piped());
+        let mut child = process::spawn(&mut cmd).unwrap();
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child.wait().unwrap();
+        assert_eq!(out.trim(), (saved - 1).to_string());
     }
 
     #[test]

@@ -69,15 +69,16 @@ use self::dispatch::{
     dispatch, move_dragged_toplevel, send_pending_dmabuf_feedback, unmap_surface,
 };
 use self::input::{
-    abandon_gestures, anchor_subsurface, apply_home_gesture, begin_resize, close_panel, close_view,
-    content_rect, end_popup_grab, end_resize, follow_anchors, hit_menu, hit_surface, hit_window,
-    hub_pointer_x, hub_pointer_y, keyboard_target, lock_session, mark_touch, open_alt_tab,
-    open_overview, open_switcher, phone_go_home, pointer_lock_allowed, popup_focus, queue_input,
-    refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
-    route_alt_tab_input, route_overview_input, route_switcher_input, send_resize_configure,
-    set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
-    sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize,
-    toggle_start, track_held, unlock_session, update_pointer_focus,
+    abandon_gestures, activate_window, anchor_subsurface, apply_home_gesture, begin_resize,
+    close_panel, close_view, content_rect, end_popup_grab, end_resize, follow_anchors, hit_menu,
+    hit_surface, hit_window, hub_pointer_x, hub_pointer_y, keyboard_target, lock_session,
+    mark_touch, minimize_window, open_alt_tab, open_overview, open_switcher, phone_go_home,
+    pointer_lock_allowed, popup_focus, queue_input, refresh_resize_hover, refresh_views,
+    release_stale_pointer_lock, resize_hit, route_alt_tab_input, route_overview_input,
+    route_switcher_input, send_resize_configure, set_keyboard_focus, set_keyboard_grab,
+    settle_resize, stack_keys, stacked_candidates, sync_surfaces_into_wm,
+    sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize, toggle_start,
+    track_held, unlock_session, update_pointer_focus,
 };
 
 use self::a11y_dispatch::{
@@ -101,6 +102,11 @@ use self::events::{
 use self::globals::{GlobalOffer, announce_globals, run_security_context_listener};
 
 const MAX_OBJECTS: usize = 4096;
+/// Objects holding a descriptor or a kernel object (pools, shm and dma-buf
+/// buffers, dma-buf params, syncobj timelines, security contexts) one client
+/// may keep. Real clients use a few dozen; together with the raised soft
+/// `RLIMIT_NOFILE`, no client can use up the compositor's descriptors.
+const MAX_DESCRIPTOR_OBJECTS: usize = 512;
 /// Client id of the trusted shell connection.
 const SHELL_CLIENT: u64 = u64::MAX;
 const DESKTOP_CLIENT: u64 = u64::MAX - 1;
@@ -1042,6 +1048,10 @@ impl InnerServer {
         let thread_stop_waker = Arc::clone(&stop_waker);
         let thread = std::thread::spawn(move || {
             let mut next_client = 1u64;
+            // Held back so that running out of descriptors (`EMFILE`) cannot
+            // stop accepting for good: freeing it lets the pending
+            // connection be taken and refused.
+            let mut spare = File::open("/dev/null").ok();
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -1080,6 +1090,17 @@ impl InnerServer {
                         ];
                         if crystal_sys::poll::wait(&mut fds, None).is_err() {
                             break;
+                        }
+                    }
+                    Err(_) if spare.take().is_some() => {
+                        let retried = listener.accept();
+                        spare = File::open("/dev/null").ok();
+                        match retried {
+                            Ok(_) => {
+                                eprintln!("crystal-inner: out of descriptors, refused a client")
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(_) => break,
                         }
                     }
                     Err(_) => break,
@@ -1983,34 +2004,8 @@ impl InnerServer {
         let reserved = (hub.reserved_top, hub.reserved_bottom);
         let id = (client, surface);
         match action {
-            WindowAction::Activate => {
-                hub.switcher = None;
-                surfaces[index].minimized = false;
-                let ws = surfaces[index].workspace;
-                hub.wm.set_workspace(ws, output, reserved, now);
-                hub.active_workspace = hub.wm.active_workspace();
-                hub.wm.set_focused(Some(id));
-                let window = surfaces.remove(index);
-                surfaces.push(window);
-                set_keyboard_focus(&mut hub, Some(id));
-                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-            }
-            WindowAction::Minimize => {
-                surfaces[index].minimized = true;
-                if let Some(w) = hub.wm.window_mut(id) {
-                    w.minimized = true;
-                }
-                let ws = surfaces[index].workspace;
-                let active_ws = hub.active_workspace;
-                hub.wm
-                    .relayout_workspace(ws, output, reserved, now, ws == active_ws);
-                if hub.keyboard_focus == Some(id) {
-                    let next = hub.wm.top_window(hub.active_workspace);
-                    hub.wm.set_focused(next);
-                    set_keyboard_focus(&mut hub, next);
-                }
-                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-            }
+            WindowAction::Activate => activate_window(&mut hub, &mut surfaces, index, output, now),
+            WindowAction::Minimize => minimize_window(&mut hub, &mut surfaces, index, output, now),
             WindowAction::Close => queue_input(&mut hub, client, RoutedInput::Close { surface }),
             WindowAction::MoveToWorkspace(workspace) => {
                 let target = workspace.min(wm::MAX_WORKSPACE);
@@ -4002,7 +3997,8 @@ enum Object {
         surface_damage: Option<Rect>,
     },
     Pool {
-        file: File,
+        /// Shared with the pool's buffers: one descriptor per pool.
+        file: Arc<File>,
         size: usize,
     },
     Buffer(Buffer),
@@ -4734,7 +4730,7 @@ struct DmabufPlane {
 }
 
 struct Buffer {
-    file: File,
+    file: Arc<File>,
     offset: usize,
     width: u32,
     height: u32,
@@ -5630,6 +5626,30 @@ fn read_new_id(body: &[u8], objects: &HashMap<u32, Object>) -> io::Result<u32> {
     ensure_new_id(objects, id)?;
     Ok(id)
 }
+/// Whether `object` keeps a descriptor (or a kernel object) open.
+fn holds_descriptor(object: &Object) -> bool {
+    match object {
+        Object::Pool { .. }
+        | Object::Buffer(_)
+        | Object::DmabufBuffer(_)
+        | Object::SyncobjTimeline(_)
+        | Object::SecurityContext { .. } => true,
+        Object::DmabufParams { planes, .. } => !planes.is_empty(),
+        _ => false,
+    }
+}
+
+/// Refuses one more descriptor-holding object past
+/// [`MAX_DESCRIPTOR_OBJECTS`].
+fn ensure_descriptor_room(objects: &HashMap<u32, Object>) -> io::Result<()> {
+    let held = objects.values().filter(|o| holds_descriptor(o)).count();
+    if held >= MAX_DESCRIPTOR_OBJECTS {
+        Err(protocol_error("client descriptor limit exceeded"))
+    } else {
+        Ok(())
+    }
+}
+
 fn ensure_new_id(objects: &HashMap<u32, Object>, id: u32) -> io::Result<()> {
     if id == 0 || objects.contains_key(&id) {
         Err(protocol_error("invalid new object id"))

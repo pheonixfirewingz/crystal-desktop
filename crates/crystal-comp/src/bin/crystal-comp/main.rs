@@ -115,6 +115,10 @@ fn main() -> std::process::ExitCode {
     // available so P-cores can stay in deep sleep; user apps launched through
     // `crystal_sys::process::spawn` restore the full CPU mask.
     let _ = crystal_sys::process::prefer_efficiency_cores();
+    // Every client's pools, dma-bufs, and timelines hold descriptors here;
+    // the conventional soft limit of 1024 is far too low for that. Children
+    // get the old limit back.
+    let _ = crystal_sys::process::raise_open_file_limit();
     match start() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
