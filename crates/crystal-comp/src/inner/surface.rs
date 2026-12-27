@@ -19,6 +19,32 @@ use std::time::Instant;
 /// that reuses the old ID.
 pub(super) const NO_SURFACE: u32 = 0;
 
+/// Each surface's `wp_viewport` and `wp_linux_drm_syncobj_surface_v1`, so a
+/// commit finds them without scanning every object. Bounded by the
+/// client's objects.
+#[derive(Default)]
+pub(super) struct SurfaceIndex {
+    pub(super) viewports: HashMap<u32, u32>,
+    pub(super) syncobjs: HashMap<u32, u32>,
+}
+
+impl SurfaceIndex {
+    /// Forgets `object` as `surface`'s viewport or syncobj surface.
+    pub(super) fn remove(&mut self, surface: u32, object: u32) {
+        for map in [&mut self.viewports, &mut self.syncobjs] {
+            if map.get(&surface) == Some(&object) {
+                map.remove(&surface);
+            }
+        }
+    }
+
+    /// `surface` was destroyed: its extension objects are inert.
+    fn forget_surface(&mut self, surface: u32) {
+        self.viewports.remove(&surface);
+        self.syncobjs.remove(&surface);
+    }
+}
+
 /// Makes the per-surface objects of destroyed `surface` inert, so a new
 /// surface given the same ID inherits none of them: viewports, fractional
 /// scales, syncobj surfaces, pointer constraints (ended first), shortcut
@@ -31,6 +57,7 @@ fn detach_surface_objects(
     surface: u32,
 ) -> io::Result<()> {
     super::constraints::deactivate(connection, objects, context, surface)?;
+    context.surface_index.forget_surface(surface);
     let mut popups = Vec::new();
     for (&id, object) in objects.iter_mut() {
         match object {

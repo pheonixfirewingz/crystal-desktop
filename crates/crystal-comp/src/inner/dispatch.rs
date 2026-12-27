@@ -1486,11 +1486,10 @@ fn dispatch_extension(
             if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
                 return Err(protocol_error("syncobj surface target is not a surface"));
             }
-            if objects.values().any(
-                |obj| matches!(obj, Object::SyncobjSurface { surface: s, .. } if *s == surface),
-            ) {
+            if context.surface_index.syncobjs.contains_key(&surface) {
                 return Err(protocol_error("surface already has a syncobj surface"));
             }
+            context.surface_index.syncobjs.insert(surface, new_id);
             objects.insert(
                 new_id,
                 Object::SyncobjSurface {
@@ -1522,9 +1521,10 @@ fn dispatch_extension(
             objects.insert(new_id, Object::SyncobjTimeline(Arc::new(timeline)));
             connection.register_interface(new_id, "wp_linux_drm_syncobj_timeline_v1");
         }
-        (Some(Object::SyncobjSurface { .. }), 0) => {
+        (Some(&Object::SyncobjSurface { surface, .. }), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
+            context.surface_index.remove(surface, id);
         }
         (Some(Object::SyncobjSurface { surface, .. }), 1 | 2) => {
             if *surface == super::surface::NO_SURFACE {

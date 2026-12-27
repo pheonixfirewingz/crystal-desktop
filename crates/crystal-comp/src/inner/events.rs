@@ -15,7 +15,7 @@ use crate::sync::Locked;
 use crate::wm;
 use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -362,6 +362,14 @@ pub(super) fn send_theme_state(
     objects: &mut HashMap<u32, Object>,
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
+    // Only Crystal apps bind `crystal_theme_v1`, usually once.
+    let themes: Vec<u32> = objects
+        .iter()
+        .filter_map(|(&id, object)| matches!(object, Object::CrystalTheme { .. }).then_some(id))
+        .collect();
+    if themes.is_empty() {
+        return Ok(());
+    }
     let (global, owned_surfaces, compact) = {
         let theme = context.theme.locked();
         let owned = theme
@@ -373,17 +381,30 @@ pub(super) fn send_theme_state(
             .collect::<Vec<_>>();
         (theme.global, owned, theme.compact)
     };
-    let live_surfaces = objects
-        .iter()
-        .filter_map(|(&id, object)| matches!(object, Object::Surface { .. }).then_some(id))
-        .collect::<HashSet<_>>();
-    for (&id, object) in objects.iter_mut() {
-        let Object::CrystalTheme {
+    let live = |objects: &HashMap<u32, Object>, surface: &u32| {
+        matches!(objects.get(surface), Some(Object::Surface { .. }))
+    };
+    for id in themes {
+        // Which of the surfaces it last told about are gone.
+        let gone: Vec<u32> = match objects.get(&id) {
+            Some(Object::CrystalTheme { last_surfaces, .. }) => last_surfaces
+                .keys()
+                .filter(|surface| !live(objects, surface))
+                .copied()
+                .collect(),
+            _ => continue,
+        };
+        let fresh: Vec<_> = owned_surfaces
+            .iter()
+            .filter(|(surface, _)| live(objects, surface))
+            .copied()
+            .collect();
+        let Some(Object::CrystalTheme {
             version,
             last_state,
             last_surfaces,
             last_layout,
-        } = object
+        }) = objects.get_mut(&id)
         else {
             continue;
         };
@@ -413,11 +434,10 @@ pub(super) fn send_theme_state(
             )?;
             *last_state = Some(global);
         }
-        last_surfaces.retain(|surface_id, _| live_surfaces.contains(surface_id));
-        for &(surface_id, wire) in &owned_surfaces {
-            if !live_surfaces.contains(&surface_id) {
-                continue;
-            }
+        for surface in gone {
+            last_surfaces.remove(&surface);
+        }
+        for (surface_id, wire) in fresh {
             if last_surfaces.get(&surface_id) != Some(&wire) {
                 connection.send(
                     id,
@@ -671,19 +691,21 @@ pub(super) fn send_pending_keymap(
     objects: &mut HashMap<u32, Object>,
     keymap: &Mutex<Option<Keymap>>,
 ) -> io::Result<()> {
-    let Some(keymap) = keymap.locked().as_ref().map(|keymap| {
-        (
-            keymap.format,
-            keymap.file.try_clone(),
-            keymap.size,
-            keymap.repeat,
-            keymap.generation,
-        )
-    }) else {
+    let keymap = keymap.locked();
+    let Some(keymap) = keymap.as_ref() else {
         return Ok(());
     };
-    let (format, file, size, repeat, generation) = keymap;
-    let file = file?;
+    let generation = keymap.generation;
+    // Look before touching the descriptor: almost every call has nothing
+    // to send.
+    let stale = objects.values().any(|object| {
+        matches!(object, Object::Keyboard { keymap_sent, .. } if *keymap_sent != generation)
+    });
+    if !stale {
+        return Ok(());
+    }
+    let (format, size, repeat) = (keymap.format, keymap.size, keymap.repeat);
+    let file = &keymap.file;
     for (id, object) in objects.iter_mut() {
         if let Object::Keyboard {
             keymap_sent,
@@ -741,6 +763,11 @@ impl HeldInput {
             _ => return false,
         }
         true
+    }
+
+    /// Motion is kept back to send.
+    fn holds_motion(&self) -> bool {
+        self.pointer.is_some() || self.relative.is_some()
     }
 
     /// The motion kept back, one event at a time.
@@ -931,6 +958,17 @@ pub(super) fn send_pending_input(
     objects: &mut HashMap<u32, Object>,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
+    let mut events = context
+        .input
+        .locked()
+        .queues
+        .remove(&context.client_id)
+        .unwrap_or_default()
+        .0;
+    // Most calls find nothing: look before listing the client's devices.
+    if events.is_empty() && !context.held_input.holds_motion() {
+        return Ok(());
+    }
     // Every wl_pointer and wl_keyboard the client holds gets the events
     // (Firefox binds a second seat whose pointer GTK never reads).
     let mut pointers = objects
@@ -950,13 +988,6 @@ pub(super) fn send_pending_input(
         .filter_map(|(id, object)| matches!(object, Object::Keyboard { .. }).then_some(*id))
         .collect::<Vec<_>>();
     keyboards.sort_unstable();
-    let mut events = context
-        .input
-        .locked()
-        .queues
-        .remove(&context.client_id)
-        .unwrap_or_default()
-        .0;
     // `zwp_input_timestamps_v1` objects and the pointer or keyboard each
     // stamps; most clients have none.
     let stamps: Vec<(u32, u32)> = if context.timestamp_objects == 0 || events.is_empty() {

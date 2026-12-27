@@ -10,7 +10,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    _context: &mut ClientContext<'_>,
+    context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     let object = objects
         .get_mut(&message.sender_id)
@@ -28,11 +28,10 @@ pub(super) fn dispatch(
                 if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
                     return Err(protocol_error("viewport target is not a surface"));
                 }
-                if objects.values().any(|object| {
-                    matches!(object, Object::Viewport { surface: existing, .. } if *existing == surface)
-                }) {
+                if context.surface_index.viewports.contains_key(&surface) {
                     return Err(protocol_error("surface already has a viewport"));
                 }
+                context.surface_index.viewports.insert(surface, id);
                 connection.register_interface(id, "wp_viewport");
                 objects.insert(
                     id,
@@ -51,7 +50,9 @@ pub(super) fn dispatch(
             destination,
         } => match message.opcode {
             0 => {
+                let surface = *surface;
                 objects.remove(&message.sender_id);
+                context.surface_index.remove(surface, message.sender_id);
             }
             1 | 2 if *surface == NO_SURFACE => {
                 return Err(protocol_error("no_surface: the viewport's surface is gone"));

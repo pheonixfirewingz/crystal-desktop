@@ -623,17 +623,13 @@ pub(super) fn commit_surface(
     }
     let mut syncobj_acquire = None;
     let mut syncobj_release = None;
-    for object in objects.values_mut() {
-        if let Object::SyncobjSurface {
-            surface,
-            acquire,
-            release,
-        } = object
-            && *surface == surface_id
-        {
-            syncobj_acquire = acquire.take();
-            syncobj_release = release.take();
-        }
+    if let Some(&syncobj) = context.surface_index.syncobjs.get(&surface_id)
+        && let Some(Object::SyncobjSurface {
+            acquire, release, ..
+        }) = objects.get_mut(&syncobj)
+    {
+        syncobj_acquire = acquire.take();
+        syncobj_release = release.take();
     }
     let explicit_sync = match (syncobj_acquire, syncobj_release) {
         (None, None) => None,
@@ -1051,14 +1047,18 @@ pub(super) fn commit_buffer(
         Some(_) => return Err(protocol_error("attached object is not a buffer")),
         None => return Err(protocol_error("missing attached buffer")),
     };
-    let viewport = objects.values().find_map(|object| match object {
-        Object::Viewport {
-            surface,
-            source,
-            destination,
-        } if *surface == surface_id => Some((*source, *destination)),
-        _ => None,
-    });
+    let viewport = context
+        .surface_index
+        .viewports
+        .get(&surface_id)
+        .and_then(|viewport| match objects.get(viewport) {
+            Some(Object::Viewport {
+                source,
+                destination,
+                ..
+            }) => Some((*source, *destination)),
+            _ => None,
+        });
     let (raw_width, raw_height, argb) = match (shm, &dmabuf, single_pixel) {
         (Some(buffer), _, _) => (buffer.width, buffer.height, buffer.argb),
         (None, Some(buffer), _) => (

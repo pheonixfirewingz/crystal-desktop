@@ -4876,6 +4876,8 @@ type SyncobjRelease = (Arc<crystal_sys::drm::SyncobjTimeline>, u64);
 
 struct ClientContext<'a> {
     client_id: u64,
+    /// Each surface's viewport and syncobj surface.
+    surface_index: surface::SurfaceIndex,
     shared: &'a Arc<Mutex<Vec<SurfaceSnapshot>>>,
     serial: u32,
     last_pointer_button_serial: Option<u32>,
@@ -5155,6 +5157,7 @@ fn serve_client_with_security(
         a11y: a11y_conn,
         security_context,
         shared_state: Some(shared_for_ctx),
+        surface_index: surface::SurfaceIndex::default(),
         wake_peers: false,
     };
     context.last_color_generation = context.gpu.color.locked().0;
@@ -5194,6 +5197,13 @@ fn serve_client_with_security(
                 break Err(error);
             }
             let mut dispatched = false;
+            // A content request (attach, damage, frame, commit…) left state
+            // unsent. It goes out before the next other request, so a
+            // following `wl_display.sync` observes it (initial-state
+            // roundtrips depend on this ordering), or at the end of the
+            // batch: an animating client runs the send step once a frame,
+            // not once a request.
+            let mut send_due = false;
             let failure = loop {
                 let message = match connection.receive() {
                     Ok(message) => message,
@@ -5204,16 +5214,29 @@ fn serve_client_with_security(
                 if objects.len() >= MAX_OBJECTS {
                     break Some(protocol_error("client object limit exceeded"));
                 }
-                if !content_only_request(&objects, &message) {
+                let content_only = content_only_request(&objects, &message);
+                if !content_only {
                     context.wake_peers = true;
+                }
+                let sync = message.sender_id == 1 && message.opcode == 0;
+                if send_due && (sync || !content_only) {
+                    send_due = false;
+                    if let Err(error) = send_pending_state(
+                        &mut connection,
+                        &mut objects,
+                        &mut context,
+                        &keymap,
+                        &presentation,
+                    ) {
+                        break Some(error);
+                    }
                 }
                 if let Err(error) = dispatch(&mut connection, &mut objects, message, &mut context) {
                     break Some(error);
                 }
-                // Flush state each request produced before the next request runs,
-                // so a following wl_display.sync observes it (initial-state
-                // roundtrips depend on this ordering).
-                if let Err(error) = send_pending_state(
+                if content_only {
+                    send_due = true;
+                } else if let Err(error) = send_pending_state(
                     &mut connection,
                     &mut objects,
                     &mut context,
@@ -5222,6 +5245,17 @@ fn serve_client_with_security(
                 ) {
                     break Some(error);
                 }
+            };
+            let failure = match failure {
+                None if send_due => send_pending_state(
+                    &mut connection,
+                    &mut objects,
+                    &mut context,
+                    &keymap,
+                    &presentation,
+                )
+                .err(),
+                failure => failure,
             };
             if dispatched {
                 // Requests may have queued events for peers, the shell, or the
