@@ -503,11 +503,17 @@ Replaces the separate tray popups. See `tray_widgets_design_spec.md`.
 (and on a free one to switch users) as `crystal-comp --kiosk`: one
 full-screen surface, no shell. Over the default wallpaper: the clock (64px)
 and the date, then a glass card (380px, 20px radius) with the people who
-can log in (36px avatars with names when there are several, Tab cycles),
-the chosen person's 72px avatar and name ("Logged in" under someone with a
-session), a **Password** field (or whatever PAM asks next: a code, a new
-password), messages in `text 2` or `error`, the session to start when
-more than one is installed, and **Log in**. Bottom right: Sleep, Restart,
+can log in (36px avatars with names when there are several, four to a
+row, scrolling past two rows; Tab cycles), the chosen person's 72px
+avatar and name ("Logged in" under someone with a session, gone when it
+ends), a **Password** field (or whatever PAM asks next: a code, a new
+password), **Someone else…** (a **User name** field for accounts not
+listed; it is the first field when nobody is listed, and Escape returns to
+the list), messages in `text 2` or `error`, the session to start when
+more than one is installed (every one, four to a row), and **Log in**.
+The keyboard button cycles only through the layouts configured, and the
+network button shows Wired, Wi-Fi, Wi-Fi is off, or Offline (a slashed
+Wi-Fi icon), following rfkill and link events. Bottom right: Sleep, Restart,
 and Shut down; bottom left: **Back** while switching users. Secret fields end in an eye button that shows
 or hides the text. Enter logs in, Escape clears. The screen never sees anyone's session; the root daemon
 checks passwords through PAM and starts the session.
@@ -519,7 +525,12 @@ Keyboard, Wi-Fi (networks from `nmcli`, a password field for secured
 ones, skippable), Time zone, Your account (full name, user name suggested
 from it, password twice; every password field has the eye button, a picture from `/usr/share/pixmaps/faces`), and
 Privacy (Location services and Weather, both off). Back and Next (or
-Enter, Escape) move between steps; "N of 6" shows where. Finish makes the
+Enter, Escape) move between steps; "N of 6" shows where. In the
+language, keyboard, Wi-Fi and time zone lists, Up, Down, Page Up, Page
+Down, Home and End move the selection, which stays in view. One Wi-Fi
+scan or connection runs at a time, each with a deadline; a rescan keeps
+the chosen network, and the Wi-Fi password reaches `nmcli` on its
+standard input, never its arguments. Finish makes the
 account an administrator through `crystal-admin add-user`, writes the
 privacy choices and keyboard to its Crystal settings, and returns to the
 login card with that person selected. The daemon applies setup requests
