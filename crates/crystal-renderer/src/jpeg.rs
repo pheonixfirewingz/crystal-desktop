@@ -37,7 +37,54 @@ fn unsupported(message: &'static str) -> io::Error {
 /// Decodes a JPEG file held in `data`, refusing images of more than
 /// `max_pixels` pixels.
 pub fn decode_jpeg(data: &[u8], max_pixels: usize) -> io::Result<JpegImage> {
-    Decoder::new(data, max_pixels).decode()
+    Decoder::new(data, max_pixels, 1).decode()
+}
+
+/// Like [`decode_jpeg`], but the picture comes out `1 / reduce` of its
+/// size on each side (rounded up), each pixel the average of the
+/// `reduce`×`reduce` pixels it stands for. `reduce` is 1, 2, 4 or 8 (other
+/// values are taken as the next lower one). `max_pixels` still bounds the
+/// full size, because progressive files keep full-size coefficients; the
+/// output, and for baseline files everything else, shrinks by `reduce²`.
+pub fn decode_jpeg_reduced(data: &[u8], max_pixels: usize, reduce: u32) -> io::Result<JpegImage> {
+    let reduce = match reduce {
+        8.. => 8,
+        4..=7 => 4,
+        2 | 3 => 2,
+        _ => 1,
+    };
+    Decoder::new(data, max_pixels, reduce).decode()
+}
+
+/// The width and height a JPEG's frame header gives, without decoding.
+pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.get(..2) != Some(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut pos = 2;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xff {
+            pos += 1;
+            continue;
+        }
+        let marker = data[pos + 1];
+        if marker == 0xff || marker == 0x00 || marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
+            pos += if marker == 0xff { 1 } else { 2 };
+            continue;
+        }
+        let length = usize::from(data[pos + 2]) << 8 | usize::from(data[pos + 3]);
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let header = data.get(pos + 4..pos + 9)?;
+            let height = u32::from(header[1]) << 8 | u32::from(header[2]);
+            let width = u32::from(header[3]) << 8 | u32::from(header[4]);
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        if marker == 0xd9 || marker == 0xda || length < 2 {
+            return None;
+        }
+        pos += 2 + length;
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -245,6 +292,16 @@ struct Frame {
     mcus_y: usize,
     /// Coefficients held for one MCU row only.
     streaming: bool,
+    /// Output pixels per side of each `reduce`×`reduce` box of the image.
+    reduce: usize,
+}
+
+/// Rows for a reduced decode: one full-size row, and the box sums of the
+/// output row being built.
+#[derive(Default)]
+struct Reduction {
+    row: Vec<u32>,
+    sums: Vec<u32>,
 }
 
 struct Decoder<'a> {
@@ -263,10 +320,12 @@ struct Decoder<'a> {
     planes: [Vec<u8>; 4],
     output: Vec<u32>,
     scans: usize,
+    reduce: usize,
+    reduction: Reduction,
 }
 
 impl<'a> Decoder<'a> {
-    fn new(data: &'a [u8], max_pixels: usize) -> Self {
+    fn new(data: &'a [u8], max_pixels: usize, reduce: u32) -> Self {
         Self {
             data,
             max_pixels,
@@ -283,6 +342,8 @@ impl<'a> Decoder<'a> {
             planes: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             output: Vec::new(),
             scans: 0,
+            reduce: reduce as usize,
+            reduction: Reduction::default(),
         }
     }
 
@@ -393,8 +454,8 @@ impl<'a> Decoder<'a> {
         let frame = self.frame.take().expect("frame checked above");
         Ok(JpegImage {
             image: ArgbImage {
-                width: frame.width as u32,
-                height: frame.height as u32,
+                width: frame.width.div_ceil(frame.reduce) as u32,
+                height: frame.height.div_ceil(frame.reduce) as u32,
                 pixels: self.output,
             },
             orientation: self.orientation,
@@ -509,7 +570,12 @@ impl<'a> Decoder<'a> {
         for (plane, component) in self.planes.iter_mut().zip(&components) {
             plane.resize(component.padded_w * 8 * component.v * 8, 0);
         }
-        self.output = vec![0xff00_0000; width * height];
+        let reduce = self.reduce.max(1);
+        self.output = vec![0xff00_0000; width.div_ceil(reduce) * height.div_ceil(reduce)];
+        if reduce > 1 {
+            self.reduction.row = vec![0; width];
+            self.reduction.sums = vec![0; width.div_ceil(reduce) * 3];
+        }
         self.frame = Some(Frame {
             width,
             height,
@@ -519,6 +585,7 @@ impl<'a> Decoder<'a> {
             mcus_x,
             mcus_y,
             streaming: false,
+            reduce,
         });
         Ok(())
     }
@@ -680,6 +747,7 @@ impl<'a> Decoder<'a> {
                     &self.quant,
                     &mut self.planes,
                     &mut self.output,
+                    &mut self.reduction,
                     unit_y,
                 );
                 for component in &mut frame.components {
@@ -863,18 +931,21 @@ impl<'a> Decoder<'a> {
             &self.quant,
             &mut self.planes,
             &mut self.output,
+            &mut self.reduction,
             row,
         );
     }
 }
 
-/// Inverse-transforms MCU row `row` and writes its pixels to `output`.
+/// Inverse-transforms MCU row `row` and writes its pixels to `output`
+/// (box-averaged through `reduction` when the frame is reduced).
 fn emit_row(
     frame: &Frame,
     transform: ColorTransform,
     quant: &[[u16; 64]; 4],
     planes: &mut [Vec<u8>; 4],
     output: &mut [u32],
+    reduction: &mut Reduction,
     row: usize,
 ) {
     let mcu_height = 8 * frame.v_max;
@@ -917,7 +988,11 @@ fn emit_row(
             lines[c] = &planes[c][sy * stride..(sy + 1) * stride];
         }
         let at = |c: usize, x: usize| i32::from(lines[c][frame.components[c].x_map[x] as usize]);
-        let out = &mut output[(top + y) * width..(top + y + 1) * width];
+        let out = if frame.reduce == 1 {
+            &mut output[(top + y) * width..(top + y + 1) * width]
+        } else {
+            &mut reduction.row[..width]
+        };
         match transform {
             ColorTransform::Grey => {
                 for (pixel, &g) in out.iter_mut().zip(lines[0]) {
@@ -954,6 +1029,37 @@ fn emit_row(
                 }
             }
         }
+        if frame.reduce > 1 {
+            reduce_row(frame, reduction, output, top + y);
+        }
+    }
+}
+
+/// Adds full-size row `y` (in `reduction.row`) to the box sums, and writes
+/// the output row once its last source row is in.
+fn reduce_row(frame: &Frame, reduction: &mut Reduction, output: &mut [u32], y: usize) {
+    let d = frame.reduce;
+    let Reduction { row, sums } = reduction;
+    for (x, &pixel) in row.iter().enumerate() {
+        let sum = &mut sums[x / d * 3..x / d * 3 + 3];
+        sum[0] += pixel >> 16 & 0xff;
+        sum[1] += pixel >> 8 & 0xff;
+        sum[2] += pixel & 0xff;
+    }
+    if !(y + 1).is_multiple_of(d) && y + 1 != frame.height {
+        return;
+    }
+    let rows = y % d + 1;
+    let out_width = frame.width.div_ceil(d);
+    let line = &mut output[y / d * out_width..(y / d + 1) * out_width];
+    for (ox, (pixel, sum)) in line.iter_mut().zip(sums.chunks_exact_mut(3)).enumerate() {
+        let count = (d.min(frame.width - ox * d) * rows) as u32;
+        let half = count / 2;
+        *pixel = 0xff00_0000
+            | ((sum[0] + half) / count) << 16
+            | ((sum[1] + half) / count) << 8
+            | ((sum[2] + half) / count);
+        sum.fill(0);
     }
 }
 
@@ -1140,6 +1246,46 @@ mod tests {
         let mut big = b"MM\0*\0\0\0\x08\0\x01".to_vec();
         big.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 8, 0, 0]);
         assert_eq!(exif_orientation(&big), Some(8));
+    }
+
+    #[test]
+    fn reduced_decodes_average_the_full_picture() {
+        for data in [
+            &include_bytes!("../testdata/gradient-baseline.jpg")[..],
+            &include_bytes!("../testdata/gradient-progressive.jpg")[..],
+        ] {
+            assert_eq!(jpeg_size(data), Some((37, 21)));
+            let full = decode_jpeg(data, 1 << 20).unwrap().image;
+            for reduce in [2, 4, 8] {
+                let small = decode_jpeg_reduced(data, 1 << 20, reduce).unwrap().image;
+                let d = reduce as usize;
+                assert_eq!(
+                    (small.width, small.height),
+                    (37u32.div_ceil(reduce), 21u32.div_ceil(reduce))
+                );
+                for oy in 0..small.height as usize {
+                    for ox in 0..small.width as usize {
+                        let mut sum = [0u32; 3];
+                        let mut count = 0;
+                        for y in oy * d..((oy + 1) * d).min(21) {
+                            for x in ox * d..((ox + 1) * d).min(37) {
+                                let pixel = full.pixels[y * 37 + x];
+                                sum[0] += pixel >> 16 & 0xff;
+                                sum[1] += pixel >> 8 & 0xff;
+                                sum[2] += pixel & 0xff;
+                                count += 1;
+                            }
+                        }
+                        let pixel = small.pixels[oy * small.width as usize + ox];
+                        let got = [pixel >> 16 & 0xff, pixel >> 8 & 0xff, pixel & 0xff];
+                        for c in 0..3 {
+                            let want = (sum[c] + count / 2) / count;
+                            assert!(got[c].abs_diff(want) <= 1, "{reduce}: {got:?} {want}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
