@@ -3,10 +3,11 @@
 use crate::event::Breakpoint;
 use crate::geom::{Constraints, Insets, Radii, Rect, Scale, Size};
 use crate::icon::{IconCache, IconName};
-use crate::text::{TextEngine, TextStyle};
-use crate::theme::{Theme, blend_over, with_alpha_factor};
+use crate::text::TextEngine;
+use crate::theme::{Theme, blend_over};
 use crate::tree::{CachedText, WidgetState};
-use crate::widgets::{Interaction, LeafDiff, get_or_layout_text, paint_icon_and_label};
+use crate::widgets::pressable::{self, LabelFace};
+use crate::widgets::{Interaction, LeafDiff};
 use crystal_renderer::Canvas;
 
 /// Pill-shaped chip / toggle pill (`28px` high on desktop, `36px` compact).
@@ -66,44 +67,31 @@ impl<Msg> Chip<Msg> {
         }
     }
 
-    fn text_style(breakpoint: Breakpoint, theme: &Theme) -> TextStyle {
-        let (_, _, base_size, _, _) = Self::metrics(breakpoint);
-        let size = (base_size * theme.text_scale()).max(10.0);
-        TextStyle::label()
-            .with_size(size)
-            .with_weight(if theme.bold_text() {
-                crate::text::FontWeight::Bold
-            } else {
-                crate::text::FontWeight::Medium
-            })
+    fn face(&self, breakpoint: Breakpoint, theme: &Theme) -> LabelFace<'_> {
+        let (_, pad, font_size, icon_size, gap) = Self::metrics(breakpoint);
+        LabelFace {
+            label: &self.label,
+            icon: self.icon,
+            icon_size,
+            gap,
+            pad,
+            style: pressable::label_style(font_size, theme),
+        }
     }
 
     pub(crate) fn interaction(&self) -> Interaction<Msg>
     where
         Msg: Clone,
     {
-        if self.disabled {
-            return Interaction::default();
-        }
-        Interaction {
-            click: self.on_click.clone(),
-            double_click: None,
-            long_press: self.on_long_press.clone(),
-            ..Interaction::default()
-        }
+        pressable::interaction(self.disabled, &self.on_click, &None, &self.on_long_press)
     }
 
     pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
-        if self.label != other.label || self.icon.is_some() != other.icon.is_some() {
-            LeafDiff::Layout
-        } else if self.icon != other.icon
-            || self.selected != other.selected
-            || self.disabled != other.disabled
-        {
-            LeafDiff::PaintOnly
-        } else {
-            LeafDiff::None
-        }
+        pressable::label_diff(
+            (&self.label, &other.label),
+            (self.icon, other.icon),
+            self.selected != other.selected || self.disabled != other.disabled,
+        )
     }
 
     pub(crate) fn measure(
@@ -115,21 +103,19 @@ impl<Msg> Chip<Msg> {
         theme: &Theme,
         cached_text: &mut Option<CachedText>,
     ) -> Size {
-        let (height, pad, _, icon_size, gap) = Self::metrics(breakpoint);
-        let style = Self::text_style(breakpoint, theme);
-        let icon_extra = if self.icon.is_some() {
-            icon_size + gap
-        } else {
-            0.0
-        };
-        let max_text_w = constraints
-            .max
-            .width
-            .is_finite()
-            .then_some((constraints.max.width - pad.horizontal() - icon_extra).max(0.0));
-        let layout = get_or_layout_text(cached_text, &self.label, style, max_text_w, scale, engine);
-        let w = pad.horizontal() + icon_extra + layout.logical_size().width;
-        constraints.constrain(Size::new(w, height))
+        let (height, ..) = Self::metrics(breakpoint);
+        let face = self.face(breakpoint, theme);
+        let (width, _) = pressable::measure_label(
+            constraints,
+            face.pad,
+            face.icon_extra(),
+            face.label,
+            face.style,
+            scale,
+            engine,
+            cached_text,
+        );
+        constraints.constrain(Size::new(width, height))
     }
 
     #[expect(
@@ -151,25 +137,17 @@ impl<Msg> Chip<Msg> {
         if rect.is_empty() {
             return;
         }
-        let (_, pad, _, icon_size, gap) = Self::metrics(breakpoint);
-        let radii = Radii::uniform(rect.height * 0.5);
-        let rect_px = scale.to_physical_rect(rect);
-        let radii_px = radii.to_physical(scale);
         let tokens = theme.tokens();
-        let opacity = if self.disabled { 0.40 } else { 1.0 };
-
-        let (fill, border, fg) = if self.selected {
-            let fill = if self.disabled {
-                tokens.accent
-            } else if state.pressed {
-                blend_over(tokens.press, tokens.accent)
-            } else if state.hovered {
-                blend_over(tokens.hover, tokens.accent)
-            } else {
-                tokens.accent
-            };
-            (fill, None, tokens.on_accent)
+        let colors = if self.selected {
+            let fill = pressable::tinted(
+                tokens,
+                tokens.accent,
+                (state.pressed, state.hovered),
+                self.disabled,
+            );
+            (Some(fill), None, tokens.on_accent)
         } else {
+            // At rest a chip is the hover tint; hovered, the press tint.
             let fill = if self.disabled {
                 tokens.hover
             } else if state.pressed {
@@ -179,40 +157,20 @@ impl<Msg> Chip<Msg> {
             } else {
                 tokens.hover
             };
-            (fill, Some(tokens.edge), tokens.text)
+            (Some(fill), Some(tokens.edge), tokens.text)
         };
-
-        canvas.rounded_fill_corners(rect_px, radii_px, with_alpha_factor(fill, opacity));
-        if let Some(edge) = border {
-            canvas.inner_stroke(
-                rect_px,
-                radii_px,
-                crystal_renderer::InnerStroke::Full,
-                with_alpha_factor(edge, opacity),
-            );
-        }
-
-        let fg = with_alpha_factor(fg, opacity);
-        let inner = rect.inset(pad);
-        let style = Self::text_style(breakpoint, theme);
-        paint_icon_and_label(
+        self.face(breakpoint, theme).paint(
             canvas,
-            inner,
-            rect_px,
+            rect,
+            Radii::uniform(rect.height * 0.5),
             scale,
-            self.icon,
-            icon_size,
-            gap,
-            &self.label,
-            style,
-            fg,
+            colors,
+            state,
+            self.disabled,
+            theme,
             engine,
             icons,
             cached_text,
         );
-
-        if state.focus_visible && !self.disabled {
-            crate::event::draw_focus_ring(canvas, rect, radii, scale, tokens);
-        }
     }
 }

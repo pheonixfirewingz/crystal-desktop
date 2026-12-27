@@ -1,14 +1,16 @@
 //! Users & Accounts: the people who can log in, their pictures and
 //! passwords, and who may administer the computer.
 //!
-//! Accounts are read from `/etc/passwd` and `/etc/group` when the page
+//! Accounts are read from the user database (`crystal_sys::users`) when the page
 //! opens; nothing is watched. Your own password changes through `passwd` on a
 //! pseudoterminal (no administrator needed). Creating, removing, and
 //! promoting accounts, and setting someone else's password, run Crystal's
 //! root helper through Polkit ([`crate::admin::elevate`]).
 
-use crate::admin::{self, Outcome, SecretString, Task};
+use crate::admin::{self, Outcome, SecretString};
+use crate::page_tasks::PageTasks;
 use crystal_sys::fd::BorrowedFd;
+use crystal_sys::users::User;
 use crystal_ui::widgets::Thumbnail;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,77 +52,20 @@ impl Account {
     }
 }
 
-/// The groups whose members may administer the computer, in the order
-/// distributions use them.
-const ADMIN_GROUPS: [&str; 3] = ["wheel", "sudo", "admin"];
-
-/// The first of [`ADMIN_GROUPS`] this system has.
-pub fn admin_group(group: &str) -> Option<&'static str> {
-    ADMIN_GROUPS.into_iter().find(|name| {
-        group
-            .lines()
-            .any(|line| line.split(':').next() == Some(*name))
-    })
-}
-
-fn group_members<'a>(group: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
-    group
-        .lines()
-        .filter(move |line| line.split(':').next() == Some(name))
-        .flat_map(|line| line.split(':').nth(3).unwrap_or_default().split(','))
-        .map(str::trim)
-        .filter(|member| !member.is_empty())
-}
-
-/// The UID range of people's accounts (`UID_MIN`/`UID_MAX` in
-/// `/etc/login.defs`, 1000–60000 by default).
-pub fn uid_range(login_defs: &str) -> (u32, u32) {
-    let value = |key: &str, default: u32| {
-        login_defs
-            .lines()
-            .filter_map(|line| line.split('#').next())
-            .filter_map(|line| {
-                let mut words = line.split_whitespace();
-                (words.next() == Some(key)).then(|| words.next()?.parse().ok())?
-            })
-            .next_back()
-            .unwrap_or(default)
-    };
-    (value("UID_MIN", 1000), value("UID_MAX", 60000))
-}
-
-/// People's accounts from `passwd` text: UIDs in range with a login shell.
-/// The current account comes first, then the rest by name.
-pub fn parse_accounts(passwd: &str, group: &str, login_defs: &str, current: u32) -> Vec<Account> {
-    let (low, high) = uid_range(login_defs);
-    let admins: Vec<&str> = ADMIN_GROUPS
+/// People's accounts ([`crystal_sys::users::people`]), marked as
+/// administrators when they are in one of the groups `admins`. The current
+/// account comes first, then the rest by name.
+pub fn accounts_from(users: Vec<User>, admins: &[u32], current: u32) -> Vec<Account> {
+    let mut accounts: Vec<Account> = users
         .into_iter()
-        .flat_map(|name| group_members(group, name))
-        .collect();
-    let mut accounts: Vec<Account> = passwd
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split(':').collect();
-            let [user, _, uid, _, gecos, home, shell] = fields[..] else {
-                return None;
-            };
-            let uid: u32 = uid.parse().ok()?;
-            let nologin = shell.ends_with("/nologin") || shell.ends_with("/false");
-            ((low..=high).contains(&uid) && !nologin && !user.is_empty()).then(|| Account {
-                user: user.to_owned(),
-                real_name: gecos
-                    .split(',')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned(),
-                uid,
-                home: PathBuf::from(home),
-                admin: admins.contains(&user),
-                current: uid == current,
-            })
+        .map(|user| Account {
+            real_name: user.full_name().to_owned(),
+            uid: user.uid,
+            admin: user.groups.iter().any(|gid| admins.contains(gid)),
+            current: user.uid == current,
+            home: user.home,
+            user: user.name,
         })
-        .take(MAX_ACCOUNTS)
         .collect();
     accounts.sort_by(|a, b| b.current.cmp(&a.current).then_with(|| a.user.cmp(&b.user)));
     accounts
@@ -201,7 +146,7 @@ pub struct Snapshot {
     pub accounts: Vec<Account>,
     pub avatars: Vec<(String, Arc<Thumbnail>)>,
     /// The group that makes an account an administrator here.
-    pub admin_group: Option<&'static str>,
+    pub admin_group: Option<String>,
     /// Whether Crystal's login manager is installed, and whom it logs in
     /// automatically.
     pub greeter: bool,
@@ -227,11 +172,11 @@ impl Snapshot {
 
 fn read_snapshot() -> Snapshot {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-    let group = read("/etc/group");
-    let accounts = parse_accounts(
-        &read("/etc/passwd"),
-        &group,
-        &read("/etc/login.defs"),
+    let admin_groups = crystal_sys::users::admin_groups();
+    let admins: Vec<u32> = admin_groups.iter().map(|group| group.gid).collect();
+    let accounts = accounts_from(
+        crystal_sys::users::people(MAX_ACCOUNTS),
+        &admins,
         crystal_sys::process::user_id(),
     );
     let avatars = accounts
@@ -246,7 +191,7 @@ fn read_snapshot() -> Snapshot {
     Snapshot {
         accounts,
         avatars,
-        admin_group: admin_group(&group),
+        admin_group: admin_groups.into_iter().next().map(|group| group.name),
         greeter: Path::new("/usr/lib/crystal/crystal-greeter").is_file(),
         autologin: greeter_conf.lines().find_map(|line| {
             let line = line.split('#').next()?.trim();
@@ -414,9 +359,8 @@ fn set_avatar(source: &Path) -> io::Result<()> {
     // Decoding checks it is an image before anything is replaced.
     Thumbnail::load_square_png(source, AVATAR_PIXELS)
         .map_err(|_| io::Error::other("The picture is not a PNG image"))?;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("Your home folder is unknown"))?;
+    let home =
+        crystal_sys::dirs::home().ok_or_else(|| io::Error::other("Your home folder is unknown"))?;
     let face = home.join(".face");
     let staging = home.join(".face.crystal-new");
     std::fs::copy(source, &staging)?;
@@ -437,8 +381,7 @@ fn set_avatar(source: &Path) -> io::Result<()> {
 /// The Users page's live state.
 pub struct Accounts {
     pub snapshot: Option<Snapshot>,
-    loader: Option<Task<Snapshot>>,
-    job: Option<Task<JobResult>>,
+    tasks: PageTasks<Snapshot, JobResult>,
     pub status: Option<String>,
 }
 
@@ -446,8 +389,7 @@ impl Accounts {
     pub fn open() -> Self {
         let mut this = Self {
             snapshot: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             status: None,
         };
         this.reload();
@@ -455,15 +397,15 @@ impl Accounts {
     }
 
     fn reload(&mut self) {
-        self.loader = Task::spawn("refract-accounts", read_snapshot).ok();
+        self.tasks.load("refract-accounts", read_snapshot);
     }
 
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.tasks.busy()
     }
 
     pub fn start(&mut self, job: Job) {
-        if self.job.is_some() {
+        if self.tasks.busy() {
             return;
         }
         if job.needs_admin() && !admin::can_elevate() {
@@ -471,27 +413,23 @@ impl Accounts {
             return;
         }
         self.status = Some("Working…".into());
-        self.job = Task::spawn("refract-account-job", move || run_job(&job)).ok();
+        self.tasks
+            .start("refract-account-job", move || run_job(&job));
     }
 
     /// The loader's and the running job's wakers.
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
-        )
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        self.tasks.fds()
     }
 
     /// Picks up finished work; returns whether anything changed.
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(snapshot) = self.tasks.loaded() {
             self.snapshot = Some(snapshot);
-            self.loader = None;
             changed = true;
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             changed = true;
             match result {
                 JobResult::Done(message) => {
@@ -510,34 +448,31 @@ impl Accounts {
 mod tests {
     use super::*;
 
-    const PASSWD: &str = "root:x:0:0::/root:/bin/bash\n\
-        nobody:x:65534:65534:Nobody:/:/usr/bin/nologin\n\
-        ada:x:1000:1000:Ada Lovelace,,,:/home/ada:/bin/bash\n\
-        bob:x:1001:1001::/home/bob:/usr/bin/zsh\n\
-        svc:x:1002:1002::/var/svc:/usr/bin/nologin\n";
-    const GROUP: &str = "root:x:0:root\nwheel:x:998:ada\nusers:x:100:ada,bob\n";
+    fn user(name: &str, uid: u32, gecos: &str, groups: &[u32]) -> User {
+        User {
+            name: name.into(),
+            uid,
+            gid: uid,
+            gecos: gecos.into(),
+            home: format!("/home/{name}").into(),
+            shell: "/bin/bash".into(),
+            groups: groups.to_vec(),
+        }
+    }
 
     #[test]
     fn lists_people_with_the_current_account_first() {
-        let accounts = parse_accounts(PASSWD, GROUP, "UID_MIN 1000\nUID_MAX 60000\n", 1001);
+        let users = vec![
+            user("ada", 1000, "Ada Lovelace,,,", &[1000, 998, 100]),
+            user("bob", 1001, "", &[1001, 100]),
+        ];
+        let accounts = accounts_from(users, &[998], 1001);
         let users: Vec<&str> = accounts.iter().map(|a| a.user.as_str()).collect();
         assert_eq!(users, ["bob", "ada"]);
         assert!(accounts[0].current && !accounts[0].admin);
         assert_eq!(accounts[1].display_name(), "Ada Lovelace");
         assert_eq!(accounts[1].role(), "Administrator");
         assert_eq!(accounts[0].display_name(), "bob");
-    }
-
-    #[test]
-    fn reads_uid_ranges_and_admin_groups() {
-        assert_eq!(
-            uid_range("# UID_MIN 5\nUID_MIN\t500\nUID_MAX 999 # x\n"),
-            (500, 999)
-        );
-        assert_eq!(uid_range(""), (1000, 60000));
-        assert_eq!(admin_group(GROUP), Some("wheel"));
-        assert_eq!(admin_group("sudo:x:27:\n"), Some("sudo"));
-        assert_eq!(admin_group("users:x:100:\n"), None);
     }
 
     #[test]

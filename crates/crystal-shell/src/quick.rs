@@ -128,6 +128,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     let min = f32::from(crystal_config::MIN_BRIGHTNESS);
     let brightness = slider_row(
         IconName::Sun,
+        "Brightness",
         Slider::new((f32::from(shell.brightness()) - min) / (100.0 - min))
             .on_change(Msg::Brightness)
             .on_release(Msg::BrightnessDone)
@@ -140,6 +141,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     };
     let volume = slider_row(
         volume_icon,
+        "Volume",
         Slider::new(f32::from(shell.volume()) / 100.0)
             .on_change(Msg::Volume)
             .on_release(Msg::VolumeDone)
@@ -165,7 +167,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                 } else {
                     ColorToken::Text2
                 };
-                let caption = || TextStyle::caption().with_size(12.0).with_tabular(true);
+                let caption = || TextStyle::small().with_tabular(true);
                 Node::row(
                     Row::new(vec![
                         Node::row(
@@ -202,11 +204,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     if !shell.compact() {
         children.push(Node::label(
             Label::new("Window layout")
-                .with_style(
-                    TextStyle::caption()
-                        .with_size(12.0)
-                        .with_weight(FontWeight::Semibold),
-                )
+                .with_style(TextStyle::small().with_weight(FontWeight::Semibold))
                 .secondary(),
         ));
         children.push(radio_cards(vec![
@@ -242,7 +240,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                     ),
                     Node::label(
                         Label::new(line)
-                            .with_style(TextStyle::caption().with_size(12.0).with_tabular(true))
+                            .with_style(TextStyle::small().with_tabular(true))
                             .secondary(),
                     ),
                 ])

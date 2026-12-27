@@ -10,6 +10,14 @@ use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+/// A serving connection ([`Bus::serve_raw_calls`]) reads past a message
+/// whose header fields are larger than this.
+const MAX_SERVED_FIELDS: usize = 64 * 1024;
+/// A serving connection keeps call bodies up to this size.
+const MAX_SERVED_BODY: usize = 16 * 1024 * 1024;
+/// A serving connection gives up on (rather than reads past) a message
+/// larger than this.
+const MAX_SERVED_MESSAGE: u64 = 128 * 1024 * 1024;
 /// Most messages handed out by one [`Bus::receive`]; the rest wait for the
 /// next readiness.
 const MAX_BATCH: usize = 256;
@@ -42,6 +50,13 @@ pub struct Message {
     pub sender: String,
     pub unix_fds: u32,
     pub args: Vec<Value>,
+    /// A method call's undecoded body, on a connection that serves calls
+    /// raw ([`Bus::serve_raw_calls`]); `args` is then empty.
+    pub body: Vec<u8>,
+    /// The message was over a serving connection's limits and was read
+    /// past: only its header is kept (and not even that when the header
+    /// was the part too large), so it can be refused.
+    pub oversized: bool,
 }
 
 impl Message {
@@ -68,6 +83,10 @@ pub struct Bus {
     received_fds: VecDeque<OwnedFd>,
     serial: u32,
     queued: VecDeque<(Message, Vec<OwnedFd>)>,
+    /// Calls are served raw, with the larger limits of a service.
+    serving: bool,
+    /// Bytes still to drop of an oversized message.
+    discard: usize,
 }
 
 impl std::fmt::Debug for Bus {
@@ -123,6 +142,8 @@ impl Bus {
             received_fds: VecDeque::new(),
             serial: 1,
             queued: VecDeque::new(),
+            serving: false,
+            discard: 0,
         };
         bus.call(DBUS, "/org/freedesktop/DBus", DBUS, "Hello", &[])?;
         Ok(bus)
@@ -136,7 +157,25 @@ impl Bus {
             received_fds: VecDeque::new(),
             serial: 1,
             queued: VecDeque::new(),
+            serving: false,
+            discard: 0,
         }
+    }
+
+    /// Makes this connection a service's (`org.freedesktop.Notifications`):
+    /// incoming method calls keep their undecoded body in [`Message::body`]
+    /// for the service to read in place, bodies up to 16 MiB are accepted,
+    /// and a larger message (up to 128 MiB) is read past and handed out as
+    /// [`Message::oversized`] instead of ending the connection. Replies and
+    /// signals are decoded as usual. [`Self::receive`] only; not for
+    /// connections that pass descriptors.
+    pub fn serve_raw_calls(&mut self) {
+        self.serving = true;
+    }
+
+    /// Whether more bytes already wait on the socket.
+    pub fn pending(&self) -> io::Result<bool> {
+        self.readable(Duration::ZERO)
     }
 
     fn next_serial(&mut self) -> u32 {
@@ -304,11 +343,27 @@ impl Bus {
         member: &str,
         args: &[Value],
     ) -> io::Result<()> {
-        let fields = vec![
+        self.signal_to(None, path, interface, member, args)
+    }
+
+    /// Emits a signal, to `destination` only when given and not empty, so
+    /// other clients are not woken.
+    pub fn signal_to(
+        &mut self,
+        destination: Option<&str>,
+        path: &str,
+        interface: &str,
+        member: &str,
+        args: &[Value],
+    ) -> io::Result<()> {
+        let mut fields = vec![
             (1, Value::path(path)),
             (2, Value::str(interface)),
             (3, Value::str(member)),
         ];
+        if let Some(destination) = destination.filter(|name| !name.is_empty()) {
+            fields.push((6, Value::str(destination)));
+        }
         self.send(Kind::Signal, NO_REPLY_EXPECTED, fields, args)
             .map(|_| ())
     }
@@ -365,12 +420,46 @@ impl Bus {
 
     fn parse(&mut self, messages: &mut Vec<Message>) -> io::Result<()> {
         let mut offset = 0;
-        while let Some(length) = message_length(&self.received[offset..])? {
-            if self.received.len() - offset < length {
-                break;
+        loop {
+            if self.discard > 0 {
+                let dropped = self.discard.min(self.received.len() - offset);
+                offset += dropped;
+                self.discard -= dropped;
+                if self.discard > 0 {
+                    break;
+                }
             }
-            messages.push(decode_message(&self.received[offset..offset + length])?);
-            offset += length;
+            let bytes = &self.received[offset..];
+            if !self.serving {
+                match message_length(bytes)? {
+                    Some(length) if bytes.len() >= length => {
+                        messages.push(decode_message(&bytes[..length], false)?);
+                        offset += length;
+                    }
+                    _ => break,
+                }
+                continue;
+            }
+            match served_frame(bytes)? {
+                None => break,
+                Some(Frame::Whole(length)) => {
+                    if bytes.len() < length {
+                        break;
+                    }
+                    messages.push(decode_message(&bytes[..length], true)?);
+                    offset += length;
+                }
+                Some(Frame::Oversized { header, length }) => {
+                    let mut message = match header {
+                        Some(header) if bytes.len() < header => break,
+                        Some(header) => decode_header(&bytes[..header])?.0,
+                        None => fixed_header(bytes),
+                    };
+                    message.oversized = true;
+                    messages.push(message);
+                    self.discard = length;
+                }
+            }
         }
         self.received.drain(..offset);
         self.shrink_received();
@@ -419,42 +508,6 @@ impl Bus {
         }
     }
 
-    /// Sends a call and blocks until its reply along with any attached Unix
-    /// file descriptors, for short-lived connections opened with
-    /// [`Self::open_with_fds`].
-    pub fn call_wait_with_fds(
-        &mut self,
-        destination: &str,
-        path: &str,
-        interface: &str,
-        member: &str,
-        args: &[Value],
-        timeout: Duration,
-    ) -> io::Result<(Message, Vec<OwnedFd>)> {
-        let serial = self.call_interactive(destination, path, interface, member, args)?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || !self.readable(remaining)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{member} timed out"),
-                ));
-            }
-            let mut reply = None;
-            for (message, fds) in self.receive_with_fds()? {
-                if reply.is_none() && message.reply_serial == Some(serial) {
-                    reply = Some((message, fds));
-                } else if self.queued.len() < MAX_BATCH {
-                    self.queued.push_back((message, fds));
-                }
-            }
-            if let Some((message, fds)) = reply {
-                return reply_result(message).map(|reply| (reply, fds));
-            }
-        }
-    }
-
     /// Receives pending D-Bus messages together with any attached Unix file descriptors.
     pub fn receive_with_fds(&mut self) -> io::Result<Vec<(Message, Vec<OwnedFd>)>> {
         let mut messages: Vec<(Message, Vec<OwnedFd>)> = self.queued.drain(..).collect();
@@ -484,7 +537,7 @@ impl Bus {
                 if self.received.len() - offset < length {
                     break;
                 }
-                let message = decode_message(&self.received[offset..offset + length])?;
+                let message = decode_message(&self.received[offset..offset + length], false)?;
                 let fd_count = message.unix_fds as usize;
                 if self.received_fds.len() < fd_count {
                     return Err(io::Error::new(
@@ -503,10 +556,27 @@ impl Bus {
     }
 }
 
+/// The match rule for `NameOwnerChanged` of `name` alone, to learn when
+/// that peer leaves the bus. `None` for a name that cannot be quoted in a
+/// rule (empty, or holding `'`).
+pub fn name_owner_match_rule(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('\'') {
+        return None;
+    }
+    Some(format!(
+        "type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{name}'"
+    ))
+}
+
 /// Turns an error reply into an `io::Error` named after the D-Bus error.
 pub fn reply_result(message: Message) -> io::Result<Message> {
     if message.kind == Some(Kind::Error) {
         Err(error_of(&message))
+    } else if message.oversized {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "large D-Bus reply",
+        ))
     } else {
         Ok(message)
     }
@@ -541,7 +611,7 @@ fn call_fields(destination: &str, path: &str, interface: &str, member: &str) -> 
     ]
 }
 
-fn encode_message(
+pub(super) fn encode_message(
     kind: Kind,
     flags: u8,
     serial: u32,
@@ -588,7 +658,77 @@ fn message_length(bytes: &[u8]) -> io::Result<Option<usize>> {
     Ok(Some(length))
 }
 
-fn decode_message(bytes: &[u8]) -> io::Result<Message> {
+/// How a serving connection takes the message at the start of `bytes`.
+enum Frame {
+    /// Whole, `length` bytes long.
+    Whole(usize),
+    /// Read past, `length` bytes long. Its header (the first `header`
+    /// bytes) is decoded when it is small enough.
+    Oversized {
+        header: Option<usize>,
+        length: usize,
+    },
+}
+
+/// Frames the message at the start of `bytes` for a serving connection,
+/// once its fixed header has arrived.
+fn served_frame(bytes: &[u8]) -> io::Result<Option<Frame>> {
+    let Some(fixed) = bytes.first_chunk::<16>() else {
+        return Ok(None);
+    };
+    if fixed[0] != b'l' || fixed[3] != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported D-Bus message",
+        ));
+    }
+    let body = u64::from(u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]));
+    let fields = u64::from(u32::from_le_bytes([
+        fixed[12], fixed[13], fixed[14], fixed[15],
+    ]));
+    let rest = fields.next_multiple_of(8) + body;
+    if rest > MAX_SERVED_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "D-Bus message too large",
+        ));
+    }
+    // Both fit in `usize`: they are bounded by `MAX_SERVED_MESSAGE`.
+    let (length, fields) = (16 + rest as usize, fields as usize);
+    Ok(Some(if fields > MAX_SERVED_FIELDS {
+        Frame::Oversized {
+            header: None,
+            length,
+        }
+    } else if body as usize > MAX_SERVED_BODY {
+        Frame::Oversized {
+            header: Some(16 + fields),
+            length,
+        }
+    } else {
+        Frame::Whole(length)
+    }))
+}
+
+/// What the 16-byte fixed header says: the kind and serial.
+fn fixed_header(fixed: &[u8]) -> Message {
+    Message {
+        kind: match fixed[1] {
+            1 => Some(Kind::Call),
+            2 => Some(Kind::Return),
+            3 => Some(Kind::Error),
+            4 => Some(Kind::Signal),
+            _ => None,
+        },
+        serial: u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]),
+        ..Message::default()
+    }
+}
+
+/// Decodes the fixed header and the header fields at the start of `bytes`
+/// into a message without arguments, its body signature, and the length of
+/// the fields.
+fn decode_header(bytes: &[u8]) -> io::Result<(Message, String, usize)> {
     let Some(header_bytes) = bytes.first_chunk::<16>() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -606,22 +746,7 @@ fn decode_message(bytes: &[u8]) -> io::Result<Message> {
         .filter(|&end| end <= bytes.len())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated D-Bus header"))?;
     let header = value::decode_at("a(yv)", &bytes[..header_end], 12)?;
-    let mut message = Message {
-        kind: match header_bytes[1] {
-            1 => Some(Kind::Call),
-            2 => Some(Kind::Return),
-            3 => Some(Kind::Error),
-            4 => Some(Kind::Signal),
-            _ => None,
-        },
-        serial: u32::from_le_bytes([
-            header_bytes[8],
-            header_bytes[9],
-            header_bytes[10],
-            header_bytes[11],
-        ]),
-        ..Message::default()
-    };
+    let mut message = fixed_header(header_bytes);
     let mut signature = String::new();
     for field in header.first().map_or(&[][..], Value::items) {
         let [code, value] = field.fields() else {
@@ -640,8 +765,21 @@ fn decode_message(bytes: &[u8]) -> io::Result<Message> {
             _ => {}
         }
     }
-    let body_start = (16 + fields_length).next_multiple_of(8);
-    message.args = value::decode_body(&signature, &bytes[body_start..])?;
+    Ok((message, signature, fields_length))
+}
+
+/// Decodes one whole message. With `raw_calls`, a method call keeps its
+/// body undecoded.
+fn decode_message(bytes: &[u8], raw_calls: bool) -> io::Result<Message> {
+    let (mut message, signature, fields_length) = decode_header(bytes)?;
+    let body = bytes
+        .get((16 + fields_length).next_multiple_of(8)..)
+        .unwrap_or_default();
+    if raw_calls && message.kind == Some(Kind::Call) {
+        message.body = body.to_vec();
+    } else {
+        message.args = value::decode_body(&signature, body)?;
+    }
     Ok(message)
 }
 
@@ -663,7 +801,7 @@ mod tests {
         let bytes = encode_message(Kind::Call, 0, 9, fields, &body);
         assert_eq!(message_length(&bytes).unwrap(), Some(bytes.len()));
         assert_eq!(message_length(&bytes[..10]).unwrap(), None);
-        let message = decode_message(&bytes).unwrap();
+        let message = decode_message(&bytes, false).unwrap();
         assert_eq!(message.kind, Some(Kind::Call));
         assert_eq!(message.serial, 9);
         assert_eq!(message.path, "/org/bluez/hci0");

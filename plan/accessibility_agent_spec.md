@@ -121,9 +121,13 @@ install gets no consumers.
 - **I11 No pixels for agents.** Agents and apps read and drive the desktop
   through the tree, never through screen pixels. Pixels leave the
   compositor only through `crystal-capture`: `crystal_capture_v1` is
-  advertised and bindable only on connections whose peer runs the
-  root-owned `crystal-capture` next to the compositor (the I2/I4 install
-  check, decided from the peer's process, never from what it says). The
+  advertised and bindable only on connections the compositor made for the
+  `crystal-capture` it started itself, as it starts consumers (I1, I2: the
+  root-owned install next to the compositor, an allowlisted environment,
+  descriptor 3), and on connections those passed in. The peer's executable
+  is not enough: any process could start the binary with a preloaded
+  library. A `crystal-capture` started any other way can only ask the
+  compositor to start one (`crystal_capture_launcher_v1`). The
   shell lost its capture request. Nothing else can capture: no third-party
   capture protocol (`ext_image_copy_capture_v1`, wlr-screencopy), no
   remote-desktop or input-capture portal. The binary asks the user every
@@ -180,7 +184,11 @@ once and drops its subscriptions.
 Each widget reports a default `Role` and label from what it already holds.
 For example, `Button.label` becomes a button and `IconButton`'s accessible
 label becomes a button. Apps may override with
-`Node::semantics(Semantics { .. })`.
+`Node::semantics(Semantics { .. })`. A control with no text of its own (a
+switch, a slider, a custom widget) takes its name from the caption beside it
+through `Node::named`: `settings::row` and `stacked_row`, the dialog toggles,
+and Quick Settings' brightness and volume sliders do this, so the reader says
+"Bluetooth, toggle, on", not "toggle, on".
 
 ```rust
 pub enum Role { Window, Group, Button, Toggle, Label, Heading, Image, TextField,

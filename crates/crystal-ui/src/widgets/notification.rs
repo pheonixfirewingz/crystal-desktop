@@ -88,19 +88,9 @@ pub enum CardStyle {
 /// when given, shows the 22px ✕ over the top-left corner (callers pass it
 /// while the card is hovered). The returned wrapper keeps
 /// [`CLOSE_OVERHANG`] free above and beside the card; give the wrapper the
-/// hover handler so the ✕ counts as inside.
-pub fn notification_card<Msg>(
-    content: &NotificationContent<'_>,
-    style: CardStyle,
-    open: Msg,
-    swipe: Option<fn(f32, f32) -> Msg>,
-    close: Option<Msg>,
-) -> Node<Msg> {
-    notification_card_with(content, style, open, swipe, close, None)
-}
-
-/// [`notification_card`] with action buttons or a reply line under the
-/// text. Clicks on them reach their own messages, not `open`.
+/// hover handler so the ✕ counts as inside. `footer` adds action buttons
+/// or a reply line under the text; clicks on them reach their own messages,
+/// not `open`.
 pub fn notification_card_with<Msg>(
     content: &NotificationContent<'_>,
     style: CardStyle,
@@ -114,8 +104,7 @@ pub fn notification_card_with<Msg>(
             Node::label(
                 Label::new(content.app)
                     .with_style(
-                        TextStyle::caption()
-                            .with_size(12.0)
+                        TextStyle::small()
                             .with_weight(FontWeight::Semibold)
                             .with_ellipsis(true),
                     )
@@ -124,7 +113,7 @@ pub fn notification_card_with<Msg>(
             .grow(1.0),
             Node::label(
                 Label::new(content.when)
-                    .with_style(TextStyle::caption().with_size(11.0).with_tabular(true))
+                    .with_style(TextStyle::caption().with_tabular(true))
                     .muted(),
             ),
         ])
@@ -133,17 +122,10 @@ pub fn notification_card_with<Msg>(
     );
     let mut lines = vec![
         head,
-        Node::label(
-            Label::new(content.title).with_style(
-                TextStyle::body()
-                    .with_size(13.0)
-                    .with_weight(FontWeight::Semibold)
-                    .with_ellipsis(true),
-            ),
-        ),
+        Node::label(Label::new(content.title).with_style(TextStyle::label().with_ellipsis(true))),
         Node::label(
             Label::new(content.body)
-                .with_style(TextStyle::body().with_size(13.0))
+                .with_style(TextStyle::body())
                 .wrap(Some(2))
                 .ellipsis(true)
                 .secondary(),
@@ -233,7 +215,7 @@ fn footer_view<Msg>(footer: NotificationFooter<Msg>) -> Node<Msg> {
         let field = Node::panel_box(
             PanelBox::new(Node::label(
                 Label::new(if empty { placeholder } else { typed })
-                    .with_style(TextStyle::body().with_size(13.0).with_ellipsis(true))
+                    .with_style(TextStyle::body().with_ellipsis(true))
                     .with_color(if empty {
                         ColorToken::Text3
                     } else {
@@ -261,8 +243,7 @@ fn footer_view<Msg>(footer: NotificationFooter<Msg>) -> Node<Msg> {
                 PanelBox::new(Node::label(
                     Label::new(label)
                         .with_style(
-                            TextStyle::caption()
-                                .with_size(12.0)
+                            TextStyle::small()
                                 .with_weight(FontWeight::Medium)
                                 .with_align(TextAlign::Center)
                                 .with_ellipsis(true),
@@ -298,7 +279,7 @@ fn close_button<Msg>(msg: Msg) -> Node<Msg> {
     .on_click(msg)
 }
 
-/// A collapsed group (`.stack`): `card` (from [`notification_card`]) with
+/// A collapsed group (`.stack`): `card` (from [`notification_card_with`]) with
 /// one thinner card peeking out below it, or two when `more` is above one.
 /// The ghosts start at the card's bottom edge, so they never show through
 /// its translucent fill.
@@ -350,11 +331,7 @@ pub fn pill_button<Msg>(icon: Option<IconName>, label: &str, on: bool, msg: Msg)
         ));
     }
     children.push(Node::label(
-        Label::new(label).with_style(
-            TextStyle::caption()
-                .with_size(12.0)
-                .with_weight(FontWeight::Medium),
-        ),
+        Label::new(label).with_style(TextStyle::small().with_weight(FontWeight::Medium)),
     ));
     Node::panel_box(
         PanelBox::new(Node::row(
@@ -374,9 +351,7 @@ pub fn pill_button<Msg>(icon: Option<IconName>, label: &str, on: bool, msg: Msg)
 pub fn text_button<Msg>(label: &str, msg: Msg) -> Node<Msg> {
     Node::panel_box(
         PanelBox::new(Node::label(
-            Label::new(label)
-                .with_style(TextStyle::caption().with_size(12.0))
-                .secondary(),
+            Label::new(label).with_style(TextStyle::small()).secondary(),
         ))
         .pressable(PressStyle::Hover)
         .with_radii(Radii::uniform(6.0))
@@ -410,8 +385,7 @@ pub fn empty_state_with_hint<Msg>(icon: IconName, text: &str, hint: Option<&str>
                 Label::new(hint)
                     .secondary()
                     .with_style(
-                        TextStyle::caption()
-                            .with_size(12.0)
+                        TextStyle::small()
                             .with_align(TextAlign::Center)
                             .with_wrap(TextWrap::Word),
                     )

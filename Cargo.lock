@@ -260,7 +260,6 @@ name = "crystal-shell"
 version = "0.8.0-alpha"
 dependencies = [
  "crystal-config",
- "crystal-protocol-gen",
  "crystal-renderer",
  "crystal-sys",
  "crystal-ui",
@@ -290,6 +289,7 @@ dependencies = [
 name = "crystal-wayland"
 version = "0.8.0-alpha"
 dependencies = [
+ "crystal-protocol-gen",
  "crystal-sys",
 ]
 

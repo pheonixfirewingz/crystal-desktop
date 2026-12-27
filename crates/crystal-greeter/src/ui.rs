@@ -5,8 +5,10 @@
 
 use crate::config::{self, Person, Session};
 use crate::wire;
+use crystal_config::calendar;
 use crystal_sys::fd::AsFd;
 use crystal_sys::net::UnixStream;
+use crystal_sys::secret::SecretString;
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
@@ -41,8 +43,7 @@ pub enum Msg {
     ToggleA11yMenu,
     ToggleA11y(&'static str),
     ToggleWifi,
-    FieldPress(Point),
-    FieldDrag(Point),
+    Field(EditorPointer),
     Noop,
     /// First-run setup: a row of the current step's list, Next, Back,
     /// a privacy switch, a press in field `n`, show/hide field `n`, Wi-Fi.
@@ -99,16 +100,8 @@ fn read_network() -> NetState {
 fn battery_icon(percent: u8, charging: bool) -> IconName {
     if charging {
         IconName::Bolt
-    } else if percent >= 85 {
-        IconName::BatteryFull
-    } else if percent >= 60 {
-        IconName::BatteryThreeQuarters
-    } else if percent >= 35 {
-        IconName::BatteryHalf
-    } else if percent >= 15 {
-        IconName::BatteryQuarter
     } else {
-        IconName::BatteryEmpty
+        IconName::battery(percent)
     }
 }
 
@@ -161,8 +154,9 @@ pub struct Greeter {
     session: usize,
     step: Step,
     field: TextField,
-    /// The password typed before the daemon asked for it.
-    pending: Option<String>,
+    /// The password typed before the daemon asked for it, zeroed when
+    /// dropped.
+    pending: Option<SecretString>,
     message: Option<(String, bool)>,
     switching: bool,
     wallpaper: String,
@@ -185,65 +179,20 @@ pub struct Greeter {
     setup: Option<crate::setup::Setup>,
 }
 
-fn format_time(hour: u32, minute: u32, clock_24h: bool) -> String {
-    if clock_24h {
-        format!("{hour:02}:{minute:02}")
-    } else {
-        format!(
-            "{}:{minute:02} {}",
-            (hour + 11) % 12 + 1,
-            if hour < 12 { "AM" } else { "PM" }
-        )
-    }
-}
-
 fn read_clock(clock_24h: bool) -> ((String, String), Option<Instant>) {
     let Some(time) = crystal_sys::time::local_time() else {
         return ((String::new(), String::new()), None);
     };
-    const DAYS: [&str; 7] = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let weekday = DAYS[weekday(time.year, time.month, time.day)];
-    let month = MONTHS[(time.month.max(1) as usize - 1) % 12];
+    let weekday = calendar::weekday_name(calendar::weekday_of(time.year, time.month, time.day));
+    let month = calendar::month_name(time.month);
     let next = Instant::now() + Duration::from_secs(u64::from(60 - time.second.min(59)));
     (
         (
-            format_time(time.hour, time.minute, clock_24h),
+            calendar::clock_text(time.hour, time.minute, clock_24h),
             format!("{weekday} {} {month}", time.day),
         ),
         Some(next),
     )
-}
-
-/// Day of the week, 0 for Sunday (Sakamoto's method).
-pub fn weekday(year: i32, month: u32, day: u32) -> usize {
-    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let month = month.clamp(1, 12);
-    let year = if month < 3 { year - 1 } else { year };
-    let value =
-        year + year / 4 - year / 100 + year / 400 + OFFSETS[month as usize - 1] + day as i32;
-    value.rem_euclid(7) as usize
 }
 
 /// Friendlier words for PAM's failures.
@@ -265,8 +214,7 @@ pub fn explain(reason: &str) -> String {
 
 impl Greeter {
     pub fn new() -> Self {
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        let people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        let people = config::people();
         let avatars = people
             .iter()
             .map(|person| {
@@ -341,8 +289,7 @@ impl Greeter {
 
     /// Re-reads the people who can log in (after setup made the first).
     fn reload_people(&mut self) {
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        self.people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        self.people = config::people();
         self.avatars = self
             .people
             .iter()
@@ -427,7 +374,9 @@ impl Greeter {
     }
 
     fn submit(&mut self) {
-        let text = self.field.take_text();
+        // Every answer may be a password (or a one-time code): it stays in
+        // a zeroing secret, and `wire::send` zeroes its encoded copy.
+        let text = self.field.take_secret();
         match self.step.clone() {
             Step::Password => {
                 let Some(person) = self.people.get(self.selected) else {
@@ -446,7 +395,7 @@ impl Greeter {
             }
             Step::Prompt { .. } => {
                 self.step = Step::Checking;
-                self.send(&["answer", &text]);
+                self.send(&["answer", text.as_str()]);
             }
             Step::Checking | Step::Starting => {}
         }
@@ -534,7 +483,7 @@ impl Greeter {
                 let secret = *kind == "secret";
                 // The first password question gets what was typed already.
                 if secret && let Some(password) = self.pending.take() {
-                    self.send(&["answer", &password]);
+                    self.send(&["answer", password.as_str()]);
                     return;
                 }
                 self.step = Step::Prompt {
@@ -610,12 +559,8 @@ impl Greeter {
                     Column::new(vec![
                         self.avatar(self.selected, AVATAR),
                         Node::label(
-                            Label::new(&person.name).with_style(
-                                TextStyle::title()
-                                    .with_size(20.0)
-                                    .with_weight(FontWeight::Semibold)
-                                    .with_align(TextAlign::Center),
-                            ),
+                            Label::new(&person.name)
+                                .with_style(TextStyle::title().with_align(TextAlign::Center)),
                         ),
                     ])
                     .with_gap(8.0)
@@ -646,7 +591,7 @@ impl Greeter {
         if !self.people.is_empty() && self.step != Step::Starting {
             let input_node = self
                 .field
-                .node(Msg::FieldPress, Msg::FieldDrag, Msg::Noop, Msg::Noop)
+                .node_with(Msg::Field)
                 .glass(WidgetGlass::None)
                 .fill_height();
             let field_inner = if is_secret {
@@ -975,12 +920,7 @@ impl App for Greeter {
                 self.send(&["wifi", "toggle"]);
                 self.network = read_network();
             }
-            Msg::FieldPress(point) | Msg::FieldDrag(point) => {
-                let event = if matches!(msg, Msg::FieldPress(_)) {
-                    EditorPointer::Press(point)
-                } else {
-                    EditorPointer::Drag(point)
-                };
+            Msg::Field(event) => {
                 return self.field.pointer(event, cx.modifiers().shift);
             }
             Msg::Noop
@@ -1014,13 +954,10 @@ impl App for Greeter {
 
     fn next_deadline(&self) -> Option<Instant> {
         self.next_minute
-            .into_iter()
-            .chain(self.field.deadline())
-            .min()
     }
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
-        let mut redraw = self.field.tick(now);
+        let mut redraw = Redraw::None;
         if self.next_minute.is_some_and(|at| at <= now) {
             (self.clock, self.next_minute) = read_clock(self.clock_24h);
             self.network = read_network();
@@ -1132,22 +1069,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn knows_the_day_of_the_week() {
-        assert_eq!(weekday(2026, 11, 29), 0); // a Sunday
-        assert_eq!(weekday(2000, 1, 1), 6);
-        assert_eq!(weekday(2024, 2, 29), 4);
-    }
-
-    #[test]
-    fn formats_12h_and_24h_clock() {
-        assert_eq!(format_time(0, 5, true), "00:05");
-        assert_eq!(format_time(0, 5, false), "12:05 AM");
-        assert_eq!(format_time(12, 30, false), "12:30 PM");
-        assert_eq!(format_time(22, 45, false), "10:45 PM");
-        assert_eq!(format_time(22, 45, true), "22:45");
-    }
-
-    #[test]
     fn cycles_keyboard_layouts_and_picks_battery_icons() {
         let multi = vec!["gb".into(), "us".into(), "de".into()];
         assert_eq!(next_layout("gb", &multi), "us");
@@ -1158,6 +1079,7 @@ mod tests {
         assert_eq!(battery_icon(50, true), IconName::Bolt);
         assert_eq!(battery_icon(95, false), IconName::BatteryFull);
         assert_eq!(battery_icon(10, false), IconName::BatteryEmpty);
+        assert_eq!(battery_icon(86, false), IconName::BatteryThreeQuarters);
     }
 
     #[test]

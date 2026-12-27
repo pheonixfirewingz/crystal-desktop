@@ -61,6 +61,22 @@ pub fn compile(spec: &KeymapSpec<'_>) -> io::Result<CompiledKeymap> {
     })
 }
 
+/// Whether Right Alt (evdev 100) types the third or fifth level (AltGr)
+/// in any layout of `spec`: then it must stay AltGr, or `€`, `ł`, `ą` and
+/// the like could not be typed. US has none; most others do. A keymap that
+/// fails to compile falls back to US, which has none.
+pub fn right_alt_is_altgr(spec: &KeymapSpec<'_>) -> bool {
+    /// `ISO_Level3_Shift`, `Mode_switch`, `ISO_Level5_Shift`.
+    const ALTGR: [u32; 3] = [0xfe03, 0xff7e, 0xfe11];
+    let Ok(mut compiled) = compile(spec) else {
+        return false;
+    };
+    (0..compiled.num_layouts).any(|group| {
+        compiled.state.set_locked_layout(group);
+        ALTGR.contains(&compiled.state.key_sym(100))
+    })
+}
+
 /// The XKB keymap text for `layout` (NUL-terminated).
 pub fn keymap(layout: &str) -> io::Result<String> {
     Ok(compile(&KeymapSpec {
@@ -161,6 +177,28 @@ impl Modifiers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_alt_is_altgr_except_on_us() {
+        let spec = |layout| KeymapSpec {
+            layout,
+            ..KeymapSpec::default()
+        };
+        assert!(!right_alt_is_altgr(&spec("us")));
+        for layout in ["gb", "de", "pl", "fr", "us,pl"] {
+            assert!(right_alt_is_altgr(&spec(layout)), "{layout}");
+        }
+        assert!(right_alt_is_altgr(&KeymapSpec {
+            layout: "us",
+            variant: "altgr-intl",
+            ..KeymapSpec::default()
+        }));
+        assert!(right_alt_is_altgr(&KeymapSpec {
+            layout: "us",
+            options: "lv3:ralt_switch",
+            ..KeymapSpec::default()
+        }));
+    }
 
     #[test]
     fn compiles_international_layouts_and_variants() {

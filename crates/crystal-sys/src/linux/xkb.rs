@@ -89,6 +89,16 @@ struct XkbApi {
     state_key_get_one_sym: unsafe extern "C" fn(state: *mut c_void, key: u32) -> u32,
     state_key_get_utf8:
         unsafe extern "C" fn(state: *mut c_void, key: u32, buf: *mut c_char, size: usize) -> c_int,
+    state_get_keymap: unsafe extern "C" fn(state: *mut c_void) -> *mut c_void,
+    keymap_num_layouts_for_key: unsafe extern "C" fn(keymap: *mut c_void, key: u32) -> u32,
+    keymap_key_get_syms_by_level: unsafe extern "C" fn(
+        keymap: *mut c_void,
+        key: u32,
+        layout: u32,
+        level: u32,
+        syms: *mut *const u32,
+    ) -> c_int,
+    keysym_to_utf32: unsafe extern "C" fn(keysym: u32) -> u32,
     compose_table_new_from_locale:
         unsafe extern "C" fn(ctx: *mut c_void, locale: *const c_char, flags: u32) -> *mut c_void,
     compose_table_unref: unsafe extern "C" fn(table: *mut c_void),
@@ -152,6 +162,13 @@ fn api() -> io::Result<&'static XkbApi> {
                 state_mod_name_is_active: load_sym(handle, c"xkb_state_mod_name_is_active")?,
                 state_key_get_one_sym: load_sym(handle, c"xkb_state_key_get_one_sym")?,
                 state_key_get_utf8: load_sym(handle, c"xkb_state_key_get_utf8")?,
+                state_get_keymap: load_sym(handle, c"xkb_state_get_keymap")?,
+                keymap_num_layouts_for_key: load_sym(handle, c"xkb_keymap_num_layouts_for_key")?,
+                keymap_key_get_syms_by_level: load_sym(
+                    handle,
+                    c"xkb_keymap_key_get_syms_by_level",
+                )?,
+                keysym_to_utf32: load_sym(handle, c"xkb_keysym_to_utf32")?,
                 compose_table_new_from_locale: load_sym(
                     handle,
                     c"xkb_compose_table_new_from_locale",
@@ -474,6 +491,37 @@ impl State {
             .ok()
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
+    }
+
+    /// The character evdev key `evdev_key` gives at shift `level` (0 is the
+    /// base level) of `layout`, whatever the current modifiers and group.
+    /// `None` when the key has no such layout or level, or the level holds no
+    /// single printable keysym.
+    pub fn key_level_char(&self, evdev_key: u32, layout: u32, level: u32) -> Option<char> {
+        let keycode = evdev_key.checked_add(EVDEV_OFFSET)?;
+        // SAFETY: `self.raw` is a live `xkb_state`; the keymap it returns is
+        // borrowed for as long as the state lives.
+        let keymap = unsafe { (self.api.state_get_keymap)(self.raw) };
+        if keymap.is_null() {
+            return None;
+        }
+        // SAFETY: `keymap` is live (above).
+        if layout >= unsafe { (self.api.keymap_num_layouts_for_key)(keymap, keycode) } {
+            return None;
+        }
+        let mut syms: *const u32 = ptr::null();
+        // SAFETY: `keymap` is live, and `syms` is a valid out-pointer.
+        let count = unsafe {
+            (self.api.keymap_key_get_syms_by_level)(keymap, keycode, layout, level, &mut syms)
+        };
+        if count != 1 || syms.is_null() {
+            return None;
+        }
+        // SAFETY: libxkbcommon returned one keysym at `syms`, owned by the keymap.
+        let sym = unsafe { *syms };
+        // SAFETY: a pure function of its argument.
+        let code = unsafe { (self.api.keysym_to_utf32)(sym) };
+        char::from_u32(code).filter(|c| *c != '\0' && !c.is_control())
     }
 
     /// Unused constant guard so `XKB_STATE_LEDS` stays documented alongside the other masks.

@@ -1,10 +1,10 @@
 //! Composite widgets built from pressable [`PanelBox`]es, leaves, and the
 //! layout containers: the popover, Quick Settings toggle tiles and sliders,
-//! layout radio cards, tile grids, list rows, menu rows, and the taskbar's
-//! items.
+//! layout radio cards, tile grids, list rows, the menu separator, and the
+//! taskbar's items.
 
 use crate::a11y::{Role, Semantics};
-use crate::geom::{Insets, Radii};
+use crate::geom::{Insets, Radii, Size};
 use crate::icon::IconName;
 use crate::layout::{Align, Column, Grid, Justify, PanelBox, PressStyle, Row, Stack};
 use crate::text::{FontWeight, TextStyle};
@@ -14,8 +14,6 @@ use crate::widgets::{AppLogoView, Diagram, DiagramKind, Icon, Indicator, Label, 
 
 /// Popover radius (Start, Quick Settings).
 pub const POPOVER_RADIUS: f32 = 18.0;
-/// Menu radius (context and power menus).
-pub const MENU_RADIUS: f32 = 14.0;
 
 /// A floating glass panel (`.pop.glass`): 18px radius, shadow, and
 /// `padding` on every side. Opening motion (fade with an 8px rise) belongs
@@ -29,62 +27,51 @@ pub fn popover<Msg>(child: Node<Msg>, padding: f32) -> Node<Msg> {
     )
 }
 
-/// A glass context or power menu (`.ctx`): 14px radius, 6px padding, rows
-/// from [`menu_item`].
-pub fn menu<Msg>(rows: Vec<Node<Msg>>, width: f32) -> Node<Msg> {
-    Node::panel_box(
-        PanelBox::new(Node::column(Column::new(rows)))
-            .with_radii(Radii::uniform(MENU_RADIUS))
-            .with_padding(Insets::all(6.0))
-            .with_glass(WidgetGlass::Glass { floating: true }),
+/// A modal dialog card (polkit, session end, portal dialogs): floating
+/// glass, 16px radius, 20px padding, `rows` stacked `gap` apart. It is
+/// `width` wide, or the viewport less a 16px margin each side on a narrow
+/// screen (never under 260px), and centred in a `viewport`-sized node.
+pub fn dialog_card<Msg>(rows: Vec<Node<Msg>>, gap: f32, width: f32, viewport: Size) -> Node<Msg> {
+    let card = Node::panel_box(
+        PanelBox::new(Node::column(Column::new(rows).with_gap(gap)).fill_width())
+            .with_glass(WidgetGlass::Glass { floating: true })
+            .with_radii(Radii::uniform(16.0))
+            .with_padding(Insets::all(20.0)),
     )
-    .width_px(width)
-    .semantics(Semantics::role(Role::Menu))
+    .width_px(width.min((viewport.width - 32.0).max(260.0)));
+    Node::column(
+        Column::new(vec![card])
+            .with_align(Align::Center)
+            .with_justify(Justify::Center),
+    )
+    .width_px(viewport.width)
+    .height_px(viewport.height)
 }
 
-/// One 32px menu row: a 16px icon, the label, and an optional shortcut hint
-/// in `text 3`. Destructive rows use `error`.
-pub fn menu_item<Msg>(
-    icon: Option<IconName>,
-    label: &str,
-    hint: Option<&str>,
-    danger: bool,
-    msg: Msg,
-) -> Node<Msg> {
-    let color = if danger {
-        ColorToken::Error
-    } else {
-        ColorToken::Text
-    };
-    let mut children = Vec::new();
-    if let Some(icon) = icon {
-        children.push(Node::icon(
-            Icon::new(icon)
-                .with_size(14.0)
-                .with_box_size(16.0)
-                .with_color(color),
-        ));
-    }
-    children.push(Node::label(Label::new(label).with_color(color)).grow(1.0));
-    if let Some(hint) = hint {
-        children.push(Node::label(
-            Label::new(hint)
-                .with_style(TextStyle::caption())
-                .with_color(ColorToken::Text3),
-        ));
-    }
+/// A 6px progress bar `width` wide: an `accent` fill for `fraction`
+/// (`0.0..=1.0`) over a `press` track, as in a copy or archive card.
+pub fn progress_bar<Msg>(fraction: f32, width: f32) -> Node<Msg> {
+    let width = width.max(0.0);
+    let fill = (width * fraction.clamp(0.0, 1.0)).clamp(0.0, width);
     Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(children).with_gap(10.0).with_align(Align::Center),
-        ))
-        .pressable(PressStyle::Hover)
-        .with_radii(Radii::uniform(8.0))
-        .with_padding(Insets::xy(10.0, 0.0)),
+        PanelBox::new(
+            Node::panel_box(
+                PanelBox::new(Node::column(Column::new(vec![])))
+                    .with_background(ColorToken::Accent)
+                    .with_radii(Radii::uniform(3.0)),
+            )
+            .width_px(fill)
+            .height_px(6.0),
+        )
+        .with_background(ColorToken::Press)
+        .with_radii(Radii::uniform(3.0)),
     )
-    .height_px(32.0)
     .fill_width()
-    .on_click(msg)
-    .semantics(Semantics::role(Role::MenuItem))
+    .height_px(6.0)
+    .semantics(
+        Semantics::role(Role::ProgressBar)
+            .with_label(format!("{}%", (fraction.clamp(0.0, 1.0) * 100.0).round())),
+    )
 }
 
 /// A thin `edge` rule between menu rows.
@@ -115,11 +102,7 @@ pub fn toggle_tile<Msg>(icon: IconName, label: &str, state: &str, on: bool, msg:
     .height_px(30.0);
     let text = Node::column(Column::new(vec![
         Node::label(
-            Label::new(label).with_style(
-                TextStyle::caption()
-                    .with_size(12.0)
-                    .with_weight(FontWeight::Semibold),
-            ),
+            Label::new(label).with_style(TextStyle::small().with_weight(FontWeight::Semibold)),
         ),
         Node::label(
             Label::new(state)
@@ -174,8 +157,7 @@ pub fn media_card<Msg>(controls: MediaControls<Msg>) -> Node<Msg> {
     let text = Node::column(Column::new(vec![
         Node::label(
             Label::new(controls.line).with_style(
-                TextStyle::caption()
-                    .with_size(12.0)
+                TextStyle::small()
                     .with_weight(FontWeight::Semibold)
                     .with_ellipsis(true),
             ),
@@ -250,12 +232,7 @@ pub fn month_grid<Msg: Clone>(
             ),
             Node::label(
                 Label::new(title)
-                    .with_style(
-                        TextStyle::body()
-                            .with_size(13.0)
-                            .with_weight(FontWeight::Semibold)
-                            .with_align(crate::text::TextAlign::Center),
-                    )
+                    .with_style(TextStyle::label().with_align(crate::text::TextAlign::Center))
                     .align(crate::text::TextAlign::Center),
             )
             .grow(1.0),
@@ -277,7 +254,7 @@ pub fn month_grid<Msg: Clone>(
         .height_px(28.0)
         .fill_width()
     };
-    let caption = TextStyle::caption().with_size(11.0).with_tabular(true);
+    let caption = TextStyle::caption().with_tabular(true);
     let mut cells: Vec<Node<Msg>> = weekdays
         .iter()
         .map(|name| cell(Node::label(Label::new(*name).with_style(caption).muted())))
@@ -288,7 +265,7 @@ pub fn month_grid<Msg: Clone>(
                 cells.push(cell(Node::column(Column::new(Vec::new()))));
                 continue;
             };
-            let mut style = TextStyle::caption().with_size(12.0).with_tabular(true);
+            let mut style = TextStyle::small().with_tabular(true);
             if day.marked || day.today {
                 style = style.with_weight(FontWeight::Semibold);
             }
@@ -332,7 +309,9 @@ pub fn month_grid<Msg: Clone>(
 }
 
 /// A slider row (`.slider-row`): a 16px `text 2` icon, then the slider.
-pub fn slider_row<Msg>(icon: IconName, slider: Slider<Msg>) -> Node<Msg> {
+/// The icon is not text, so `name` labels the slider for assistive
+/// technology.
+pub fn slider_row<Msg>(icon: IconName, name: &str, slider: Slider<Msg>) -> Node<Msg> {
     Node::row(
         Row::new(vec![
             Node::icon(
@@ -341,7 +320,7 @@ pub fn slider_row<Msg>(icon: IconName, slider: Slider<Msg>) -> Node<Msg> {
                     .with_box_size(16.0)
                     .with_color(ColorToken::Text2),
             ),
-            Node::slider(slider).grow(1.0),
+            Node::slider(slider).named(name).grow(1.0),
         ])
         .with_gap(10.0)
         .with_align(Align::Center),
@@ -366,11 +345,7 @@ pub fn radio_cards<Msg>(options: Vec<(DiagramKind, &str, bool, Msg)>) -> Node<Ms
                         Node::diagram(Diagram::mini(kind, selected)),
                         Node::label(
                             Label::new(label)
-                                .with_style(
-                                    TextStyle::caption()
-                                        .with_size(12.0)
-                                        .with_weight(FontWeight::Medium),
-                                )
+                                .with_style(TextStyle::small().with_weight(FontWeight::Medium))
                                 .with_color(color),
                         ),
                     ])
@@ -401,10 +376,7 @@ pub fn app_tile<Msg>(icon: &AppIcon, label: &str, selected: bool, msg: Msg) -> N
         PanelBox::new(Node::column(
             Column::new(vec![
                 icon.view(30.0, 36.0, 44.0),
-                Node::label(
-                    Label::new(label)
-                        .with_style(TextStyle::caption().with_size(12.0).with_ellipsis(true)),
-                ),
+                Node::label(Label::new(label).with_style(TextStyle::small().with_ellipsis(true))),
             ])
             .with_gap(6.0)
             .with_align(Align::Center),
@@ -543,9 +515,7 @@ pub fn section_header<Msg>(title: &str, note: Option<&str>) -> Node<Msg> {
         vec![Node::label(Label::new(title).with_style(TextStyle::label())).grow(1.0)];
     if let Some(note) = note {
         children.push(Node::label(
-            Label::new(note)
-                .with_style(TextStyle::caption().with_size(12.0))
-                .secondary(),
+            Label::new(note).with_style(TextStyle::small()).secondary(),
         ));
     }
     Node::row(Row::new(children).with_align(Align::End))
@@ -625,8 +595,7 @@ pub fn workspace_pill<Msg>(number: u32, active: bool, occupied: bool, msg: Msg) 
     let mut children = vec![Node::label(
         Label::new(number.to_string())
             .with_style(
-                TextStyle::caption()
-                    .with_size(12.0)
+                TextStyle::small()
                     .with_weight(FontWeight::Semibold)
                     .with_tabular(true),
             )

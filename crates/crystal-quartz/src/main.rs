@@ -11,17 +11,16 @@ mod telemetry;
 mod views;
 
 use crate::telemetry::{SampleScope, SortColumn, TelemetryState, UpdateSpeed};
-use crystal_config::{ConfigStore, ConfigWatcher};
-use crystal_sys::fd::AsFd;
 use crystal_sys::process::ProcessSignal;
 use crystal_ui::apps::{AppEntry, discover_apps};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
+use crystal_ui::config::Settings;
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::icon::IconName;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{EditorPointer, TextField};
-use crystal_ui::{App, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options};
+use crystal_ui::{App, Redraw, RunOptions, UpdateCx, ViewCx, run_with_options};
 use std::collections::HashSet;
 use std::io;
 use std::process::{Child, Command};
@@ -29,14 +28,8 @@ use std::time::{Duration, Instant};
 
 const APP_ID: &str = "crystal.quartz";
 
-/// Linux evdev keycodes for Quartz's keyboard shortcuts.
-const KEY_1: u32 = 2;
-const KEY_2: u32 = 3;
-const KEY_3: u32 = 4;
-const KEY_4: u32 = 5;
-const KEY_5: u32 = 6;
-const KEY_6: u32 = 7;
-const KEY_F: u32 = 33;
+/// Linux evdev keycode for F5. Letter and digit shortcuts use
+/// `KeyEvent::shortcut`, so they follow the keyboard layout.
 const KEY_F5: u32 = 63;
 
 pub(crate) const TEAL_ICON: ColorToken = ColorToken::IconData(0x0022_a8a0);
@@ -152,8 +145,8 @@ pub(crate) struct Quartz {
     /// Sampling stopped because the window was not on screen; the next
     /// shown frame wakes it (see `on_frame_shown`).
     asleep: bool,
-    no_animations: bool,
-    config: Option<(ConfigStore, ConfigWatcher)>,
+    /// Power saver is on: sampling slows down.
+    power_saver: bool,
 }
 
 impl Quartz {
@@ -162,11 +155,6 @@ impl Quartz {
         let mut telemetry = TelemetryState::new();
         let now = Instant::now();
         telemetry.sample(&apps, now, SampleScope::Full);
-        let config = crystal_config::config_path().ok().and_then(|path| {
-            let (store, _) = ConfigStore::open_resilient(path).ok()?;
-            let watcher = ConfigWatcher::new(store.path()).ok()?;
-            Some((store, watcher))
-        });
         let speed = UpdateSpeed::Normal;
         Self {
             page: Page::Processes,
@@ -188,25 +176,12 @@ impl Quartz {
             children: Vec::new(),
             window_focused: false,
             asleep: false,
-            no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
-            config,
+            power_saver: false,
         }
     }
 
     pub(crate) fn search_query(&self) -> String {
         self.search.with_text(|t| t.trim().to_lowercase())
-    }
-
-    fn sync_config(&self, cx: &mut UpdateCx) {
-        let config = self.config.as_ref().map(|(store, _)| store.current());
-        if let Some(config) = config {
-            cx.apply_accessibility(config);
-        }
-        let steady = self.no_animations || config.is_some_and(|c| !c.motion_enabled());
-        self.search.set_steady_caret(steady);
-        if let Some(field) = &self.run_dialog {
-            field.set_steady_caret(steady);
-        }
     }
 
     fn set_status(&mut self, msg: impl Into<String>, now: Instant) {
@@ -224,12 +199,8 @@ impl Quartz {
 
     fn effective_interval(&self) -> Option<Duration> {
         let base = self.speed.interval()?;
-        let power_saver = self
-            .config
-            .as_ref()
-            .is_some_and(|(store, _)| store.current().quick.power_saver);
         if self.window_focused {
-            if power_saver {
+            if self.power_saver {
                 Some(base.saturating_mul(2).max(Duration::from_secs(2)))
             } else {
                 Some(base)
@@ -276,8 +247,8 @@ impl App for Quartz {
         views::render(self, cx.viewport().width, cx.is_compact())
     }
 
-    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
-        self.sync_config(cx);
+    fn on_config(&mut self, config: &Settings, _: &mut UpdateCx) -> Redraw {
+        self.power_saver = config.current().quick.power_saver;
         Redraw::View
     }
 
@@ -414,7 +385,6 @@ impl App for Quartz {
                 field.set_focus(true);
                 self.run_dialog = Some(field);
                 self.status_message = None;
-                self.sync_config(cx);
                 Redraw::View
             }
             Msg::CloseRunDialog => {
@@ -491,7 +461,7 @@ impl App for Quartz {
         }
 
         // Ctrl+F focuses search bar
-        if key.modifiers.ctrl && key.code == KEY_F {
+        if key.modifiers.ctrl && key.is_shortcut('f') {
             self.search_focused = true;
             self.search.set_focus(true);
             return Some(Redraw::View);
@@ -520,13 +490,13 @@ impl App for Quartz {
 
         // Number keys 1..=6 switch tabs when not typing in search
         if !key.modifiers.ctrl {
-            let page = match key.code {
-                KEY_1 => Some(Page::Processes),
-                KEY_2 => Some(Page::Performance),
-                KEY_3 => Some(Page::AppHistory),
-                KEY_4 => Some(Page::Startup),
-                KEY_5 => Some(Page::Details),
-                KEY_6 => Some(Page::Services),
+            let page = match key.shortcut {
+                Some('1') => Some(Page::Processes),
+                Some('2') => Some(Page::Performance),
+                Some('3') => Some(Page::AppHistory),
+                Some('4') => Some(Page::Startup),
+                Some('5') => Some(Page::Details),
+                Some('6') => Some(Page::Services),
                 _ => None,
             };
             if let Some(page) = page {
@@ -546,47 +516,15 @@ impl App for Quartz {
         Redraw::None
     }
 
-    fn sources(&self) -> SourceSet<'_> {
-        self.config
-            .as_ref()
-            .map_or_else(SourceSet::new, |(_, watcher)| {
-                SourceSet::single(Source::new(1, watcher.as_fd()))
-            })
-    }
-
-    fn on_source(&mut self, _: u32, cx: &mut UpdateCx) -> Redraw {
-        if let Some((store, watcher)) = &mut self.config
-            && watcher.changed().unwrap_or(false)
-            && store.reload().unwrap_or(false)
-        {
-            self.sync_config(cx);
-            return Redraw::View;
-        }
-        Redraw::None
-    }
-
     fn next_deadline(&self) -> Option<Instant> {
-        let editor_deadline = if let Some(field) = &self.run_dialog {
-            field.deadline()
-        } else if self.search_focused {
-            self.search.deadline()
-        } else {
-            None
-        };
-        editor_deadline
+        self.next_sample
             .into_iter()
-            .chain(self.next_sample)
             .chain(self.status_expires)
             .min()
     }
 
     fn on_deadline(&mut self, now: Instant, cx: &mut UpdateCx) -> Redraw {
         let mut redraw = Redraw::None;
-        if let Some(field) = &self.run_dialog {
-            redraw = redraw.max(field.tick(now));
-        } else if self.search_focused {
-            redraw = redraw.max(self.search.tick(now));
-        }
         if self.status_expires.is_some_and(|exp| exp <= now) {
             self.status_expires = None;
             self.status_message = None;
@@ -623,7 +561,6 @@ impl App for Quartz {
 }
 
 fn main() -> io::Result<()> {
-    let _ = crystal_sys::process::return_large_allocations();
     // Telemetry samples run on 0.5s–4s cadences; allow the kernel to coalesce
     // timer wakeups with nearby interrupts to save laptop battery.
     let _ = crystal_sys::process::set_timer_slack(Duration::from_millis(25));
@@ -632,6 +569,7 @@ fn main() -> io::Result<()> {
         SurfaceSpec::toplevel("Quartz — Task Manager", APP_ID, (1040, 680)),
         RunOptions {
             ui_font_only: true,
+            config: Settings::open().ok().map(|(settings, _)| settings),
             ..RunOptions::default()
         },
         app,

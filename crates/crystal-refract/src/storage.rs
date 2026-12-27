@@ -8,16 +8,18 @@
 //! `crystal_sys::poll::Waker`, so the page avoids repeated disk walks and makes
 //! zero wakeups while idle.
 
+use crystal_sys::dirs::{cache_home, data_home, home as home_dir, state_home};
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::fs::{self, FsSpace};
 use crystal_sys::poll::Waker;
+use crystal_sys::time::now_unix_secs;
 use crystal_ui::userdirs::{self, UserDir};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_WALK_DEPTH: usize = 32;
 const MAX_WALK_ENTRIES: usize = 200_000;
@@ -278,35 +280,7 @@ impl Drop for Storage {
     }
 }
 
-/// Formats raw bytes as `1.2 TB`, `48.2 GB`, `340 MB`, `12 KB`, or `0 B`.
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format_unit(b / TIB, "TB")
-    } else if b >= GIB {
-        format_unit(b / GIB, "GB")
-    } else if b >= MIB {
-        format_unit(b / MIB, "MB")
-    } else if b >= KIB {
-        format!("{:.0} KB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn format_unit(value: f64, unit: &str) -> String {
-    if value >= 100.0 {
-        format!("{value:.0} {unit}")
-    } else {
-        let text = format!("{value:.1}");
-        let trimmed = text.strip_suffix(".0").unwrap_or(&text);
-        format!("{trimmed} {unit}")
-    }
-}
+pub use crystal_ui::format::format_bytes;
 
 /// Parses `/proc/mounts` into deduplicated real `(device, mount_point, fs_type)`
 /// entries, sorted with `/` first, then `/home`, then alphabetically.
@@ -395,40 +369,8 @@ fn unescape_mount_path(raw: &str) -> String {
     out
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
-fn data_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".local/share")))
-}
-
-fn cache_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".cache")))
-}
-
-fn state_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".local/state")))
-}
-
 fn cache_path() -> Option<PathBuf> {
     Some(state_home()?.join("crystal/storage-scan.cache"))
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// Seconds left before a scan taken at `scanned_at` expires, or 0 if stale
@@ -440,21 +382,9 @@ pub fn cache_remaining_secs(scanned_at: u64, now: u64) -> u64 {
     CACHE_TTL_SECS.saturating_sub(now.saturating_sub(scanned_at))
 }
 
-/// Formats a cache age in seconds as `Just now`, `14 min ago`, or `1 h 20 min ago`.
+/// Formats a cache age in seconds as `now`, `14 min ago`, or `1 h ago`.
 pub fn format_age(age_secs: u64) -> String {
-    if age_secs < 60 {
-        "Just now".into()
-    } else if age_secs < 3600 {
-        format!("{} min ago", age_secs / 60)
-    } else {
-        let hours = age_secs / 3600;
-        let mins = (age_secs % 3600) / 60;
-        if mins == 0 {
-            format!("{hours} h ago")
-        } else {
-            format!("{hours} h {mins} min ago")
-        }
-    }
+    crystal_config::calendar::relative_time(age_secs)
 }
 
 pub fn save_cache(path: &Path, breakdown: &StorageBreakdown) -> io::Result<()> {
@@ -592,6 +522,71 @@ fn scan_breakdown(cancel: &AtomicBool) -> StorageBreakdown {
     breakdown
 }
 
+/// A regular file or folder [`walk`] found.
+enum Found<'a> {
+    File(&'a Path, &'a fs::Metadata),
+    Dir(&'a Path),
+}
+
+/// Visits regular files and folders under `root` without following
+/// symlinks: at most `max_entries` entries, and folders at most `max_depth`
+/// below `root`. Top-level entries named by `skip` are left out. Returns
+/// whether the walk stopped short (cancelled, too many entries, or folders
+/// too deep), or the error reading `root`.
+fn walk(
+    root: &Path,
+    cancel: &AtomicBool,
+    max_depth: usize,
+    max_entries: usize,
+    skip: impl Fn(&std::ffi::OsStr) -> bool,
+    mut visit: impl FnMut(Found<'_>),
+) -> io::Result<bool> {
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if depth == 0 => return Err(error),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
+            visited += 1;
+            if visited > max_entries {
+                return Ok(true);
+            }
+            if depth == 0 && skip(&entry.file_name()) {
+                continue;
+            }
+            let path = entry.path();
+            // The entry's type needs no `stat`; a file's size does.
+            let meta = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => continue,
+                Ok(kind) if kind.is_dir() => None,
+                Ok(kind) if !kind.is_file() => continue,
+                _ => match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() || meta.is_dir() => Some(meta),
+                    _ => continue,
+                },
+            };
+            if meta.as_ref().is_none_or(fs::Metadata::is_dir) {
+                if depth < max_depth {
+                    visit(Found::Dir(&path));
+                    stack.push((path, depth + 1));
+                } else {
+                    truncated = true;
+                }
+            } else if let Some(meta) = &meta {
+                visit(Found::File(&path, meta));
+            }
+        }
+    }
+    Ok(truncated)
+}
+
 /// Sums regular file sizes under `root` without following symlinks.
 /// Returns `(bytes, truncated)`.
 pub fn dir_size(
@@ -601,66 +596,19 @@ pub fn dir_size(
     max_entries: usize,
 ) -> (u64, bool) {
     let mut total = 0u64;
-    let mut visited = 0usize;
-    let mut truncated = false;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-
-    while let Some((path, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return (total, true);
-        }
-        let Ok(entries) = fs::read_dir(&path) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return (total, true);
-            }
-            visited += 1;
-            if visited > max_entries {
-                truncated = true;
-                return (total, truncated);
-            }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_symlink() {
-                    continue;
-                }
-                if ft.is_dir() {
-                    if depth < max_depth {
-                        stack.push((entry.path(), depth + 1));
-                    } else {
-                        truncated = true;
-                    }
-                    continue;
-                }
-                if ft.is_file() {
-                    if let Ok(meta) = entry.metadata() {
-                        total = total.saturating_add(meta.len());
-                    }
-                    continue;
-                }
-                continue;
-            }
-            let entry_path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_file() {
+    let truncated = walk(
+        root,
+        cancel,
+        max_depth,
+        max_entries,
+        |_| false,
+        |found| {
+            if let Found::File(_, meta) = found {
                 total = total.saturating_add(meta.len());
-            } else if ft.is_dir() {
-                if depth < max_depth {
-                    stack.push((entry_path, depth + 1));
-                } else {
-                    truncated = true;
-                }
             }
-        }
-    }
-    (total, truncated)
+        },
+    );
+    (total, truncated.unwrap_or(false))
 }
 
 /// Permanently removes every item in the user's FreeDesktop Trash.
@@ -777,88 +725,25 @@ pub fn scan_cleanable_temp(cache_root: &Path, cancel: &AtomicBool, now: SystemTi
     let canonical = fs::canonicalize(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
     let in_use = in_use_paths_under(&canonical);
     let mut total = 0u64;
-    let mut visited = 0usize;
-    let mut truncated = false;
-    let mut stack = Vec::new();
-
-    let Ok(top_entries) = fs::read_dir(&canonical) else {
-        return (0, false);
-    };
-    for entry in top_entries.flatten() {
-        if is_protected_cache_entry(&entry.file_name()) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_file() {
-            if is_stale_file(&meta, now) && !in_use.contains(&path) {
+    let truncated = walk(
+        &canonical,
+        cancel,
+        MAX_WALK_DEPTH,
+        MAX_WALK_ENTRIES,
+        is_protected_cache_entry,
+        |found| {
+            if let Found::File(path, meta) = found
+                && is_stale_file(meta, now)
+                && !in_use.contains(path)
+            {
                 total = total.saturating_add(meta.len());
             }
-        } else if ft.is_dir() {
-            stack.push((path, 1usize));
-        }
+        },
+    );
+    match truncated {
+        Ok(truncated) => (total, truncated),
+        Err(_) => (0, false),
     }
-
-    while let Some((dir, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return (total, true);
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return (total, true);
-            }
-            visited += 1;
-            if visited > MAX_WALK_ENTRIES {
-                truncated = true;
-                return (total, truncated);
-            }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_symlink() {
-                    continue;
-                }
-                if ft.is_dir() {
-                    if depth < MAX_WALK_DEPTH {
-                        stack.push((entry.path(), depth + 1));
-                    } else {
-                        truncated = true;
-                    }
-                    continue;
-                }
-                if !ft.is_file() {
-                    continue;
-                }
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_file() {
-                if is_stale_file(&meta, now) && !in_use.contains(&path) {
-                    total = total.saturating_add(meta.len());
-                }
-            } else if ft.is_dir() {
-                if depth < MAX_WALK_DEPTH {
-                    stack.push((path, depth + 1));
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-    }
-    (total, truncated)
 }
 
 /// Removes stale, unused regular files under `cache_root` and prunes empty
@@ -871,70 +756,25 @@ pub fn clean_stale_temp_at(
     let mut removed = 0usize;
     let mut freed = 0u64;
     let mut dirs_to_prune = Vec::new();
-    let mut stack = Vec::new();
-
-    for entry in fs::read_dir(cache_root)? {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if is_protected_cache_entry(&entry.file_name()) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_file() {
-            if is_stale_file(&meta, now)
-                && !in_use.contains(&path)
-                && fs::remove_file(&path).is_ok()
-            {
-                removed += 1;
-                freed = freed.saturating_add(meta.len());
-            }
-        } else if ft.is_dir() {
-            stack.push((path.clone(), 1usize));
-            dirs_to_prune.push(path);
-        }
-    }
-
-    let mut visited = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > MAX_WALK_ENTRIES {
-                break;
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_file() {
-                if is_stale_file(&meta, now)
-                    && !in_use.contains(&path)
-                    && fs::remove_file(&path).is_ok()
+    walk(
+        cache_root,
+        &AtomicBool::new(false),
+        MAX_WALK_DEPTH,
+        MAX_WALK_ENTRIES,
+        is_protected_cache_entry,
+        |found| match found {
+            Found::File(path, meta) => {
+                if is_stale_file(meta, now)
+                    && !in_use.contains(path)
+                    && fs::remove_file(path).is_ok()
                 {
                     removed += 1;
                     freed = freed.saturating_add(meta.len());
                 }
-            } else if ft.is_dir() && depth < MAX_WALK_DEPTH {
-                stack.push((path.clone(), depth + 1));
-                dirs_to_prune.push(path);
             }
-        }
-    }
-
+            Found::Dir(path) => dirs_to_prune.push(path.to_path_buf()),
+        },
+    )?;
     // Remove now-empty subdirectories bottom-up (`remove_dir` fails harmlessly
     // if any live/recent file remains inside).
     for dir in dirs_to_prune.into_iter().rev() {
@@ -981,17 +821,6 @@ pub fn clean_dir_contents(dir: &Path) -> io::Result<(usize, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn formats_bytes_cleanly() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(4 * 1024), "4 KB");
-        assert_eq!(format_bytes(12 * 1024 * 1024), "12 MB");
-        assert_eq!(format_bytes(1_536 * 1024 * 1024), "1.5 GB");
-        assert_eq!(format_bytes(256 * 1024 * 1024 * 1024), "256 GB");
-        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024 * 1024), "2 TB");
-    }
 
     #[test]
     fn parses_and_deduplicates_real_mounts() {
@@ -1076,10 +905,10 @@ tmpfs /run tmpfs rw,nosuid,nodev 0 0
         assert_eq!(cache_remaining_secs(1_700_000_000, 1_700_003_600), 3600);
         assert_eq!(cache_remaining_secs(1_700_000_000, 1_700_007_200), 0);
         assert_eq!(cache_remaining_secs(1_700_000_500, 1_700_000_000), 0);
-        assert_eq!(format_age(10), "Just now");
+        assert_eq!(format_age(10), "now");
         assert_eq!(format_age(900), "15 min ago");
         assert_eq!(format_age(3600), "1 h ago");
-        assert_eq!(format_age(4500), "1 h 15 min ago");
+        assert_eq!(format_age(4500), "1 h ago");
 
         fs::remove_dir_all(&root).unwrap();
     }

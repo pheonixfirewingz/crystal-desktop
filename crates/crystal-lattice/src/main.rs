@@ -2,7 +2,9 @@ mod archive;
 mod desktop;
 mod files;
 mod flate;
+mod listing;
 mod menus;
+mod ops;
 mod thumbs;
 mod view;
 mod volumes;
@@ -12,6 +14,7 @@ use crystal_sys::{
     fs,
     watch::DirectoryWatcher,
 };
+use crystal_ui::config::Settings;
 use crystal_ui::{
     App, Breakpoint, Redraw, Source, SourceSet, SurfaceId, SurfaceSpec, UpdateCx, ViewCx,
     anim::MotionPolicy,
@@ -23,7 +26,7 @@ use crystal_ui::{
     userdirs::{self, UserDir},
     widgets::{
         Dialog, Drawer, EditorPointer, InlineRename, MenuAnchor, MenuEvent, MenuResult, MenuState,
-        TextField,
+        TabSet, TextField,
     },
 };
 use files::{Entry, data_home, unique_destination};
@@ -39,23 +42,18 @@ const MAX_PINS: usize = 32;
 const MAX_CHILDREN: usize = 16;
 const WATCH_SOURCE: u32 = 0;
 const FIRST_CHILD_SOURCE: u32 = 1;
-const CONFIG_SOURCE: u32 = u32::MAX;
 const COMPRESS_SOURCE: u32 = u32::MAX - 1;
 const LOGO_CACHE_SOURCE: u32 = u32::MAX - 2;
 const THUMB_SOURCE: u32 = u32::MAX - 3;
+const OPS_SOURCE: u32 = u32::MAX - 4;
+const LIST_SOURCE: u32 = u32::MAX - 5;
+/// File-operation batches waiting behind the running one.
+const MAX_QUEUED_OPS: usize = 16;
 const DRAG_THRESHOLD: f32 = 6.0;
 const MAX_FILENAME_BYTES: usize = 255;
 
-// Linux evdev key codes (input-event-codes.h) not yet named in crystal_ui::event::Key.
-const KEY_1: u32 = 2;
-const KEY_9: u32 = 10;
-const KEY_W: u32 = 17;
-const KEY_T: u32 = 20;
-const KEY_H: u32 = 35;
-const KEY_X: u32 = 45;
-const KEY_C: u32 = 46;
-const KEY_V: u32 = 47;
-const KEY_N: u32 = 49;
+// Linux evdev key codes (input-event-codes.h) not yet named in
+// crystal_ui::event::Key. Letter and digit shortcuts use `KeyEvent::shortcut`.
 const KEY_F2: u32 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +99,8 @@ struct PendingDrag {
 struct PendingRun {
     path: PathBuf,
     runner: String,
+    /// What a launcher or Flatpak reference starts, shown in the question.
+    runs: Option<String>,
 }
 
 enum EditKey {
@@ -193,6 +193,28 @@ enum DropTarget {
     Tab(usize),
 }
 
+/// Desktop icons dropped into the ordered grid, placed once the worker has
+/// made them: the paths and the slot.
+type Arrivals = (Vec<PathBuf>, usize);
+
+/// A file-operation batch running on its worker.
+struct FileOps {
+    job: ops::Job,
+    snapshot: ops::Snapshot,
+    /// Hidden from the window; progress shows in the status line.
+    hidden: bool,
+    /// Desktop icons dropped into the ordered grid, placed once they exist:
+    /// the paths and the slot.
+    arrivals: Option<Arrivals>,
+}
+
+/// What "Delete forever" is about to remove, waiting for confirmation.
+#[derive(Clone, Debug, PartialEq)]
+enum ConfirmDelete {
+    Item(PathBuf),
+    EmptyTrash,
+}
+
 /// A question about a drive or server: its address, or a password.
 enum ServerPrompt {
     Connect {
@@ -236,8 +258,7 @@ enum VolumeMsg {
 #[derive(Clone, Debug, PartialEq)]
 enum Msg {
     Volume(VolumeMsg),
-    PromptPress(Point),
-    PromptDrag(Point),
+    PromptPointer(EditorPointer),
     PromptConfirm,
     PromptCancel,
     Go(PathBuf),
@@ -247,6 +268,12 @@ enum Msg {
     CompressStart,
     CompressCancel,
     CompressFormat(archive::Format),
+    /// Deletes what `confirm_delete` names.
+    ConfirmDelete,
+    /// Stops the running file operation.
+    OpsStop,
+    /// Hides the running file operation's progress card.
+    OpsHide,
     Select(Option<PathBuf>),
     NewTab(Option<PathBuf>),
     Tab(usize),
@@ -304,9 +331,7 @@ struct Lattice {
     trash: PathBuf,
     /// The XDG user directories that exist, for Places and folder emblems.
     user_dirs: Vec<(UserDir, PathBuf)>,
-    tabs: Vec<TabState>,
-    active: usize,
-    hovered_tab: Option<usize>,
+    tabs: TabSet<TabState>,
     entries: Vec<Entry>,
     selected: Option<PathBuf>,
     layout: Layout,
@@ -337,15 +362,14 @@ struct Lattice {
     compress: Option<CompressDialog>,
     drawer: Drawer,
     breakpoint: Breakpoint,
+    /// The runner's motion policy, for the drawer and menus.
     motion: MotionPolicy,
-    no_animations: bool,
     now: Instant,
     status: Option<String>,
     children: Vec<(Child, OwnedFd)>,
     open_menu: bool,
     desktop: Option<desktop::Desktop>,
-    config: crystal_config::ConfigStore,
-    config_watch: crystal_config::ConfigWatcher,
+    config: Settings,
     /// Drives, phones, and shares (Files windows only).
     volumes: Option<volumes::Volumes>,
     server: Option<ServerPrompt>,
@@ -353,17 +377,18 @@ struct Lattice {
     notice: Option<String>,
     /// Grid thumbnails for the folder on screen (Files windows only).
     thumbs: Option<thumbs::Thumbs>,
+    /// The running copy, move, trash or delete, and those queued after it.
+    file_ops: Option<FileOps>,
+    queued_ops: std::collections::VecDeque<(Vec<ops::Op>, Option<Arrivals>)>,
+    confirm_delete: Option<ConfirmDelete>,
+    /// The folder on screen while a helper still reads it (a slow or hung
+    /// mount).
+    listing: Option<listing::Listing>,
 }
 
 impl Lattice {
-    fn apply_motion(&mut self, cx: &mut UpdateCx) {
-        self.motion.animations = self.config.current().motion_enabled() && !self.no_animations;
-        cx.set_motion_policy(self.motion);
-        cx.apply_accessibility(self.config.current());
-    }
-
     fn path(&self) -> &Path {
-        &self.tabs[self.active].path
+        &self.tabs.current().path
     }
 
     fn in_trash(&self) -> bool {
@@ -371,32 +396,92 @@ impl Lattice {
     }
 
     fn save_active_tab_state(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.selected = self.selected.clone();
-            tab.scroll = self.scroll;
-            tab.collapsed = self.collapsed;
-        }
+        let tab = self.tabs.current_mut();
+        tab.selected = self.selected.clone();
+        tab.scroll = self.scroll;
+        tab.collapsed = self.collapsed;
     }
 
     fn restore_active_tab(&mut self) -> io::Result<()> {
-        let tab = self.tabs[self.active].clone();
-        self.arm_watch();
+        let tab = self.tabs.current().clone();
         self.selected = tab.selected;
         self.reveal = None;
         self.scroll = tab.scroll;
         self.collapsed = tab.collapsed;
         self.entries.clear();
         self.drawer.set_open(false, self.now, self.motion);
-        self.reload()
+        self.list(true)
     }
 
     fn reload(&mut self) -> io::Result<()> {
+        self.list(false)
+    }
+
+    /// Reads the folder on a helper thread (with its watch when `watch`),
+    /// waiting [`listing::WAIT`] for it; a slower one arrives through
+    /// [`LIST_SOURCE`] while the window goes on.
+    fn list(&mut self, watch: bool) -> io::Result<()> {
         // User directories live in home: re-read them when it changes, so a
         // new ~/Music shows up in Places.
         if self.path() == self.home {
             self.user_dirs = userdirs::load(&self.home);
         }
-        self.entries = files::read_entries(self.path(), self.show_hidden || self.in_trash())?;
+        // The desktop's folder is local, and watched another way.
+        let watch = watch && self.desktop.is_none();
+        if watch {
+            self.watch = None;
+        } else if self.desktop.is_some() && self.watch.is_none() {
+            self.arm_watch();
+        }
+        let trashes = self
+            .in_trash()
+            .then(|| data_home().ok())
+            .flatten()
+            .filter(|data| self.trash == data.join("Trash/files"));
+        let mut pending = listing::start(
+            self.path().to_path_buf(),
+            self.show_hidden || self.in_trash(),
+            trashes,
+            watch,
+        )?;
+        match pending.wait(listing::WAIT) {
+            Some(listed) => {
+                self.listing = None;
+                self.apply_listing(listed?);
+            }
+            None => {
+                self.listing = Some(pending);
+                self.entries.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// A slow folder's listing arrived.
+    fn on_list_source(&mut self) -> Redraw {
+        let Some(pending) = &mut self.listing else {
+            return Redraw::None;
+        };
+        let Some(listed) = pending.take() else {
+            return Redraw::None;
+        };
+        let current = pending.path() == self.tabs.current().path;
+        self.listing = None;
+        if !current {
+            return Redraw::None;
+        }
+        match listed {
+            Ok(listed) => self.apply_listing(listed),
+            Err(error) => self.status = Some(error.to_string()),
+        }
+        Redraw::View
+    }
+
+    fn apply_listing(&mut self, listed: listing::Listed) {
+        self.entries = listed.entries;
+        if listed.watch.is_some() {
+            self.watch = listed.watch;
+        }
         if self.sort_by == SortBy::Modified {
             self.entries
                 .sort_by_key(|entry| (!entry.directory, std::cmp::Reverse(entry.modified)));
@@ -410,7 +495,6 @@ impl Lattice {
         }
         self.refresh_desktop_programs(false);
         self.queue_thumbnails();
-        Ok(())
     }
 
     /// Asks for thumbnails of this folder's files while the grid shows.
@@ -418,7 +502,7 @@ impl Lattice {
         if self.layout != Layout::Grid {
             return;
         }
-        let folder = self.tabs[self.active].path.clone();
+        let folder = self.tabs.current().path.clone();
         if let Some(thumbs) = &mut self.thumbs {
             thumbs.show(
                 &folder,
@@ -430,21 +514,33 @@ impl Lattice {
         }
     }
 
+    /// Opens `path` here or in a new tab. It is checked by reading it (on
+    /// the helper, which a hung mount cannot freeze the window through); a
+    /// folder that fails at once leaves the window where it was.
     fn navigate(&mut self, path: PathBuf, tab: bool) -> io::Result<()> {
-        if !fs::metadata(&path)?.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
+        let previous = self.tabs.current().clone();
         if tab {
-            if self.tabs.len() >= MAX_TABS {
+            if self.tabs.is_full() {
                 return Ok(());
             }
             self.save_active_tab_state();
-            self.tabs.push(TabState::new(path));
-            self.active = self.tabs.len() - 1;
+            if self.tabs.open(TabState::new(path)).is_err() {
+                return Ok(());
+            }
         } else {
-            self.tabs[self.active].path = path;
+            self.tabs.current_mut().path = path;
         }
-        self.enter_tab()
+        let entered = self.enter_tab();
+        if entered.is_err() {
+            if tab {
+                let index = self.tabs.active();
+                self.tabs.close(index);
+            } else {
+                *self.tabs.current_mut() = previous;
+            }
+            let _ = self.restore_active_tab();
+        }
+        entered
     }
 
     fn arm_watch(&mut self) {
@@ -459,13 +555,15 @@ impl Lattice {
     }
 
     fn enter_tab(&mut self) -> io::Result<()> {
-        self.arm_watch();
         self.selected = None;
         self.reveal = None;
         self.scroll = 0.0;
         self.entries.clear();
         self.drawer.set_open(false, self.now, self.motion);
-        self.reload()
+        if self.desktop.is_some() {
+            self.arm_watch();
+        }
+        self.list(true)
     }
 
     fn spawn_settings(&mut self, page: &str) -> io::Result<()> {
@@ -529,9 +627,9 @@ impl Lattice {
         }
         match runner::prepare(self.config.current(), &path)? {
             Some(Launch::Ready(command)) => return self.launch(command),
-            Some(Launch::Confirm(runner)) => {
+            Some(Launch::Confirm { runner, runs }) => {
                 self.menu = None;
-                self.confirm_run = Some(PendingRun { path, runner });
+                self.confirm_run = Some(PendingRun { path, runner, runs });
                 return Ok(());
             }
             None => {}
@@ -634,7 +732,7 @@ impl Lattice {
                         title: format!("Unlock {}", drive.label),
                         job: volumes::Job::Unlock {
                             object: drive.object,
-                            password: String::new(),
+                            password: Default::default(),
                         },
                         field: focused(TextField::password()),
                         error: None,
@@ -690,16 +788,20 @@ impl Lattice {
             let _ = self.navigate(home, false);
         }
         self.watch = None;
-        self.arm_watch();
+        if self.desktop.is_some() {
+            self.arm_watch();
+        } else {
+            let _ = self.list(true);
+        }
     }
 
     fn confirm_server(&mut self) {
         let Some(prompt) = self.server.take() else {
             return;
         };
-        let text = prompt.field().take_text();
         let job = match prompt {
-            ServerPrompt::Connect { .. } => {
+            ServerPrompt::Connect { field, .. } => {
+                let text = field.take_text();
                 if let Err(error) = volumes::Server::parse(&text) {
                     self.server = Some(ServerPrompt::Connect {
                         field: focused(TextField::new(text)),
@@ -709,17 +811,18 @@ impl Lattice {
                 }
                 volumes::Job::Connect {
                     address: text,
-                    password: String::new(),
+                    password: Default::default(),
                 }
             }
-            ServerPrompt::Password { job, .. } => match job {
+            // Straight from the masked field into a zeroing string.
+            ServerPrompt::Password { job, field, .. } => match job {
                 volumes::Job::Unlock { object, .. } => volumes::Job::Unlock {
                     object,
-                    password: text,
+                    password: field.take_secret(),
                 },
                 volumes::Job::Connect { address, .. } => volumes::Job::Connect {
                     address,
-                    password: text,
+                    password: field.take_secret(),
                 },
                 other => other,
             },
@@ -778,41 +881,29 @@ impl Lattice {
                     return Ok(());
                 }
                 if let Some(clip) = self.clipboard.as_ref() {
-                    let name = clip.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-                    let destination = unique_destination(self.path(), name);
-                    match clip.op {
-                        ClipOp::Cut => {
-                            files::move_path(&clip.path, &destination)?;
-                            self.clipboard = None;
-                        }
-                        ClipOp::Copy => {
-                            files::copy_item(&clip.path, &destination)?;
-                        }
+                    let into = ops::Dest::Into(self.path().to_path_buf());
+                    let op = match clip.op {
+                        ClipOp::Cut => ops::Op::Move(clip.path.clone(), into),
+                        ClipOp::Copy => ops::Op::Copy(clip.path.clone(), into),
+                    };
+                    if clip.op == ClipOp::Cut {
+                        self.clipboard = None;
                     }
-                    self.reload()?;
-                    self.selected = Some(destination.clone());
-                    self.reveal = Some(destination);
+                    self.start_ops(vec![op], None)?;
                 }
                 Ok(())
             }
             Action::Rename(path) => self.begin_rename(path),
-            Action::Trash(path) => {
-                files::move_to_trash_at(&path, &data_home()?)?;
-                self.reload()
-            }
-            Action::Restore(path) => {
-                files::restore(&path)?;
-                self.reload()
-            }
+            Action::Trash(path) => self.start_ops(vec![ops::Op::Trash(path)], None),
+            Action::Restore(path) => self.start_ops(vec![ops::Op::Restore(path)], None),
+            // Both cannot be undone: ask first.
             Action::Delete(path) => {
-                files::delete_forever(&path)?;
-                self.reload()
+                self.confirm_delete = Some(ConfirmDelete::Item(path));
+                Ok(())
             }
             Action::EmptyTrash => {
-                for item in fs::read_dir(&self.trash)? {
-                    files::delete_forever(&item?.path())?;
-                }
-                self.reload()
+                self.confirm_delete = Some(ConfirmDelete::EmptyTrash);
+                Ok(())
             }
             Action::Zip(path) => self.begin_compress(path),
             Action::Extract(path) => self.begin_extract(path),
@@ -830,9 +921,119 @@ impl Lattice {
             }
             Action::PinTaskbar(path) => self.toggle_taskbar_pin(&path),
             Action::Properties(path) => {
-                self.dialog = Some(view::properties(&path, path.parent() == Some(&self.trash))?);
+                self.dialog = Some(view::properties(&path, files::is_trashed(&path))?);
                 Ok(())
             }
+        }
+    }
+
+    /// Runs `batch` on the file-operation worker, or queues it behind the
+    /// one running. `arrivals` are desktop icons to place once they exist.
+    fn start_ops(&mut self, batch: Vec<ops::Op>, arrivals: Option<Arrivals>) -> io::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if self.file_ops.is_some() {
+            if self.queued_ops.len() >= MAX_QUEUED_OPS {
+                return Err(io::Error::other(
+                    "Too many file operations are waiting. Try again once they finish.",
+                ));
+            }
+            self.queued_ops.push_back((batch, arrivals));
+            return Ok(());
+        }
+        let job = ops::Job::start(batch, data_home()?)?;
+        let snapshot = job.snapshot();
+        self.file_ops = Some(FileOps {
+            job,
+            snapshot,
+            hidden: false,
+            arrivals,
+        });
+        Ok(())
+    }
+
+    /// The Trashes of other disks, when this window's Trash is the user's.
+    fn other_trashes(&self) -> Vec<PathBuf> {
+        match data_home() {
+            Ok(data) if self.trash == data.join("Trash/files") => files::other_trashes(&data),
+            _ => Vec::new(),
+        }
+    }
+
+    fn confirm_delete(&mut self) -> io::Result<()> {
+        let batch = match self.confirm_delete.take() {
+            Some(ConfirmDelete::Item(path)) => vec![ops::Op::Delete(path)],
+            Some(ConfirmDelete::EmptyTrash) => {
+                let mut trashes = vec![self.trash.clone()];
+                trashes.extend(self.other_trashes());
+                vec![ops::Op::EmptyTrash(trashes)]
+            }
+            None => return Ok(()),
+        };
+        self.start_ops(batch, None)
+    }
+
+    /// Takes the worker's progress; once it is done, shows the result and
+    /// starts the next queued batch.
+    fn on_ops_source(&mut self) -> Redraw {
+        let Some(running) = &mut self.file_ops else {
+            return Redraw::None;
+        };
+        let snapshot = running.job.progress();
+        if snapshot.phase == ops::Phase::Running {
+            if running.hidden {
+                self.notice = Some(ops_summary(&snapshot));
+            }
+            running.snapshot = snapshot;
+            return Redraw::View;
+        }
+        let finished = self.file_ops.take();
+        if finished.as_ref().is_some_and(|ops| ops.hidden) {
+            self.notice = None;
+        }
+        match &snapshot.phase {
+            ops::Phase::Failed(error) => self.status = Some(error.clone()),
+            ops::Phase::Cancelled => self.notice = Some("Stopped".into()),
+            _ => {}
+        }
+        self.after_ops(finished.and_then(|ops| ops.arrivals), snapshot.created);
+        while let Some((batch, arrivals)) = self.queued_ops.pop_front() {
+            match self.start_ops(batch, arrivals) {
+                Ok(()) => break,
+                Err(error) => self.status = Some(error.to_string()),
+            }
+        }
+        Redraw::View
+    }
+
+    /// Shows what a finished batch changed.
+    fn after_ops(&mut self, arrivals: Option<Arrivals>, created: Option<PathBuf>) {
+        if self.desktop.is_none() || files::is_directory(self.path()) {
+            let _ = self.reload();
+        }
+        if let Some(created) = created
+            && created.parent() == Some(self.path())
+            && self.desktop.is_none()
+        {
+            self.selected = Some(created.clone());
+            self.reveal = Some(created);
+        }
+        if let Some((arrived, slot)) = arrivals
+            && let Some(desk) = self.desktop.as_mut()
+            && desk.move_to(&self.entries, &arrived, slot)
+        {
+            desk.save_layout();
+        }
+    }
+
+    /// Stops the running batch at once, and drops the queue. A worker
+    /// stuck on a hung mount finishes on its own.
+    fn stop_ops(&mut self) {
+        if self.file_ops.take().is_some() {
+            self.queued_ops.clear();
+            self.notice = Some("Stopped".into());
+            self.after_ops(None, None);
         }
     }
 
@@ -957,13 +1158,8 @@ impl Lattice {
         }
         match msg {
             Msg::Volume(action) => self.volume(action),
-            Msg::PromptPress(point) | Msg::PromptDrag(point) => {
+            Msg::PromptPointer(event) => {
                 if let Some(prompt) = &self.server {
-                    let event = if matches!(msg, Msg::PromptPress(_)) {
-                        EditorPointer::Press(point)
-                    } else {
-                        EditorPointer::Drag(point)
-                    };
                     prompt.field().pointer(event, cx.modifiers().shift);
                 }
             }
@@ -975,29 +1171,30 @@ impl Lattice {
             Msg::CompressStart => self.start_compress()?,
             Msg::CompressCancel => self.cancel_compress(),
             Msg::CompressFormat(format) => self.set_compress_format(format),
+            Msg::ConfirmDelete => self.confirm_delete()?,
+            Msg::OpsStop => self.stop_ops(),
+            Msg::OpsHide => {
+                if let Some(running) = &mut self.file_ops {
+                    running.hidden = true;
+                    self.notice = Some(ops_summary(&running.snapshot));
+                }
+            }
             Msg::Select(path) => self.selected = path.filter(|p| p.parent() == Some(self.path())),
             Msg::NewTab(path) => self.navigate(path.unwrap_or_else(|| self.path().into()), true)?,
-            Msg::Tab(index) if index < self.tabs.len() && index != self.active => {
+            Msg::Tab(index) if index < self.tabs.len() && index != self.tabs.active() => {
                 self.save_active_tab_state();
-                self.active = index;
-                self.hovered_tab = None;
+                self.tabs.select(index);
                 self.restore_active_tab()?;
             }
             Msg::CloseTab(index) if self.tabs.len() > 1 && index < self.tabs.len() => {
                 self.save_active_tab_state();
-                self.tabs.remove(index);
-                self.active = self
-                    .active
-                    .saturating_sub(usize::from(index < self.active))
-                    .min(self.tabs.len() - 1);
-                self.hovered_tab = None;
+                self.tabs.close(index);
                 self.restore_active_tab()?;
             }
             Msg::HoverTab(hovered) => {
-                if self.hovered_tab == hovered {
+                if !self.tabs.set_hovered(hovered) {
                     return Ok(Redraw::None);
                 }
-                self.hovered_tab = hovered;
             }
             Msg::DragDown(point) => {
                 if self.rename.is_some() || self.in_trash() {
@@ -1119,6 +1316,7 @@ impl Lattice {
                 self.menu = None;
                 self.dialog = None;
                 self.confirm_run = None;
+                self.confirm_delete = None;
                 if !matches!(self.compress, Some(CompressDialog::Running { .. })) {
                     self.compress = None;
                 }
@@ -1184,40 +1382,32 @@ impl Lattice {
             _ => self.path().to_path_buf(),
         };
         let is_copy = action == dnd::action::COPY;
-        let mut last_created = None;
+        let mut batch = Vec::new();
         for src in paths {
             // A folder cannot go into itself or into a folder inside it.
             if destination_dir.starts_with(src) {
                 continue;
             }
             if destination_dir == self.trash {
-                if src.parent() != Some(&self.trash) {
-                    files::move_to_trash_at(src, &data_home()?)?;
+                if !files::is_trashed(src) {
+                    batch.push(ops::Op::Trash(src.clone()));
                 }
                 continue;
             }
             if !is_copy && src.parent() == Some(destination_dir.as_path()) {
                 continue;
             }
-            let Some(name) = src.file_name() else {
+            if src.file_name().is_none() {
                 continue;
-            };
-            let dest = unique_destination(&destination_dir, name);
-            if is_copy {
-                files::copy_item(src, &dest)?;
-            } else {
-                files::move_path(src, &dest)?;
             }
-            last_created = Some(dest);
+            let into = ops::Dest::Into(destination_dir.clone());
+            batch.push(if is_copy {
+                ops::Op::Copy(src.clone(), into)
+            } else {
+                ops::Op::Move(src.clone(), into)
+            });
         }
-        self.reload()?;
-        if let Some(created) = last_created
-            && created.parent() == Some(self.path())
-        {
-            self.selected = Some(created.clone());
-            self.reveal = Some(created);
-        }
-        Ok(())
+        self.start_ops(batch, None)
     }
     fn on_compress_source(&mut self) -> Redraw {
         let Some(CompressDialog::Running { job, snapshot }) = &mut self.compress else {
@@ -1264,20 +1454,22 @@ impl Lattice {
         }
     }
 
-    fn on_config_source(&mut self, cx: &mut UpdateCx) -> Redraw {
-        if self.config_watch.changed().unwrap_or(false) && self.config.reload().unwrap_or(false) {
-            self.apply_motion(cx);
-            let show_hidden = self.config.current().show_hidden_files();
-            if self.show_hidden != show_hidden {
-                self.show_hidden = show_hidden;
-                if self.desktop.is_none() || files::is_directory(self.path()) {
-                    let _ = self.reload();
-                }
-            }
-            self.refresh_desktop_programs(true);
-            return Redraw::View;
+    fn sync_config(&mut self, config: &Settings) -> Redraw {
+        let changed = self.config.current() != config.current();
+        self.config = config.clone();
+        self.motion = config.motion_policy();
+        if !changed {
+            return Redraw::None;
         }
-        Redraw::None
+        let show_hidden = self.config.current().show_hidden_files();
+        if self.show_hidden != show_hidden {
+            self.show_hidden = show_hidden;
+            if self.desktop.is_none() || files::is_directory(self.path()) {
+                let _ = self.reload();
+            }
+        }
+        self.refresh_desktop_programs(true);
+        Redraw::View
     }
 
     fn on_watch_source(&mut self) -> Redraw {
@@ -1357,6 +1549,24 @@ impl Lattice {
                 }
             });
         }
+        if self.confirm_delete.is_some() {
+            let msg = match key.key {
+                Key::Enter => Msg::ConfirmDelete,
+                Key::Escape => Msg::Dismiss,
+                _ => return Some(Redraw::None),
+            };
+            return Some(self.update(msg, cx));
+        }
+        if self
+            .file_ops
+            .as_ref()
+            .is_some_and(|running| !running.hidden)
+        {
+            return match key.key {
+                Key::Escape => Some(self.update(Msg::OpsHide, cx)),
+                _ => Some(Redraw::None),
+            };
+        }
         if self.confirm_run.is_some() {
             let msg = match key.key {
                 Key::Enter => Msg::Run,
@@ -1416,45 +1626,45 @@ impl Lattice {
         let modifiers = key.modifiers;
         let selected = self.selected.clone();
         let action = Msg::Action;
+        if self.desktop.is_none()
+            && let Some(next) = self.tabs.switch_key(key)
+        {
+            return Some(Msg::Tab(next));
+        }
+        // Letters and digits match by the layout's character (Ctrl+Z is the
+        // key marked Z on QWERTZ too), other keys by their position.
+        let letter = key.shortcut.filter(char::is_ascii_alphanumeric);
+        if let Some(letter) = letter
+            && modifiers.ctrl
+            && !modifiers.alt
+        {
+            return match (letter, modifiers.shift) {
+                ('t', false) if self.desktop.is_none() => Some(Msg::NewTab(None)),
+                ('w', false) => Some(Msg::CloseTab(self.tabs.active())),
+                (digit @ '1'..='9', false) if self.desktop.is_none() && !self.tabs.is_empty() => {
+                    let target = if digit == '9' && self.tabs.len() >= 9 {
+                        self.tabs.len() - 1
+                    } else {
+                        usize::from(digit as u8 - b'1')
+                    };
+                    (target < self.tabs.len()).then_some(Msg::Tab(target))
+                }
+                ('h', false) => Some(Msg::ShowHidden),
+                ('n', true) => Some(Msg::New(NewItem::Folder)),
+                ('c', true) => Some(action(Action::CopyPath(
+                    selected.unwrap_or_else(|| self.path().into()),
+                ))),
+                ('c', false) => Some(action(Action::Copy(selected?))),
+                ('x', false) => Some(action(Action::Cut(selected?))),
+                ('v', false) => Some(action(Action::Paste)),
+                _ => None,
+            };
+        }
         match (key.key, modifiers.ctrl, modifiers.shift, modifiers.alt) {
             (Key::Escape, ..) => Some(Msg::Dismiss),
             (Key::Backspace, false, false, false) if self.desktop.is_none() => {
                 Some(Msg::Go(self.path().parent()?.into()))
             }
-            (Key::Raw(KEY_T), true, false, false) if self.desktop.is_none() => {
-                Some(Msg::NewTab(None))
-            }
-            (Key::Raw(KEY_W), true, false, false) => Some(Msg::CloseTab(self.active)),
-            (Key::Tab, true, false, false) | (Key::PageDown, true, false, false)
-                if self.desktop.is_none() && self.tabs.len() > 1 =>
-            {
-                Some(Msg::Tab((self.active + 1) % self.tabs.len()))
-            }
-            (Key::Tab, true, true, false) | (Key::PageUp, true, false, false)
-                if self.desktop.is_none() && self.tabs.len() > 1 =>
-            {
-                Some(Msg::Tab(
-                    (self.active + self.tabs.len() - 1) % self.tabs.len(),
-                ))
-            }
-            (Key::Raw(code @ KEY_1..=KEY_9), true, false, false)
-                if self.desktop.is_none() && !self.tabs.is_empty() =>
-            {
-                let target = if code == KEY_9 && self.tabs.len() >= 9 {
-                    self.tabs.len() - 1
-                } else {
-                    (code - KEY_1) as usize
-                };
-                (target < self.tabs.len()).then_some(Msg::Tab(target))
-            }
-            (Key::Raw(KEY_H), true, false, false) => Some(Msg::ShowHidden),
-            (Key::Raw(KEY_N), true, true, false) => Some(Msg::New(NewItem::Folder)),
-            (Key::Raw(KEY_C), true, true, false) => Some(action(Action::CopyPath(
-                selected.unwrap_or_else(|| self.path().into()),
-            ))),
-            (Key::Raw(KEY_C), true, false, false) => Some(action(Action::Copy(selected?))),
-            (Key::Raw(KEY_X), true, false, false) => Some(action(Action::Cut(selected?))),
-            (Key::Raw(KEY_V), true, false, false) => Some(action(Action::Paste)),
             (Key::Enter, false, false, true) => Some(action(Action::Properties(
                 selected.unwrap_or_else(|| self.path().into()),
             ))),
@@ -1486,8 +1696,11 @@ impl App for Lattice {
 
     type Msg = Msg;
 
-    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
-        self.apply_motion(cx);
+    fn on_config(&mut self, config: &Settings, _: &mut UpdateCx) -> Redraw {
+        self.sync_config(config)
+    }
+
+    fn init(&mut self, _: &mut UpdateCx) -> Redraw {
         if self.open_menu && self.desktop.is_none() {
             self.menu = Some(MenuState::new(
                 self.menu_spec(Target::Background),
@@ -1624,9 +1837,14 @@ impl App for Lattice {
         if let Some(fd) = self.thumbs.as_ref().and_then(thumbs::Thumbs::as_fd) {
             sources.push(Source::new(THUMB_SOURCE, fd));
         }
-        sources.push(Source::new(CONFIG_SOURCE, self.config_watch.as_fd()));
         if let Some(CompressDialog::Running { job, .. }) = &self.compress {
             sources.push(Source::new(COMPRESS_SOURCE, job.as_fd()));
+        }
+        if let Some(running) = &self.file_ops {
+            sources.push(Source::new(OPS_SOURCE, running.job.as_fd()));
+        }
+        if let Some(pending) = &self.listing {
+            sources.push(Source::new(LIST_SOURCE, pending.as_fd()));
         }
         if let Some(watch) = self.desktop.as_ref().and_then(|d| d.logo_watch.as_ref()) {
             sources.push(Source::new(LOGO_CACHE_SOURCE, watch.as_fd()));
@@ -1640,7 +1858,7 @@ impl App for Lattice {
         sources
     }
 
-    fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+    fn on_source(&mut self, id: u32, _: &mut UpdateCx) -> Redraw {
         match id {
             THUMB_SOURCE => {
                 if self.thumbs.as_mut().is_some_and(thumbs::Thumbs::ready) {
@@ -1661,6 +1879,8 @@ impl App for Lattice {
                 if changed { Redraw::View } else { Redraw::None }
             }
             COMPRESS_SOURCE => self.on_compress_source(),
+            OPS_SOURCE => self.on_ops_source(),
+            LIST_SOURCE => self.on_list_source(),
             LOGO_CACHE_SOURCE => {
                 if let Some(watch) = self.desktop.as_mut().and_then(|d| d.logo_watch.as_mut())
                     && watch.changed().unwrap_or(false)
@@ -1670,7 +1890,6 @@ impl App for Lattice {
                 }
                 Redraw::None
             }
-            CONFIG_SOURCE => self.on_config_source(cx),
             WATCH_SOURCE => self.on_watch_source(),
             _ => {
                 // Several descriptors can be returned in the same poll batch.
@@ -1699,7 +1918,6 @@ impl App for Lattice {
         self.drawer
             .next_deadline(self.now, self.motion)
             .into_iter()
-            .chain(self.server.as_ref().and_then(|p| p.field().deadline()))
             .chain(
                 self.menu
                     .as_ref()
@@ -1710,9 +1928,6 @@ impl App for Lattice {
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
         self.now = now;
-        if let Some(prompt) = &self.server {
-            prompt.field().tick(now);
-        }
         if let Some(menu) = &mut self.menu {
             menu.advance(now, self.motion);
         }
@@ -1749,10 +1964,8 @@ impl Drop for Lattice {
 }
 
 fn main() -> io::Result<()> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
-    let home = match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home),
+    let home = match crystal_sys::dirs::home() {
+        Some(home) => home,
         None => std::env::current_dir()?,
     };
     let trash = data_home()?.join("Trash/files");
@@ -1762,7 +1975,6 @@ fn main() -> io::Result<()> {
     let mut desktop = false;
     let mut run = None;
     let mut args = std::env::args_os().skip(1);
-    let mut no_animations = std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some();
     while let Some(arg) = args.next() {
         if arg == "--run" {
             // Opens the program's folder and runs it, asking first if needed.
@@ -1772,7 +1984,7 @@ fn main() -> io::Result<()> {
         } else if arg == "--open-context-menu" {
             open_menu = true;
         } else if arg == "--no-animations" {
-            no_animations = true;
+            // Read by the runner (`crystal_ui::config::animations_disabled`).
         } else if arg == "--desktop" {
             desktop = true;
         } else if initial.is_none() {
@@ -1799,21 +2011,14 @@ fn main() -> io::Result<()> {
                 .map_or(resolved.clone(), Path::to_path_buf)
         }
     };
-    let (config, _) = crystal_config::ConfigStore::open_resilient(
-        crystal_config::config_path().map_err(io::Error::other)?,
-    )
-    .map_err(io::Error::other)?;
-    let config_watch =
-        crystal_config::ConfigWatcher::new(config.path()).map_err(io::Error::other)?;
+    let (config, _) = Settings::open().map_err(io::Error::other)?;
     let now = Instant::now();
     let home = fs::canonicalize(&home).unwrap_or(home);
     let mut app = Lattice {
         home,
         trash,
         user_dirs,
-        tabs: vec![TabState::new(initial)],
-        active: 0,
-        hovered_tab: None,
+        tabs: TabSet::new(TabState::new(initial), MAX_TABS),
         entries: Vec::new(),
         selected: None,
         layout: Layout::Grid,
@@ -1838,19 +2043,21 @@ fn main() -> io::Result<()> {
         compress: None,
         drawer: Drawer::default(),
         breakpoint: Breakpoint::Desktop,
-        motion: MotionPolicy::default(),
-        no_animations,
+        motion: config.motion_policy(),
         now,
         status: None,
         children: Vec::new(),
         open_menu,
         desktop: desktop.then(desktop::Desktop::new),
         config,
-        config_watch,
         volumes: (!desktop).then(volumes::Volumes::open),
         server: None,
         notice: None,
         thumbs: (!desktop).then(thumbs::Thumbs::default),
+        file_ops: None,
+        queued_ops: std::collections::VecDeque::new(),
+        confirm_delete: None,
+        listing: None,
     };
     if desktop {
         let dir = app.path().to_path_buf();
@@ -1870,14 +2077,24 @@ fn main() -> io::Result<()> {
         app.reveal = Some(path.clone());
         app.open(path)?;
     }
-    crystal_ui::run(
+    crystal_ui::run_with_options(
         SurfaceSpec::toplevel("Lattice", "crystal.lattice", (900, 560)),
+        crystal_ui::RunOptions {
+            config: Some(app.config.clone()),
+            ..crystal_ui::RunOptions::default()
+        },
         app,
     )
 }
 
 /// Converts a CLI path or `file://` URI (e.g. from `xdg-open %U` or Java's
 /// `Desktop.open`) into a local filesystem path.
+/// One line of a hidden file operation's progress.
+fn ops_summary(snapshot: &ops::Snapshot) -> String {
+    let percent = (snapshot.fraction() * 100.0).round() as u32;
+    format!("{}\u{2026} {percent}%", snapshot.verb)
+}
+
 fn parse_launch_path(arg: &std::ffi::OsStr) -> PathBuf {
     let Some(uri) = arg.to_str() else {
         return PathBuf::from(arg);
@@ -1913,21 +2130,27 @@ mod tests {
     use super::*;
     use crystal_ui::event::Modifiers;
 
+    /// Waits for the file-operation worker and everything queued behind it.
+    fn finish_ops(app: &mut Lattice) {
+        while let Some(running) = &app.file_ops {
+            let mut fds = [crystal_sys::poll::PollFd::readable(running.job.as_fd())];
+            crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::from_secs(10))).unwrap();
+            app.on_ops_source();
+        }
+    }
+
     fn test_lattice(root: &Path) -> Lattice {
         let home = root.join("home");
         let trash = root.join("trash");
         let cfg_path = root.join("config.json");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&trash).unwrap();
-        let (config, _) = crystal_config::ConfigStore::open_resilient(cfg_path).unwrap();
-        let config_watch = crystal_config::ConfigWatcher::new(config.path()).unwrap();
+        let (config, _) = Settings::open_at(cfg_path).unwrap();
         let mut app = Lattice {
             home: home.clone(),
             trash,
             user_dirs: Vec::new(),
-            tabs: vec![TabState::new(home)],
-            active: 0,
-            hovered_tab: None,
+            tabs: TabSet::new(TabState::new(home), MAX_TABS),
             entries: Vec::new(),
             selected: None,
             layout: Layout::Grid,
@@ -1953,18 +2176,20 @@ mod tests {
             drawer: Drawer::default(),
             breakpoint: Breakpoint::Desktop,
             motion: MotionPolicy::default(),
-            no_animations: true,
             now: Instant::now(),
             status: None,
             children: Vec::new(),
             open_menu: false,
             desktop: None,
             config,
-            config_watch,
             volumes: None,
             server: None,
             notice: None,
             thumbs: None,
+            file_ops: None,
+            queued_ops: std::collections::VecDeque::new(),
+            confirm_delete: None,
+            listing: None,
         };
         app.enter_tab().unwrap();
         app
@@ -1991,10 +2216,12 @@ mod tests {
         let at = centre(&app, "box");
         app.desktop_drop(at, dnd::action::MOVE, &[home.join("box")])
             .unwrap();
+        finish_ops(&mut app);
         assert!(home.join("box").is_dir());
         let at = centre(&app, "box");
         app.desktop_drop(at, dnd::action::MOVE, &[home.join("a")])
             .unwrap();
+        finish_ops(&mut app);
         assert!(!home.join("a").exists());
         assert!(home.join("box/a").is_file());
         let _ = fs::remove_dir_all(&root);
@@ -2023,6 +2250,7 @@ mod tests {
             &[home.join("a")],
         )
         .unwrap();
+        finish_ops(&mut app);
         assert_eq!(
             ["b", "c", "a", "d"].map(|name| slot(&app, name)),
             [0, 1, 2, 3]
@@ -2036,6 +2264,7 @@ mod tests {
             &[home.join("d")],
         )
         .unwrap();
+        finish_ops(&mut app);
         let desk = app.desktop.as_ref().unwrap();
         assert!(desk.placed(&home.join("d")));
         assert!(!desk.placed(&home.join("a")));
@@ -2075,6 +2304,7 @@ mod tests {
             &[home.join("d")],
         )
         .unwrap();
+        finish_ops(&mut app);
         assert!(!app.desktop.as_ref().unwrap().placed(&home.join("d")));
         assert_eq!(slot(&app, "d"), 0);
         let _ = fs::remove_dir_all(&root);
@@ -2102,7 +2332,7 @@ mod tests {
         app.update(Msg::Group(0), &mut cx);
         app.update(Msg::NewTab(Some(dir_b.clone())), &mut cx);
         assert_eq!(app.tabs.len(), 3);
-        assert_eq!(app.active, 2);
+        assert_eq!(app.tabs.active(), 2);
         assert_eq!(app.path(), dir_b);
 
         // Ctrl+Shift+Tab goes back to tab 1 (dir_a) and restores its scroll, selection, and collapsed state.
@@ -2116,7 +2346,7 @@ mod tests {
             &KeyEvent::new(15, true, ctrl_shift),
             &mut cx,
         );
-        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs.active(), 1);
         assert_eq!(app.path(), dir_a);
         assert_eq!(app.selected, Some(file_a));
         assert_eq!(app.scroll, 42.0);
@@ -2128,14 +2358,14 @@ mod tests {
             ..Modifiers::default()
         };
         app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(2, true, ctrl), &mut cx);
-        assert_eq!(app.active, 0);
+        assert_eq!(app.tabs.active(), 0);
         app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(15, true, ctrl), &mut cx);
-        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs.active(), 1);
 
         // Ctrl+W closes active tab.
         app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(17, true, ctrl), &mut cx);
         assert_eq!(app.tabs.len(), 2);
-        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs.active(), 1);
         assert_eq!(app.path(), dir_b);
 
         let _ = fs::remove_dir_all(&root);
@@ -2184,6 +2414,7 @@ mod tests {
             vec![file.clone()],
             &mut cx,
         );
+        finish_ops(&mut app);
         assert!(file.exists());
         assert_eq!(fs::read(app.home.join("hello.txt")).unwrap(), b"hi");
 
@@ -2198,6 +2429,7 @@ mod tests {
             vec![folder.clone()],
             &mut cx,
         );
+        finish_ops(&mut app);
         assert!(!folder.exists());
         assert_eq!(
             fs::read(dst_dir.join("bundle/nested.txt")).unwrap(),
@@ -2223,6 +2455,7 @@ mod tests {
                 vec![bundle.clone()],
                 &mut cx,
             );
+            finish_ops(&mut app);
         }
         let mut names = fs::read_dir(&bundle)
             .unwrap()
@@ -2232,6 +2465,71 @@ mod tests {
         assert_eq!(names, ["inner", "nested.txt"]);
         assert_eq!(fs::read_dir(&inner).unwrap().count(), 0);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_forever_and_empty_trash_ask_first() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-delete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = test_lattice(&root);
+        let trash = root.join("data/Trash");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let item = trash.join("files/old.txt");
+        fs::write(&item, b"old").unwrap();
+        fs::write(
+            trash.join("info/old.txt.trashinfo"),
+            b"[Trash Info]\nPath=/x\n",
+        )
+        .unwrap();
+        app.trash = trash.join("files");
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.update(Msg::Go(app.trash.clone()), &mut cx);
+        // Asked, then cancelled: nothing goes.
+        app.update(Msg::Action(Action::Delete(item.clone())), &mut cx);
+        assert_eq!(app.confirm_delete, Some(ConfirmDelete::Item(item.clone())));
+        app.update(Msg::Dismiss, &mut cx);
+        assert!(app.confirm_delete.is_none() && app.file_ops.is_none());
+        assert!(item.exists());
+        app.update(Msg::Action(Action::EmptyTrash), &mut cx);
+        assert_eq!(app.confirm_delete, Some(ConfirmDelete::EmptyTrash));
+        app.update(Msg::Dismiss, &mut cx);
+        assert!(item.exists());
+        // Confirmed: the item and its record go, on the worker.
+        app.update(Msg::Action(Action::Delete(item.clone())), &mut cx);
+        app.update(Msg::ConfirmDelete, &mut cx);
+        finish_ops(&mut app);
+        assert!(!item.exists());
+        assert!(!trash.join("info/old.txt.trashinfo").exists());
+        assert!(app.entries.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_slow_listing_arrives_through_the_poll_set() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-slow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = test_lattice(&root);
+        fs::write(app.home.join("late.txt"), b"").unwrap();
+        // As if the wait ran out: the listing is left pending.
+        app.entries.clear();
+        app.listing = Some(listing::start(app.home.clone(), false, None, true).unwrap());
+        let pending = app.listing.as_ref().unwrap();
+        let mut fds = [crystal_sys::poll::PollFd::readable(pending.as_fd())];
+        crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::from_secs(10))).unwrap();
+        assert_eq!(app.on_list_source(), Redraw::View);
+        assert!(app.listing.is_none());
+        assert_eq!(app.entries.len(), 1);
+        assert!(app.watch.is_some());
+        // A folder that cannot be read leaves the window where it was.
+        let before = app.path().to_path_buf();
+        assert!(app.navigate(root.join("missing"), false).is_err());
+        assert_eq!(app.path(), before);
+        assert!(app.navigate(root.join("missing"), true).is_err());
+        assert_eq!(app.tabs.len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 

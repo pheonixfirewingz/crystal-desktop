@@ -9,18 +9,28 @@
 //!   ffmpegthumbnailer for video, glycin for images, and papers or evince for
 //!   PDFs), each given [`THUMBNAILER_TIMEOUT`] before it is killed. Failures
 //!   are recorded under `fail/crystal/` so they are not retried.
+//! - Thumbnailers parse untrusted files, so they run in a [`Sandbox`]:
+//!   under bubblewrap, as GNOME does, with no network, no home, a read-only
+//!   `/usr`, the one input file, and an empty writable `/tmp`. Without a
+//!   working bubblewrap they get only resource limits, an empty environment
+//!   and (where the kernel allows it) no network, and are never given files
+//!   from places others put files: Downloads, Trash, other disks, removable
+//!   media and network mounts.
 //! - Decoded thumbnails stay only for the folder on screen, at most
 //!   [`MAX_DECODED`] of them (about 36 KiB each). Leaving the folder frees
 //!   them and stops the worker.
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
+use crystal_sys::process::Confinement;
+use crystal_ui::dnd::file_uri;
 use crystal_ui::widgets::Thumbnail;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Files thumbnailed per folder at most.
@@ -35,6 +45,20 @@ const THUMBNAILER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Files larger than this are not thumbnailed by Crystal itself.
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_THUMBNAILERS: usize = 64;
+/// Largest thumbnail read back from a thumbnailer.
+const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+/// Limits for a thumbnailer (and the bubblewrap around it). The address
+/// space leaves room for a video decoder's threads.
+const LIMITS: Confinement = Confinement {
+    memory_bytes: 2 << 30,
+    cpu_seconds: 15,
+    file_bytes: 64 * 1024 * 1024,
+    open_files: 256,
+    isolate: false,
+};
+/// Where the input and output appear inside the bubblewrap sandbox.
+const SANDBOX_DIR: &str = "/tmp";
+const SANDBOX_OUTPUT: &str = "/tmp/output.png";
 
 // MD5 (RFC 1321), for cache file names only.
 pub fn md5(input: &[u8]) -> [u8; 16] {
@@ -88,26 +112,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `file://` URI of an absolute path, escaping all but RFC 3986's
-/// unreserved characters and `/`, as GLib does.
-pub fn file_uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(byte as char);
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    uri
-}
-
 fn cache_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .map(|cache| cache.join("thumbnails"))
+    crystal_sys::dirs::cache_home().map(|cache| cache.join("thumbnails"))
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -213,19 +219,8 @@ pub fn parse_thumbnailer(text: &str) -> Option<Thumbnailer> {
 }
 
 fn load_thumbnailers() -> Vec<Thumbnailer> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .into_iter()
-        .collect();
-    let system =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    dirs.extend(
-        system
-            .split(':')
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from),
-    );
+    let mut dirs: Vec<PathBuf> = crystal_sys::dirs::data_home().into_iter().collect();
+    dirs.extend(crystal_sys::dirs::data_dirs());
     dirs.iter()
         .filter_map(|dir| std::fs::read_dir(dir.join("thumbnailers")).ok())
         .flat_map(|entries| entries.flatten())
@@ -288,21 +283,272 @@ fn mtime(meta: &std::fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Runs a thumbnailer, killing it on cancellation or after [`THUMBNAILER_TIMEOUT`].
-fn run_thumbnailer(args: &[String], cancel: &AtomicBool, cancel_waker: Option<&Waker>) -> bool {
+/// How installed thumbnailers are run.
+#[derive(Debug, PartialEq, Eq)]
+enum Sandbox {
+    /// bubblewrap, checked to start: each thumbnailer sees a read-only
+    /// `/usr`, its own `/proc` and `/dev`, the one input file, and an empty
+    /// `/tmp` for the output. No home, no network, no other process.
+    Bubblewrap(PathBuf),
+    /// No working bubblewrap: an empty environment, [`LIMITS`], no new
+    /// privileges, and no network where the kernel allows it. Files from
+    /// [`Trust::untrusted`] places are not thumbnailed.
+    LimitsOnly,
+}
+
+/// The sandbox, found once per process by starting bubblewrap.
+fn sandbox(cancel: &AtomicBool, cancel_waker: Option<&Waker>) -> &'static Sandbox {
+    static SANDBOX: OnceLock<Sandbox> = OnceLock::new();
+    if let Some(found) = SANDBOX.get() {
+        return found;
+    }
+    let found = ["/usr/bin/bwrap", "/bin/bwrap"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .or_else(|| super::files::which("bwrap"))
+        .filter(|bwrap| {
+            let mut probe = bubblewrap(bwrap);
+            probe.args(["--tmpfs", SANDBOX_DIR, "--", "true"]);
+            run_command(probe, cancel, cancel_waker)
+        })
+        .map_or(Sandbox::LimitsOnly, Sandbox::Bubblewrap);
+    // A cancelled probe proves nothing; try again next time.
+    if cancel.load(Ordering::Relaxed) {
+        return &Sandbox::LimitsOnly;
+    }
+    SANDBOX.get_or_init(|| found)
+}
+
+/// A bubblewrap command line up to the per-file binds, like GNOME's
+/// thumbnailer script: an empty environment and every namespace new.
+fn bubblewrap(bwrap: &Path) -> Command {
+    let mut command = Command::new(bwrap);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", SANDBOX_DIR)
+        .env("TMPDIR", SANDBOX_DIR)
+        .env("GIO_USE_VFS", "local")
+        .args(["--unshare-all", "--die-with-parent", "--new-session"])
+        .args(["--ro-bind", "/usr", "/usr"]);
+    // On merged-/usr systems these are links into /usr.
+    for dir in ["/bin", "/sbin", "/lib", "/lib32", "/lib64"] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(target) = std::fs::read_link(dir) {
+                    command.arg("--symlink").arg(target).arg(dir);
+                }
+            }
+            Ok(meta) if meta.is_dir() => {
+                command.args(["--ro-bind", dir, dir]);
+            }
+            _ => {}
+        }
+    }
+    for shared in [
+        "/etc/ld.so.cache",
+        "/etc/fonts",
+        "/etc/alternatives",
+        "/etc/localtime",
+    ] {
+        command.args(["--ro-bind-try", shared, shared]);
+    }
+    command.args(["--proc", "/proc", "--dev", "/dev"]);
+    command
+}
+
+/// The places whose files only a sandboxed thumbnailer may read.
+#[derive(Default)]
+struct Trust {
+    home: Option<(PathBuf, u64)>,
+    /// Folders under home that others fill: Downloads, Trash.
+    untrusted: Vec<PathBuf>,
+}
+
+impl Trust {
+    fn load() -> Self {
+        let Some(home) =
+            crystal_sys::dirs::home().and_then(|home| std::fs::canonicalize(home).ok())
+        else {
+            return Self::default();
+        };
+        let Ok(meta) = std::fs::metadata(&home) else {
+            return Self::default();
+        };
+        let mut untrusted: Vec<PathBuf> = crystal_ui::userdirs::load(&home)
+            .into_iter()
+            .filter(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Downloads)
+            .map(|(_, path)| path)
+            .chain([home.join("Downloads")])
+            .chain(crystal_sys::dirs::data_home().map(|data| data.join("Trash")))
+            .chain(crystal_sys::dirs::cache_home())
+            .collect();
+        for dir in &mut untrusted {
+            if let Ok(real) = std::fs::canonicalize(&*dir) {
+                *dir = real;
+            }
+        }
+        Self {
+            home: Some((home, crystal_sys::fs::device_id(&meta))),
+            untrusted,
+        }
+    }
+
+    /// Whether `path` may hold a file someone else made: anywhere outside
+    /// home or on another disk than home (removable media, network and
+    /// FUSE mounts), or in Downloads, Trash or the cache.
+    fn untrusted(&self, path: &Path) -> bool {
+        let Some((home, device)) = &self.home else {
+            return true;
+        };
+        let Ok(real) = std::fs::canonicalize(path) else {
+            return true;
+        };
+        !real.starts_with(home)
+            || self.untrusted.iter().any(|dir| real.starts_with(dir))
+            || std::fs::metadata(&real)
+                .map_or(true, |meta| crystal_sys::fs::device_id(&meta) != *device)
+    }
+}
+
+/// What the worker needs to run installed thumbnailers.
+#[derive(Default)]
+struct External {
+    thumbnailers: Vec<Thumbnailer>,
+    globs: Option<HashMap<String, String>>,
+    trust: Option<Trust>,
+    /// A private folder emptied around every run: bubblewrap's `/tmp`.
+    work: PathBuf,
+    /// The last file was not given to a thumbnailer: there is no sandbox
+    /// and it comes from an untrusted place.
+    skipped: bool,
+}
+
+impl External {
+    fn load(work: PathBuf) -> Self {
+        Self {
+            thumbnailers: load_thumbnailers(),
+            work,
+            ..Self::default()
+        }
+    }
+
+    /// Runs the thumbnailer for `path`'s type; returns the PNG it made.
+    fn run(
+        &mut self,
+        path: &Path,
+        extension: &str,
+        cancel: &AtomicBool,
+        cancel_waker: Option<&Waker>,
+    ) -> Option<Vec<u8>> {
+        self.skipped = false;
+        let globs = self.globs.get_or_insert_with(|| {
+            std::fs::read_to_string("/usr/share/mime/globs2")
+                .map(|text| parse_globs(&text))
+                .unwrap_or_default()
+        });
+        let mime = globs.get(extension)?;
+        let thumbnailer = self
+            .thumbnailers
+            .iter()
+            .find(|t| t.mime_types.iter().any(|m| m == mime))?;
+        let sandbox = sandbox(cancel, cancel_waker);
+        if *sandbox == Sandbox::LimitsOnly
+            && self.trust.get_or_insert_with(Trust::load).untrusted(path)
+        {
+            self.skipped = true;
+            return None;
+        }
+        let _ = std::fs::remove_dir_all(&self.work);
+        if let Some(parent) = self.work.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        crystal_sys::fs::create_private_dir(&self.work).ok()?;
+        let output = self.work.join("output.png");
+        let (command, limits) = match sandbox {
+            Sandbox::Bubblewrap(bwrap) => {
+                // The input keeps its extension, which some thumbnailers
+                // use to tell the type.
+                let suffix: String = extension
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .take(16)
+                    .collect();
+                let inside = PathBuf::from(format!("{SANDBOX_DIR}/input.{suffix}"));
+                let args = expand_exec(
+                    &thumbnailer.exec,
+                    &inside,
+                    Path::new(SANDBOX_OUTPUT),
+                    NORMAL,
+                );
+                let mut command = bubblewrap(bwrap);
+                command
+                    .arg("--bind")
+                    .arg(&self.work)
+                    .arg(SANDBOX_DIR)
+                    .arg("--ro-bind")
+                    .arg(path)
+                    .arg(&inside)
+                    .args(["--chdir", SANDBOX_DIR, "--"])
+                    .args(args);
+                (command, LIMITS)
+            }
+            Sandbox::LimitsOnly => {
+                let args = expand_exec(&thumbnailer.exec, path, &output, NORMAL);
+                let (program, rest) = args.split_first()?;
+                let mut command = Command::new(program);
+                command
+                    .args(rest)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &self.work)
+                    .env("TMPDIR", &self.work)
+                    .current_dir(&self.work);
+                (
+                    command,
+                    Confinement {
+                        isolate: true,
+                        ..LIMITS
+                    },
+                )
+            }
+        };
+        let made = run_confined(command, limits, cancel, cancel_waker)
+            .then(|| {
+                // A regular file, never a link the thumbnailer left there.
+                let meta = std::fs::symlink_metadata(&output).ok()?;
+                (meta.is_file() && meta.len() <= MAX_OUTPUT_BYTES)
+                    .then(|| std::fs::read(&output).ok())
+                    .flatten()
+            })
+            .flatten();
+        let _ = std::fs::remove_dir_all(&self.work);
+        made
+    }
+}
+
+/// Runs a probe or a thumbnailer; see [`run_confined`].
+fn run_command(command: Command, cancel: &AtomicBool, cancel_waker: Option<&Waker>) -> bool {
+    run_confined(command, LIMITS, cancel, cancel_waker)
+}
+
+/// Runs `command` under `limits`, killing it on cancellation or after
+/// [`THUMBNAILER_TIMEOUT`]. Returns whether it succeeded.
+fn run_confined(
+    mut command: Command,
+    limits: Confinement,
+    cancel: &AtomicBool,
+    cancel_waker: Option<&Waker>,
+) -> bool {
     if cancel.load(Ordering::Relaxed) {
         return false;
     }
-    let Some((program, rest)) = args.split_first() else {
-        return false;
-    };
-    let mut command = std::process::Command::new(program);
     command
-        .args(rest)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let Ok(mut child) = crystal_sys::process::spawn(&mut command) else {
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = crystal_sys::process::spawn_confined(&mut command, limits) else {
         return false;
     };
     let Ok(exit) = crystal_sys::process::exit_notifier(&child) else {
@@ -355,11 +601,11 @@ struct Shared {
 fn thumbnail(
     path: &Path,
     cache: &Path,
-    thumbnailers: &[Thumbnailer],
-    globs: &mut Option<HashMap<String, String>>,
+    external: &mut External,
     cancel: &AtomicBool,
     cancel_waker: Option<&Waker>,
 ) -> Option<Arc<Thumbnail>> {
+    external.skipped = false;
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -417,38 +663,21 @@ fn thumbnail(
             std::fs::write(&staging, with_text(&png, &texts)?).ok()
         })
     } else {
-        let globs = globs.get_or_insert_with(|| {
-            std::fs::read_to_string("/usr/share/mime/globs2")
-                .map(|text| parse_globs(&text))
-                .unwrap_or_default()
-        });
-        globs
-            .get(&extension)
-            .and_then(|mime| {
-                thumbnailers
-                    .iter()
-                    .find(|t| t.mime_types.iter().any(|m| m == mime))
-            })
-            .and_then(|thumbnailer| {
-                let args = expand_exec(&thumbnailer.exec, path, &staging, NORMAL);
-                run_thumbnailer(&args, cancel, cancel_waker).then_some(())
-            })
-            .and_then(|()| {
-                // Thumbnailers do not write the text chunks; add them.
-                let png = std::fs::read(&staging).ok()?;
-                let tagged = if png_text(&png, "Thumb::MTime").is_some() {
-                    png
-                } else {
-                    with_text(&png, &texts)?
-                };
-                std::fs::write(&staging, tagged).ok()
+        external
+            .run(path, &extension, cancel, cancel_waker)
+            .and_then(|png| {
+                // Ours come first, so they win over any the thumbnailer
+                // wrote about its sandboxed copy.
+                std::fs::write(&staging, with_text(&png, &texts)?).ok()
             })
     };
     if made.is_some() && std::fs::rename(&staging, &normal).is_ok() {
         return Thumbnail::load_png(&normal, DECODED_PIXELS, DECODED_PIXELS).ok();
     }
     let _ = std::fs::remove_file(&staging);
-    if !cancel.load(Ordering::Relaxed) {
+    // A skipped file is not a failure: a sandbox installed later may make
+    // its thumbnail.
+    if !cancel.load(Ordering::Relaxed) && !external.skipped {
         // A 1×1 PNG records the failure for this version of the file.
         let _ = std::fs::create_dir_all(cache.join("fail/crystal"));
         if let Ok(png) = crystal_renderer::encode_png(1, 1, &[0])
@@ -581,8 +810,10 @@ impl Thumbs {
         let spawned = std::thread::Builder::new()
             .name("lattice-thumbs".into())
             .spawn(move || {
-                let thumbnailers = load_thumbnailers();
-                let mut globs = None;
+                let work = crystal_sys::dirs::cache_home()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(format!("crystal/thumbnailer-{}", std::process::id()));
+                let mut external = External::load(work);
                 for path in queue {
                     if cancel.load(Ordering::Relaxed) {
                         break;
@@ -590,8 +821,7 @@ impl Thumbs {
                     let thumb = thumbnail(
                         &path,
                         &cache,
-                        &thumbnailers,
-                        &mut globs,
+                        &mut external,
                         &cancel,
                         cancel_waker_bg.as_deref(),
                     );
@@ -746,14 +976,18 @@ mod tests {
         .unwrap();
         let cache = root.join("cache");
         let cancel = AtomicBool::new(false);
-        let thumb = thumbnail(&source, &cache, &[], &mut None, &cancel, None).unwrap();
+        let thumb = thumbnail(&source, &cache, &mut External::default(), &cancel, None).unwrap();
         assert_eq!((thumb.source_width, thumb.source_height), (128, 64));
         let name = format!("{}.png", hex(&md5(file_uri(&source).as_bytes())));
         assert!(cache.join("normal").join(&name).is_file());
         // A file nothing can thumbnail is remembered as failed.
         let text = root.join("notes.pdf");
         std::fs::write(&text, b"not a pdf").unwrap();
-        assert!(thumbnail(&text, &cache, &[], &mut Some(HashMap::new()), &cancel, None).is_none());
+        let mut external = External {
+            globs: Some(HashMap::new()),
+            ..External::default()
+        };
+        assert!(thumbnail(&text, &cache, &mut external, &cancel, None).is_none());
         assert!(
             cache
                 .join("fail/crystal")
@@ -762,6 +996,65 @@ mod tests {
                 .next()
                 .is_some()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thumbnailers_see_only_their_input() {
+        let root = std::env::temp_dir().join(format!("lattice-sandbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let input = root.join("picture.xyz");
+        std::fs::write(&input, b"input bytes").unwrap();
+        let secret = root.join("secret");
+        std::fs::write(&secret, b"private").unwrap();
+        let cancel = AtomicBool::new(false);
+        if !matches!(sandbox(&cancel, None), Sandbox::Bubblewrap(_)) {
+            eprintln!("no working bubblewrap; sandbox not tested");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let external = |exec: &str| External {
+            thumbnailers: vec![Thumbnailer {
+                exec: exec.to_owned(),
+                mime_types: vec!["image/x-test".into()],
+            }],
+            globs: Some(HashMap::from([("xyz".into(), "image/x-test".into())])),
+            work: root.join("work"),
+            ..External::default()
+        };
+        // The input is readable and the output comes back.
+        let made = external("cp %i %o").run(&input, "xyz", &cancel, None);
+        assert_eq!(made.as_deref(), Some(&b"input bytes"[..]));
+        // Nothing else of the user's is there, and the work folder goes.
+        let exec = format!("cp {} %o", secret.display());
+        assert_eq!(external(&exec).run(&input, "xyz", &cancel, None), None);
+        assert!(!root.join("work").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn untrusted_places_are_outside_home_downloads_or_other_disks() {
+        let root = std::env::temp_dir().join(format!("lattice-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home/Downloads")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        for file in ["home/a.pdf", "home/Downloads/b.pdf", "elsewhere/c.pdf"] {
+            std::fs::write(root.join(file), b"").unwrap();
+        }
+        let home = std::fs::canonicalize(root.join("home")).unwrap();
+        let device = crystal_sys::fs::device_id(&std::fs::metadata(&home).unwrap());
+        let trust = Trust {
+            untrusted: vec![home.join("Downloads")],
+            home: Some((home, device)),
+        };
+        assert!(!trust.untrusted(&root.join("home/a.pdf")));
+        assert!(trust.untrusted(&root.join("home/Downloads/b.pdf")));
+        assert!(trust.untrusted(&root.join("elsewhere/c.pdf")));
+        // A link into Downloads is followed.
+        crystal_sys::fs::symlink(&root.join("home/Downloads"), &root.join("home/link")).unwrap();
+        assert!(trust.untrusted(&root.join("home/link/b.pdf")));
+        assert!(Trust::default().untrusted(&root.join("home/a.pdf")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -776,11 +1069,9 @@ mod tests {
             w_bg.wake();
         });
         let started = Instant::now();
-        let ok = run_thumbnailer(
-            &["sleep".into(), "10".into()],
-            &cancel,
-            Some(waker.as_ref()),
-        );
+        let mut sleep = Command::new("sleep");
+        sleep.arg("10");
+        let ok = run_command(sleep, &cancel, Some(waker.as_ref()));
         trigger.join().unwrap();
         assert!(!ok);
         assert!(started.elapsed() < Duration::from_secs(2));

@@ -8,15 +8,14 @@
 //! root helper, approved by Polkit; the helper asks logind to reload with
 //! `SIGHUP`.
 
-use crate::admin::{self, Outcome, Task};
+use crate::admin::{self, Outcome};
+use crate::page_tasks::PageTasks;
 use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::power_profiles::{self, PowerModes};
+use crystal_ui::dbus::system;
 use crystal_ui::dbus::{Bus, BusKind, Value};
 use std::time::Duration;
 
-const LOGIN: &str = "org.freedesktop.login1";
-const LOGIN_PATH: &str = "/org/freedesktop/login1";
-const MANAGER: &str = "org.freedesktop.login1.Manager";
 const TIMEOUT: Duration = Duration::from_secs(3);
 const SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
 
@@ -115,17 +114,7 @@ pub fn parse_delay(dropin: &str) -> Option<String> {
 }
 
 fn read_policy(bus: &mut Bus) -> Option<Policy> {
-    let reply = bus
-        .call_wait(
-            LOGIN,
-            LOGIN_PATH,
-            "org.freedesktop.DBus.Properties",
-            "GetAll",
-            &[Value::str(MANAGER)],
-            TIMEOUT,
-        )
-        .ok()?;
-    let props = reply.args.first()?;
+    let props = system::login_properties(bus, TIMEOUT).ok()?;
     let action = |name: &str, default: LidAction| {
         props
             .get(name)
@@ -133,14 +122,8 @@ fn read_policy(bus: &mut Bus) -> Option<Policy> {
             .and_then(LidAction::parse)
             .unwrap_or(default)
     };
-    let mut can = |member: &str| {
-        bus.call_wait(LOGIN, LOGIN_PATH, MANAGER, member, &[], TIMEOUT)
-            .ok()
-            .and_then(|reply| reply.args.first()?.as_str().map(|answer| answer == "yes"))
-            .unwrap_or(false)
-    };
-    let can_hibernate = can("CanHibernate");
-    let can_suspend_then_hibernate = can("CanSuspendThenHibernate");
+    let can_hibernate = system::login_can(bus, "CanHibernate", TIMEOUT);
+    let can_suspend_then_hibernate = system::login_can(bus, "CanSuspendThenHibernate", TIMEOUT);
     Some(Policy {
         lid_battery: action("HandleLidSwitch", LidAction::Suspend),
         lid_plugged: action("HandleLidSwitchExternalPower", LidAction::Suspend),
@@ -219,8 +202,7 @@ fn run_job(job: &Job) -> JobResult {
 /// The Battery page's power policy state.
 pub struct Power {
     pub snapshot: Option<Snapshot>,
-    loader: Option<Task<Snapshot>>,
-    job: Option<Task<JobResult>>,
+    tasks: PageTasks<Snapshot, JobResult>,
     pub status: Option<String>,
 }
 
@@ -228,8 +210,7 @@ impl Power {
     pub fn open() -> Self {
         let mut this = Self {
             snapshot: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             status: None,
         };
         this.reload();
@@ -237,36 +218,31 @@ impl Power {
     }
 
     fn reload(&mut self) {
-        self.loader = Task::spawn("refract-power", read_snapshot).ok();
+        self.tasks.load("refract-power", read_snapshot);
     }
 
     pub fn start(&mut self, job: Job) {
-        if self.job.is_some() {
+        if self.tasks.busy() {
             return;
         }
         if job.needs_admin() && !admin::can_elevate() {
             self.status = Some(admin::NO_HELPER.into());
             return;
         }
-        self.job = Task::spawn("refract-power-job", move || run_job(&job)).ok();
+        self.tasks.start("refract-power-job", move || run_job(&job));
     }
 
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
-        )
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        self.tasks.fds()
     }
 
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(snapshot) = self.tasks.loaded() {
             self.snapshot = Some(snapshot);
-            self.loader = None;
             changed = true;
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             changed = true;
             match result {
                 JobResult::Done(message) => {

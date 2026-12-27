@@ -6,6 +6,7 @@
 //! the clock's minute deadline, which also samples whatever has no event
 //! source. Every refresh reports whether anything visible changed.
 
+use crystal_config::calendar;
 use crystal_ui::pulse;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,11 +23,8 @@ pub struct Status {
     pub date: String,
 }
 
+use crystal_config::deterministic;
 use crystal_sys::power::{Battery, battery, brightness};
-
-fn deterministic() -> bool {
-    std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
-}
 
 impl Status {
     /// Reads every source once.
@@ -144,19 +142,10 @@ impl Status {
 }
 
 fn local_clock(h24: bool) -> String {
-    let Some(local) = crystal_sys::time::local_time() else {
-        return "--:--".into();
-    };
-    if h24 {
-        format!("{:02}:{:02}", local.hour, local.minute)
-    } else {
-        format!(
-            "{}:{:02} {}",
-            (local.hour + 11) % 12 + 1,
-            local.minute,
-            if local.hour < 12 { "AM" } else { "PM" }
-        )
-    }
+    crystal_sys::time::local_time().map_or_else(
+        || "--:--".into(),
+        |local| calendar::clock_text(local.hour, local.minute, h24),
+    )
 }
 
 pub fn set_brightness(percent: u8) -> std::io::Result<()> {
@@ -184,52 +173,13 @@ pub fn long_date() -> String {
     })
 }
 
-const WEEKDAYS: [&str; 7] = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-];
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-
-/// Monday = 0, from the civil date.
-fn weekday(year: i32, month: u32, day: u32) -> usize {
-    let month = month.clamp(1, 12);
-    // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
-    let y = i64::from(year) - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let year_of_era = y - era * 400;
-    let shifted_month = (i64::from(month) + 9) % 12;
-    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    // 1970-01-01 was a Thursday.
-    (days + 3).rem_euclid(7) as usize
-}
-
 /// `Tue 27 Oct`.
 fn format_date(year: i32, month: u32, day: u32) -> String {
     format!(
         "{} {} {}",
-        &WEEKDAYS[weekday(year, month, day)][..3],
+        calendar::weekday_short(calendar::weekday_of(year, month, day)),
         day,
-        &MONTHS[month.clamp(1, 12) as usize - 1][..3]
+        calendar::month_short(month)
     )
 }
 
@@ -237,9 +187,9 @@ fn format_date(year: i32, month: u32, day: u32) -> String {
 fn format_long_date(year: i32, month: u32, day: u32) -> String {
     format!(
         "{} {} {}",
-        WEEKDAYS[weekday(year, month, day)],
+        calendar::weekday_name(calendar::weekday_of(year, month, day)),
         day,
-        MONTHS[month.clamp(1, 12) as usize - 1]
+        calendar::month_name(month)
     )
 }
 

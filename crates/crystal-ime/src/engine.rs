@@ -8,7 +8,7 @@
 //! returned.
 
 use crystal_sys::fd::BorrowedFd;
-use crystal_ui::dbus::{Bus, Message};
+use crystal_ui::dbus::{Bus, BusKind, Message, Value};
 use std::io;
 
 pub use crate::fcitx::Fcitx;
@@ -211,6 +211,37 @@ pub fn delete_bytes(
     let after_text = &text[cursor..];
     let after = byte_of_char(after_text, after_chars as usize);
     Some((before as u32, after as u32))
+}
+
+/// A session bus that hears `service` come and go, and the signals of its
+/// input contexts (`context_interface`).
+pub fn engine_bus(service: &str, context_interface: &str) -> io::Result<Bus> {
+    let mut bus = Bus::open(BusKind::Session)?;
+    bus.add_match(&format!(
+        "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{service}'"
+    ))?;
+    bus.add_match(&format!(
+        "type='signal',sender='{service}',interface='{context_interface}'"
+    ))?;
+    Ok(bus)
+}
+
+/// The object path a `CreateInputContext` reply names.
+pub fn context_path(reply: &Message) -> io::Result<String> {
+    reply
+        .args
+        .first()
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no input context path"))
+}
+
+/// Why a key cannot be sent while `engine` has no input context.
+pub fn not_running(engine: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        format!("{engine} is not running"),
+    )
 }
 
 /// Whether `message` is the `NameOwnerChanged` for `name`.

@@ -449,63 +449,7 @@ impl RectGlide {
 
 /// Crystal Desktop's single motion curve: `cubic-bezier(0.2, 0.8, 0.2, 1)`.
 pub fn ease_out(t: f32) -> f32 {
-    if t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let target_x = f64::from(t);
-    let (x1, y1, x2, y2) = (0.2f64, 0.8f64, 0.2f64, 1.0f64);
-    let sample_x = |u: f64| -> f64 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
-    };
-    let sample_dx = |u: f64| -> f64 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
-    };
-    let sample_y = |u: f64| -> f64 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
-    };
-    let mut lo = 0.0f64;
-    let mut hi = 1.0f64;
-    let mut u = target_x;
-    for _ in 0..8 {
-        let err = sample_x(u) - target_x;
-        if err.abs() < 1e-7 {
-            return sample_y(u) as f32;
-        }
-        if err < 0.0 {
-            lo = u;
-        } else {
-            hi = u;
-        }
-        let dx = sample_dx(u);
-        if dx.abs() < 1e-6 {
-            break;
-        }
-        let next = u - err / dx;
-        u = if next > lo && next < hi {
-            next
-        } else {
-            0.5 * (lo + hi)
-        };
-    }
-    for _ in 0..24 {
-        let err = sample_x(u) - target_x;
-        if err.abs() < 1e-7 {
-            break;
-        }
-        if err < 0.0 {
-            lo = u;
-        } else {
-            hi = u;
-        }
-        u = 0.5 * (lo + hi);
-    }
-    sample_y(u) as f32
+    crystal_renderer::motion::ease_out(t)
 }
 
 /// Interpolates between `from` and `to` using [`ease_out`].
@@ -1274,14 +1218,6 @@ impl WindowManager {
         mask
     }
 
-    /// Lists non-minimized windows on `workspace` in their layout order.
-    pub fn visible_on_workspace(&self, workspace: u8) -> Vec<&ManagedWindow> {
-        self.windows
-            .iter()
-            .filter(|w| w.workspace == workspace && !w.minimized)
-            .collect()
-    }
-
     /// Returns the topmost focus candidate on `workspace`.
     pub fn top_window(&self, workspace: u8) -> Option<WindowId> {
         if let Some(focus) = self.focused
@@ -1994,11 +1930,6 @@ impl WindowManager {
         let next = !self.window(id)?.pip;
         self.set_pip(id, next, output, reserved, now)
             .then_some(next)
-    }
-
-    /// Clears saved Show Desktop state (called when a user focuses or opens a window).
-    pub fn clear_show_desktop(&mut self) {
-        self.show_desktop_hidden.clear();
     }
 
     /// Toggles Show Desktop on the active workspace: minimizes all visible

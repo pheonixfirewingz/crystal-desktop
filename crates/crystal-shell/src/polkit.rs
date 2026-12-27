@@ -8,21 +8,27 @@
 //! Verification delegates to the system's `polkit-agent-helper-1` (never
 //! handling `/etc/shadow` directly): through polkitd's socket-activated
 //! service ([`HELPER_SOCKET`], polkit 126 and later, where the binary is no
-//! longer setuid), else the setuid binary. It zeroizes the password buffer
-//! as soon as it is written, and sleeps in `crystal_sys::poll::wait` with
+//! longer setuid), else the setuid binary. The password lives in a
+//! password [`TextField`], which zeroes every buffer it frees, then moves
+//! without a copy into a [`SecretString`] that is zeroed once the helper has
+//! read it. The agent thread sleeps in `crystal_sys::poll::wait` with
 //! `None` when idle (zero idle wakeups).
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::{PollFd, Waker};
+use crystal_sys::secret::SecretString;
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use crystal_ui::event::{Key, KeyEvent};
-use crystal_ui::geom::{Insets, Radii, Size};
+use crystal_ui::geom::Size;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row};
+use crystal_ui::layout::{Align, Justify, Row};
 use crystal_ui::text::TextStyle;
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{Button, Icon, Label};
+use crystal_ui::widgets::{
+    Button, EditorPointer, Icon, Label, TextField, prompt_field, reveal_field,
+};
+use crystal_ui::{Redraw, UpdateCx};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -71,7 +77,7 @@ enum PolkitCommand {
     Submit {
         cookie: String,
         username: String,
-        password: ZeroizedString,
+        password: SecretString,
     },
     Cancel {
         cookie: String,
@@ -84,72 +90,33 @@ struct HelperResult {
     outcome: Result<(), String>,
 }
 
-/// A password buffer that wipes its bytes on drop.
-#[derive(Clone, Default)]
-pub struct ZeroizedString(String);
-
-impl ZeroizedString {
-    pub fn push(&mut self, ch: char) {
-        if self.0.len() < 256 {
-            self.0.push(ch);
-        }
-    }
-
-    pub fn pop(&mut self) {
-        self.0.pop();
-    }
-
-    pub fn clear(&mut self) {
-        // SAFETY: zeroize operates on a valid mutable byte slice; clearing
-        // immediately after ensures UTF-8 invariants stay intact.
-        crystal_sys::secret::zeroize(unsafe_free_bytes_clear(&mut self.0));
-    }
-
-    pub fn len_chars(&self) -> usize {
-        self.0.chars().count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn take(&mut self) -> Self {
-        Self(std::mem::take(&mut self.0))
-    }
-}
-
-fn unsafe_free_bytes_clear(s: &mut String) -> &mut [u8] {
-    // Move out into a Vec<u8>, zeroize it, and leave `s` empty without unsafe.
-    let mut bytes = std::mem::take(s).into_bytes();
-    crystal_sys::secret::zeroize(&mut bytes);
-    &mut []
-}
-
-impl Drop for ZeroizedString {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
+/// Longest password the dialog accepts, in bytes.
+const MAX_PASSWORD: usize = 256;
 
 /// Messages produced by the Polkit modal UI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PolkitMsg {
     Submit,
     Cancel,
     NextIdentity,
+    ToggleReveal,
+    Field(EditorPointer),
 }
 
 /// Interactive state for the active Polkit modal dialog in `crystal-shell`.
 pub struct PolkitModal {
     pub request: AuthRequest,
     pub identity_index: usize,
-    pub password: ZeroizedString,
+    password: TextField,
     pub error: Option<String>,
     pub busy: bool,
+}
+
+/// An empty password field holding at most [`MAX_PASSWORD`] bytes.
+fn password_field() -> TextField {
+    let field = TextField::password().with_limit(MAX_PASSWORD);
+    field.set_focus(true);
+    field
 }
 
 impl PolkitModal {
@@ -157,10 +124,32 @@ impl PolkitModal {
         Self {
             request,
             identity_index: 0,
-            password: ZeroizedString::default(),
+            password: password_field(),
             error: None,
             busy: false,
         }
+    }
+
+    /// Moves the typed password out (no copy), leaving the field empty.
+    pub fn take_password(&mut self) -> SecretString {
+        self.password.take_secret()
+    }
+
+    /// Empties the field, zeroing the old one, and keeps it shown or hidden.
+    fn clear_password(&mut self) {
+        let masked = self.password.is_masked();
+        self.password = password_field();
+        self.password.set_masked(masked);
+    }
+
+    /// Flips between bullets and plain text.
+    pub fn toggle_reveal(&mut self) {
+        self.password.set_masked(!self.password.is_masked());
+    }
+
+    /// Forwards a click or drag in the field.
+    pub fn pointer(&mut self, event: EditorPointer, extend: bool) -> Redraw {
+        self.password.pointer(event, extend)
     }
 
     pub fn username(&self) -> &str {
@@ -171,45 +160,31 @@ impl PolkitModal {
             .unwrap_or("root")
     }
 
+    /// Pastes `text` (its first line) at the caret.
     pub fn type_text(&mut self, text: &str) -> bool {
         if self.busy {
             return false;
         }
-        let mut changed = false;
-        for ch in text.chars() {
-            if !ch.is_control() {
-                self.password.push(ch);
-                changed = true;
-            }
-        }
+        let changed = self.password.paste(text).changed;
         if changed {
             self.error = None;
         }
         changed
     }
 
-    /// Handles a key event; returns `Some(PolkitMsg)` when Enter or Escape fires.
-    pub fn key(&mut self, event: &KeyEvent) -> (bool, Option<PolkitMsg>) {
+    /// Handles a key event; returns `Some(PolkitMsg)` when Enter or Escape
+    /// fires, else whether the field needs a redraw.
+    pub fn key(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> (Redraw, Option<PolkitMsg>) {
         match event.key {
-            Key::Escape => (false, Some(PolkitMsg::Cancel)),
-            Key::Enter if !self.busy => (false, Some(PolkitMsg::Submit)),
-            Key::Backspace if !self.busy && !self.password.is_empty() => {
-                self.password.pop();
-                self.error = None;
-                (true, None)
-            }
+            Key::Escape => (Redraw::None, Some(PolkitMsg::Cancel)),
+            Key::Enter if !self.busy => (Redraw::None, Some(PolkitMsg::Submit)),
+            _ if self.busy => (Redraw::None, None),
             _ => {
-                if !self.busy
-                    && !event.modifiers.ctrl
-                    && !event.modifiers.alt
-                    && let Some(ch) = event.text
-                    && !ch.is_control()
-                {
-                    self.password.push(ch);
+                let result = self.password.key(event, cx);
+                if result.changed {
                     self.error = None;
-                    return (true, None);
                 }
-                (false, None)
+                (result.redraw(), None)
             }
         }
     }
@@ -217,14 +192,14 @@ impl PolkitModal {
     pub fn next_identity(&mut self) {
         if !self.busy && self.request.identities.len() > 1 {
             self.identity_index = (self.identity_index + 1) % self.request.identities.len();
-            self.password.clear();
+            self.clear_password();
             self.error = None;
         }
     }
 
     pub fn fail(&mut self, error: String) {
         self.busy = false;
-        self.password.clear();
+        self.clear_password();
         self.error = Some(error);
     }
 
@@ -297,33 +272,17 @@ impl PolkitModal {
             .fill_width(),
         );
 
-        // Masked password box
-        let dots = if self.password.is_empty() {
-            "Password".to_owned()
-        } else {
-            "•".repeat(self.password.len_chars())
-        };
-        let dots_color = if self.password.is_empty() {
-            ColorToken::Text3
-        } else {
-            ColorToken::Text
-        };
-        let password_box = Node::panel_box(
-            PanelBox::new(
-                Node::label(
-                    Label::new(dots)
-                        .with_style(TextStyle::body())
-                        .with_color(dots_color),
-                )
-                .fill_width(),
-            )
-            .with_glass(WidgetGlass::Panel)
-            .with_radii(Radii::uniform(10.0))
-            .with_padding(Insets::xy(12.0, 10.0)),
-        )
-        .fill_width()
-        .height_px(40.0);
-        children.push(password_box);
+        // Password field with a show/hide button
+        let field = self
+            .password
+            .node_with(|event| M::from(PolkitMsg::Field(event)))
+            .fill_height();
+        let field = reveal_field(
+            field,
+            !self.password.is_masked(),
+            M::from(PolkitMsg::ToggleReveal),
+        );
+        children.push(prompt_field("Password", field, true));
 
         // Error or verifying status
         if let Some(err) = &self.error {
@@ -369,22 +328,7 @@ impl PolkitModal {
         .fill_width();
         children.push(buttons);
 
-        let card_width = (MODAL_WIDTH as f32).min((viewport.width - 32.0).max(260.0));
-        let card = Node::panel_box(
-            PanelBox::new(Node::column(Column::new(children).with_gap(14.0)).fill_width())
-                .with_glass(WidgetGlass::Glass { floating: true })
-                .with_radii(Radii::uniform(16.0))
-                .with_padding(Insets::all(20.0)),
-        )
-        .width_px(card_width);
-
-        Node::column(
-            Column::new(vec![card])
-                .with_align(Align::Center)
-                .with_justify(Justify::Center),
-        )
-        .width_px(viewport.width)
-        .height_px(viewport.height)
+        crystal_ui::widgets::dialog_card(children, 14.0, MODAL_WIDTH as f32, viewport)
     }
 }
 
@@ -436,7 +380,7 @@ impl PolkitAgent {
         events
     }
 
-    pub fn submit(&self, cookie: String, username: String, password: ZeroizedString) {
+    pub fn submit(&self, cookie: String, username: String, password: SecretString) {
         let _ = self.cmd_tx.send(PolkitCommand::Submit {
             cookie,
             username,
@@ -688,44 +632,15 @@ fn detect_subject(bus: &mut Bus) -> Value {
 }
 
 fn query_logind_session_id(bus: &mut Bus) -> Option<String> {
-    let pid = std::process::id();
-    let reply = bus
-        .call_wait(
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            "GetSessionByPID",
-            &[Value::U32(pid)],
-            std::time::Duration::from_secs(2),
-        )
-        .ok()?;
-    let session_path = reply.args.first().and_then(Value::as_str)?;
-    let id_reply = bus
-        .call_wait(
-            "org.freedesktop.login1",
-            session_path,
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            &[
-                Value::str("org.freedesktop.login1.Session"),
-                Value::str("Id"),
-            ],
-            std::time::Duration::from_secs(2),
-        )
-        .ok()?;
-    id_reply
-        .args
-        .first()
-        .and_then(|v| match v {
-            Value::Variant(inner) => inner.as_str(),
-            other => other.as_str(),
-        })
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    crystal_ui::dbus::system::login_session_id(
+        bus,
+        std::process::id(),
+        std::time::Duration::from_secs(2),
+    )
 }
 
 fn default_identities() -> Vec<String> {
-    if let Ok(name) = crystal_sys::auth::current_username() {
+    if let Ok(name) = crystal_sys::users::current_name() {
         return vec![name];
     }
     if let Ok(user) = std::env::var("USER")
@@ -739,7 +654,7 @@ fn default_identities() -> Vec<String> {
 /// Parses Polkit `a(sa{sv})` identities into ordered usernames, preferring the
 /// current user first.
 pub fn parse_identities(value: &Value) -> Vec<String> {
-    let current = crystal_sys::auth::current_username().ok();
+    let current = crystal_sys::users::current_name().ok();
     let mut users = Vec::new();
     for item in value.items() {
         let Value::Struct(fields) = item else {
@@ -768,21 +683,7 @@ pub fn parse_identities(value: &Value) -> Vec<String> {
 }
 
 fn username_for_uid(uid: u32) -> Option<String> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    parse_passwd_uid(&passwd, uid)
-}
-
-fn parse_passwd_uid(passwd: &str, uid: u32) -> Option<String> {
-    for line in passwd.lines() {
-        let mut parts = line.split(':');
-        let name = parts.next()?;
-        let _pw = parts.next()?;
-        let id = parts.next()?.parse::<u32>().ok()?;
-        if id == uid && !name.is_empty() {
-            return Some(name.to_owned());
-        }
-    }
-    None
+    crystal_sys::users::by_uid(uid).ok().map(|user| user.name)
 }
 
 fn resolve_helper() -> io::Result<PathBuf> {
@@ -800,11 +701,7 @@ fn resolve_helper() -> io::Result<PathBuf> {
 
 /// Verifies `cookie` with `password` for `username`: through polkitd's
 /// helper socket when it exists, else the setuid helper binary.
-fn run_polkit_helper(
-    username: &str,
-    cookie: &str,
-    password: &ZeroizedString,
-) -> Result<(), String> {
+fn run_polkit_helper(username: &str, cookie: &str, password: &SecretString) -> Result<(), String> {
     if Path::new(HELPER_SOCKET).exists() {
         return run_socket_helper(username, cookie, password);
     }
@@ -813,11 +710,7 @@ fn run_polkit_helper(
 
 /// Connects to [`HELPER_SOCKET`], which systemd serves with a fresh root
 /// helper per connection.
-fn run_socket_helper(
-    username: &str,
-    cookie: &str,
-    password: &ZeroizedString,
-) -> Result<(), String> {
+fn run_socket_helper(username: &str, cookie: &str, password: &SecretString) -> Result<(), String> {
     let stream = crystal_sys::net::UnixStream::connect(HELPER_SOCKET)
         .map_err(|e| format!("Could not reach the authentication helper: {e}"))?;
     // Only root can listen in /run/polkit; check anyway before sending a
@@ -834,19 +727,16 @@ fn run_socket_helper(
 
 /// Runs the setuid `polkit-agent-helper-1 <username>` (polkit 125 and
 /// earlier).
-fn run_setuid_helper(
-    username: &str,
-    cookie: &str,
-    password: &ZeroizedString,
-) -> Result<(), String> {
+fn run_setuid_helper(username: &str, cookie: &str, password: &SecretString) -> Result<(), String> {
     let helper = resolve_helper().map_err(|e| e.to_string())?;
-    let mut child = Command::new(helper)
-        .arg(username)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Could not start authentication helper: {e}"))?;
+    let mut child = crystal_sys::process::spawn(
+        Command::new(helper)
+            .arg(username)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|e| format!("Could not start authentication helper: {e}"))?;
 
     let mut stdin = child
         .stdin
@@ -869,7 +759,7 @@ pub fn drive_helper_protocol<W: Write, R: BufRead>(
     stdin: &mut W,
     mut stdout: R,
     cookie: &str,
-    password: &ZeroizedString,
+    password: &SecretString,
 ) -> Result<(), String> {
     writeln!(stdin, "{cookie}").map_err(|e| format!("Helper write failed: {e}"))?;
     stdin
@@ -918,17 +808,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_passwd_uids() {
-        let passwd =
-            "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n";
-        assert_eq!(parse_passwd_uid(passwd, 0).as_deref(), Some("root"));
-        assert_eq!(parse_passwd_uid(passwd, 1000).as_deref(), Some("alice"));
-        assert_eq!(parse_passwd_uid(passwd, 9999), None);
-    }
-
-    #[test]
     fn drives_helper_protocol_success_and_failure() {
-        let mut pw = ZeroizedString::default();
+        let mut pw = SecretString::default();
         for ch in "s3cret".chars() {
             pw.push(ch);
         }
@@ -958,33 +839,45 @@ mod tests {
             cookie: "c1".into(),
             identities: vec!["alice".into(), "root".into()],
         });
+        let typed = |modal: &PolkitModal| modal.password.with_text(|text| text.to_owned());
+        let key = |key: Key, code: u32, text: Option<char>| KeyEvent {
+            code,
+            key,
+            text,
+            pressed: true,
+            mapped: text,
+            shortcut: None,
+            modifiers: Default::default(),
+        };
+        let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
         assert_eq!(modal.username(), "alice");
-        assert!(modal.type_text("pass"));
-        assert_eq!(modal.password.len_chars(), 4);
-        let (changed, msg) = modal.key(&KeyEvent {
-            code: 14,
-            key: Key::Backspace,
-            text: None,
-            pressed: true,
-            mapped: None,
-            modifiers: Default::default(),
-        });
-        assert!(changed);
+        assert!(modal.password.is_masked());
+        assert!(modal.type_text("pass\nignored"));
+        assert_eq!(typed(&modal), "pass");
+        let (redraw, msg) = modal.key(&key(Key::Backspace, 14, None), &mut cx);
+        assert_eq!((redraw, msg), (Redraw::View, None));
+        assert_eq!(typed(&modal), "pas");
+        let (_, msg) = modal.key(&key(Key::Raw(0), 0, Some('s')), &mut cx);
         assert_eq!(msg, None);
-        assert_eq!(modal.password.len_chars(), 3);
+        assert_eq!(typed(&modal), "pass");
 
-        let (_, msg) = modal.key(&KeyEvent {
-            code: 28,
-            key: Key::Enter,
-            text: None,
-            pressed: true,
-            mapped: None,
-            modifiers: Default::default(),
-        });
+        // The field holds at most MAX_PASSWORD bytes.
+        assert!(!modal.type_text(&"x".repeat(MAX_PASSWORD)));
+        assert!(modal.type_text(&"x".repeat(MAX_PASSWORD - 4)));
+        assert!(!modal.type_text("x"));
+        assert_eq!(typed(&modal).len(), MAX_PASSWORD);
+
+        let (_, msg) = modal.key(&key(Key::Enter, 28, None), &mut cx);
         assert_eq!(msg, Some(PolkitMsg::Submit));
+        let secret = modal.take_password();
+        assert_eq!(secret.len(), MAX_PASSWORD);
+        assert_eq!(typed(&modal), "");
 
+        modal.toggle_reveal();
+        assert!(modal.type_text("again"));
         modal.fail("Incorrect password".into());
-        assert!(modal.password.is_empty());
+        assert_eq!(typed(&modal), "");
+        assert!(!modal.password.is_masked(), "a retry keeps the field shown");
         assert_eq!(modal.error.as_deref(), Some("Incorrect password"));
 
         modal.next_identity();

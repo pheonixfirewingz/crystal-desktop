@@ -136,7 +136,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(config: Config) -> io::Result<Self> {
-        let greeter = session::user(&config.greeter_user).map_err(|_| {
+        let greeter = crystal_sys::users::by_name(&config.greeter_user).map_err(|_| {
             io::Error::other(format!(
                 "the login screen's user {} does not exist; create it with session/install.sh --greeter",
                 config.greeter_user
@@ -207,8 +207,7 @@ impl Daemon {
     }
 
     fn initial_selected_user(&self) -> Option<String> {
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        let people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        let people = config::people();
         if let Some(last) = &self.state.last_user
             && people.iter().any(|person| &person.user == last)
         {
@@ -269,11 +268,10 @@ impl Daemon {
     /// can display it even when home directories (`0700`) or AccountsService
     /// user records are not readable by `greeter_user`.
     fn stage_avatars(&mut self) {
-        let Ok(greeter) = session::user(&self.config.greeter_user) else {
+        let Ok(greeter) = crystal_sys::users::by_name(&self.config.greeter_user) else {
             return;
         };
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        let people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        let people = config::people();
         self.avatar_gen = self.avatar_gen.wrapping_add(1);
         let generation = self.avatar_gen;
         let mut next = Vec::with_capacity(people.len());
@@ -281,7 +279,7 @@ impl Daemon {
         for (index, person) in people.iter().enumerate() {
             // Newest picture the user can read; an unreadable or broken
             // newer one falls back to the next.
-            let staged = session::user(&person.user)
+            let staged = crystal_sys::users::by_name(&person.user)
                 .ok()
                 .and_then(|owner| {
                     crystal_config::avatar_candidates(&person.user, Some(&owner.home))
@@ -328,10 +326,10 @@ impl Daemon {
     /// night light, keyboard layout, and clock format) to the login screen's
     /// config so `crystal-comp` and `crystal-greeter --ui` match that user.
     fn apply_user_theme(&mut self, selected_user: Option<&str>) -> (String, bool) {
-        let Ok(greeter) = session::user(&self.config.greeter_user) else {
+        let Ok(greeter) = crystal_sys::users::by_name(&self.config.greeter_user) else {
             return self.current_theme.clone();
         };
-        let owner = selected_user.and_then(|name| session::user(name).ok());
+        let owner = selected_user.and_then(|name| crystal_sys::users::by_name(name).ok());
         let user_config = owner
             .as_ref()
             .and_then(|record| {
@@ -631,7 +629,7 @@ impl Daemon {
             return false;
         };
         let result = (|| {
-            let record = session::user(&user).map_err(|e| e.to_string())?;
+            let record = crystal_sys::users::by_name(&user).map_err(|e| e.to_string())?;
             self.start_autologin_session(&record, &session, self.config.vt)
         })();
         match result {
@@ -694,7 +692,7 @@ impl Daemon {
     }
 
     fn save_greeter_config(&self) {
-        if let Ok(greeter) = session::user(&self.config.greeter_user) {
+        if let Ok(greeter) = crystal_sys::users::by_name(&self.config.greeter_user) {
             write_greeter_config(&greeter, &self.greeter_config);
         }
     }
@@ -715,8 +713,7 @@ impl Daemon {
     /// First-run setup is offered only while no person's account exists
     /// and the setup has not finished.
     fn setup_needed(&self) -> bool {
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        setup::needed(config::people(&read("/etc/passwd"), &read("/etc/login.defs")).len())
+        setup::needed(config::people().len())
     }
 
     fn hello(&mut self) {
@@ -929,7 +926,7 @@ impl Daemon {
             self.send(&["failed", "No session is installed to start"]);
             return;
         };
-        let Ok(record) = session::user(&login.user) else {
+        let Ok(record) = crystal_sys::users::by_name(&login.user) else {
             let _ = wire::send(&mut login.stream, &["cancel"]);
             drop(login.stream);
             let _ = login.child.wait();

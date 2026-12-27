@@ -25,12 +25,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod a11y_dispatch;
+mod alpha_modifier;
+mod background_effect;
 mod buffer;
 mod clipboard;
 mod clipboard_send;
 mod color_management;
 mod commit;
 mod constraints;
+mod crystal_capture;
+mod crystal_shell;
+mod data_device;
+mod decoration;
 mod dispatch;
 mod events;
 mod fifo;
@@ -39,8 +45,18 @@ mod globals;
 mod input;
 mod input_method;
 mod presentation_hints;
+mod registry;
+mod seat;
+mod session_manager;
+mod shm;
 mod subsurface;
+mod surface;
 mod tablet;
+mod toplevel_drag;
+mod toplevel_icon;
+mod viewporter;
+mod wm_dialog;
+mod xdg_shell;
 pub use clipboard::WindowIcon;
 pub use color_management::OutputDescription;
 pub use commit::initial_window_size;
@@ -53,15 +69,16 @@ use self::dispatch::{
     dispatch, move_dragged_toplevel, send_pending_dmabuf_feedback, unmap_surface,
 };
 use self::input::{
-    BTN_LEFT, abandon_gestures, anchor_subsurface, apply_home_gesture, begin_resize, close_panel,
-    close_view, contact_drag_input, content_rect, end_popup_grab, end_resize, follow_anchors,
-    hit_menu, hit_surface, hit_window, hub_pointer_x, hub_pointer_y, keyboard_target, lock_session,
-    mark_touch, open_alt_tab, open_overview, open_switcher, phone_go_home, pointer_lock_allowed,
-    popup_focus, queue_input, refresh_resize_hover, refresh_views, release_stale_pointer_lock,
-    resize_hit, route_alt_tab_input, route_overview_input, route_switcher_input,
-    send_resize_configure, set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys,
-    stacked_candidates, sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit,
-    toggle_floating_maximize, toggle_start, track_held, unlock_session, update_pointer_focus,
+    BTN_LEFT, abandon_gestures, activate_window, anchor_subsurface, apply_home_gesture,
+    begin_resize, close_panel, close_view, contact_drag_input, content_rect, end_popup_grab,
+    end_resize, follow_anchors, hit_menu, hit_surface, hit_window, hub_pointer_x, hub_pointer_y,
+    keyboard_target, lock_session, mark_touch, minimize_window, open_alt_tab, open_overview,
+    open_switcher, phone_go_home, pointer_lock_allowed, popup_focus, queue_input,
+    refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
+    route_alt_tab_input, route_overview_input, route_switcher_input, send_resize_configure,
+    set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
+    sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize,
+    toggle_start, track_held, unlock_session, update_pointer_focus,
 };
 
 use self::a11y_dispatch::{
@@ -85,6 +102,11 @@ use self::events::{
 use self::globals::{GlobalOffer, announce_globals, run_security_context_listener};
 
 const MAX_OBJECTS: usize = 4096;
+/// Objects holding a descriptor or a kernel object (pools, shm and dma-buf
+/// buffers, dma-buf params, syncobj timelines, security contexts) one client
+/// may keep. Real clients use a few dozen; together with the raised soft
+/// `RLIMIT_NOFILE`, no client can use up the compositor's descriptors.
+const MAX_DESCRIPTOR_OBJECTS: usize = 512;
 /// Client id of the trusted shell connection.
 const SHELL_CLIENT: u64 = u64::MAX;
 const DESKTOP_CLIENT: u64 = u64::MAX - 1;
@@ -151,14 +173,17 @@ const GLOBAL_BACKGROUND_EFFECT: u32 = 53;
 const GLOBAL_COLOR_REPRESENTATION: u32 = 54;
 const GLOBAL_POINTER_GESTURES: u32 = 55;
 const GLOBAL_TABLET_MANAGER: u32 = 56;
+const GLOBAL_CAPTURE_LAUNCHER: u32 = 57;
 
 /// `crystal_capture_v1`: the only way pixels leave the compositor, offered
-/// only to the root-owned `crystal-capture` next to the compositor.
+/// only on connections the compositor made for the `crystal-capture` it
+/// started (and the ones those passed in with `connect`).
 pub mod capture_wire {
     pub const VERSION: u32 = 1;
     pub const REQ_DESTROY: u16 = 0;
     pub const REQ_CAPTURE: u16 = 1;
     pub const REQ_LIST_WINDOWS: u16 = 2;
+    pub const REQ_CONNECT: u16 = 3;
     pub const EVT_DONE: u16 = 0;
     pub const EVT_WINDOW: u16 = 1;
     pub const EVT_WINDOWS_DONE: u16 = 2;
@@ -170,14 +195,95 @@ pub mod capture_wire {
         (REQ_DESTROY, "destroy"),
         (REQ_CAPTURE, "capture"),
         (REQ_LIST_WINDOWS, "list_windows"),
+        (REQ_CONNECT, "connect"),
     ];
     pub const EVENTS: &[(u16, &str)] = &[
         (EVT_DONE, "done"),
         (EVT_WINDOW, "window"),
         (EVT_WINDOWS_DONE, "windows_done"),
     ];
-    /// The executable the compositor trusts with pixels.
+    /// The executable the compositor starts and trusts with pixels.
     pub const EXECUTABLE: &str = "crystal-capture";
+    /// Capture connections served at once, across every `crystal-capture`
+    /// (one per screen share, recording, or grab); `connect` past it is
+    /// closed at once.
+    pub const MAX_CONNECTIONS: usize = 8;
+
+    /// `crystal_capture_launcher_v1`.
+    pub const LAUNCHER_VERSION: u32 = 1;
+    pub const LAUNCHER_REQ_DESTROY: u16 = 0;
+    pub const LAUNCHER_REQ_LAUNCH: u16 = 1;
+    pub const LAUNCHER_REQUESTS: &[(u16, &str)] = &[
+        (LAUNCHER_REQ_DESTROY, "destroy"),
+        (LAUNCHER_REQ_LAUNCH, "launch"),
+    ];
+    pub const LAUNCHER_EVENTS: &[(u16, &str)] = &[];
+}
+
+/// The `right_alt_super` preference: whether Right Alt acts as Super for
+/// Crystal's shortcuts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightAlt {
+    /// Only when no configured layout uses Right Alt as AltGr.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl RightAlt {
+    /// The preference value (`auto`, `on`, `off`); anything else is `Auto`.
+    pub fn from_preference(value: &str) -> Self {
+        match value {
+            "on" => Self::On,
+            "off" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+fn apply_right_alt(hub: &mut InputHub) {
+    hub.right_alt_plain = match hub.right_alt {
+        RightAlt::On => false,
+        RightAlt::Off => true,
+        RightAlt::Auto => hub.right_alt_altgr,
+    };
+}
+
+/// What the compositor starts `crystal-capture` for: the Print key, or a
+/// `crystal_capture_launcher_v1.launch` from `crystal-capture` run without
+/// the compositor's connection (a D-Bus activation, a menu, a terminal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureLaunch {
+    Screenshot,
+    Record,
+    Portal,
+}
+
+impl CaptureLaunch {
+    pub const ALL: [Self; 3] = [Self::Screenshot, Self::Record, Self::Portal];
+
+    /// The `launch` mode on the wire.
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::Screenshot => 0,
+            Self::Record => 1,
+            Self::Portal => 2,
+        }
+    }
+
+    pub fn from_wire(mode: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|launch| launch.wire() == mode)
+    }
+
+    /// The argument `crystal-capture` is started with.
+    pub const fn arg(self) -> Option<&'static str> {
+        match self {
+            Self::Screenshot => None,
+            Self::Record => Some("--record"),
+            Self::Portal => Some("--portal"),
+        }
+    }
 }
 
 /// A frame `crystal-capture` asked for: written to `fd` from offset 0 as
@@ -217,156 +323,8 @@ pub const TITLEBAR_ICON_PIXELS: u32 = 16;
 /// Larger `xdg_toplevel_icon_v1` buffers are refused (`invalid_buffer`).
 const MAX_TOPLEVEL_ICON_BUFFER: u32 = 1024;
 
-/// Private Crystal protocol versions and opcode tables. Verified against
-/// `protocols/*.xml` using `crystal-protocol-gen` in tests.
-pub mod protocol {
-    pub const CRYSTAL_SHELL_VERSION: u32 = 1;
-    pub const SHELL_REQ_ACTIVATE: u16 = 0;
-    pub const SHELL_REQ_MINIMIZE: u16 = 1;
-    pub const SHELL_REQ_CLOSE: u16 = 2;
-    pub const SHELL_REQ_MOVE_TO_WORKSPACE: u16 = 3;
-    pub const SHELL_REQ_SET_MAXIMIZED: u16 = 4;
-    pub const SHELL_REQ_SET_FULLSCREEN: u16 = 5;
-    pub const SHELL_REQ_SET_ROLE: u16 = 6;
-    pub const SHELL_REQ_RESERVE_EDGE: u16 = 7;
-    pub const SHELL_REQ_READY: u16 = 8;
-    pub const SHELL_REQ_SET_WORKSPACE: u16 = 9;
-    pub const SHELL_REQ_SET_ACTIVE_PANEL: u16 = 10;
-    pub const SHELL_REQ_SET_POSITION: u16 = 11;
-    pub const SHELL_REQ_LOGOUT: u16 = 12;
-    pub const SHELL_REQ_SET_LAYOUT_MODE: u16 = 13;
-    pub const SHELL_REQ_SET_FLOATING: u16 = 14;
-    pub const SHELL_REQ_CLIPBOARD_PASTE: u16 = 15;
-    pub const SHELL_REQ_CLIPBOARD_PIN: u16 = 16;
-    pub const SHELL_REQ_CLIPBOARD_DELETE: u16 = 17;
-    pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
-    pub const SHELL_REQ_LOCK: u16 = 19;
-    pub const SHELL_REQ_SET_PORTAL_INHIBIT: u16 = 20;
-    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 21;
-    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 22;
-    pub const SHELL_REQ_OPEN_OVERVIEW: u16 = 23;
-    pub const SHELL_REQ_SHOW_DESKTOP: u16 = 24;
-    pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 25;
-    pub const SHELL_REQ_SET_PIP: u16 = 26;
-    pub const SHELL_REQ_SNAP_WINDOW: u16 = 27;
-    pub const SHELL_REQ_SET_LOCK_INFO: u16 = 28;
-
-    pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
-    pub const SHELL_EVT_WINDOW: u16 = 1;
-    pub const SHELL_EVT_STATE: u16 = 2;
-    pub const SHELL_EVT_OPEN_PANEL: u16 = 3;
-    pub const SHELL_EVT_WINDOW_MENU: u16 = 4;
-    pub const SHELL_EVT_CLIPBOARD_CLEAR: u16 = 5;
-    pub const SHELL_EVT_CLIPBOARD_ITEM: u16 = 6;
-    pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
-    pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
-    pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
-    /// I8: which consumer kinds read windows (`kinds` bit 0 screen
-    /// reader, bit 1 agent), sent when it changes.
-    pub const SHELL_EVT_A11Y_READING: u16 = 10;
-    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
-    pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
-    pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
-    /// Answers a `lock` request: 1 once the lock screen is on the display
-    /// (or the display is off and will show nothing else), 0 when the
-    /// session cannot lock (deterministic runs).
-    pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
-
-    pub const PANEL_START: u32 = 0;
-    pub const PANEL_START_SEARCH: u32 = 1;
-    pub const PANEL_QUICK_SETTINGS: u32 = 2;
-    pub const PANEL_NOTIFICATION_CENTRE: u32 = 3;
-    /// Sent when the compositor opens the phone app switcher (it draws the
-    /// switcher itself); the shell closes its panels and banner.
-    pub const PANEL_SWITCHER: u32 = 4;
-    pub const PANEL_CLOSE: u32 = 5;
-    pub const PANEL_MENU: u32 = 6;
-    /// The taskbar's CPU and memory panel.
-    pub const PANEL_USAGE: u32 = 7;
-    /// Windows 11-style clipboard history panel (`Super+V`).
-    pub const PANEL_CLIPBOARD: u32 = 8;
-    /// Modal shell dialog (Polkit authentication, portal FileChooser/ScreenCast)
-    /// drawn above the compositor scrim.
-    pub const PANEL_MODAL: u32 = 9;
-
-    pub const SHELL_REQUESTS: &[(u16, &str)] = &[
-        (SHELL_REQ_ACTIVATE, "activate"),
-        (SHELL_REQ_MINIMIZE, "minimize"),
-        (SHELL_REQ_CLOSE, "close"),
-        (SHELL_REQ_MOVE_TO_WORKSPACE, "move_to_workspace"),
-        (SHELL_REQ_SET_MAXIMIZED, "set_maximized"),
-        (SHELL_REQ_SET_FULLSCREEN, "set_fullscreen"),
-        (SHELL_REQ_SET_ROLE, "set_role"),
-        (SHELL_REQ_RESERVE_EDGE, "reserve_edge"),
-        (SHELL_REQ_READY, "ready"),
-        (SHELL_REQ_SET_WORKSPACE, "set_workspace"),
-        (SHELL_REQ_SET_ACTIVE_PANEL, "set_active_panel"),
-        (SHELL_REQ_SET_POSITION, "set_position"),
-        (SHELL_REQ_LOGOUT, "logout"),
-        (SHELL_REQ_SET_LAYOUT_MODE, "set_layout_mode"),
-        (SHELL_REQ_SET_FLOATING, "set_floating"),
-        (SHELL_REQ_CLIPBOARD_PASTE, "clipboard_paste"),
-        (SHELL_REQ_CLIPBOARD_PIN, "clipboard_pin"),
-        (SHELL_REQ_CLIPBOARD_DELETE, "clipboard_delete"),
-        (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
-        (SHELL_REQ_LOCK, "lock"),
-        (SHELL_REQ_SET_PORTAL_INHIBIT, "set_portal_inhibit"),
-        (SHELL_REQ_REGISTER_SHORTCUT, "register_shortcut"),
-        (SHELL_REQ_UNREGISTER_SHORTCUT, "unregister_shortcut"),
-        (SHELL_REQ_OPEN_OVERVIEW, "open_overview"),
-        (SHELL_REQ_SHOW_DESKTOP, "show_desktop"),
-        (SHELL_REQ_SET_ALWAYS_ON_TOP, "set_always_on_top"),
-        (SHELL_REQ_SET_PIP, "set_pip"),
-        (SHELL_REQ_SNAP_WINDOW, "snap_window"),
-        (SHELL_REQ_SET_LOCK_INFO, "set_lock_info"),
-    ];
-    pub const SHELL_EVENTS: &[(u16, &str)] = &[
-        (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
-        (SHELL_EVT_WINDOW, "window"),
-        (SHELL_EVT_STATE, "state"),
-        (SHELL_EVT_OPEN_PANEL, "open_panel"),
-        (SHELL_EVT_WINDOW_MENU, "window_menu"),
-        (SHELL_EVT_CLIPBOARD_CLEAR, "clipboard_clear"),
-        (SHELL_EVT_CLIPBOARD_ITEM, "clipboard_item"),
-        (SHELL_EVT_WINDOW_ICON, "window_icon"),
-        (SHELL_EVT_MEDIA_KEY, "media_key"),
-        (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
-        (SHELL_EVT_A11Y_READING, "a11y_reading"),
-        (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
-        (SHELL_EVT_SYSTEM_BELL, "system_bell"),
-        (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
-        (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
-    ];
-
-    pub const CRYSTAL_THEME_VERSION: u32 = 2;
-    pub const THEME_REQ_DESTROY: u16 = 0;
-    pub const THEME_EVT_TOKENS: u16 = 0;
-    pub const THEME_EVT_SURFACE_TOKENS: u16 = 1;
-    /// Since version 2: the output's layout (0 desktop, 1 compact/phone).
-    pub const THEME_EVT_LAYOUT: u16 = 2;
-    pub const LAYOUT_DESKTOP: u32 = 0;
-    pub const LAYOUT_COMPACT: u32 = 1;
-    pub const THEME_REQUESTS: &[(u16, &str)] = &[(THEME_REQ_DESTROY, "destroy")];
-    pub const THEME_EVENTS: &[(u16, &str)] = &[
-        (THEME_EVT_TOKENS, "tokens"),
-        (THEME_EVT_SURFACE_TOKENS, "surface_tokens"),
-        (THEME_EVT_LAYOUT, "layout"),
-    ];
-
-    /// `crystal_shell_v1.state` phone values.
-    pub const PHONE_OFF: u32 = 0;
-    pub const PHONE_APP: u32 = 1;
-    pub const PHONE_HOME: u32 = 2;
-
-    pub const CRYSTAL_GLASS_VERSION: u32 = 1;
-    pub const GLASS_REQ_SET_REGIONS: u16 = 0;
-    pub const GLASS_REQ_DESTROY: u16 = 1;
-    pub const GLASS_REQUESTS: &[(u16, &str)] = &[
-        (GLASS_REQ_SET_REGIONS, "set_regions"),
-        (GLASS_REQ_DESTROY, "destroy"),
-    ];
-    pub const GLASS_EVENTS: &[(u16, &str)] = &[];
-}
+/// Private Crystal protocol versions and opcode tables.
+pub use crystal_wayland::protocol;
 
 struct Keymap {
     format: u32,
@@ -737,9 +695,13 @@ struct InputHub {
     last_titlebar_click: Option<(u64, u32, Instant, f64, f64)>,
     active_workspace: u8,
     super_down: bool,
-    /// Right Alt (evdev 100) stays Alt instead of acting as Super
-    /// (Refract › Keyboard).
+    /// Right Alt (evdev 100) stays Alt (or AltGr) instead of acting as
+    /// Super ([`RightAlt`], Refract › Keyboard).
     right_alt_plain: bool,
+    /// The `right_alt_super` preference.
+    right_alt: RightAlt,
+    /// Right Alt is AltGr in the configured layouts.
+    right_alt_altgr: bool,
     shift_down: bool,
     ctrl_down: bool,
     alt_down: bool,
@@ -762,8 +724,9 @@ struct InputHub {
     terminal_requested: bool,
     files_requested: bool,
     browser_requested: bool,
-    /// Print was pressed: start `crystal-capture`.
-    capture_requested: bool,
+    /// `crystal-capture` launches asked for (Print, or the launcher
+    /// global), by [`CaptureLaunch::wire`].
+    capture_launches: [bool; 3],
     active_panel: Option<u32>,
     panel_requests: VecDeque<u32>,
     /// Volume, microphone, and backlight key presses for the shell.
@@ -930,6 +893,34 @@ struct InputHub {
     window_tags: HashMap<wm::WindowId, String>,
     /// Text inputs and `crystal-ime` (see [`input_method`]).
     ime: input_method::ImeHub,
+}
+
+/// Panel requests queued for the shell before newer ones are dropped. The
+/// shell drains them on every pass, so this is only reached while it hangs.
+const MAX_PANEL_REQUESTS: usize = 16;
+/// Window menu requests queued for the shell before newer ones are dropped.
+/// They come from `xdg_toplevel.show_window_menu`, which a client sends.
+const MAX_WINDOW_MENU_REQUESTS: usize = 4;
+/// Capture results held for `crystal-capture` clients. Live clients take
+/// theirs at once, so only results for a client that left can pile up.
+const MAX_CAPTURE_RESULTS: usize = 16;
+
+impl InputHub {
+    /// Queues a panel for the shell to open or close, up to
+    /// [`MAX_PANEL_REQUESTS`].
+    fn request_panel(&mut self, panel: u32) {
+        if self.panel_requests.len() < MAX_PANEL_REQUESTS {
+            self.panel_requests.push_back(panel);
+        }
+    }
+
+    /// Queues a window menu `(client, surface, x, y)` for the shell, up to
+    /// [`MAX_WINDOW_MENU_REQUESTS`].
+    fn request_window_menu(&mut self, request: (u64, u32, i32, i32)) {
+        if self.window_menu_requests.len() < MAX_WINDOW_MENU_REQUESTS {
+            self.window_menu_requests.push_back(request);
+        }
+    }
 }
 
 const MAX_CLIPBOARD_HISTORY: usize = 25;
@@ -1168,6 +1159,10 @@ impl InnerServer {
         let thread_stop_waker = Arc::clone(&stop_waker);
         let thread = std::thread::spawn(move || {
             let mut next_client = 1u64;
+            // Held back so that running out of descriptors (`EMFILE`) cannot
+            // stop accepting for good: freeing it lets the pending
+            // connection be taken and refused.
+            let mut spare = File::open("/dev/null").ok();
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -1206,6 +1201,17 @@ impl InnerServer {
                         ];
                         if crystal_sys::poll::wait(&mut fds, None).is_err() {
                             break;
+                        }
+                    }
+                    Err(_) if spare.take().is_some() => {
+                        let retried = listener.accept();
+                        spare = File::open("/dev/null").ok();
+                        match retried {
+                            Ok(_) => {
+                                eprintln!("crystal-inner: out of descriptors, refused a client")
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(_) => break,
                         }
                     }
                     Err(_) => break,
@@ -1365,6 +1371,13 @@ impl InnerServer {
                 eprintln!("crystal-inner: input method failure: {error}");
             }
         });
+    }
+
+    /// Attaches the connection the compositor made for a `crystal-capture`
+    /// it started, the only kind offered `crystal_capture_v1`. Refused (the
+    /// stream is dropped) while [`capture_wire::MAX_CONNECTIONS`] are served.
+    pub fn attach_capture(&self, stream: UnixStream) {
+        crystal_capture::serve(stream, self.client_shared());
     }
 
     /// `Super+.` was pressed since the last call: show the emoji picker.
@@ -1910,11 +1923,17 @@ impl InnerServer {
         self.input.locked().capture_requests.drain(..).collect()
     }
     /// Queues a `done` event for the `crystal-capture` that asked and wakes it.
+    /// A capture that was already taken when its client went away still
+    /// completes; the oldest results go first past [`MAX_CAPTURE_RESULTS`].
     pub fn complete_capture(&self, client: u64, id: u32, width: u32, height: u32, status: u32) {
-        self.input
-            .locked()
+        let mut input = self.input.locked();
+        if input.capture_results.len() >= MAX_CAPTURE_RESULTS {
+            input.capture_results.pop_front();
+        }
+        input
             .capture_results
             .push_back((client, id, width, height, status));
+        drop(input);
         self.bell.ring_clients();
     }
     pub fn osd_pill(&self) -> Option<(OsdKind, String)> {
@@ -2032,6 +2051,7 @@ impl InnerServer {
         drop(surfaces);
         self.bell.ring_clients();
     }
+    #[cfg(test)]
     /// Whether the desktop overview is open.
     pub fn overview_open(&self) -> bool {
         self.input.locked().overview.is_some()
@@ -2041,8 +2061,16 @@ impl InnerServer {
         let mut hub = self.input.locked();
         let names = [layout, variant, options, model].map(str::to_owned);
         if hub.xkb_names != names {
+            hub.right_alt_altgr =
+                crate::drm::keymap::right_alt_is_altgr(&crate::drm::keymap::KeymapSpec {
+                    layout,
+                    variant,
+                    options,
+                    model,
+                });
             hub.xkb_names = names;
             hub.search_xkb = None;
+            apply_right_alt(&mut hub);
         }
     }
     /// Whether the output is currently in phone layout (`width < 640`).
@@ -2102,34 +2130,8 @@ impl InnerServer {
         let reserved = (hub.reserved_top, hub.reserved_bottom);
         let id = (client, surface);
         match action {
-            WindowAction::Activate => {
-                hub.switcher = None;
-                surfaces[index].minimized = false;
-                let ws = surfaces[index].workspace;
-                hub.wm.set_workspace(ws, output, reserved, now);
-                hub.active_workspace = hub.wm.active_workspace();
-                hub.wm.set_focused(Some(id));
-                let window = surfaces.remove(index);
-                surfaces.push(window);
-                set_keyboard_focus(&mut hub, Some(id));
-                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-            }
-            WindowAction::Minimize => {
-                surfaces[index].minimized = true;
-                if let Some(w) = hub.wm.window_mut(id) {
-                    w.minimized = true;
-                }
-                let ws = surfaces[index].workspace;
-                let active_ws = hub.active_workspace;
-                hub.wm
-                    .relayout_workspace(ws, output, reserved, now, ws == active_ws);
-                if hub.keyboard_focus == Some(id) {
-                    let next = hub.wm.top_window(hub.active_workspace);
-                    hub.wm.set_focused(next);
-                    set_keyboard_focus(&mut hub, next);
-                }
-                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-            }
+            WindowAction::Activate => activate_window(&mut hub, &mut surfaces, index, output, now),
+            WindowAction::Minimize => minimize_window(&mut hub, &mut surfaces, index, output, now),
             WindowAction::Close => queue_input(&mut hub, client, RoutedInput::Close { surface }),
             WindowAction::MoveToWorkspace(workspace) => {
                 let target = workspace.min(wm::MAX_WORKSPACE);
@@ -2251,6 +2253,7 @@ impl InnerServer {
         self.output_scale_120.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn set_output_size(&self, width: u32, height: u32) {
         self.set_output_geometry(width, height, 120);
     }
@@ -2335,9 +2338,14 @@ impl InnerServer {
         self.bell.ring_clients();
     }
 
-    /// Whether Right Alt works as Super for Crystal's shortcuts.
-    pub fn set_right_alt_super(&self, on: bool) {
-        self.input.locked().right_alt_plain = !on;
+    /// Whether Right Alt works as Super for Crystal's shortcuts: always,
+    /// never, or (`Auto`, the default) only when the configured layouts do
+    /// not use it as AltGr, so non-US typists keep `€`, `ł`, `ą` and the
+    /// rest (see [`Self::set_search_layout`]).
+    pub fn set_right_alt_super(&self, mode: RightAlt) {
+        let mut hub = self.input.locked();
+        hub.right_alt = mode;
+        apply_right_alt(&mut hub);
     }
 
     /// Configures the number of active XKB layout groups and whether layout
@@ -2476,8 +2484,9 @@ impl InnerServer {
     pub fn take_terminal_request(&self) -> bool {
         std::mem::take(&mut self.input.locked().terminal_requested)
     }
-    pub fn take_capture_launch(&self) -> bool {
-        std::mem::take(&mut self.input.locked().capture_requested)
+    /// The `crystal-capture` launches asked for since the last call.
+    pub fn take_capture_launches(&self) -> [bool; 3] {
+        std::mem::take(&mut self.input.locked().capture_launches)
     }
     pub fn take_files_request(&self) -> bool {
         std::mem::take(&mut self.input.locked().files_requested)
@@ -2486,9 +2495,11 @@ impl InnerServer {
     pub fn take_browser_request(&self) -> bool {
         std::mem::take(&mut self.input.locked().browser_requested)
     }
+    #[cfg(test)]
     pub fn take_panel_request(&self) -> Option<u32> {
         self.input.locked().panel_requests.pop_front()
     }
+    #[cfg(test)]
     pub fn take_window_menu_request(&self) -> Option<(u64, u32, i32, i32)> {
         self.input.locked().window_menu_requests.pop_front()
     }
@@ -2924,7 +2935,7 @@ impl InnerServer {
                                         != Some(protocol::PANEL_QUICK_SETTINGS))
                                     .then_some(protocol::PANEL_QUICK_SETTINGS);
                                     let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                    hub.panel_requests.push_back(panel);
+                                    hub.request_panel(panel);
                                     return;
                                 }
                                 crystal_config::HotCornerAction::Notifications => {
@@ -2932,7 +2943,7 @@ impl InnerServer {
                                         != Some(protocol::PANEL_NOTIFICATION_CENTRE))
                                     .then_some(protocol::PANEL_NOTIFICATION_CENTRE);
                                     let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                    hub.panel_requests.push_back(panel);
+                                    hub.request_panel(panel);
                                     return;
                                 }
                                 crystal_config::HotCornerAction::ShowDesktop => {
@@ -3199,8 +3210,7 @@ impl InnerServer {
                             if layout.draggable_at(px as i32, py as i32)
                                 || layout.control_at(px as i32, py as i32).is_some()
                             {
-                                hub.window_menu_requests
-                                    .push_back((client, surface, px as i32, py as i32));
+                                hub.request_window_menu((client, surface, px as i32, py as i32));
                                 update_pointer_focus(&mut hub, None);
                                 return;
                             }
@@ -3758,7 +3768,8 @@ impl InnerServer {
                             }
                             ShortcutAction::Screenshot => {
                                 close_panel(&mut hub);
-                                hub.capture_requested = true;
+                                hub.capture_launches[CaptureLaunch::Screenshot.wire() as usize] =
+                                    true;
                             }
                             ShortcutAction::CloseWindow => {
                                 if let Some((client, surface)) = hub.keyboard_focus {
@@ -3771,7 +3782,7 @@ impl InnerServer {
                                         != Some(protocol::PANEL_CLIPBOARD))
                                     .then_some(protocol::PANEL_CLIPBOARD);
                                     let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                    hub.panel_requests.push_back(panel);
+                                    hub.request_panel(panel);
                                 }
                             }
                             ShortcutAction::FlipSplit => {
@@ -3856,14 +3867,14 @@ impl InnerServer {
                                     != Some(protocol::PANEL_QUICK_SETTINGS))
                                 .then_some(protocol::PANEL_QUICK_SETTINGS);
                                 let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                hub.panel_requests.push_back(panel);
+                                hub.request_panel(panel);
                             }
                             ShortcutAction::Notifications => {
                                 hub.active_panel = (hub.active_panel
                                     != Some(protocol::PANEL_NOTIFICATION_CENTRE))
                                 .then_some(protocol::PANEL_NOTIFICATION_CENTRE);
                                 let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
-                                hub.panel_requests.push_back(panel);
+                                hub.request_panel(panel);
                             }
                             ShortcutAction::Overview => {
                                 if hub.wm.is_phone() {
@@ -4148,7 +4159,8 @@ enum Object {
         surface_damage: Option<Rect>,
     },
     Pool {
-        file: File,
+        /// Shared with the pool's buffers: one descriptor per pool.
+        file: Arc<File>,
         size: usize,
     },
     Buffer(Buffer),
@@ -4279,8 +4291,11 @@ enum Object {
         last_layout: Option<bool>,
     },
     CrystalGlass,
-    /// `crystal_capture_v1`, bound only by the verified `crystal-capture`.
+    /// `crystal_capture_v1`, bound only on a compositor-made capture
+    /// connection.
     CrystalCapture,
+    /// `crystal_capture_launcher_v1`.
+    CaptureLauncher,
     LinuxDmabuf {
         version: u32,
     },
@@ -4588,6 +4603,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::CrystalTheme { .. } => "crystal_theme_v1",
         Object::CrystalGlass => "crystal_glass_v1",
         Object::CrystalCapture => "crystal_capture_v1",
+        Object::CaptureLauncher => "crystal_capture_launcher_v1",
         Object::LinuxDmabuf { .. } => "zwp_linux_dmabuf_v1",
         Object::DmabufParams { .. } => "zwp_linux_buffer_params_v1",
         Object::DmabufFeedback { .. } => "zwp_linux_dmabuf_feedback_v1",
@@ -4882,7 +4898,7 @@ struct DmabufPlane {
 }
 
 struct Buffer {
-    file: File,
+    file: Arc<File>,
     offset: usize,
     width: u32,
     height: u32,
@@ -4962,8 +4978,9 @@ struct ClientContext<'a> {
     theme: &'a Mutex<ThemeHub>,
     next_server_id: u32,
     trusted_shell: bool,
-    /// The peer runs the root-owned `crystal-capture` next to the
-    /// compositor: it may bind `crystal_capture_v1`.
+    /// The compositor made this connection for the `crystal-capture` it
+    /// started (or one passed in with `connect`): it may bind
+    /// `crystal_capture_v1`.
     capture_client: bool,
     /// Positions the trusted shell assigned to its surfaces.
     shell_positions: HashMap<u32, (i32, i32)>,
@@ -5082,7 +5099,10 @@ fn serve_client_with_security(
     // the kernel has SO_PEERPIDFD) and /proc, never from its app_id. See the
     // spec for the limits.
     let mut a11y_conn = A11yConn::new(Arc::clone(&a11y_hub));
-    let capture_client;
+    // Pixels go only to connections the compositor made itself (I1): the
+    // peer's executable proves nothing about the code running in it
+    // (`LD_PRELOAD`).
+    let capture_client = !trusted_shell && crystal_capture::is_capture_client(client_id);
     {
         let (crystal_dir, insecure) = a11y_hub.locked().install_trust();
         let executable = (!trusted_shell && crystal_dir.is_some())
@@ -5090,11 +5110,6 @@ fn serve_client_with_security(
             .flatten();
         let sibling =
             a11y::is_crystal_executable(crystal_dir.as_deref(), insecure, executable.as_deref());
-        capture_client = sibling
-            && executable
-                .as_deref()
-                .and_then(|path| Path::new(path).file_name())
-                .is_some_and(|name| name == capture_wire::EXECUTABLE);
         let crystal_app = trusted_shell || sibling;
         let agent_sensitive = sibling && a11y::agent_sensitive(executable.as_deref());
         let mut hub = a11y_hub.locked();
@@ -5489,6 +5504,12 @@ fn forget_input(hub: &mut InputHub, client_id: u64) {
     hub.client_buttons
         .retain(|&(client, _)| client != client_id);
     hub.queues.remove(&client_id);
+    // Attention is capped, so dead entries would crowd out live ones.
+    hub.attention.retain(|&(client, _)| client != client_id);
+    hub.capture_requests
+        .retain(|request| request.client != client_id);
+    hub.capture_results
+        .retain(|&(client, ..)| client != client_id);
 }
 
 /// The client holds frame callbacks, presentation feedback, or dma-bufs the
@@ -5782,6 +5803,30 @@ fn read_new_id(body: &[u8], objects: &HashMap<u32, Object>) -> io::Result<u32> {
     ensure_new_id(objects, id)?;
     Ok(id)
 }
+/// Whether `object` keeps a descriptor (or a kernel object) open.
+fn holds_descriptor(object: &Object) -> bool {
+    match object {
+        Object::Pool { .. }
+        | Object::Buffer(_)
+        | Object::DmabufBuffer(_)
+        | Object::SyncobjTimeline(_)
+        | Object::SecurityContext { .. } => true,
+        Object::DmabufParams { planes, .. } => !planes.is_empty(),
+        _ => false,
+    }
+}
+
+/// Refuses one more descriptor-holding object past
+/// [`MAX_DESCRIPTOR_OBJECTS`].
+fn ensure_descriptor_room(objects: &HashMap<u32, Object>) -> io::Result<()> {
+    let held = objects.values().filter(|o| holds_descriptor(o)).count();
+    if held >= MAX_DESCRIPTOR_OBJECTS {
+        Err(protocol_error("client descriptor limit exceeded"))
+    } else {
+        Ok(())
+    }
+}
+
 fn ensure_new_id(objects: &HashMap<u32, Object>, id: u32) -> io::Result<()> {
     if id == 0 || objects.contains_key(&id) {
         Err(protocol_error("invalid new object id"))

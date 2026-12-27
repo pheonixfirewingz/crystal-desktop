@@ -444,16 +444,6 @@ fn small_icon(name: IconName, color: ColorToken, dimmed: bool) -> Node<Msg> {
     )
 }
 
-pub fn battery_icon(percent: u8) -> IconName {
-    match percent {
-        0..=10 => IconName::BatteryEmpty,
-        11..=37 => IconName::BatteryQuarter,
-        38..=62 => IconName::BatteryHalf,
-        63..=87 => IconName::BatteryThreeQuarters,
-        _ => IconName::BatteryFull,
-    }
-}
-
 /// Icon and semantic color for a battery state (green bolt when charging,
 /// amber leaf when power saver is on, warning at <= 30%, error at <= 15%).
 pub fn battery_icon_for(
@@ -466,15 +456,15 @@ pub fn battery_icon_for(
         let icon = if power_saver {
             IconName::Leaf
         } else {
-            battery_icon(battery.percent)
+            IconName::battery(battery.percent)
         };
         (icon, ColorToken::Error)
     } else if power_saver {
         (IconName::Leaf, ColorToken::Warn)
     } else if battery.percent <= 30 {
-        (battery_icon(battery.percent), ColorToken::Warn)
+        (IconName::battery(battery.percent), ColorToken::Warn)
     } else {
-        (battery_icon(battery.percent), ColorToken::Text)
+        (IconName::battery(battery.percent), ColorToken::Text)
     }
 }
 
@@ -657,9 +647,7 @@ fn status_button(shell: &Shell) -> Node<Msg> {
 /// The usage applet: CPU and memory in use, opening the usage panel.
 fn usage_button(shell: &Shell) -> Node<Msg> {
     let figure = |text: String| {
-        Node::label(
-            Label::new(text).with_style(TextStyle::caption().with_size(12.0).with_tabular(true)),
-        )
+        Node::label(Label::new(text).with_style(TextStyle::small().with_tabular(true)))
     };
     taskbar_button(
         Node::row(
@@ -687,8 +675,7 @@ fn clock_button(shell: &Shell) -> Node<Msg> {
         Column::new(vec![
             Node::label(
                 Label::new(&shell.status.clock).with_style(
-                    TextStyle::caption()
-                        .with_size(12.0)
+                    TextStyle::small()
                         .with_weight(FontWeight::Medium)
                         .with_tabular(true)
                         .with_line_height(1.2),
@@ -929,12 +916,7 @@ pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
     };
     let left = status_strip_button(Node::row(
         Row::new(vec![Node::label(
-            Label::new(time_text).with_style(
-                TextStyle::caption()
-                    .with_size(13.0)
-                    .with_weight(FontWeight::Semibold)
-                    .with_tabular(true),
-            ),
+            Label::new(time_text).with_style(TextStyle::label().with_tabular(true)),
         )])
         .with_align(Align::Center),
     ))

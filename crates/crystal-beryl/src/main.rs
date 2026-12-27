@@ -1,24 +1,22 @@
 mod library;
 mod view;
 
-use crystal_config::{ConfigStore, ConfigWatcher};
-use crystal_sys::{fd::AsFd, fs};
+use crystal_sys::fs::{self, write_atomic};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
+use crystal_ui::config::Settings;
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    EditResult, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, TextArea,
-    TextField, TextStats,
+    EditResult, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, FindBar,
+    FindField, FindKey, TabSet, TextArea, TextField, TextStats,
 };
-use crystal_ui::{
-    App, Breakpoint, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options,
-};
+use crystal_ui::{App, Breakpoint, Redraw, RunOptions, UpdateCx, ViewCx, run_with_options};
 use library::{
     BerylState, MAX_DISCARDED, MAX_TABS, NOTE_LIMIT, NoteEntry, SessionData, SessionLock,
     SessionTab, default_note_path, delete_note, filename, format_date, highest_scratch_backup,
     home_dir, load_scratch, load_session, lock_session, notes_dir, now_unix_secs, open_note,
     remove_scratch, rename_note, reserve_scratch, save_scratch, save_session, scan_notes,
-    session_dir_path, state_file_path, write_atomic,
+    session_dir_path, state_file_path,
 };
 use std::io;
 use std::ops::Range;
@@ -106,18 +104,8 @@ fn new_scratch(
     tab
 }
 
-// Linux evdev key codes (input-event-codes.h) not yet named in crystal_ui::event::Key.
-const KEY_W: u32 = 17;
-const KEY_T: u32 = 20;
-const KEY_O: u32 = 24;
-const KEY_S: u32 = 31;
-const KEY_D: u32 = 32;
-const KEY_F: u32 = 33;
-const KEY_G: u32 = 34;
-const KEY_H: u32 = 35;
-const KEY_L: u32 = 38;
-const KEY_B: u32 = 48;
-const KEY_N: u32 = 49;
+// Linux evdev key codes (input-event-codes.h) not yet named in
+// crystal_ui::event::Key. Letter shortcuts use `KeyEvent::shortcut`.
 const KEY_F2: u32 = 60;
 const KEY_F3: u32 = 61;
 
@@ -186,27 +174,8 @@ impl From<FileChooserMsg> for Message {
     }
 }
 
-pub(crate) struct FindState {
-    pub(crate) query: TextField,
-    pub(crate) replace: TextField,
-    pub(crate) show_replace: bool,
-    pub(crate) case_sensitive: bool,
-    pub(crate) matches: Vec<Range<usize>>,
-    pub(crate) active: Option<usize>,
-}
-
-impl FindState {
-    fn new(initial_query: String, show_replace: bool) -> Self {
-        Self {
-            query: TextField::new(initial_query),
-            replace: TextField::new(String::new()),
-            show_replace,
-            case_sensitive: false,
-            matches: Vec::new(),
-            active: None,
-        }
-    }
-}
+/// The find bar's state: its fields and the matches in the current tab.
+pub(crate) type FindState = FindBar<Range<usize>>;
 
 pub(crate) enum Overlay {
     Open(Box<FileChooser>),
@@ -214,7 +183,32 @@ pub(crate) enum Overlay {
     SaveAs(TextField),
     GoToLine(TextField),
     DeleteConfirm,
+    /// Save As named a file that exists; Cancel goes back to the name.
+    Overwrite {
+        target: PathBuf,
+        field: TextField,
+    },
+    /// Another program changed the file since Beryl read or wrote it.
+    ChangedOnDisk,
     Info,
+}
+
+/// What a file on disk looked like when Beryl last read or wrote it, to
+/// notice another program writing it in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl DiskStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
 }
 
 pub(crate) struct Tab {
@@ -230,6 +224,8 @@ pub(crate) struct Tab {
     pub(crate) cached_stats: (u64, TextStats),
     pub(crate) dirty: bool,
     save_at: Option<Instant>,
+    /// The file as last read or written; `None` before it exists.
+    disk: Option<DiskStamp>,
 }
 
 impl Tab {
@@ -242,6 +238,7 @@ impl Tab {
             id,
             title,
             path: Some(path),
+            disk: DiskStamp::of(&destination),
             destination: Some(destination),
             scratch_id: None,
             reserved: false,
@@ -267,6 +264,7 @@ impl Tab {
             cached_stats,
             dirty: false,
             save_at: None,
+            disk: None,
         }
     }
 
@@ -290,9 +288,7 @@ impl Tab {
 }
 
 pub(crate) struct Beryl {
-    pub(crate) tabs: Vec<Tab>,
-    pub(crate) active_tab: usize,
-    pub(crate) hovered_tab: Option<usize>,
+    pub(crate) tabs: TabSet<Tab>,
     next_tab_id: u64,
     next_scratch_id: u64,
     persist_session: bool,
@@ -325,9 +321,8 @@ pub(crate) struct Beryl {
     pub(crate) focus: FocusTarget,
     pub(crate) error: Option<String>,
     focused: bool,
-    pub(crate) drag_over: bool,
-    no_animations: bool,
-    config: Option<(ConfigStore, ConfigWatcher)>,
+    /// Power saver is on: drafts save less often.
+    power_saver: bool,
 }
 
 impl Beryl {
@@ -338,7 +333,7 @@ impl Beryl {
             state: state_file_path(),
             session: session_dir_path(),
         };
-        Ok(Self::with_paths(explicit_path, paths)?.with_config())
+        Self::with_paths(explicit_path, paths)
     }
 
     fn with_paths(explicit_path: Option<PathBuf>, paths: Paths) -> io::Result<Self> {
@@ -444,12 +439,12 @@ impl Beryl {
             }
         }
 
-        let notes = scan_tabs_notes(&tabs[active_tab], &notes_dir, &default_note, &state);
+        let tabs = TabSet::from_vec(tabs, active_tab, MAX_TABS)
+            .ok_or_else(|| io::Error::other("no tab to show"))?;
+        let notes = scan_tabs_notes(tabs.current(), &notes_dir, &default_note, &state);
 
         Ok(Self {
             tabs,
-            active_tab,
-            hovered_tab: None,
             next_tab_id,
             next_scratch_id,
             persist_session,
@@ -473,27 +468,16 @@ impl Beryl {
             focus: FocusTarget::Editor,
             error: startup_error,
             focused: false,
-            drag_over: false,
-            no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
-            config: None,
+            power_saver: false,
         })
     }
 
-    fn with_config(mut self) -> Self {
-        self.config = crystal_config::config_path().ok().and_then(|path| {
-            let (store, _) = ConfigStore::open_resilient(path).ok()?;
-            let watcher = ConfigWatcher::new(store.path()).ok()?;
-            Some((store, watcher))
-        });
-        self
-    }
-
     pub(crate) fn current_tab(&self) -> &Tab {
-        &self.tabs[self.active_tab]
+        self.tabs.current()
     }
 
     fn current_tab_mut(&mut self) -> &mut Tab {
-        &mut self.tabs[self.active_tab]
+        self.tabs.current_mut()
     }
 
     fn window_title(&self) -> String {
@@ -507,11 +491,11 @@ impl Beryl {
             FocusTarget::FindQuery => self
                 .find
                 .as_ref()
-                .map_or(&self.current_tab().editor, |find| &find.query),
+                .map_or(&self.current_tab().editor, |find| &**find.query()),
             FocusTarget::FindReplace => self
                 .find
                 .as_ref()
-                .map_or(&self.current_tab().editor, |find| &find.replace),
+                .map_or(&self.current_tab().editor, |find| &**find.replacement()),
             FocusTarget::PromptField => match &self.overlay {
                 Some(
                     Overlay::Rename(field) | Overlay::SaveAs(field) | Overlay::GoToLine(field),
@@ -527,14 +511,11 @@ impl Beryl {
             self.focus = next;
             cx.cancel_clipboard();
             self.active_field().set_focus(self.focused);
-            self.sync_config(cx);
         }
     }
 
     pub fn is_power_saver(&self) -> bool {
-        self.config
-            .as_ref()
-            .is_some_and(|(store, _)| store.current().quick.power_saver)
+        self.power_saver
     }
 
     pub fn is_current_pinned(&self) -> bool {
@@ -543,15 +524,6 @@ impl Beryl {
             .as_ref()
             .is_some_and(|d| self.state.is_pinned(d))
             || tab.path.as_ref().is_some_and(|p| self.state.is_pinned(p))
-    }
-
-    fn sync_config(&self, cx: &mut UpdateCx) {
-        let config = self.config.as_ref().map(|(store, _)| store.current());
-        if let Some(config) = config {
-            cx.apply_accessibility(config);
-        }
-        let steady = self.no_animations || config.is_some_and(|config| !config.motion_enabled());
-        self.active_field().set_steady_caret(steady);
     }
 
     fn autosave_delay(&self) -> Duration {
@@ -628,7 +600,7 @@ impl Beryl {
         }
         let data = SessionData {
             tabs: session_tabs,
-            active: self.active_tab,
+            active: self.tabs.active(),
             next_scratch_id: self.next_scratch_id,
             discarded: self.discarded_scratch.clone(),
         };
@@ -712,7 +684,7 @@ impl Beryl {
     }
 
     fn new_scratch_tab(&mut self, cx: &mut UpdateCx) -> Redraw {
-        if self.tabs.len() >= MAX_TABS {
+        if self.tabs.is_full() {
             self.error = Some(format!("Maximum of {MAX_TABS} open tabs reached."));
             return Redraw::View;
         }
@@ -729,12 +701,12 @@ impl Beryl {
             title,
             self.line_numbers,
         );
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
+        if self.tabs.open(tab).is_err() {
+            return Redraw::None;
+        }
         self.error = None;
         self.focus = FocusTarget::Editor;
         self.active_field().set_focus(self.focused);
-        self.sync_config(cx);
         if self.find.is_some() {
             self.recompute_find(false);
         }
@@ -744,15 +716,14 @@ impl Beryl {
     }
 
     fn select_tab(&mut self, index: usize, cx: &mut UpdateCx) -> Redraw {
-        if index >= self.tabs.len() || index == self.active_tab {
+        if index >= self.tabs.len() || index == self.tabs.active() {
             return Redraw::None;
         }
         self.active_field().set_focus(false);
-        self.active_tab = index;
+        self.tabs.select(index);
         self.error = None;
         self.focus = FocusTarget::Editor;
         self.active_field().set_focus(self.focused);
-        self.sync_config(cx);
         if self.find.is_some() {
             self.recompute_find(false);
         }
@@ -770,7 +741,7 @@ impl Beryl {
             return self.select_tab(existing, cx);
         }
         let replace_empty_scratch = self.tabs.len() == 1 && self.tabs[0].is_empty_scratch();
-        if !replace_empty_scratch && self.tabs.len() >= MAX_TABS {
+        if !replace_empty_scratch && self.tabs.is_full() {
             self.error = Some(format!("Maximum of {MAX_TABS} open tabs reached."));
             return Redraw::View;
         }
@@ -789,15 +760,12 @@ impl Beryl {
                         self.discard_scratch(old_id);
                     }
                     self.tabs[0] = tab;
-                    self.active_tab = 0;
-                } else {
-                    self.tabs.push(tab);
-                    self.active_tab = self.tabs.len() - 1;
+                } else if self.tabs.open(tab).is_err() {
+                    return Redraw::None;
                 }
                 self.error = None;
                 self.focus = FocusTarget::Editor;
                 self.active_field().set_focus(self.focused);
-                self.sync_config(cx);
                 if self.find.is_some() {
                     self.recompute_find(false);
                 }
@@ -824,34 +792,31 @@ impl Beryl {
             return Redraw::View;
         }
         self.active_field().set_focus(false);
-        let removed = self.tabs.remove(index);
+        let removed = match self.tabs.close(index) {
+            Some(removed) => removed,
+            // The last tab: a fresh scratch tab takes its place.
+            None => {
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let tab = new_scratch(
+                    &mut self.next_scratch_id,
+                    &self.session_dir,
+                    self.persist_session,
+                    &self.tabs,
+                    id,
+                    "new 1".into(),
+                    self.line_numbers,
+                );
+                self.tabs.set_hovered(None);
+                std::mem::replace(&mut self.tabs[0], tab)
+            }
+        };
         if let Some(scratch_id) = removed.scratch_id.filter(|_| removed.reserved) {
             self.discard_scratch(scratch_id);
         }
-        if self.tabs.is_empty() {
-            let id = self.next_tab_id;
-            self.next_tab_id += 1;
-            let tab = new_scratch(
-                &mut self.next_scratch_id,
-                &self.session_dir,
-                self.persist_session,
-                &self.tabs,
-                id,
-                "new 1".into(),
-                self.line_numbers,
-            );
-            self.tabs.push(tab);
-            self.active_tab = 0;
-        } else if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        } else if index < self.active_tab {
-            self.active_tab -= 1;
-        }
-        self.hovered_tab = None;
         self.error = None;
         self.focus = FocusTarget::Editor;
         self.active_field().set_focus(self.focused);
-        self.sync_config(cx);
         if self.find.is_some() {
             self.recompute_find(false);
         }
@@ -905,6 +870,13 @@ impl Beryl {
     }
 
     fn save_tab_contents(&mut self, index: usize, explicit: bool) -> bool {
+        self.write_tab(index, explicit, false)
+    }
+
+    /// Writes a file tab. A file another program changed since it was read
+    /// is never written over unless `overwrite`: autosave stops with an
+    /// error, and an explicit save asks first.
+    fn write_tab(&mut self, index: usize, explicit: bool, overwrite: bool) -> bool {
         let Some(tab) = self.tabs.get_mut(index) else {
             return true;
         };
@@ -913,11 +885,26 @@ impl Beryl {
             let name = tab.display_name();
             let mut did_save = false;
             if tab.dirty || explicit {
-                let status = tab.editor.with_text(|text| write_atomic(&dest, text));
+                let now = DiskStamp::of(&dest);
+                if !overwrite && tab.disk.is_some() && now.is_some() && now != tab.disk {
+                    self.error = Some(format!(
+                        "{name} was changed by another program, so it is not saved. \
+                         Save to replace those changes, or Save As to keep both."
+                    ));
+                    if explicit && index == self.tabs.active() && self.overlay.is_none() {
+                        self.overlay = Some(Overlay::ChangedOnDisk);
+                    }
+                    return false;
+                }
+                let tab = &mut self.tabs[index];
+                let status = tab
+                    .editor
+                    .with_text(|text| write_atomic(&dest, text.as_bytes(), None));
                 if let Err(error) = status {
                     self.error = Some(format!("Could not save {name}: {error}"));
                     return false;
                 }
+                tab.disk = DiskStamp::of(&dest);
                 tab.dirty = false;
                 self.error = None;
                 did_save = true;
@@ -1000,9 +987,11 @@ impl Beryl {
             String::new()
         };
         if let Some(find) = &mut self.find {
-            find.show_replace = find.show_replace || show_replace;
+            if show_replace {
+                find.set_replace_shown(true);
+            }
             if !seed.is_empty() {
-                find.query = TextField::new(seed);
+                find.set_query(&seed);
             }
         } else {
             self.find = Some(FindState::new(seed, show_replace));
@@ -1027,24 +1016,17 @@ impl Beryl {
             editor.clear_highlights();
             return;
         };
-        let query = find.query.with_text(str::to_owned);
-        let matches = editor.find_all(&query, find.case_sensitive);
-        let active = if matches.is_empty() {
-            None
-        } else if jump_to_nearest {
+        let matches = editor.find_all(&find.query_text(), find.case_sensitive());
+        let active = if jump_to_nearest {
             let caret = editor.selection_range().start;
             let idx = matches.partition_point(|r| r.start < caret);
             Some(if idx < matches.len() { idx } else { 0 })
         } else {
-            find.active.map(|i| i.min(matches.len() - 1)).or(Some(0))
+            Some(find.active().unwrap_or(0))
         };
-        find.matches = matches.clone();
-        find.active = active;
-        editor.set_highlights(matches, active);
-        if jump_to_nearest
-            && let Some(idx) = active
-            && let Some(range) = find.matches.get(idx).cloned()
-        {
+        find.set_matches(matches.clone(), active);
+        editor.set_highlights(matches, find.active());
+        if jump_to_nearest && let Some(range) = find.active_match() {
             editor.set_selection(range.start, range.end);
         }
     }
@@ -1054,23 +1036,10 @@ impl Beryl {
         let Some(find) = &mut self.find else {
             return Redraw::None;
         };
-        if find.matches.is_empty() {
+        let Some(range) = find.step(forward).cloned() else {
             return Redraw::None;
-        }
-        let len = find.matches.len();
-        let next = match find.active {
-            Some(idx) => {
-                if forward {
-                    (idx + 1) % len
-                } else {
-                    (idx + len - 1) % len
-                }
-            }
-            None => 0,
         };
-        find.active = Some(next);
-        let range = find.matches[next].clone();
-        editor.set_highlights(find.matches.clone(), Some(next));
+        editor.set_highlights(find.matches().to_vec(), find.active());
         editor.set_selection(range.start, range.end);
         Redraw::View
     }
@@ -1080,13 +1049,10 @@ impl Beryl {
         let Some(find) = &self.find else {
             return Redraw::None;
         };
-        let Some(idx) = find.active else {
+        let Some(range) = find.active_match().cloned() else {
             return Redraw::None;
         };
-        let Some(range) = find.matches.get(idx).cloned() else {
-            return Redraw::None;
-        };
-        let replacement = find.replace.with_text(str::to_owned);
+        let replacement = find.replacement().with_text(str::to_owned);
         let tab = self.current_tab_mut();
         let res = tab.editor.replace_range(range, &replacement);
         if res.changed {
@@ -1106,9 +1072,9 @@ impl Beryl {
         let Some(find) = &self.find else {
             return Redraw::None;
         };
-        let query = find.query.with_text(str::to_owned);
-        let replacement = find.replace.with_text(str::to_owned);
-        let case_sensitive = find.case_sensitive;
+        let query = find.query_text();
+        let replacement = find.replacement().with_text(str::to_owned);
+        let case_sensitive = find.case_sensitive();
         let tab = self.current_tab_mut();
         let (count, res) = tab.editor.replace_all(&query, &replacement, case_sensitive);
         if count > 0 && res.changed {
@@ -1130,7 +1096,7 @@ impl Beryl {
         match overlay {
             Overlay::Rename(field) => {
                 let new_name = field.with_text(str::to_owned);
-                let active = self.active_tab;
+                let active = self.tabs.active();
                 if !self.save_tab(active, false) {
                     self.overlay = Some(Overlay::Rename(field));
                     return Redraw::View;
@@ -1179,39 +1145,26 @@ impl Beryl {
                 } else {
                     self.notes_dir.join(candidate)
                 };
-                let status = self
+                // Another file of that name: ask before replacing it.
+                let own = self
                     .current_tab()
-                    .editor
-                    .with_text(|text| write_atomic(&target, text));
-                match status {
-                    Ok(()) => {
-                        let resolved = fs::canonicalize(&target).unwrap_or(target.clone());
-                        let tab = self.current_tab_mut();
-                        let old_scratch = tab.scratch_id.take().filter(|_| tab.reserved);
-                        if let Some(old_id) = old_scratch {
-                            self.discard_scratch(old_id);
-                        }
-                        let tab = self.current_tab_mut();
-                        tab.title = filename(&target);
-                        tab.path = Some(target);
-                        tab.destination = Some(resolved.clone());
-                        tab.dirty = false;
-                        tab.save_at = None;
-                        self.error = None;
-                        self.state.record_recent(&resolved);
-                        self.persist_state();
-                        self.refresh_notes();
-                        self.persist_session();
-                        cx.set_title(self.window_title());
-                        self.set_focus_target(FocusTarget::Editor, cx);
-                        Redraw::View
-                    }
-                    Err(error) => {
-                        self.error = Some(format!("Could not save file: {error}"));
-                        self.overlay = Some(Overlay::SaveAs(field));
-                        Redraw::View
-                    }
+                    .destination
+                    .as_ref()
+                    .is_some_and(|dest| fs::canonicalize(&target).is_ok_and(|t| t == *dest));
+                if !own && fs::symlink_metadata(&target).is_ok() {
+                    self.overlay = Some(Overlay::Overwrite { target, field });
+                    return Redraw::View;
                 }
+                self.save_as(target, field, cx)
+            }
+            Overlay::Overwrite { target, field } => self.save_as(target, field, cx),
+            Overlay::ChangedOnDisk => {
+                let active = self.tabs.active();
+                if self.write_tab(active, true, true) {
+                    self.error = None;
+                }
+                self.set_focus_target(FocusTarget::Editor, cx);
+                Redraw::View
             }
             Overlay::GoToLine(field) => {
                 let raw = field.with_text(|s| s.trim().to_owned());
@@ -1224,7 +1177,7 @@ impl Beryl {
                 Redraw::View
             }
             Overlay::DeleteConfirm => {
-                let active = self.active_tab;
+                let active = self.tabs.active();
                 let Some(deleted_dest) = self.tabs[active].destination.clone() else {
                     return self.close_tab(active, false, cx);
                 };
@@ -1248,9 +1201,53 @@ impl Beryl {
         }
     }
 
+    /// Writes the tab to `target` and makes it the tab's file.
+    fn save_as(&mut self, target: PathBuf, field: TextField, cx: &mut UpdateCx) -> Redraw {
+        let status = self
+            .current_tab()
+            .editor
+            .with_text(|text| write_atomic(&target, text.as_bytes(), None));
+        match status {
+            Ok(()) => {
+                let resolved = fs::canonicalize(&target).unwrap_or(target.clone());
+                let tab = self.current_tab_mut();
+                let old_scratch = tab.scratch_id.take().filter(|_| tab.reserved);
+                if let Some(old_id) = old_scratch {
+                    self.discard_scratch(old_id);
+                }
+                let tab = self.current_tab_mut();
+                tab.title = filename(&target);
+                tab.path = Some(target);
+                tab.disk = DiskStamp::of(&resolved);
+                tab.destination = Some(resolved.clone());
+                tab.dirty = false;
+                tab.save_at = None;
+                self.error = None;
+                self.state.record_recent(&resolved);
+                self.persist_state();
+                self.refresh_notes();
+                self.persist_session();
+                cx.set_title(self.window_title());
+                self.set_focus_target(FocusTarget::Editor, cx);
+                Redraw::View
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not save file: {error}"));
+                self.overlay = Some(Overlay::SaveAs(field));
+                Redraw::View
+            }
+        }
+    }
+
     fn dismiss_overlay(&mut self, cx: &mut UpdateCx) -> Redraw {
-        if self.overlay.take().is_none() {
-            return Redraw::None;
+        match self.overlay.take() {
+            None => return Redraw::None,
+            // Back to the name, to pick another.
+            Some(Overlay::Overwrite { field, .. }) => {
+                self.overlay = Some(Overlay::SaveAs(field));
+                return Redraw::View;
+            }
+            Some(_) => {}
         }
         self.set_focus_target(FocusTarget::Editor, cx);
         Redraw::View
@@ -1295,52 +1292,11 @@ impl App for Beryl {
         self.build_view(cx)
     }
 
-    fn on_drag_enter(
-        &mut self,
-        _: SurfaceId,
-        _: crystal_ui::geom::Point,
-        mime_types: &[String],
-        _: u32,
-        cx: &mut UpdateCx,
-    ) -> Redraw {
-        if mime_types
-            .iter()
-            .any(|m| m == crystal_ui::dnd::MIME_URI_LIST)
-        {
-            self.drag_over = true;
-            cx.accept_drag(
-                Some(crystal_ui::dnd::MIME_URI_LIST.to_owned()),
-                crystal_ui::dnd::action::COPY,
-                crystal_ui::dnd::action::COPY,
-            );
-            Redraw::View
-        } else {
-            cx.accept_drag(
-                None,
-                crystal_ui::dnd::action::NONE,
-                crystal_ui::dnd::action::NONE,
-            );
-            Redraw::None
-        }
+    fn accepts_files(&self) -> bool {
+        true
     }
 
-    fn on_drag_leave(&mut self, _: SurfaceId, _: &mut UpdateCx) -> Redraw {
-        if std::mem::take(&mut self.drag_over) {
-            Redraw::View
-        } else {
-            Redraw::None
-        }
-    }
-
-    fn on_drop(
-        &mut self,
-        _: SurfaceId,
-        _: crystal_ui::geom::Point,
-        _: u32,
-        paths: Vec<PathBuf>,
-        cx: &mut UpdateCx,
-    ) -> Redraw {
-        self.drag_over = false;
+    fn on_files(&mut self, paths: Vec<PathBuf>, cx: &mut UpdateCx) -> Redraw {
         let mut opened = false;
         let mut saw_dir = false;
         for path in paths {
@@ -1373,13 +1329,13 @@ impl App for Beryl {
             Message::FindQueryPointer(event) => {
                 self.set_focus_target(FocusTarget::FindQuery, cx);
                 self.find.as_ref().map_or(Redraw::None, |find| {
-                    find.query.pointer(event, cx.modifiers().shift)
+                    find.query().pointer(event, cx.modifiers().shift)
                 })
             }
             Message::FindReplacePointer(event) => {
                 self.set_focus_target(FocusTarget::FindReplace, cx);
                 self.find.as_ref().map_or(Redraw::None, |find| {
-                    find.replace.pointer(event, cx.modifiers().shift)
+                    find.replacement().pointer(event, cx.modifiers().shift)
                 })
             }
             Message::PromptPointer(event) => {
@@ -1394,11 +1350,10 @@ impl App for Beryl {
             Message::SelectTab(index) => self.select_tab(index, cx),
             Message::CloseTab(index) => self.close_tab(index, true, cx),
             Message::HoverTab(hovered) => {
-                if self.hovered_tab == hovered {
-                    Redraw::None
-                } else {
-                    self.hovered_tab = hovered;
+                if self.tabs.set_hovered(hovered) {
                     Redraw::View
+                } else {
+                    Redraw::None
                 }
             }
             Message::NewTab => {
@@ -1499,8 +1454,8 @@ impl App for Beryl {
             }
             Message::ToggleReplaceRow => {
                 if let Some(find) = &mut self.find {
-                    find.show_replace = !find.show_replace;
-                    if !find.show_replace && self.focus == FocusTarget::FindReplace {
+                    find.set_replace_shown(!find.replace_shown());
+                    if !find.replace_shown() && self.focus == FocusTarget::FindReplace {
                         self.set_focus_target(FocusTarget::FindQuery, cx);
                     }
                     Redraw::View
@@ -1510,7 +1465,7 @@ impl App for Beryl {
             }
             Message::ToggleFindCase => {
                 if let Some(find) = &mut self.find {
-                    find.case_sensitive = !find.case_sensitive;
+                    find.toggle_case();
                     self.recompute_find(true);
                     Redraw::View
                 } else {
@@ -1569,15 +1524,15 @@ impl App for Beryl {
                 if self.current_tab().path.is_none() {
                     return self.open_save_as_prompt(cx);
                 }
-                let active = self.active_tab;
+                let active = self.tabs.active();
                 self.save_tab(active, true);
                 Redraw::View
             }
         }
     }
 
-    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
-        self.sync_config(cx);
+    fn on_config(&mut self, config: &Settings, _: &mut UpdateCx) -> Redraw {
+        self.power_saver = config.current().quick.power_saver;
         Redraw::View
     }
 
@@ -1605,7 +1560,7 @@ impl App for Beryl {
                     }
                     return Some(Redraw::None);
                 }
-                Overlay::DeleteConfirm => {
+                Overlay::DeleteConfirm | Overlay::Overwrite { .. } | Overlay::ChangedOnDisk => {
                     return match key.key {
                         Key::Escape => Some(self.dismiss_overlay(cx)),
                         Key::Enter => Some(self.confirm_overlay(cx)),
@@ -1625,50 +1580,39 @@ impl App for Beryl {
         }
 
         // Global Notepad++-style shortcuts.
+        if let Some(next) = self.tabs.switch_key(key) {
+            return Some(self.select_tab(next, cx));
+        }
         if key.modifiers.ctrl {
-            match key.key {
-                Key::Tab => {
-                    let len = self.tabs.len();
-                    if len > 1 {
-                        let next = if key.modifiers.shift {
-                            (self.active_tab + len - 1) % len
-                        } else {
-                            (self.active_tab + 1) % len
-                        };
-                        return Some(self.select_tab(next, cx));
+            match key.shortcut.unwrap_or_default() {
+                'n' | 't' => return Some(self.new_scratch_tab(cx)), // Ctrl+N / Ctrl+T
+                'o' => return Some(self.update(Message::OpenChooser, cx)), // Ctrl+O
+                'w' => {
+                    if self.find.is_some() {
+                        return Some(self.close_find(cx));
                     }
-                    return Some(Redraw::None);
-                }
-                _ => match key.code {
-                    KEY_N | KEY_T => return Some(self.new_scratch_tab(cx)), // Ctrl+N / Ctrl+T
-                    KEY_O => return Some(self.update(Message::OpenChooser, cx)), // Ctrl+O
-                    KEY_W => {
-                        if self.find.is_some() {
-                            return Some(self.close_find(cx));
-                        }
-                        let active = self.active_tab;
-                        return Some(self.close_tab(active, true, cx));
-                    } // Ctrl+W
-                    KEY_S if key.modifiers.shift => return Some(self.open_save_as_prompt(cx)), // Ctrl+Shift+S
-                    KEY_S => return Some(self.update(Message::SaveExplicit, cx)), // Ctrl+S
-                    KEY_F => return Some(self.open_find(false, cx)),              // Ctrl+F
-                    KEY_H => return Some(self.open_find(true, cx)),               // Ctrl+H
-                    KEY_G => return Some(self.update(Message::StartGoToLine, cx)), // Ctrl+G
-                    KEY_B => return Some(self.update(Message::ToggleSidebar, cx)), // Ctrl+B
-                    KEY_L => return Some(self.update(Message::ToggleCheckbox, cx)), // Ctrl+L
-                    KEY_D if key.modifiers.shift => {
-                        self.set_focus_target(FocusTarget::Editor, cx);
-                        let stamp = format_date(now_unix_secs());
-                        let res = self.current_tab().editor.insert_text(&stamp);
-                        return Some(self.edited(res));
-                    } // Ctrl+Shift+D
-                    KEY_D => {
-                        self.set_focus_target(FocusTarget::Editor, cx);
-                        let res = self.current_tab().editor.duplicate_line_or_selection();
-                        return Some(self.edited(res));
-                    } // Ctrl+D (Notepad++ duplicate line/selection)
-                    _ => {}
-                },
+                    let active = self.tabs.active();
+                    return Some(self.close_tab(active, true, cx));
+                } // Ctrl+W
+                's' if key.modifiers.shift => return Some(self.open_save_as_prompt(cx)), // Ctrl+Shift+S
+                's' => return Some(self.update(Message::SaveExplicit, cx)),              // Ctrl+S
+                'f' => return Some(self.open_find(false, cx)),                           // Ctrl+F
+                'h' => return Some(self.open_find(true, cx)),                            // Ctrl+H
+                'g' => return Some(self.update(Message::StartGoToLine, cx)),             // Ctrl+G
+                'b' => return Some(self.update(Message::ToggleSidebar, cx)),             // Ctrl+B
+                'l' => return Some(self.update(Message::ToggleCheckbox, cx)),            // Ctrl+L
+                'd' if key.modifiers.shift => {
+                    self.set_focus_target(FocusTarget::Editor, cx);
+                    let stamp = format_date(now_unix_secs());
+                    let res = self.current_tab().editor.insert_text(&stamp);
+                    return Some(self.edited(res));
+                } // Ctrl+Shift+D
+                'd' => {
+                    self.set_focus_target(FocusTarget::Editor, cx);
+                    let res = self.current_tab().editor.duplicate_line_or_selection();
+                    return Some(self.edited(res));
+                } // Ctrl+D (Notepad++ duplicate line/selection)
+                _ => {}
             }
         } else {
             match key.key {
@@ -1685,24 +1629,33 @@ impl App for Beryl {
                         return Some(Redraw::View);
                     }
                 }
-                Key::Enter if self.focus == FocusTarget::FindQuery => {
-                    return Some(self.step_find(!key.modifiers.shift));
-                }
-                Key::Enter if self.focus == FocusTarget::FindReplace => {
-                    return Some(self.replace_current());
-                }
-                Key::Tab if self.focus == FocusTarget::FindQuery => {
-                    if self.find.as_ref().is_some_and(|f| f.show_replace) {
-                        self.set_focus_target(FocusTarget::FindReplace, cx);
-                        return Some(Redraw::View);
-                    }
-                }
-                Key::Tab if self.focus == FocusTarget::FindReplace => {
-                    self.set_focus_target(FocusTarget::FindQuery, cx);
-                    return Some(Redraw::View);
-                }
                 _ => {}
             }
+        }
+
+        let find_field = match self.focus {
+            FocusTarget::FindQuery => Some(FindField::Query),
+            FocusTarget::FindReplace => Some(FindField::Replace),
+            _ => None,
+        };
+        if let Some(field) = find_field
+            && let Some(find) = &self.find
+        {
+            return Some(match find.key(key, field, cx) {
+                FindKey::Next => self.step_find(true),
+                FindKey::Previous => self.step_find(false),
+                FindKey::Close => self.close_find(cx),
+                FindKey::Replace => self.replace_current(),
+                FindKey::Focus(FindField::Query) => {
+                    self.set_focus_target(FocusTarget::FindQuery, cx);
+                    Redraw::View
+                }
+                FindKey::Focus(FindField::Replace) => {
+                    self.set_focus_target(FocusTarget::FindReplace, cx);
+                    Redraw::View
+                }
+                FindKey::Edit(result) => self.edited(result),
+            });
         }
 
         // Keep editor/field keys out of framework focus navigation.
@@ -1722,37 +1675,13 @@ impl App for Beryl {
         self.edited(result)
     }
 
-    fn sources(&self) -> SourceSet<'_> {
-        self.config
-            .as_ref()
-            .map_or_else(SourceSet::new, |(_, watcher)| {
-                SourceSet::single(Source::new(1, watcher.as_fd()))
-            })
-    }
-
-    fn on_source(&mut self, _: u32, cx: &mut UpdateCx) -> Redraw {
-        if let Some((store, watcher)) = &mut self.config
-            && watcher.changed().unwrap_or(false)
-            && store.reload().unwrap_or(false)
-        {
-            self.sync_config(cx);
-            return Redraw::View;
-        }
-        Redraw::None
-    }
-
     fn next_deadline(&self) -> Option<Instant> {
-        let blink = self.active_field().deadline();
         let save_at = self.tabs.iter().filter_map(|t| t.save_at).min();
-        blink
-            .into_iter()
-            .chain(save_at)
-            .chain(self.session_retry_at)
-            .min()
+        save_at.into_iter().chain(self.session_retry_at).min()
     }
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
-        let mut redraw = self.active_field().tick(now);
+        let mut redraw = Redraw::None;
         for idx in 0..self.tabs.len() {
             if self.tabs[idx]
                 .save_at
@@ -1801,14 +1730,13 @@ impl App for Beryl {
 }
 
 fn main() -> io::Result<()> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let explicit_path = std::env::args_os().nth(1).map(PathBuf::from);
     let app = Beryl::new(explicit_path)?;
     run_with_options(
         SurfaceSpec::toplevel(app.window_title(), APP_ID, (820, 540)),
         RunOptions {
             ui_font_only: true,
+            config: Settings::open().ok().map(|(settings, _)| settings),
             ..RunOptions::default()
         },
         app,
@@ -1867,7 +1795,7 @@ mod tests {
         {
             let mut app = test_app(&directory, None);
             assert_eq!(app.tabs.len(), 2);
-            assert_eq!(app.active_tab, 1);
+            assert_eq!(app.tabs.active(), 1);
             assert_eq!(app.tabs[0].editor.with_text(str::to_owned), "draft one");
             assert_eq!(app.tabs[1].editor.with_text(str::to_owned), "draft two");
 
@@ -1880,6 +1808,40 @@ mod tests {
             app.update(Message::ConfirmOverlay, &mut cx);
             let saved_path = app.current_tab().destination.clone().unwrap();
             assert_eq!(fs::read_to_string(&saved_path).unwrap(), "draft two");
+
+            // Save As onto another file asks first; Cancel goes back to the name.
+            let other = saved_path.with_file_name("other.txt");
+            fs::write(&other, "keep me").unwrap();
+            app.open_save_as_prompt(&mut cx);
+            if let Some(Overlay::SaveAs(ref mut field)) = app.overlay {
+                *field = TextField::new("other.txt".into());
+            }
+            app.update(Message::ConfirmOverlay, &mut cx);
+            assert!(matches!(app.overlay, Some(Overlay::Overwrite { .. })));
+            app.update(Message::DismissOverlay, &mut cx);
+            assert!(matches!(app.overlay, Some(Overlay::SaveAs(_))));
+            assert_eq!(fs::read_to_string(&other).unwrap(), "keep me");
+            app.update(Message::DismissOverlay, &mut cx);
+            assert_eq!(app.current_tab().destination.as_ref(), Some(&saved_path));
+
+            // Another program writes the file: autosave leaves it alone, and
+            // Save asks before replacing it.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(&saved_path, "written elsewhere").unwrap();
+            let edit = app.current_tab().editor.paste("!");
+            app.edited(edit);
+            let active = app.tabs.active();
+            assert!(!app.save_tab(active, false));
+            assert_eq!(
+                fs::read_to_string(&saved_path).unwrap(),
+                "written elsewhere"
+            );
+            app.update(Message::SaveExplicit, &mut cx);
+            assert!(matches!(app.overlay, Some(Overlay::ChangedOnDisk)));
+            app.update(Message::ConfirmOverlay, &mut cx);
+            assert_eq!(fs::read_to_string(&saved_path).unwrap(), "!draft two");
+            assert!(app.save_tab(active, true));
+            app.overlay = None;
 
             // Deleting the saved file removes it from disk and closes its tab.
             app.update(Message::StartDelete, &mut cx);
@@ -1931,7 +1893,7 @@ mod tests {
         let closed = app.current_tab().scratch_id.unwrap();
         let backup = library::scratch_backup_path(&session, closed);
         assert!(backup.exists());
-        let active = app.active_tab;
+        let active = app.tabs.active();
         app.update(Message::CloseTab(active), &mut cx);
         assert!(!backup.exists());
 
@@ -2130,10 +2092,10 @@ mod tests {
         // Find and replace all.
         app.open_find(true, &mut cx);
         let find = app.find.as_mut().unwrap();
-        find.query = TextField::new("buy".into());
-        find.replace = TextField::new("get".into());
+        find.set_query("buy");
+        find.replacement().insert_text("get");
         app.recompute_find(true);
-        assert_eq!(app.find.as_ref().unwrap().matches.len(), 2);
+        assert_eq!(app.find.as_ref().unwrap().matches().len(), 2);
         app.update(Message::ReplaceAll, &mut cx);
         assert!(
             app.current_tab()
@@ -2174,31 +2136,8 @@ mod tests {
         let mut app = test_app(&directory, None);
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
 
-        app.on_drag_enter(
-            SurfaceId::PRIMARY,
-            crystal_ui::geom::Point::new(100.0, 100.0),
-            &[crystal_ui::dnd::MIME_URI_LIST.to_owned()],
-            crystal_ui::dnd::action::COPY | crystal_ui::dnd::action::MOVE,
-            &mut cx,
-        );
-        assert!(app.drag_over);
-        assert_eq!(
-            cx.drag_acceptances(),
-            vec![(
-                Some(crystal_ui::dnd::MIME_URI_LIST),
-                crystal_ui::dnd::action::COPY,
-                crystal_ui::dnd::action::COPY
-            )]
-        );
-
-        app.on_drop(
-            SurfaceId::PRIMARY,
-            crystal_ui::geom::Point::new(100.0, 100.0),
-            crystal_ui::dnd::action::COPY,
-            vec![subdir.clone(), dropped.clone()],
-            &mut cx,
-        );
-        assert!(!app.drag_over);
+        assert!(app.accepts_files());
+        app.on_files(vec![subdir.clone(), dropped.clone()], &mut cx);
         assert_eq!(app.current_tab().display_name(), "dropped.md");
         assert!(
             app.current_tab()

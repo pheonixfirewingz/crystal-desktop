@@ -6,9 +6,8 @@ use crate::engine::{Candidates, PageDirection};
 use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::layout::{Align, Column, Grid, PanelBox, PressStyle, Row};
 use crystal_ui::text::{TextAlign, TextStyle};
-use crystal_ui::theme::WidgetGlass;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{Label, SearchField};
+use crystal_ui::widgets::{Label, SearchField, popover};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
@@ -23,15 +22,9 @@ const PAD: f32 = 6.0;
 const GAP: f32 = 4.0;
 const CELL_PAD: f32 = 8.0;
 
+/// The popup's glass panel, at the popover radius.
 fn card(child: Node<Msg>) -> Node<Msg> {
-    Node::panel_box(
-        PanelBox::new(child)
-            .with_glass(WidgetGlass::Glass { floating: true })
-            .with_radii(Radii::uniform(12.0))
-            .with_padding(Insets::all(PAD)),
-    )
-    .fill_width()
-    .fill_height()
+    popover(child, PAD).fill_width().fill_height()
 }
 
 fn cell(child: Node<Msg>, selected: bool, msg: Msg) -> Node<Msg> {

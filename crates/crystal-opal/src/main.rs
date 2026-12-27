@@ -27,11 +27,11 @@ mod folder;
 mod playback;
 mod view;
 
-use crystal_config::{ConfigStore, ConfigWatcher};
 use crystal_renderer::PictureFormat;
 use crystal_sys::fd::AsFd;
 use crystal_sys::poll::Waker;
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
+use crystal_ui::config::Settings;
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Point, Scale, Size};
 use crystal_ui::text::TextEngine;
@@ -50,7 +50,6 @@ use std::time::Instant;
 const APP_ID: &str = "crystal.opal";
 /// The worker's waker: finished decodes and copies.
 const DECODE_SOURCE: u32 = 1;
-const CONFIG_SOURCE: u32 = 2;
 /// Zoom step for buttons, keys, and one wheel notch.
 const ZOOM_STEP: f32 = 1.25;
 /// Logical distance a swipe must travel to change pictures.
@@ -228,16 +227,14 @@ pub struct Opal {
     pub error: Option<String>,
     pub chooser: Option<Box<FileChooser>>,
     pub fullscreen: bool,
-    pub drag_over: bool,
     worker: Worker,
     viewport: Size,
     scale: Scale,
     pub breakpoint: Breakpoint,
     drag_from: Option<Point>,
     last_press: Option<Point>,
-    config: Option<(ConfigStore, ConfigWatcher)>,
-    /// `--no-animations` in the session (`CRYSTAL_DISABLE_ANIMATIONS`).
-    no_animations: bool,
+    /// Animated pictures start playing by themselves (motion is on).
+    autoplay: bool,
     /// A copy being encoded as PNG on its own short-lived thread.
     copy: Arc<Mutex<Option<io::Result<Vec<u8>>>>>,
     copying: bool,
@@ -253,19 +250,13 @@ impl Opal {
             error: None,
             chooser: None,
             fullscreen: false,
-            drag_over: false,
             worker: Worker::new()?,
             viewport: Size::new(960.0, 640.0),
             scale: Scale::ONE,
             breakpoint: Breakpoint::Desktop,
             drag_from: None,
             last_press: None,
-            config: crystal_config::config_path().ok().and_then(|path| {
-                let (store, _) = ConfigStore::open_resilient(path).ok()?;
-                let watcher = ConfigWatcher::new(store.path()).ok()?;
-                Some((store, watcher))
-            }),
-            no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
+            autoplay: crystal_ui::config::motion_policy(None).enabled(),
             copy: Arc::default(),
             copying: false,
         };
@@ -325,26 +316,6 @@ impl Opal {
         let path = self.entries[index].clone();
         self.load(path);
         Redraw::View
-    }
-
-    /// Whether animated pictures start playing by themselves.
-    fn autoplay(&self) -> bool {
-        !self.no_animations
-            && self
-                .config
-                .as_ref()
-                .is_none_or(|(store, _)| store.current().motion_enabled())
-    }
-
-    fn sync_config(&mut self, cx: &mut UpdateCx) {
-        if let Some((store, _)) = &self.config {
-            cx.apply_accessibility(store.current());
-        }
-        if !self.autoplay()
-            && let Some(playback) = self.shown.as_mut().and_then(|s| s.playback.as_mut())
-        {
-            playback.pause();
-        }
     }
 
     fn toggle_play(&mut self) -> Redraw {
@@ -500,8 +471,7 @@ impl Opal {
                     };
                     (Arc::new(frame.image), None)
                 } else {
-                    let Some(playback) = Playback::new(picture.frames, loops, self.autoplay())
-                    else {
+                    let Some(playback) = Playback::new(picture.frames, loops, self.autoplay) else {
                         unreachable!("checked picture.frames has at least two frames");
                     };
                     let first = playback.frame().clone();
@@ -551,7 +521,7 @@ impl Opal {
             .as_ref()
             .and_then(|shown| shown.path.parent().map(Path::to_path_buf))
             .or_else(|| {
-                let home = PathBuf::from(std::env::var_os("HOME")?);
+                let home = crystal_sys::dirs::home()?;
                 let pictures = crystal_ui::userdirs::load(&home)
                     .into_iter()
                     .find(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Pictures)
@@ -596,7 +566,16 @@ impl App for Opal {
 
     fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
         cx.set_title(self.title());
-        self.sync_config(cx);
+        Redraw::View
+    }
+
+    fn on_config(&mut self, config: &Settings, _: &mut UpdateCx) -> Redraw {
+        self.autoplay = config.motion_policy().enabled();
+        if !self.autoplay
+            && let Some(playback) = self.shown.as_mut().and_then(|s| s.playback.as_mut())
+        {
+            playback.pause();
+        }
         Redraw::View
     }
 
@@ -620,24 +599,10 @@ impl App for Opal {
     }
 
     fn sources(&self) -> SourceSet<'_> {
-        let mut sources = SourceSet::single(Source::new(DECODE_SOURCE, self.worker.waker.as_fd()));
-        if let Some((_, watcher)) = &self.config {
-            sources.push(Source::new(CONFIG_SOURCE, watcher.as_fd()));
-        }
-        sources
+        SourceSet::single(Source::new(DECODE_SOURCE, self.worker.waker.as_fd()))
     }
 
     fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
-        if id == CONFIG_SOURCE {
-            if let Some((store, watcher)) = &mut self.config
-                && watcher.changed().unwrap_or(false)
-                && store.reload().unwrap_or(false)
-            {
-                self.sync_config(cx);
-                return Redraw::View;
-            }
-            return Redraw::None;
-        }
         if id != DECODE_SOURCE {
             return Redraw::None;
         }
@@ -693,42 +658,11 @@ impl App for Opal {
         }
     }
 
-    fn on_drag_enter(
-        &mut self,
-        _: SurfaceId,
-        _: Point,
-        mime_types: &[String],
-        _: u32,
-        cx: &mut UpdateCx,
-    ) -> Redraw {
-        use crystal_ui::dnd::{MIME_URI_LIST, action};
-        if mime_types.iter().any(|mime| mime == MIME_URI_LIST) {
-            self.drag_over = true;
-            cx.accept_drag(Some(MIME_URI_LIST.to_owned()), action::COPY, action::COPY);
-            Redraw::View
-        } else {
-            cx.accept_drag(None, action::NONE, action::NONE);
-            Redraw::None
-        }
+    fn accepts_files(&self) -> bool {
+        true
     }
 
-    fn on_drag_leave(&mut self, _: SurfaceId, _: &mut UpdateCx) -> Redraw {
-        if std::mem::take(&mut self.drag_over) {
-            Redraw::View
-        } else {
-            Redraw::None
-        }
-    }
-
-    fn on_drop(
-        &mut self,
-        _: SurfaceId,
-        _: Point,
-        _: u32,
-        paths: Vec<PathBuf>,
-        cx: &mut UpdateCx,
-    ) -> Redraw {
-        self.drag_over = false;
+    fn on_files(&mut self, paths: Vec<PathBuf>, cx: &mut UpdateCx) -> Redraw {
         if let Some(path) = paths.into_iter().next() {
             self.chooser = None;
             self.open_path(path);
@@ -813,7 +747,14 @@ impl App for Opal {
             let event = chooser.key(key);
             return Some(self.handle_chooser(event, cx));
         }
-        let character = key.mapped.or(key.text).map(|c| c.to_ascii_lowercase());
+        // Zoom follows the character the layout types (`+` needs Shift on
+        // US, not on German); letters and digits follow the layout's base
+        // level, so Ctrl+O and `0` are the keys marked O and 0.
+        let typed = key.mapped.or(key.text);
+        let character = typed
+            .filter(|c| matches!(c, '+' | '=' | '-'))
+            .or(key.shortcut)
+            .or(typed.map(|c| c.to_ascii_lowercase()));
         if key.modifiers.ctrl {
             return match character {
                 Some('o') => Some(self.open_chooser()),
@@ -857,7 +798,7 @@ impl App for Opal {
             Key::Home => self.go_to(0),
             Key::End => self.go_to(self.entries.len().saturating_sub(1)),
             Key::Escape if self.fullscreen => self.set_fullscreen(false, cx),
-            // F11.
+            // F11: a function key, the same on every layout.
             Key::Raw(87) => self.set_fullscreen(!self.fullscreen, cx),
             _ => match character {
                 Some('+' | '=') => self.zoom(ZOOM_STEP, None),
@@ -888,14 +829,13 @@ impl App for Opal {
 }
 
 fn main() -> io::Result<()> {
-    // Pictures are large; give their memory back when they are freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     let app = Opal::new(path)?;
     run_with_options(
         SurfaceSpec::toplevel(app.title(), APP_ID, (960, 640)),
         RunOptions {
             ui_font_only: true,
+            config: Settings::open().ok().map(|(settings, _)| settings),
             ..RunOptions::default()
         },
         app,

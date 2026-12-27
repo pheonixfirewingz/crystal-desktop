@@ -1,20 +1,20 @@
-//! Login sessions for the greeter: full Linux-PAM transactions, user
-//! records, starting a session process on a virtual terminal with the
+//! Login sessions for the greeter and the screen lock: full Linux-PAM
+//! transactions, starting a session process on a virtual terminal with the
 //! user's credentials, and VT allocation.
 //!
-//! `libpam.so.0` is loaded at runtime like the screen lock's. NSS lookups
-//! (`getpwnam_r`, `getgrouplist`) happen in the parent; the forked child
-//! only makes direct system calls before `exec`.
+//! `libpam.so.0` is loaded at runtime. User records come from NSS
+//! (`crate::users`) in the parent; the forked child only makes direct
+//! system calls before `exec`.
 
 use super::ffi;
 use crate::session::{Message, User};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::OpenOptions;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::ptr;
 
@@ -426,102 +426,19 @@ impl Drop for Pam {
     }
 }
 
-unsafe extern "C" {
-    // glibc NSS lookups, called only in the parent.
-    fn getpwnam_r(
-        name: *const c_char,
-        pwd: *mut Passwd,
-        buf: *mut c_char,
-        buflen: usize,
-        result: *mut *mut Passwd,
-    ) -> c_int;
-    fn getgrouplist(
-        user: *const c_char,
-        group: u32,
-        groups: *mut u32,
-        ngroups: *mut c_int,
-    ) -> c_int;
-}
-
-#[repr(C)]
-struct Passwd {
-    name: *mut c_char,
-    passwd: *mut c_char,
-    uid: u32,
-    gid: u32,
-    gecos: *mut c_char,
-    dir: *mut c_char,
-    shell: *mut c_char,
-}
-
-/// Looks up `name` through NSS (files, systemd-userdb, LDAP…), with its
-/// supplementary groups.
-pub fn user(name: &str) -> io::Result<User> {
-    let cname = CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut buffer = vec![0u8; 16 * 1024];
-    // SAFETY: `Passwd` is plain data; zeroed is a valid initial state.
-    let mut record: Passwd = unsafe { std::mem::zeroed() };
-    let mut result = ptr::null_mut();
-    // SAFETY: all buffers are valid for the given sizes.
-    let status = unsafe {
-        getpwnam_r(
-            cname.as_ptr(),
-            &mut record,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if status != 0 || result.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("no user {name}"),
-        ));
-    }
-    let text = |p: *mut c_char| {
-        if p.is_null() {
-            String::new()
-        } else {
-            // SAFETY: NSS fills NUL-terminated strings into `buffer`.
-            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-        }
-    };
-    let mut groups = vec![0u32; 256];
-    let mut count = groups.len() as c_int;
-    // SAFETY: `groups` holds `count` entries.
-    if unsafe { getgrouplist(cname.as_ptr(), record.gid, groups.as_mut_ptr(), &mut count) } < 0 {
-        count = 0;
-    }
-    groups.truncate(count.max(0) as usize);
-    if !groups.contains(&record.gid) {
-        groups.push(record.gid);
-    }
-    let shell = text(record.shell);
-    Ok(User {
-        name: text(record.name),
-        uid: record.uid,
-        gid: record.gid,
-        gecos: text(record.gecos),
-        home: PathBuf::from(text(record.dir)),
-        shell: PathBuf::from(if shell.is_empty() {
-            "/bin/sh".into()
-        } else {
-            shell
-        }),
-        groups,
-    })
-}
-
 /// Starts `argv` as `user` on the virtual terminal `tty` (`/dev/ttyN`):
 /// a new session with the VT as its controlling terminal and standard
 /// streams, the user's groups and IDs, `env` only, in their home folder.
-/// The VT is handed to the user while the session runs.
+/// The VT is handed to the user while the session runs. `inherit`, if
+/// any, becomes the session's descriptor 3.
 pub fn spawn(
     user: &User,
     tty: &Path,
     env: &[(String, String)],
     argv: &[String],
+    inherit: Option<BorrowedFd<'_>>,
 ) -> io::Result<Child> {
+    let inherit = inherit.map(|fd| fd.as_raw_fd());
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
@@ -541,6 +458,17 @@ pub fn spawn(
         command.pre_exec(move || {
             super::process::reset_signal_mask();
             super::process::reset_cpu_affinity();
+            super::process::reset_open_file_limit();
+            // Placed before the terminal is opened, so that never lands on 3.
+            match inherit {
+                Some(3) => {
+                    ffi::fcntl(3, ffi::F_SETFD, 0)?;
+                }
+                Some(source) => {
+                    ffi::dup2(source, 3)?;
+                }
+                None => {}
+            }
             ffi::setsid()?;
             let fd = ffi::openat(ffi::AT_FDCWD, tty_path.as_ptr(), ffi::O_RDWR, 0)?;
             ffi::ioctl_int(fd, ffi::TIOCSCTTY, 1)?;
@@ -614,14 +542,6 @@ pub fn active_vt() -> io::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn looks_up_users_through_nss() {
-        let root = user("root").unwrap();
-        assert_eq!((root.uid, root.gid), (0, 0));
-        assert!(root.groups.contains(&0));
-        assert!(user("no-such-user-crystal").is_err());
-    }
 
     #[test]
     fn pam_transactions_start_and_end() {

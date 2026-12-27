@@ -1,8 +1,10 @@
 use super::{
-    ClipOp, CompressDialog, DropTarget, Entry, Lattice, Layout, Msg, NewItem, PendingRun,
-    ServerPrompt, Target, VolumeMsg, archive, files,
+    ClipOp, CompressDialog, ConfirmDelete, DropTarget, Entry, Lattice, Layout, Msg, NewItem,
+    PendingRun, ServerPrompt, Target, VolumeMsg, archive, files,
 };
 use crystal_sys::fs;
+pub(crate) use crystal_ui::format::basename;
+use crystal_ui::format::format_bytes;
 use crystal_ui::{
     ViewCx,
     geom::{Insets, Point, Radii},
@@ -13,7 +15,7 @@ use crystal_ui::{
     tree::Node,
     widgets::{
         Breadcrumb, Button, Dialog, GridView, Icon, IconButton, Label, ListView, Prompt, SubGroup,
-        TabItem, Tabs, empty_state, folder_icon,
+        TabItem, Tabs, empty_state, folder_icon, progress_bar,
     },
 };
 use std::{
@@ -65,13 +67,6 @@ impl FileGrid {
     }
 }
 
-pub(crate) fn basename(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
-
 pub(crate) fn glyph(path: &Path, directory: bool) -> I {
     if directory {
         return I::Folder;
@@ -86,15 +81,6 @@ pub(crate) fn glyph(path: &Path, directory: bool) -> I {
 
 fn label(text: impl Into<String>) -> Node<Msg> {
     Node::label(Label::new(text).ellipsis(true))
-}
-
-fn icon(name: I, size: f32, color: C) -> Node<Msg> {
-    Node::icon(
-        Icon::new(name)
-            .with_size(size)
-            .with_box_size(size)
-            .with_color(color),
-    )
 }
 
 fn button(name: I, title: &str, size: f32, msg: Msg) -> Node<Msg> {
@@ -262,7 +248,7 @@ impl Lattice {
             let msg = Msg::Context(Target::Place(path.clone()), point);
             let mut panel = PanelBox::new(Node::row(
                 Row::new(vec![
-                    icon(glyph, 16.0, color),
+                    Node::icon(Icon::sized(glyph, 16.0, color)),
                     Node::label(
                         Label::new(self.place_name(&path))
                             .with_color(color)
@@ -401,12 +387,7 @@ impl Lattice {
                 title,
                 message: Some(message),
                 icon: Some(icon),
-                field: Some(prompt.field().node(
-                    Msg::PromptPress,
-                    Msg::PromptDrag,
-                    Msg::Inside,
-                    Msg::Inside,
-                )),
+                field: Some(prompt.field().node_with(Msg::PromptPointer)),
                 confirm: Some((confirm.into(), Msg::PromptConfirm)),
                 cancel: ("Cancel".into(), Msg::PromptCancel),
                 inside: Msg::Inside,
@@ -632,7 +613,9 @@ impl Lattice {
         }
         let mut files = if groups.is_empty() {
             // The same empty state as empty shell panels, centred in the view.
-            let (icon, text) = if self.in_trash() {
+            let (icon, text) = if self.listing.is_some() {
+                (I::Folder, "Waiting for the folder\u{2026}")
+            } else if self.in_trash() {
                 (I::TrashCan, "Trash is empty")
             } else {
                 (I::Folder, "This folder is empty")
@@ -713,9 +696,9 @@ impl Lattice {
                     item
                 })
                 .collect(),
-            self.active,
+            self.tabs.active(),
         )
-        .hovered(self.hovered_tab)
+        .hovered(self.tabs.hovered())
         .drop_target(drop_tab)
         .hide_single(false)
         .on_new(Msg::NewTab(None));
@@ -786,6 +769,8 @@ impl Lattice {
         layers.extend(self.run_prompt(cx));
         layers.extend(self.server_prompt(cx));
         layers.extend(self.compress_prompt(cx));
+        layers.extend(self.ops_prompt(cx));
+        layers.extend(self.delete_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
@@ -793,20 +778,24 @@ impl Lattice {
 
     /// The first-run question for a program.
     pub(crate) fn run_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
-        let PendingRun { path, runner } = self.confirm_run.as_ref()?;
+        let PendingRun { path, runner, runs } = self.confirm_run.as_ref()?;
         let name = basename(path);
-        let with = match runner.as_str() {
-            "AppImage" => "This app".to_owned(),
-            runner => format!("This app runs with {runner}. It"),
+        let risk = "It can use your files and the network like any app you start. \
+                    Run it only if you trust where it came from.";
+        let message = match (runner.as_str(), runs) {
+            ("Application", Some(runs)) => {
+                format!("This launcher has not run before. It runs \u{201c}{runs}\u{201d}. {risk}")
+            }
+            ("Flatpak", Some(runs)) => format!(
+                "This Flatpak reference has not run before. It runs \u{201c}{runs}\u{201d}. {risk}"
+            ),
+            ("AppImage", _) => format!("This app has not run before. {risk}"),
+            (runner, _) => format!("This app runs with {runner}. It has not run before. {risk}"),
         };
         Some(
             Prompt {
                 title: format!("Run \u{201c}{name}\u{201d}?"),
-                message: Some(format!(
-                    "{with} has not run before. It can use your files and the \
-                     network like any app you start. Run it only if you trust \
-                     where it came from."
-                )),
+                message: Some(message),
                 icon: Some(I::ShieldHalved),
                 field: None,
                 confirm: Some(("Run".into(), Msg::Run)),
@@ -814,6 +803,91 @@ impl Lattice {
                 inside: Msg::Inside,
             }
             .view(cx.viewport(), cx.breakpoint()),
+        )
+    }
+
+    /// "Delete forever" and "Empty Trash" ask first: neither can be undone.
+    pub(crate) fn delete_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let (title, confirm) = match self.confirm_delete.as_ref()? {
+            ConfirmDelete::Item(path) => (
+                format!("Delete \u{201c}{}\u{201d} forever?", basename(path)),
+                "Delete",
+            ),
+            ConfirmDelete::EmptyTrash => ("Empty Trash?".to_owned(), "Empty Trash"),
+        };
+        Some(
+            Prompt {
+                title,
+                message: Some("This cannot be undone.".into()),
+                icon: Some(I::TrashCan),
+                field: None,
+                confirm: Some((confirm.into(), Msg::ConfirmDelete)),
+                cancel: ("Cancel".into(), Msg::Dismiss),
+                inside: Msg::Inside,
+            }
+            .view(cx.viewport(), cx.breakpoint()),
+        )
+    }
+
+    /// Progress of a copy, move, trash or delete, with Stop. Hide (or a
+    /// click outside) leaves it running with its progress in the status
+    /// line.
+    pub(crate) fn ops_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let running = self.file_ops.as_ref().filter(|running| !running.hidden)?;
+        let snapshot = &running.snapshot;
+        let viewport = cx.viewport();
+        // The prompt card's width less its padding.
+        let card = (viewport.width - 16.0).max(0.0);
+        let inner = if cx.is_compact() {
+            card
+        } else {
+            card.min(360.0)
+        } - 32.0;
+        let fraction = snapshot.fraction();
+        let percent = (fraction * 100.0).round() as u32;
+        let detail = match (snapshot.current.is_empty(), snapshot.total_items) {
+            (true, _) => "Counting\u{2026}".to_owned(),
+            (false, 0 | 1) => snapshot.current.clone(),
+            (false, total) => format!(
+                "{} ({} of {total})",
+                snapshot.current,
+                (snapshot.done_items + 1).min(total)
+            ),
+        };
+        let metrics = if snapshot.total_bytes > 0 {
+            format!(
+                "{percent}% \u{00b7} {} / {}",
+                format_bytes(snapshot.done_bytes),
+                format_bytes(snapshot.total_bytes)
+            )
+        } else {
+            format!("{percent}%")
+        };
+        let extra = vec![
+            Node::label(
+                Label::new(detail)
+                    .secondary()
+                    .with_style(TextStyle::caption())
+                    .ellipsis(true),
+            ),
+            progress_bar(fraction, inner),
+            Node::label(
+                Label::new(metrics)
+                    .secondary()
+                    .with_style(TextStyle::caption().with_tabular(true)),
+            ),
+        ];
+        Some(
+            Prompt {
+                title: format!("{}\u{2026}", snapshot.verb),
+                message: None,
+                icon: None,
+                field: None,
+                confirm: Some(("Stop".into(), Msg::OpsStop)),
+                cancel: ("Hide".into(), Msg::OpsHide),
+                inside: Msg::Inside,
+            }
+            .view_with(viewport, cx.breakpoint(), 1.0, extra),
         )
     }
 
@@ -846,7 +920,7 @@ impl Lattice {
                             basename(source)
                         ))
                         .secondary()
-                        .with_style(TextStyle::body().with_size(13.0))
+                        .with_style(TextStyle::body())
                         .ellipsis(true),
                     ),
                     Node::panel_box(
@@ -914,28 +988,13 @@ impl Lattice {
                 } else if snapshot.total_bytes > 0 {
                     format!(
                         "{percent}% \u{00b7} {} / {}",
-                        files::format_size(snapshot.done_bytes),
-                        files::format_size(snapshot.total_bytes)
+                        format_bytes(snapshot.done_bytes),
+                        format_bytes(snapshot.total_bytes)
                     )
                 } else {
                     format!("{percent}%")
                 };
-                let fill_width = (inner_width * fraction).clamp(0.0, inner_width);
-                let progress_bar = Node::panel_box(
-                    PanelBox::new(
-                        Node::panel_box(
-                            PanelBox::new(Node::column(Column::new(vec![])))
-                                .with_background(C::Accent)
-                                .with_radii(Radii::uniform(3.0)),
-                        )
-                        .width_px(fill_width)
-                        .height_px(6.0),
-                    )
-                    .with_background(C::Press)
-                    .with_radii(Radii::uniform(3.0)),
-                )
-                .fill_width()
-                .height_px(6.0);
+                let progress_bar = progress_bar(fraction, inner_width);
                 let mut body = vec![
                     Node::label(
                         Label::new(dest_name)
@@ -982,10 +1041,10 @@ impl Lattice {
                             "Created"
                         },
                         basename(destination),
-                        files::format_size(*size)
+                        format_bytes(*size)
                     ))
                     .secondary()
-                    .with_style(TextStyle::body().with_size(13.0))
+                    .with_style(TextStyle::body())
                     .wrap(Some(3)),
                 )];
                 if *skipped > 0 {
@@ -1022,7 +1081,7 @@ impl Lattice {
                             format!("Could not create \u{201c}{name}\u{201d}")
                         })
                         .secondary()
-                        .with_style(TextStyle::body().with_size(13.0))
+                        .with_style(TextStyle::body())
                         .ellipsis(true),
                     ),
                     Node::label(
@@ -1044,7 +1103,7 @@ impl Lattice {
 
         let header = Node::row(
             Row::new(vec![
-                icon(I::FileZipper, 20.0, title_color),
+                Node::icon(Icon::sized(I::FileZipper, 20.0, title_color)),
                 Node::label(
                     Label::new(title)
                         .with_style(
@@ -1111,7 +1170,7 @@ fn device_row(
 ) -> Node<Msg> {
     let color = if selected { C::OnAccent } else { C::Text };
     let mut items = vec![
-        icon(glyph, 16.0, color),
+        Node::icon(Icon::sized(glyph, 16.0, color)),
         Node::label(Label::new(name).with_color(color).ellipsis(true)).grow(1.0),
     ];
     if let Some(eject) = eject {
@@ -1179,7 +1238,7 @@ pub(crate) fn properties(path: &Path, trashed: bool) -> io::Result<Dialog> {
                 format!("{} items", fs::read_dir(path)?.count()),
             )
         } else {
-            ("Size".into(), files::format_size(meta.len()))
+            ("Size".into(), format_bytes(meta.len()))
         },
         (
             "Modified".into(),

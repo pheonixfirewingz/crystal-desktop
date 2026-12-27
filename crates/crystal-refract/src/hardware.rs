@@ -3,7 +3,8 @@
 //! closed page holds no connection and wakes nothing.
 use crate::gui::Page;
 use crystal_config::Config;
-use crystal_sys::fd::AsFd;
+use crystal_config::deterministic;
+use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::rfkill::{RadioKind, Rfkill};
 use crystal_sys::{power, route, time, uevent};
 use crystal_ui::dbus::bluez::Bluetooth;
@@ -182,10 +183,6 @@ pub struct Hardware {
     about_loader: Option<Task<crate::about::AboutInfo>>,
     /// Whether the user just copied the system report on the About page.
     pub about_copied: bool,
-}
-
-fn deterministic() -> bool {
-    std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
 }
 
 impl Hardware {
@@ -744,18 +741,7 @@ impl Hardware {
     pub fn clock(&self, h24: bool) -> String {
         self.local_time.map_or_else(
             || "Unavailable".into(),
-            |local| {
-                if h24 {
-                    format!("{:02}:{:02}", local.hour, local.minute)
-                } else {
-                    format!(
-                        "{}:{:02} {}",
-                        (local.hour + 11) % 12 + 1,
-                        local.minute,
-                        if local.hour < 12 { "AM" } else { "PM" }
-                    )
-                }
-            },
+            |local| crystal_config::calendar::clock_text(local.hour, local.minute, h24),
         )
     }
 
@@ -865,79 +851,39 @@ impl Hardware {
         if let Some(meter) = &self.meter {
             sources.push(Source::new(METER, meter.as_fd()));
         }
+        let mut push = |ids: &[u32], fds: &[Option<BorrowedFd<'a>>]| {
+            for (&id, fd) in ids.iter().zip(fds) {
+                if let Some(fd) = *fd {
+                    sources.push(Source::new(id, fd));
+                }
+            }
+        };
         if let Some(defaults) = &self.defaults {
-            let (loader, job) = defaults.fds();
-            if let Some(fd) = loader {
-                sources.push(Source::new(DEFAULTS, fd));
-            }
-            if let Some(fd) = job {
-                sources.push(Source::new(DEFAULTS_JOB, fd));
-            }
+            push(&[DEFAULTS, DEFAULTS_JOB], &defaults.fds());
         }
         if let Some(power) = &self.power {
-            let (loader, job) = power.fds();
-            if let Some(fd) = loader {
-                sources.push(Source::new(POWER_POLICY, fd));
-            }
-            if let Some(fd) = job {
-                sources.push(Source::new(POWER_JOB, fd));
-            }
+            push(&[POWER_POLICY, POWER_JOB], &power.fds());
         }
         if let Some(printing) = &self.printing {
-            for (id, fd) in [PRINTING, PRINTING_JOB, PRINTING_BUS]
-                .into_iter()
-                .zip(printing.fds())
-            {
-                if let Some(fd) = fd {
-                    sources.push(Source::new(id, fd));
-                }
-            }
+            push(&[PRINTING, PRINTING_JOB, PRINTING_BUS], &printing.fds());
         }
         if let Some(privacy) = &self.privacy {
-            let (loader, job) = privacy.fds();
-            if let Some(fd) = loader {
-                sources.push(Source::new(PRIVACY, fd));
-            }
-            if let Some(fd) = job {
-                sources.push(Source::new(PRIVACY_JOB, fd));
-            }
+            push(&[PRIVACY, PRIVACY_JOB], &privacy.fds());
         }
         if let Some(thunderbolt) = &self.thunderbolt {
-            let (loader, job) = thunderbolt.fds();
-            if let Some(fd) = loader {
-                sources.push(Source::new(THUNDERBOLT, fd));
-            }
-            if let Some(fd) = job {
-                sources.push(Source::new(THUNDERBOLT_JOB, fd));
-            }
+            push(&[THUNDERBOLT, THUNDERBOLT_JOB], &thunderbolt.fds());
         }
         if let Some(firmware) = &self.firmware {
-            let (loader, job) = firmware.fds();
-            if let Some(fd) = loader {
-                sources.push(Source::new(FIRMWARE, fd));
-            }
-            if let Some(fd) = job {
-                sources.push(Source::new(FIRMWARE_JOB, fd));
-            }
+            push(&[FIRMWARE, FIRMWARE_JOB], &firmware.fds());
         }
         if let Some(fingerprint) = &self.fingerprint {
-            for (id, fd) in [FINGERPRINT, FINGERPRINT_JOB, FINGERPRINT_ENROL]
-                .into_iter()
-                .zip(fingerprint.fds())
-            {
-                if let Some(fd) = fd {
-                    sources.push(Source::new(id, fd));
-                }
-            }
+            push(
+                &[FINGERPRINT, FINGERPRINT_JOB, FINGERPRINT_ENROL],
+                &fingerprint.fds(),
+            );
         }
         if let Some(accounts) = &self.accounts {
-            let (loader, job) = accounts.fds();
-            if let Some(fd) = loader {
-                sources.push(Source::new(ACCOUNTS, fd));
-            }
-            if let Some(fd) = job {
-                sources.push(Source::new(ACCOUNT_JOB, fd));
-            }
+            push(&[ACCOUNTS, ACCOUNT_JOB], &accounts.fds());
         }
     }
 

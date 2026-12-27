@@ -279,7 +279,7 @@ impl LockScreen {
         if let Some(compose) = &mut self.xkb_compose {
             compose.reset();
         }
-        self.username = crystal_sys::auth::current_username().unwrap_or_else(|_| "User".to_owned());
+        self.username = crystal_sys::users::current_name().unwrap_or_else(|_| "User".to_owned());
         self.avatar = load_lock_avatar();
         self.hint = None;
         self.generation += 1;

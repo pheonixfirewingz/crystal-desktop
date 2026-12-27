@@ -75,11 +75,6 @@ impl LineGraph {
         self
     }
 
-    pub fn with_grid(mut self, grid: bool) -> Self {
-        self.grid = grid;
-        self
-    }
-
     pub fn node<Msg>(self) -> Node<Msg> {
         Node::custom(Arc::new(self))
     }

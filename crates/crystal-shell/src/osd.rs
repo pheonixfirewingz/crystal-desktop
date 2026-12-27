@@ -7,7 +7,7 @@ use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP};
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Row};
-use crystal_ui::text::{FontWeight, TextStyle};
+use crystal_ui::text::TextStyle;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::usage_bar;
@@ -136,13 +136,7 @@ pub fn view(osd: Option<&Osd>) -> Node<Msg> {
                 ColorToken::Text
             }),
     );
-    let text = |text: String| {
-        Label::new(text).with_style(
-            TextStyle::body()
-                .with_weight(FontWeight::Semibold)
-                .with_tabular(true),
-        )
-    };
+    let text = |text: String| Label::new(text).with_style(TextStyle::label().with_tabular(true));
     let row = if osd.has_bar() {
         let bar = Node::column(Column::new(vec![usage_bar(if osd.muted {
             0.0

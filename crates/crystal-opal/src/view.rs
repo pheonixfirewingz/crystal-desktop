@@ -2,11 +2,11 @@
 //! fullscreen, and the file chooser over both.
 
 use crate::{Message, Opal, folder};
-use crystal_ui::geom::{Insets, Radii};
+use crystal_ui::geom::Insets;
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, PanelBox, Row, Stack};
 use crystal_ui::text::TextStyle;
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::theme::WidgetGlass;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{Button, Divider, IconButton, Label, empty_state, empty_state_with_hint};
 use crystal_ui::{Breakpoint, ViewCx};
@@ -41,17 +41,6 @@ impl Opal {
         }
         .fill_width()
         .fill_height();
-        let main = if self.drag_over {
-            Node::panel_box(
-                PanelBox::new(main)
-                    .with_radii(Radii::ZERO)
-                    .with_border(ColorToken::Accent),
-            )
-            .fill_width()
-            .fill_height()
-        } else {
-            main
-        };
         let Some(chooser) = &self.chooser else {
             return main;
         };
@@ -117,7 +106,7 @@ impl Opal {
         let mut title = vec![
             Node::label(
                 Label::new(name)
-                    .with_style(TextStyle::body().with_size(13.0))
+                    .with_style(TextStyle::body())
                     .ellipsis(true),
             )
             .fill_width(),
@@ -128,7 +117,7 @@ impl Opal {
                 Node::label(
                     Label::new(info)
                         .secondary()
-                        .with_style(TextStyle::caption().with_size(11.0))
+                        .with_style(TextStyle::caption())
                         .ellipsis(true),
                 )
                 .fill_width(),

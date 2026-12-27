@@ -167,11 +167,7 @@ pub fn parse_mirror(config: &str) -> Option<String> {
 }
 
 fn repo_cache_dir() -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(cache.join("crystal/image-repos"))
+    Some(crystal_sys::dirs::cache_home()?.join("crystal/image-repos"))
 }
 
 /// Brings the repository databases in `dir` up to date (a database that

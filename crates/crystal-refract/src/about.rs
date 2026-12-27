@@ -8,6 +8,7 @@
 use crystal_sys::fs as sys_fs;
 use crystal_sys::route;
 use crystal_sys::system::{self, GpuStat};
+use crystal_ui::format::format_bytes;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -484,34 +485,14 @@ pub fn format_gpu(gpu: &GpuStat) -> String {
         parts.push(gpu.driver.clone());
     }
     if let Some(vram) = gpu.vram_total_bytes.filter(|&b| b > 0) {
-        parts.push(format!("{} VRAM", format_bytes_iec(vram)));
+        parts.push(format!("{} VRAM", format_bytes(vram)));
     }
     parts.join(" · ")
 }
 
 /// Formats KiB using binary units (MiB, GiB, TiB).
 pub fn format_kib_iec(kib: u64) -> String {
-    format_bytes_iec(kib.saturating_mul(1024))
-}
-
-/// Formats bytes using binary units (B, KiB, MiB, GiB, TiB).
-pub fn format_bytes_iec(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.2} TiB", b / TIB)
-    } else if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.0} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.0} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
+    format_bytes(kib.saturating_mul(1024))
 }
 
 /// Formats uptime in seconds as a concise human-readable duration.
@@ -646,7 +627,7 @@ fn read_storage_devices() -> Vec<String> {
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ATA"));
             let label = combine_vendor_product(vendor.as_deref(), model.as_deref())
                 .unwrap_or_else(|| name.clone());
-            disks.push(format!("{label} · {}", format_bytes_iec(bytes)));
+            disks.push(format!("{label} · {}", format_bytes(bytes)));
         }
     }
 
@@ -656,8 +637,8 @@ fn read_storage_devices() -> Vec<String> {
     {
         disks.push(format!(
             "Root volume · {} ({} free)",
-            format_bytes_iec(space.total_bytes),
-            format_bytes_iec(space.available_bytes)
+            format_bytes(space.total_bytes),
+            format_bytes(space.available_bytes)
         ));
     }
 
@@ -756,7 +737,7 @@ cpu cores\t: 2
         };
         assert_eq!(
             format_gpu(&gpu),
-            "AMD Radeon RX 7900 XTX · amdgpu · 24.0 GiB VRAM"
+            "AMD Radeon RX 7900 XTX · amdgpu · 24 GiB VRAM"
         );
     }
 
@@ -765,8 +746,8 @@ cpu cores\t: 2
         assert_eq!(format_uptime(45), "Under a minute");
         assert_eq!(format_uptime(3660), "1 hour, 1 minute");
         assert_eq!(format_uptime(90_060), "1 day, 1 hour, 1 minute");
-        assert_eq!(format_bytes_iec(16 * 1024 * 1024 * 1024), "16.0 GiB");
-        assert_eq!(format_bytes_iec(2 * 1024 * 1024 * 1024 * 1024), "2.00 TiB");
+        assert_eq!(format_bytes(16 * 1024 * 1024 * 1024), "16 GiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024 * 1024), "2 TiB");
     }
 
     #[test]

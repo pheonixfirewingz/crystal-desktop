@@ -68,6 +68,9 @@ pub struct Session {
     pub id: u32,
     pub pty: Option<Pty>,
     pub terminal: Terminal,
+    /// Whether programs in this tab may set the clipboard (OSC 52):
+    /// `None` until the user answers the first request.
+    pub clipboard_allowed: Option<bool>,
     pending_write: VecDeque<u8>,
 }
 
@@ -92,6 +95,7 @@ impl Session {
                 cwd,
             )?),
             terminal: Terminal::new(columns, rows),
+            clipboard_allowed: None,
             pending_write: VecDeque::new(),
         })
     }

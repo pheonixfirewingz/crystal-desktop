@@ -10,15 +10,16 @@
 //! child process is waited on and reaped.
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
-use crystal_sys::poll::Waker;
+use crystal_sys::poll::{PollFd, Waker};
+use crystal_sys::time::now_unix_secs;
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 mod image;
 
@@ -507,13 +508,6 @@ enum Job {
     },
 }
 
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn command_exists(program: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -574,11 +568,7 @@ fn capture(cmd: &mut Command) -> io::Result<(i32, String, String)> {
 }
 
 fn updates_cache_path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(state.join("crystal/updates-check.cache"))
+    Some(crystal_sys::dirs::state_home()?.join("crystal/updates-check.cache"))
 }
 
 pub fn is_cache_fresh(checked_at: u64, now: u64) -> bool {
@@ -807,8 +797,8 @@ pub fn run_login_update_check(automatic_updates: bool) {
     if !automatic_updates {
         return;
     }
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        let marker = PathBuf::from(runtime_dir).join("crystal-update-check-done");
+    if let Some(runtime_dir) = crystal_sys::dirs::runtime_dir() {
+        let marker = runtime_dir.join("crystal-update-check-done");
         let marked = crystal_sys::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -954,10 +944,16 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
     snapshot
 }
 
+/// Most of a command's stderr kept: its tail, where the error is.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Longest stdout line kept for the progress text; the rest is dropped.
+const MAX_PROGRESS_LINE_BYTES: usize = 4096;
+
 /// Runs a prepared `Command` via `crystal_sys::process::spawn`, optionally
 /// writing one line to stdin (e.g. a `sudo -S` password) before closing it,
 /// streams stdout lines into `progress` (throttled to avoid repaint storms),
-/// captures stderr, and reaps the child process.
+/// captures the tail of stderr, and reaps the child process. Both pipes are
+/// read on this worker, waiting on them together.
 fn run_command_streaming(
     cmd: &mut Command,
     stdin_line: Option<&str>,
@@ -980,35 +976,86 @@ fn run_command_streaming(
         let _ = stdin.write_all(b"\n");
         let _ = stdin.flush();
     }
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = io::Read::read_to_string(&mut stderr, &mut buf);
-            buf
-        })
-    });
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        let mut last_wake: Option<Instant> = None;
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+    let mut stdout = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stderr = Vec::new();
+    let mut line = Vec::new();
+    let mut buffer = vec![0u8; 8192];
+    let mut last_wake: Option<Instant> = None;
+    let mut show = |line: &[u8]| {
+        let line = String::from_utf8_lossy(line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = progress.lock() {
+            *slot = Some(trimmed.chars().take(120).collect());
+        }
+        if last_wake.is_none_or(|woke| woke.elapsed() >= PROGRESS_WAKE_INTERVAL) {
+            waker.wake();
+            last_wake = Some(Instant::now());
+        }
+    };
+    while stdout.is_some() || stderr_pipe.is_some() {
+        let (out_ready, err_ready) = {
+            let mut fds = Vec::with_capacity(2);
+            fds.extend(stdout.as_ref().map(|pipe| PollFd::readable(pipe.as_fd())));
+            fds.extend(
+                stderr_pipe
+                    .as_ref()
+                    .map(|pipe| PollFd::readable(pipe.as_fd())),
+            );
+            crystal_sys::poll::wait(&mut fds, None)?;
+            let mut ready = fds.iter().map(PollFd::is_ready);
+            (
+                stdout.is_some() && ready.next() == Some(true),
+                stderr_pipe.is_some() && ready.next() == Some(true),
+            )
+        };
+        if out_ready && let Some(pipe) = &mut stdout {
+            match read_some(pipe, &mut buffer) {
+                Some(0) | None => {
+                    show(&line);
+                    stdout = None;
+                }
+                Some(n) => {
+                    for &byte in &buffer[..n] {
+                        if byte == b'\n' {
+                            show(&line);
+                            line.clear();
+                        } else if line.len() < MAX_PROGRESS_LINE_BYTES {
+                            line.push(byte);
+                        }
+                    }
+                }
             }
-            if let Ok(mut slot) = progress.lock() {
-                *slot = Some(trimmed.chars().take(120).collect());
-            }
-            if last_wake.is_none_or(|woke| woke.elapsed() >= PROGRESS_WAKE_INTERVAL) {
-                waker.wake();
-                last_wake = Some(Instant::now());
+        }
+        if err_ready && let Some(pipe) = &mut stderr_pipe {
+            match read_some(pipe, &mut buffer) {
+                Some(0) | None => stderr_pipe = None,
+                Some(n) => {
+                    stderr.extend_from_slice(&buffer[..n]);
+                    let excess = stderr.len().saturating_sub(MAX_STDERR_BYTES);
+                    stderr.drain(..excess);
+                }
             }
         }
     }
     let status = child.wait()?;
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     Ok((status.code().unwrap_or(-1), stderr))
+}
+
+/// One read from a pipe poll found ready: the byte count (0 at its end),
+/// or `None` once it failed.
+fn read_some(pipe: &mut impl io::Read, buffer: &mut [u8]) -> Option<usize> {
+    loop {
+        match pipe.read(buffer) {
+            Ok(n) => return Some(n),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 fn run_streaming(
@@ -1232,31 +1279,16 @@ pub fn terminal_update_command(
     (!parts.is_empty()).then(|| parts.join(" && "))
 }
 
-/// Returns `true` when `id` is a safe package name or Flatpak application ID.
-pub fn is_valid_package_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 256
-        && !id.starts_with(['-', '.'])
-        && !id.contains("..")
-        && id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'@')
-        })
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// Builds the interactive shell command for uninstalling one package in Onyx.
 pub fn terminal_uninstall_command(
     manager: Option<PackageManager>,
     id: &str,
     source: PackageSource,
 ) -> Option<String> {
-    if !is_valid_package_id(id) {
+    if !crystal_sys::packages::valid_name(id) {
         return None;
     }
-    let quoted = shell_quote(id);
+    let quoted = crystal_ui::dnd::shell_quote(id);
     if source == PackageSource::Flatpak {
         return Some(format!("flatpak uninstall {quoted}"));
     }
@@ -1299,7 +1331,7 @@ fn execute_uninstall(
     progress: &Arc<Mutex<Option<String>>>,
     waker: &Arc<Waker>,
 ) -> String {
-    if !is_valid_package_id(id) {
+    if !crystal_sys::packages::valid_name(id) {
         return format!("Invalid package identifier: {id}");
     }
     if let Ok(mut slot) = progress.lock() {
@@ -1514,6 +1546,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn streams_stdout_and_keeps_the_tail_of_stderr() {
+        let progress = Arc::new(Mutex::new(None));
+        let waker = Arc::new(Waker::new().unwrap());
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "head -c 70000 /dev/zero | tr '\\0' x >&2; echo first; \
+             echo ' last ' ; echo done >&2; exit 3",
+        ]);
+        let (code, stderr) = run_command_streaming(&mut command, None, &progress, &waker).unwrap();
+        assert_eq!(code, 3);
+        assert_eq!(stderr.len(), MAX_STDERR_BYTES);
+        assert!(stderr.ends_with("xxdone\n"));
+        assert_eq!(progress.lock().unwrap().as_deref(), Some("last"));
+    }
+
+    #[test]
     fn parses_pacman_installed_and_updates() {
         let foreign = HashSet::from(["paru-bin"]);
         let installed = parse_pacman_installed("firefox 132.0-1\nparu-bin 2.0.4-1\n", &foreign);
@@ -1587,7 +1636,7 @@ mod tests {
             assert_eq!(
                 terminal_uninstall_command(Some(image), "org.app.Id", PackageSource::Flatpak)
                     .as_deref(),
-                Some("flatpak uninstall 'org.app.Id'")
+                Some("flatpak uninstall org.app.Id")
             );
         }
     }
@@ -1612,7 +1661,7 @@ mod tests {
                 PackageSource::System
             )
             .as_deref(),
-            Some("sudo pacman -Rs 'firefox'")
+            Some("sudo pacman -Rs firefox")
         );
         assert_eq!(
             terminal_uninstall_command(
@@ -1621,22 +1670,22 @@ mod tests {
                 PackageSource::Aur
             )
             .as_deref(),
-            Some("sudo pacman -Rs 'paru-bin'")
+            Some("sudo pacman -Rs paru-bin")
         );
         assert_eq!(
             terminal_uninstall_command(Some(PackageManager::Apt), "curl", PackageSource::System)
                 .as_deref(),
-            Some("sudo apt remove 'curl'")
+            Some("sudo apt remove curl")
         );
         assert_eq!(
             terminal_uninstall_command(Some(PackageManager::Dnf), "htop", PackageSource::System)
                 .as_deref(),
-            Some("sudo dnf remove 'htop'")
+            Some("sudo dnf remove htop")
         );
         assert_eq!(
             terminal_uninstall_command(None, "org.mozilla.firefox", PackageSource::Flatpak)
                 .as_deref(),
-            Some("flatpak uninstall 'org.mozilla.firefox'")
+            Some("flatpak uninstall org.mozilla.firefox")
         );
         assert_eq!(
             terminal_uninstall_command(
@@ -1657,18 +1706,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_package_ids_and_redacts_secrets() {
-        assert!(is_valid_package_id("firefox"));
-        assert!(is_valid_package_id("org.mozilla.firefox"));
-        assert!(is_valid_package_id("libc6:amd64"));
-        assert!(is_valid_package_id("g++"));
-        assert!(!is_valid_package_id(""));
-        assert!(!is_valid_package_id("-rf"));
-        assert!(!is_valid_package_id(".hidden"));
-        assert!(!is_valid_package_id("a..b"));
-        assert!(!is_valid_package_id("foo/bar"));
-        assert!(!is_valid_package_id("foo bar"));
-
+    fn redacts_secrets() {
         let secret = SecretString::new("hunter2".into());
         assert_eq!(format!("{secret:?}"), "SecretString([redacted])");
 

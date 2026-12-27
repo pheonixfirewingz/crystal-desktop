@@ -15,9 +15,11 @@
 //! Defaults are written to `$XDG_CONFIG_HOME/mimeapps.list`, the file every
 //! toolkit and `xdg-open` (and so Lattice) read.
 
-use crate::admin::{self, Task};
+use crate::admin;
+use crate::page_tasks::PageTasks;
+use crystal_config::desktop_entry::{self, DesktopEntry};
 use crystal_sys::fd::BorrowedFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Desktop files read at most.
 const MAX_HANDLERS: usize = 256;
@@ -118,53 +120,26 @@ pub struct Handler {
 
 /// `Name` and `MimeType` of a desktop entry that is shown.
 pub fn parse_handler(id: &str, text: &str) -> Option<Handler> {
-    let (mut name, mut mime, mut in_entry, mut hidden) = (None, Vec::new(), false, false);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("Name=") {
-            name.get_or_insert_with(|| value.to_owned());
-        } else if let Some(value) = line.strip_prefix("MimeType=") {
-            mime = value
-                .split(';')
-                .filter(|m| !m.is_empty())
-                .take(256)
-                .map(str::to_owned)
-                .collect();
-        } else if line == "NoDisplay=true" || line == "Hidden=true" {
-            hidden = true;
-        }
-    }
-    (!hidden).then_some(Handler {
+    let entry = DesktopEntry::parse(text)?;
+    (!entry.is_hidden()).then_some(Handler {
         id: id.to_owned(),
-        name: name?,
-        mime_types: mime,
+        name: entry.name?,
+        mime_types: entry.mime_types,
     })
 }
 
 fn application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(data).join("applications"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/applications"));
+    if let Some(data) = crystal_sys::dirs::data_home() {
+        dirs.push(data.join("applications"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/flatpak/exports/share/applications"));
+    if let Some(home) = crystal_sys::dirs::home() {
+        dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
     }
-    let system =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
     dirs.extend(
-        system
-            .split(':')
-            .filter(|d| !d.is_empty())
-            .map(|d| Path::new(d).join("applications")),
+        crystal_sys::dirs::data_dirs()
+            .into_iter()
+            .map(|d| d.join("applications")),
     );
     let flatpak = PathBuf::from("/var/lib/flatpak/exports/share/applications");
     if !dirs.contains(&flatpak) {
@@ -203,80 +178,7 @@ fn read_handlers() -> Vec<Handler> {
 }
 
 pub fn mimeapps_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|config| config.join("mimeapps.list"))
-}
-
-/// The `[Default Applications]` choice for `mime` in a mimeapps.list.
-pub fn default_for(text: &str, mime: &str) -> Option<String> {
-    let mut in_defaults = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_defaults = line == "[Default Applications]";
-            continue;
-        }
-        if in_defaults
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == mime
-        {
-            return value
-                .split(';')
-                .map(str::trim)
-                .find(|id| !id.is_empty())
-                .map(str::to_owned);
-        }
-    }
-    None
-}
-
-/// mimeapps.list with `app` as the default for each of `mime_types`,
-/// keeping every other line.
-pub fn set_defaults(text: &str, mime_types: &[&str], app: &str) -> String {
-    let mut out = Vec::new();
-    let mut in_defaults = false;
-    let mut found_section = false;
-    let mut written = false;
-    let new_lines = || mime_types.iter().map(|mime| format!("{mime}={app};"));
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            if in_defaults && !written {
-                out.extend(new_lines());
-                written = true;
-            }
-            in_defaults = trimmed == "[Default Applications]";
-            found_section |= in_defaults;
-            out.push(line.to_owned());
-            continue;
-        }
-        if in_defaults
-            && let Some((key, _)) = trimmed.split_once('=')
-            && mime_types.contains(&key.trim())
-        {
-            continue;
-        }
-        out.push(line.to_owned());
-    }
-    if in_defaults && !written {
-        // Drop trailing blank lines inside the section before appending.
-        while out.last().is_some_and(|line| line.trim().is_empty()) {
-            out.pop();
-        }
-        out.extend(new_lines());
-    } else if !found_section {
-        if out.last().is_some_and(|line| !line.trim().is_empty()) {
-            out.push(String::new());
-        }
-        out.push("[Default Applications]".into());
-        out.extend(new_lines());
-    }
-    let mut text = out.join("\n");
-    text.push('\n');
-    text
+    crystal_sys::dirs::config_home().map(|config| config.join("mimeapps.list"))
 }
 
 pub struct Snapshot {
@@ -295,7 +197,7 @@ impl Snapshot {
     }
 
     pub fn current(&self, role: &Role) -> Option<&Handler> {
-        let id = default_for(&self.mimeapps, role.mime_types.first()?)?;
+        let id = desktop_entry::default_app(&self.mimeapps, role.mime_types.first()?)?;
         self.handlers.iter().find(|handler| handler.id == id)
     }
 
@@ -334,7 +236,7 @@ pub fn types_for<'a>(role: &'a Role, handler: Option<&Handler>) -> Vec<&'a str> 
 pub fn write_default(app: &str, mime_types: &[&str]) -> std::io::Result<()> {
     let path = mimeapps_path().ok_or_else(|| std::io::Error::other("No config folder"))?;
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let updated = set_defaults(&text, mime_types, app);
+    let updated = desktop_entry::set_default_apps(&text, mime_types, app);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -379,8 +281,7 @@ fn install(role: usize) -> Result<String, String> {
 /// The Default Apps page's live state.
 pub struct Defaults {
     pub snapshot: Option<Snapshot>,
-    loader: Option<Task<Snapshot>>,
-    job: Option<Task<Result<String, String>>>,
+    tasks: PageTasks<Snapshot, Result<String, String>>,
     /// The role being installed.
     pub installing: Option<usize>,
     pub status: Option<String>,
@@ -390,8 +291,7 @@ impl Defaults {
     pub fn open() -> Self {
         let mut this = Self {
             snapshot: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             installing: None,
             status: None,
         };
@@ -400,7 +300,7 @@ impl Defaults {
     }
 
     fn reload(&mut self) {
-        self.loader = Task::spawn("refract-defaults", read_snapshot).ok();
+        self.tasks.load("refract-defaults", read_snapshot);
     }
 
     pub fn set(&mut self, role: usize, app: &str) {
@@ -418,30 +318,25 @@ impl Defaults {
     }
 
     pub fn install(&mut self, role: usize) {
-        if self.job.is_some() || role >= ROLES.len() {
+        if self.tasks.busy() || role >= ROLES.len() {
             return;
         }
         self.installing = Some(role);
         self.status = Some(format!("Installing {}…", ROLES[role].recommended.1));
-        self.job = Task::spawn("refract-install", move || install(role)).ok();
+        self.tasks.start("refract-install", move || install(role));
     }
 
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
-        )
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
+        self.tasks.fds()
     }
 
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
-        if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
+        if let Some(snapshot) = self.tasks.loaded() {
             self.snapshot = Some(snapshot);
-            self.loader = None;
             changed = true;
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             self.installing = None;
             changed = true;
             self.status = Some(result.unwrap_or_else(|message| message));
@@ -480,50 +375,5 @@ mod tests {
         assert_eq!(handler.name, "Image Viewer");
         assert_eq!(handler.mime_types, ["image/png", "image/jpeg"]);
         assert!(parse_handler("x.desktop", "[Desktop Entry]\nName=X\nNoDisplay=true\n").is_none());
-    }
-
-    #[test]
-    fn edits_mimeapps_lists_in_place() {
-        let text = "[Added Associations]\nimage/png=gimp.desktop;\n\n\
-            [Default Applications]\ntext/html=firefox.desktop;\nimage/png=old.desktop;\n";
-        let updated = set_defaults(
-            text,
-            &["image/png", "image/jpeg"],
-            "org.gnome.Loupe.desktop",
-        );
-        assert_eq!(
-            default_for(&updated, "image/png").as_deref(),
-            Some("org.gnome.Loupe.desktop")
-        );
-        assert_eq!(
-            default_for(&updated, "image/jpeg").as_deref(),
-            Some("org.gnome.Loupe.desktop")
-        );
-        assert_eq!(
-            default_for(&updated, "text/html").as_deref(),
-            Some("firefox.desktop")
-        );
-        // The association outside the defaults section is untouched.
-        assert!(updated.contains("[Added Associations]\nimage/png=gimp.desktop;"));
-        assert_eq!(
-            updated
-                .matches("image/png=org.gnome.Loupe.desktop;")
-                .count(),
-            1
-        );
-        let fresh = set_defaults("", &["application/pdf"], "org.gnome.Papers.desktop");
-        assert_eq!(
-            fresh,
-            "[Default Applications]\napplication/pdf=org.gnome.Papers.desktop;\n"
-        );
-        let later = set_defaults(
-            "[Default Applications]\na=b;\n\n[Other]\nx=y\n",
-            &["c"],
-            "d.desktop",
-        );
-        assert_eq!(
-            later,
-            "[Default Applications]\na=b;\n\nc=d.desktop;\n[Other]\nx=y\n"
-        );
     }
 }

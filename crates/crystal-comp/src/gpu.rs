@@ -549,6 +549,7 @@ impl GpuPainter {
         self.history.clear();
     }
 
+    #[cfg(test)]
     pub fn target_count(&self) -> usize {
         self.targets.len()
     }
@@ -1051,6 +1052,38 @@ impl GpuPainter {
         self.clip
     }
 
+    /// Fills the colour-conversion inputs of `push` for content described
+    /// by `color`: its transfer and primaries, the output's SDR white, and
+    /// (in `params`, whose first slot the caller sets to the flags) the
+    /// content's peak and the output's headroom above SDR white.
+    fn set_surface_color(&self, push: &mut Push, color: SurfaceColor) {
+        let (white, headroom) = match &self.hdr {
+            Some(hdr) => {
+                let white = hdr.encoding.sdr_white_nits;
+                let peak = hdr.encoding.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
+                (white, (peak / white).max(1.0))
+            }
+            None => (SDR_WHITE_NITS, 1.0),
+        };
+        push.extra2 = [
+            match color.transfer {
+                Transfer::Srgb => 0.0,
+                Transfer::Pq => 1.0,
+                Transfer::Linear => 2.0,
+                Transfer::Gamma22 => 3.0,
+                Transfer::Bt1886 => 4.0,
+            },
+            match color.primaries {
+                ColorPrimaries::Srgb => 0.0,
+                ColorPrimaries::Bt2020 => 1.0,
+                ColorPrimaries::DisplayP3 => 2.0,
+            },
+            white,
+            0.0,
+        ];
+        push.params = [0.0, color.max_nits as f32, headroom, 0.0];
+    }
+
     fn base(&self, rect: Rect) -> Push {
         Push {
             rect: rect4(rect),
@@ -1273,32 +1306,7 @@ impl GpuPainter {
         let mut flags = if argb { 0 } else { 1 };
         if let Some(color) = color {
             flags |= 16;
-            let (white, headroom) = match &self.hdr {
-                Some(hdr) => {
-                    let white = hdr.encoding.sdr_white_nits;
-                    let peak = hdr.encoding.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
-                    (white, (peak / white).max(1.0))
-                }
-                None => (SDR_WHITE_NITS, 1.0),
-            };
-            push.extra2 = [
-                match color.transfer {
-                    Transfer::Srgb => 0.0,
-                    Transfer::Pq => 1.0,
-                    Transfer::Linear => 2.0,
-                    Transfer::Gamma22 => 3.0,
-                    Transfer::Bt1886 => 4.0,
-                },
-                match color.primaries {
-                    ColorPrimaries::Srgb => 0.0,
-                    ColorPrimaries::Bt2020 => 1.0,
-                    ColorPrimaries::DisplayP3 => 2.0,
-                },
-                white,
-                0.0,
-            ];
-            // Set below with the flags; the content's peak and headroom.
-            push.params = [0.0, color.max_nits as f32, headroom, 0.0];
+            self.set_surface_color(&mut push, color);
         }
         if scaled {
             flags |= 4;
@@ -1441,31 +1449,7 @@ impl GpuPainter {
         }
         if let Some(color) = card.color.filter(|color| !color.is_srgb()) {
             flags |= 16;
-            let (white, headroom) = match &self.hdr {
-                Some(hdr) => {
-                    let white = hdr.encoding.sdr_white_nits;
-                    let peak = hdr.encoding.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
-                    (white, (peak / white).max(1.0))
-                }
-                None => (SDR_WHITE_NITS, 1.0),
-            };
-            push.extra2 = [
-                match color.transfer {
-                    Transfer::Srgb => 0.0,
-                    Transfer::Pq => 1.0,
-                    Transfer::Linear => 2.0,
-                    Transfer::Gamma22 => 3.0,
-                    Transfer::Bt1886 => 4.0,
-                },
-                match color.primaries {
-                    ColorPrimaries::Srgb => 0.0,
-                    ColorPrimaries::Bt2020 => 1.0,
-                    ColorPrimaries::DisplayP3 => 2.0,
-                },
-                white,
-                0.0,
-            ];
-            push.params = [0.0, color.max_nits as f32, headroom, 0.0];
+            self.set_surface_color(&mut push, color);
         }
         push.radii = [radius; 4];
         push.params[0] = flags as f32;

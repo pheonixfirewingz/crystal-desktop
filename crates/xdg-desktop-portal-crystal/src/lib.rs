@@ -43,15 +43,17 @@ use crystal_sys::poll::{PollFd, Waker};
 use crystal_ui::apps::AppEntry;
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use crystal_ui::event::{Breakpoint, Key, KeyEvent};
-use crystal_ui::geom::{Insets, Radii, Size};
+use crystal_ui::geom::Size;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row};
+use crystal_ui::layout::{Align, Justify, Row};
 use crystal_ui::text::TextStyle;
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Button, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, Icon, Label,
+    Button, EditorPointer, FieldBox, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter,
+    Icon, Label, TextField,
 };
+use crystal_ui::{Redraw, UpdateCx};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,22 +77,21 @@ pub struct PortalLook {
     pub text_scale: f32,
 }
 
+/// The red, green, and blue bytes of a `0xRRGGBB` accent.
+pub fn accent_rgb(accent: u32) -> (u8, u8, u8) {
+    ((accent >> 16) as u8, (accent >> 8) as u8, accent as u8)
+}
+
+/// A text scale rounded to hundredths, without the noise of widening the
+/// `f32` (`1.1`, not `1.100000023841858`).
+pub fn text_factor(text_scale: f32) -> f64 {
+    (f64::from(text_scale) * 100.0).round() / 100.0
+}
+
 impl PortalLook {
-    fn rgb(&self) -> (u8, u8, u8) {
-        (
-            (self.accent >> 16) as u8,
-            (self.accent >> 8) as u8,
-            self.accent as u8,
-        )
-    }
-
-    fn text_factor(&self) -> f64 {
-        (f64::from(self.text_scale) * 100.0).round() / 100.0
-    }
-
     /// The portal's settings: namespace, key, and value.
     pub fn settings(&self) -> Vec<(&'static str, &'static str, Value)> {
-        let (r, g, b) = self.rgb();
+        let (r, g, b) = accent_rgb(self.accent);
         vec![
             (
                 APPEARANCE,
@@ -120,7 +121,7 @@ impl PortalLook {
             (
                 INTERFACE,
                 "text-scaling-factor",
-                Value::F64(self.text_factor()),
+                Value::F64(text_factor(self.text_scale)),
             ),
         ]
     }
@@ -316,6 +317,8 @@ enum PortalCommand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PortalDialogMsg {
     File(FileChooserMsg),
+    /// A click or drag in a save dialog's name field.
+    SaveName(EditorPointer),
     AppChooser(AppChooserMsg),
     AccessGrant,
     AccessDeny,
@@ -328,7 +331,8 @@ pub enum PortalDialog {
         handle: String,
         chooser: Box<FileChooser>,
         kind: FileChooserKind,
-        save_name: String,
+        /// The typed file name (save dialogs only).
+        save_name: TextField,
     },
     AppChooser(Box<AppChooserDialog>),
     Access(AccessRequest),
@@ -338,8 +342,8 @@ pub enum PortalDialog {
 impl PortalDialog {
     pub fn from_file_request(req: FileChooserRequest) -> Self {
         let save_name = match &req.kind {
-            FileChooserKind::Save { current_name } => current_name.clone(),
-            _ => String::new(),
+            FileChooserKind::Save { current_name } => save_name_field(current_name),
+            _ => TextField::new(String::new()).with_limit(0),
         };
         let chooser = Box::new(FileChooser::new(
             req.title,
@@ -368,7 +372,9 @@ impl PortalDialog {
         } = self
         {
             chooser.set_ready(match kind {
-                FileChooserKind::Save { .. } => Some(!save_name.trim().is_empty()),
+                FileChooserKind::Save { .. } => {
+                    Some(!save_name.with_text(|name| name.trim().is_empty()))
+                }
                 FileChooserKind::SaveFiles { .. } | FileChooserKind::Open { directory: true } => {
                     Some(true)
                 }
@@ -427,29 +433,28 @@ impl PortalDialog {
                 save_name,
                 ..
             } => {
-                let mut changed = false;
-                for ch in text.chars() {
-                    if !ch.is_control() && ch != '/' && save_name.len() < 255 {
-                        save_name.push(ch);
-                        changed = true;
-                    }
-                }
-                changed
+                let line = text.split(['\r', '\n']).next().unwrap_or_default();
+                let name: String = line
+                    .chars()
+                    .filter(|&ch| !ch.is_control() && ch != '/')
+                    .collect();
+                save_name.paste(&name).changed
             }
             _ => false,
         }
     }
 
-    pub fn key(&mut self, event: &KeyEvent) -> DialogOutcome {
-        let outcome = self.key_inner(event);
+    /// `cx` carries the clipboard for the text fields.
+    pub fn key(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> DialogOutcome {
+        let outcome = self.key_inner(event, cx);
         self.sync_ready();
         outcome
     }
 
-    fn key_inner(&mut self, event: &KeyEvent) -> DialogOutcome {
+    fn key_inner(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> DialogOutcome {
         match self {
             Self::AppChooser(dialog) => {
-                let outcome = dialog.key(event);
+                let outcome = dialog.key(event, cx);
                 app_chooser_outcome(dialog, outcome)
             }
             Self::Print(dialog) => {
@@ -473,33 +478,33 @@ impl PortalDialog {
                 kind,
                 save_name,
             } => {
-                if matches!(kind, FileChooserKind::Save { .. })
-                    && event.key == Key::Backspace
-                    && save_name.pop().is_some()
-                {
-                    return DialogOutcome::Changed;
-                }
-                if matches!(kind, FileChooserKind::Save { .. })
-                    && !event.modifiers.ctrl
-                    && !event.modifiers.alt
-                    && let Some(ch) = event.text
-                    && !ch.is_control()
-                    && ch != '/'
-                    && save_name.len() < 255
-                {
-                    save_name.push(ch);
-                    return DialogOutcome::Changed;
-                }
-                if matches!(kind, FileChooserKind::Save { .. }) && event.key == Key::Enter {
-                    let name = if save_name.trim().is_empty() {
-                        "untitled"
-                    } else {
-                        save_name.trim()
-                    };
-                    return DialogOutcome::FilePicked {
-                        handle: handle.clone(),
-                        paths: Some(vec![chooser.dir().join(name)]),
-                    };
+                if matches!(kind, FileChooserKind::Save { .. }) {
+                    if event.key == Key::Enter {
+                        return DialogOutcome::FilePicked {
+                            handle: handle.clone(),
+                            paths: Some(vec![save_path(chooser, save_name)]),
+                        };
+                    }
+                    // A slash would leave the chosen folder.
+                    if event.text == Some('/') && !event.modifiers.ctrl {
+                        return DialogOutcome::Unchanged;
+                    }
+                    // The list keeps Up, Down, paging, Escape and Ctrl+H,
+                    // and Backspace on an empty name (up a folder).
+                    let list_key = matches!(
+                        event.key,
+                        Key::Escape | Key::Up | Key::Down | Key::PageUp | Key::PageDown
+                    ) || (event.modifiers.ctrl
+                        && event.mapped.is_some_and(|c| c.eq_ignore_ascii_case(&'h')))
+                        || (event.key == Key::Backspace && save_name.with_text(str::is_empty));
+                    if !list_key {
+                        let result = save_name.key(event, cx);
+                        return if result.redraw {
+                            DialogOutcome::Changed
+                        } else {
+                            DialogOutcome::Unchanged
+                        };
+                    }
                 }
                 if matches!(kind, FileChooserKind::Open { directory: true })
                     && event.key == Key::Enter
@@ -546,14 +551,9 @@ impl PortalDialog {
                             };
                         }
                         FileChooserKind::Save { .. } => {
-                            let name = if save_name.trim().is_empty() {
-                                "untitled"
-                            } else {
-                                save_name.trim()
-                            };
                             return DialogOutcome::FilePicked {
                                 handle: handle.clone(),
-                                paths: Some(vec![chooser.dir().join(name)]),
+                                paths: Some(vec![save_path(chooser, save_name)]),
                             };
                         }
                         FileChooserKind::SaveFiles { files } => {
@@ -582,6 +582,20 @@ impl PortalDialog {
                 let ev = chooser.update(fmsg);
                 map_chooser_event(handle, chooser, kind, save_name, ev)
             }
+            (
+                Self::FileChooser {
+                    kind: FileChooserKind::Save { .. },
+                    save_name,
+                    ..
+                },
+                PortalDialogMsg::SaveName(event),
+            ) => {
+                if save_name.pointer(event, false) == Redraw::None {
+                    DialogOutcome::Unchanged
+                } else {
+                    DialogOutcome::Changed
+                }
+            }
             (Self::AppChooser(dialog), PortalDialogMsg::AppChooser(msg)) => {
                 let outcome = dialog.update(msg);
                 app_chooser_outcome(dialog, outcome)
@@ -608,9 +622,11 @@ impl PortalDialog {
         breakpoint: Breakpoint,
     ) -> Node<M> {
         match self {
-            Self::AppChooser(dialog) => {
-                dialog.view(viewport, |msg| M::from(PortalDialogMsg::AppChooser(msg)))
-            }
+            Self::AppChooser(dialog) => dialog.view(
+                viewport,
+                |msg| M::from(PortalDialogMsg::AppChooser(msg)),
+                |event| M::from(PortalDialogMsg::AppChooser(AppChooserMsg::Query(event))),
+            ),
             Self::Print(dialog) => {
                 dialog.view(viewport, |msg| M::from(PortalDialogMsg::Print(msg)))
             }
@@ -620,47 +636,15 @@ impl PortalDialog {
                 save_name,
                 ..
             } => {
-                let inner: Node<M> = chooser.view(viewport, breakpoint);
-                if matches!(kind, FileChooserKind::Save { .. }) {
-                    let display = if save_name.is_empty() {
-                        "Type filename…"
-                    } else {
-                        save_name.as_str()
-                    };
-                    let color = if save_name.is_empty() {
-                        ColorToken::Text3
-                    } else {
-                        ColorToken::Text
-                    };
-                    let bar = Node::panel_box(
-                        PanelBox::new(Node::row(
-                            Row::new(vec![
-                                Node::label(
-                                    Label::new("Save as:")
-                                        .with_style(TextStyle::body())
-                                        .with_color(ColorToken::Text2),
-                                ),
-                                Node::label(
-                                    Label::new(display)
-                                        .with_style(TextStyle::body())
-                                        .with_color(color),
-                                ),
-                            ])
-                            .with_gap(10.0)
-                            .with_align(Align::Center),
-                        ))
-                        .with_glass(WidgetGlass::Glass { floating: true })
-                        .with_radii(Radii::uniform(12.0))
-                        .with_padding(Insets::xy(14.0, 10.0)),
-                    );
-                    Node::column(
-                        Column::new(vec![inner, bar])
-                            .with_gap(8.0)
-                            .with_align(Align::Center),
+                let name = matches!(kind, FileChooserKind::Save { .. }).then(|| {
+                    FieldBox::new(
+                        save_name.node_with(|event| M::from(PortalDialogMsg::SaveName(event))),
                     )
-                } else {
-                    inner
-                }
+                    .placeholder(save_name, "untitled")
+                    .focused(true)
+                    .node()
+                });
+                chooser.view_with(viewport, breakpoint, name)
             }
             Self::Access(req) => {
                 let mut rows: Vec<Node<M>> = vec![
@@ -718,22 +702,12 @@ impl PortalDialog {
                     )
                     .fill_width(),
                 );
-                let card_width =
-                    (SCREENCAST_MODAL_WIDTH as f32).min((viewport.width - 32.0).max(260.0));
-                let card = Node::panel_box(
-                    PanelBox::new(Node::column(Column::new(rows).with_gap(14.0)).fill_width())
-                        .with_glass(WidgetGlass::Glass { floating: true })
-                        .with_radii(Radii::uniform(16.0))
-                        .with_padding(Insets::all(20.0)),
+                crystal_ui::widgets::dialog_card(
+                    rows,
+                    14.0,
+                    SCREENCAST_MODAL_WIDTH as f32,
+                    viewport,
                 )
-                .width_px(card_width);
-                Node::column(
-                    Column::new(vec![card])
-                        .with_align(Align::Center)
-                        .with_justify(Justify::Center),
-                )
-                .width_px(viewport.width)
-                .height_px(viewport.height)
             }
         }
     }
@@ -761,11 +735,34 @@ fn print_outcome(dialog: &PrintDialog, outcome: PrintOutcome) -> DialogOutcome {
     }
 }
 
+/// Longest file name a save dialog takes, in bytes (Linux `NAME_MAX`).
+const MAX_SAVE_NAME: usize = 255;
+
+/// A focused name field holding `name`, with the caret at its end.
+fn save_name_field(name: &str) -> TextField {
+    let field = TextField::new(name.to_owned()).with_limit(MAX_SAVE_NAME);
+    let end = field.with_text(str::len);
+    let _ = field.set_selection(end, end);
+    field.set_focus(true);
+    field
+}
+
+/// Where a save dialog saves: the typed name (or "untitled") in the
+/// chooser's folder.
+fn save_path(chooser: &FileChooser, save_name: &TextField) -> PathBuf {
+    save_name.with_text(|name| {
+        let name = name.trim();
+        chooser
+            .dir()
+            .join(if name.is_empty() { "untitled" } else { name })
+    })
+}
+
 fn map_chooser_event(
     handle: &str,
     chooser: &FileChooser,
     kind: &FileChooserKind,
-    save_name: &mut String,
+    save_name: &mut TextField,
     event: FileChooserEvent,
 ) -> DialogOutcome {
     match event {
@@ -775,7 +772,7 @@ fn map_chooser_event(
                 && let Some(sel) = chooser.selection()
                 && let Some(name) = sel.file_name().and_then(|n| n.to_str())
             {
-                *save_name = name.to_owned();
+                *save_name = save_name_field(name);
             }
             DialogOutcome::Changed
         }
@@ -982,21 +979,23 @@ impl Portal {
 
 struct ShortcutSession {
     sender: String,
+    /// The app id the frontend passed to `CreateSession`, for the prompt.
+    app_id: String,
     shortcuts: Vec<(String, String, u32)>, // (shortcut_id, description, comp_id)
+}
+
+/// A shortcut `BindShortcuts` asked for, bound once the user allows it.
+struct RequestedShortcut {
+    id: String,
+    description: String,
+    trigger: String,
+    mods: u32,
+    key: u32,
 }
 
 struct InhibitorEntry {
     flags: u32,
     sender: String,
-}
-
-fn name_owner_match_rule(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains('\'') {
-        return None;
-    }
-    Some(format!(
-        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"
-    ))
 }
 
 struct PendingAccess {
@@ -1011,7 +1010,15 @@ struct PendingAppChooser {
 
 enum AccessAction {
     Empty,
-    DynamicLauncher { name: String, token: String },
+    DynamicLauncher {
+        name: String,
+        token: String,
+    },
+    /// `BindShortcuts`: the session's bindings are replaced only if allowed.
+    BindShortcuts {
+        session: String,
+        shortcuts: Vec<RequestedShortcut>,
+    },
 }
 
 /// A Print portal request between its call and its reply.
@@ -1085,7 +1092,7 @@ impl PortalState {
     }
 
     fn watch_sender(&mut self, bus: &mut Bus, sender: &str) {
-        let Some(rule) = name_owner_match_rule(sender) else {
+        let Some(rule) = crystal_ui::dbus::name_owner_match_rule(sender) else {
             return;
         };
         let count = self.watched_senders.entry(sender.to_owned()).or_insert(0);
@@ -1102,7 +1109,7 @@ impl PortalState {
         *count -= 1;
         if *count == 0 {
             self.watched_senders.remove(sender);
-            if let Some(rule) = name_owner_match_rule(sender) {
+            if let Some(rule) = crystal_ui::dbus::name_owner_match_rule(sender) {
                 let _ = bus.remove_match(&rule);
             }
         }
@@ -1421,6 +1428,19 @@ fn handle_command(
                 }
                 let results = match pending.on_grant {
                     AccessAction::Empty => Value::properties([]),
+                    AccessAction::BindShortcuts { session, shortcuts } => {
+                        let Some(results) =
+                            bind_shortcuts(state, &session, shortcuts, event_tx, shell_waker)
+                        else {
+                            // The session closed while the prompt was open.
+                            let _ = bus.reply(
+                                &pending.call,
+                                &[Value::U32(RESPONSE_OTHER), Value::properties([])],
+                            );
+                            return;
+                        };
+                        results
+                    }
                     AccessAction::DynamicLauncher { name, token } => Value::properties([
                         ("name", Value::str(name)),
                         ("token", Value::str(token)),
@@ -1913,12 +1933,7 @@ fn handle_call(
 
         // ---- GlobalShortcuts ----
         (IFACE_GLOBAL_SHORTCUTS, "CreateSession") => {
-            let session_handle = call
-                .args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let session_handle = arg_str(call, 1);
             if !state.shortcut_sessions.contains_key(&session_handle) {
                 if state.shortcut_sessions.len() >= MAX_SHORTCUT_SESSIONS {
                     return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
@@ -1928,6 +1943,7 @@ fn handle_call(
                     session_handle,
                     ShortcutSession {
                         sender: call.sender.clone(),
+                        app_id: arg_str(call, 2),
                         shortcuts: Vec::new(),
                     },
                 );
@@ -1935,13 +1951,12 @@ fn handle_call(
             bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
         }
         (IFACE_GLOBAL_SHORTCUTS, "BindShortcuts") => {
-            let session_handle = call
-                .args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let shortcuts_arg = call.args.get(2);
+            // Nothing is bound until the user allows it: a global shortcut
+            // takes its key from every window. Triggers without Ctrl, Alt,
+            // or Super are refused (`parse_shortcut_trigger`), so no app can
+            // take plain typing.
+            let handle = arg_str(call, 0);
+            let session_handle = arg_str(call, 1);
             if !state.shortcut_sessions.contains_key(&session_handle) {
                 if state.shortcut_sessions.len() >= MAX_SHORTCUT_SESSIONS {
                     return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
@@ -1951,73 +1966,59 @@ fn handle_call(
                     session_handle.clone(),
                     ShortcutSession {
                         sender: call.sender.clone(),
+                        app_id: String::new(),
                         shortcuts: Vec::new(),
                     },
                 );
             }
-            let mut bound_entries = Vec::new();
-            let session = state
+            let requested = requested_shortcuts(call.args.get(2));
+            if requested.is_empty() {
+                let results =
+                    bind_shortcuts(state, &session_handle, requested, event_tx, shell_waker)
+                        .unwrap_or_else(|| Value::properties([]));
+                return bus.reply(call, &[Value::U32(RESPONSE_OK), results]);
+            }
+            let app = state
                 .shortcut_sessions
-                .get_mut(&session_handle)
-                .expect("shortcut session was just inserted");
-            // Unregister previous bindings for this session before re-binding.
-            for (_, _, old_id) in session.shortcuts.drain(..) {
-                state.shortcut_lookup.remove(&old_id);
-                let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: old_id });
-            }
-            if let Some(list) = shortcuts_arg {
-                for item in list.items().iter().take(MAX_SHORTCUTS_PER_SESSION) {
-                    let Value::Struct(fields) = item else {
-                        continue;
+                .get(&session_handle)
+                .map(|session| session.app_id.as_str())
+                .filter(|app| !app.is_empty())
+                .unwrap_or("An app")
+                .to_owned();
+            let body = requested
+                .iter()
+                .map(|shortcut| {
+                    let description = if shortcut.description.is_empty() {
+                        shortcut.id.as_str()
+                    } else {
+                        shortcut.description.as_str()
                     };
-                    let sid = fields
-                        .first()
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let props = fields.get(1);
-                    let description = props
-                        .and_then(|p| p.get("description"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let trigger = props
-                        .and_then(|p| p.get("preferred_trigger"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if let Some((mods, key)) = parse_shortcut_trigger(trigger) {
-                        let comp_id = state.next_shortcut_id;
-                        state.next_shortcut_id = state.next_shortcut_id.wrapping_add(1).max(1);
-                        session
-                            .shortcuts
-                            .push((sid.clone(), description.clone(), comp_id));
-                        state
-                            .shortcut_lookup
-                            .insert(comp_id, (session_handle.clone(), sid.clone()));
-                        let _ = event_tx.send(PortalEvent::RegisterShortcut {
-                            id: comp_id,
-                            mods,
-                            key,
-                        });
-                        bound_entries.push(Value::Struct(vec![
-                            Value::str(sid),
-                            Value::properties([
-                                ("description", Value::str(description)),
-                                ("trigger_description", Value::str(trigger)),
-                            ]),
-                        ]));
-                    }
-                }
-            }
-            shell_waker.wake();
-            let results = Value::properties([(
-                "shortcuts",
-                Value::Array {
-                    item: "(sa{sv})".into(),
-                    items: bound_entries,
+                    format!("{}: {description}", shortcut.trigger)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            queue_access(
+                bus,
+                state,
+                call,
+                AccessRequest {
+                    handle,
+                    title: "Allow keyboard shortcuts?".into(),
+                    subtitle: format!(
+                        "{app} wants these keys in every window. It is told when you press them."
+                    ),
+                    body,
+                    grant_label: "Allow".into(),
+                    deny_label: "Don't allow".into(),
                 },
-            )]);
-            bus.reply(call, &[Value::U32(RESPONSE_OK), results])
+                AccessAction::BindShortcuts {
+                    session: session_handle,
+                    shortcuts: requested,
+                },
+                event_tx,
+                shell_waker,
+            );
+            Ok(())
         }
         (IFACE_GLOBAL_SHORTCUTS, "ListShortcuts") => {
             let session_handle = call.args.get(1).and_then(Value::as_str).unwrap_or("");
@@ -2420,6 +2421,91 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
     }
 }
 
+/// The shortcuts of a `BindShortcuts` `a(sa{sv})` whose preferred trigger
+/// Crystal accepts, at most [`MAX_SHORTCUTS_PER_SESSION`].
+fn requested_shortcuts(list: Option<&Value>) -> Vec<RequestedShortcut> {
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    list.items()
+        .iter()
+        .take(MAX_SHORTCUTS_PER_SESSION)
+        .filter_map(|item| {
+            let Value::Struct(fields) = item else {
+                return None;
+            };
+            let props = fields.get(1);
+            let text = |name: &str| {
+                props
+                    .and_then(|p| p.get(name))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let trigger = text("preferred_trigger");
+            let (mods, key) = parse_shortcut_trigger(&trigger)?;
+            Some(RequestedShortcut {
+                id: fields
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                description: text("description"),
+                trigger,
+                mods,
+                key,
+            })
+        })
+        .collect()
+}
+
+/// Replaces the bindings of `session_handle` with `shortcuts` and returns
+/// `BindShortcuts`' results; `None` when the session is gone.
+fn bind_shortcuts(
+    state: &mut PortalState,
+    session_handle: &str,
+    shortcuts: Vec<RequestedShortcut>,
+    event_tx: &Sender<PortalEvent>,
+    shell_waker: &Waker,
+) -> Option<Value> {
+    let session = state.shortcut_sessions.get_mut(session_handle)?;
+    for (_, _, old_id) in session.shortcuts.drain(..) {
+        state.shortcut_lookup.remove(&old_id);
+        let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: old_id });
+    }
+    let mut bound_entries = Vec::new();
+    for shortcut in shortcuts {
+        let comp_id = state.next_shortcut_id;
+        state.next_shortcut_id = state.next_shortcut_id.wrapping_add(1).max(1);
+        session
+            .shortcuts
+            .push((shortcut.id.clone(), shortcut.description.clone(), comp_id));
+        state
+            .shortcut_lookup
+            .insert(comp_id, (session_handle.to_owned(), shortcut.id.clone()));
+        let _ = event_tx.send(PortalEvent::RegisterShortcut {
+            id: comp_id,
+            mods: shortcut.mods,
+            key: shortcut.key,
+        });
+        bound_entries.push(Value::Struct(vec![
+            Value::str(shortcut.id),
+            Value::properties([
+                ("description", Value::str(shortcut.description)),
+                ("trigger_description", Value::str(shortcut.trigger)),
+            ]),
+        ]));
+    }
+    shell_waker.wake();
+    Some(Value::properties([(
+        "shortcuts",
+        Value::Array {
+            item: "(sa{sv})".into(),
+            items: bound_entries,
+        },
+    )]))
+}
+
 fn queue_access(
     bus: &mut Bus,
     state: &mut PortalState,
@@ -2552,27 +2638,16 @@ fn send_print_job(
 }
 
 fn current_user_info() -> (String, String, Option<String>) {
-    let username = crystal_sys::auth::current_username()
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "user".into());
-    let display = std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|passwd| {
-            passwd.lines().find_map(|line| {
-                let mut parts = line.split(':');
-                let user = parts.next()?;
-                if user != username {
-                    return None;
-                }
-                let _pw = parts.next()?;
-                let _uid = parts.next()?;
-                let _gid = parts.next()?;
-                let gecos = parts.next()?.split(',').next()?.trim();
-                (!gecos.is_empty()).then(|| gecos.to_owned())
-            })
-        })
-        .unwrap_or_else(|| username.clone());
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let user = crystal_sys::users::current().ok();
+    let username = user
+        .as_ref()
+        .map(|user| user.name.clone())
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "user".into());
+    let display = user
+        .as_ref()
+        .map_or_else(|| username.clone(), |user| user.display_name().to_owned());
+    let home = crystal_sys::dirs::home();
     let avatar =
         crystal_config::avatar_path(&username, home.as_deref()).map(|p| path_to_file_uri(&p));
     (username, display, avatar)
@@ -2689,7 +2764,7 @@ pub fn build_file_chooser_request(
         .and_then(|o| o.get("current_folder"))
         .and_then(decode_c_path)
         .filter(|p| p.is_dir())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(crystal_sys::dirs::home)
         .unwrap_or_else(|| PathBuf::from("/"));
     let kind = match member {
         "SaveFile" => {
@@ -2854,7 +2929,9 @@ fn spawn_detached(
 /// `LOGO+s`) into `(mods_mask, evdev_keycode)`.
 ///
 /// Modifier bits match `crystal_shell_v1.register_shortcut`:
-/// `1 = Shift`, `2 = Ctrl`, `4 = Alt`, `8 = Super/Logo`.
+/// `1 = Shift`, `2 = Ctrl`, `4 = Alt`, `8 = Super/Logo`. A trigger without
+/// Ctrl, Alt, or Super is refused: a plain or Shift-only key would take
+/// typing away from every window.
 pub fn parse_shortcut_trigger(trigger: &str) -> Option<(u32, u32)> {
     let trimmed = trigger.trim();
     if trimmed.is_empty() {
@@ -2891,8 +2968,11 @@ pub fn parse_shortcut_trigger(trigger: &str) -> Option<(u32, u32)> {
     }
 
     let key = evdev_key_from_name(key_token?)?;
-    Some((mods, key))
+    (mods & SHORTCUT_COMMAND_MODS != 0).then_some((mods, key))
 }
+
+/// Ctrl, Alt, or Super: one must be part of every global shortcut.
+pub const SHORTCUT_COMMAND_MODS: u32 = 2 | 4 | 8;
 
 fn parse_modifier_name(name: &str) -> Option<u32> {
     match name.to_ascii_lowercase().as_str() {
@@ -2985,6 +3065,10 @@ mod tests {
         );
         assert_eq!(parse_shortcut_trigger("LOGO+Space"), Some((8, 57)));
         assert_eq!(parse_shortcut_trigger(""), None);
+        // Plain and Shift-only keys would take typing from every window.
+        for plain in ["a", "SHIFT+a", "<Shift>1", "0", "Space"] {
+            assert_eq!(parse_shortcut_trigger(plain), None, "{plain}");
+        }
     }
 
     #[test]
@@ -3066,8 +3150,9 @@ mod tests {
         }));
         assert!(ready(&save));
         let backspace = KeyEvent::new(14, true, Default::default());
+        let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
         for _ in 0.."a.pdf".len() {
-            save.key(&backspace);
+            save.key(&backspace, &mut cx);
         }
         assert!(!ready(&save));
         assert!(save.type_text("b"));
@@ -3078,5 +3163,51 @@ mod tests {
         let open =
             PortalDialog::from_file_request(request(FileChooserKind::Open { directory: false }));
         assert!(!ready(&open));
+    }
+
+    #[test]
+    fn save_name_edits_at_the_caret_and_refuses_slashes() {
+        let mut save = PortalDialog::from_file_request(FileChooserRequest {
+            handle: "/request/2".into(),
+            title: "Save File".into(),
+            accept_label: "Save".into(),
+            start_dir: std::env::temp_dir(),
+            kind: FileChooserKind::Save {
+                current_name: "a.pdf".into(),
+            },
+        });
+        let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
+        let key = |key: Key, text: Option<char>| KeyEvent {
+            code: 0,
+            key,
+            text,
+            pressed: true,
+            mapped: text,
+            shortcut: None,
+            modifiers: Default::default(),
+        };
+        let picked = |save: &mut PortalDialog, cx: &mut UpdateCx| match save
+            .key(&key(Key::Enter, None), cx)
+        {
+            DialogOutcome::FilePicked {
+                paths: Some(paths), ..
+            } => paths[0].clone(),
+            other => panic!("{other:?}"),
+        };
+        // The caret starts after the name; Home moves it to the front.
+        assert_eq!(
+            save.key(&key(Key::Home, None), &mut cx),
+            DialogOutcome::Changed
+        );
+        save.key(&key(Key::Raw(0), Some('b')), &mut cx);
+        assert_eq!(
+            save.key(&key(Key::Raw(0), Some('/')), &mut cx),
+            DialogOutcome::Unchanged
+        );
+        assert!(save.type_text("c/d\nignored"));
+        assert_eq!(
+            picked(&mut save, &mut cx),
+            std::env::temp_dir().join("bcda.pdf")
+        );
     }
 }

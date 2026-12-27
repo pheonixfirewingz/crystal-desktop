@@ -85,9 +85,12 @@ and where it matters, how the setting saves energy.
   name, "Connected · Wi-Fi 6 · Secured", and a check.
 - **Networks** in range: signal bars (four steps), name, "Saved" or band,
   and a lock for secured networks. Clicking one joins it: a password
-  dialog for WPA2/WPA3 personal, a sign-in form (user name, password, and an
-  optional server domain that turns on certificate checks, PEAP or TTLS)
-  for WPA-Enterprise. Then **Other network…** with a Join button: the
+  dialog for WPA2/WPA3 personal, a sign-in form (user name, password, the
+  server domain, PEAP or TTLS, and a **Don't check the server** switch) for
+  WPA-Enterprise. The server's certificate must chain to a system CA and
+  match the domain. With no domain the form does not join until the switch
+  is on; then the message warns that a nearby access point with the same
+  name could capture the sign-in. Then **Other network…** with a Join button: the
   name and its security (WPA2, WPA3, Enterprise, None), then the password
   or sign-in.
 - **Ask to join new networks** (switch) and **Known networks** (count).
@@ -272,7 +275,10 @@ and where it matters, how the setting saves energy.
 ### Keyboard
 - **Layout**, **Key repeat rate**, **Delay until repeat**.
 - **Caps Lock key** (Caps Lock, Escape, Control) and **Right Alt acts as
-  Super**.
+  Super** (`right_alt_super`: Automatic, Always, Never). Automatic, the
+  default, makes it Super only when no configured layout uses Right Alt as
+  AltGr (Level 3 or 5), so UK, German, Polish and other typists keep `€`,
+  `ł`, `ą` and the rest.
 - **Input method** (`input_method`: Automatic, Fcitx5, IBus, None), **In
   use** (the engine Automatic found, or none installed: only emoji and
   symbols), and **Languages and engines: Open…**, which starts the

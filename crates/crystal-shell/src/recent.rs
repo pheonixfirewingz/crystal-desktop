@@ -1,6 +1,7 @@
 //! Recently opened files for Start: the freedesktop `recently-used.xbel`
 //! list, read only when Start opens and bounded to the newest few entries.
 
+use crystal_sys::dirs::home;
 use crystal_ui::icon::IconName;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -57,10 +58,6 @@ impl RecentFile {
     }
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
 /// The folder name shown under a file ("Home", "Documents").
 pub fn folder_label(path: &Path) -> String {
     let home = home();
@@ -97,10 +94,7 @@ pub fn recent_files() -> Vec<RecentFile> {
             entry(home.join("Pictures/aurora.png"), false),
         ];
     }
-    let Some(list) = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home().map(|home| home.join(".local/share")))
-        .map(|data| data.join("recently-used.xbel"))
+    let Some(list) = crystal_sys::dirs::data_home().map(|data| data.join("recently-used.xbel"))
     else {
         return Vec::new();
     };
@@ -160,12 +154,12 @@ fn parse_xbel(contents: &str) -> Vec<PathBuf> {
         let Some(path) = attribute("href").and_then(|href| {
             unescape_xml(&href)
                 .strip_prefix("file://")
-                .map(percent_decode)
+                .and_then(crystal_ui::dnd::percent_decode)
         }) else {
             continue;
         };
         let modified = attribute("modified").unwrap_or_default();
-        let path = PathBuf::from(path);
+        let path = crystal_sys::fs::path_from_bytes(path);
         if let Some(existing) = entries.iter_mut().find(|(_, known)| *known == path) {
             existing.0 = existing.0.clone().max(modified);
         } else {
@@ -185,26 +179,6 @@ fn unescape_xml(value: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(byte) = value
-                .get(index + 1..index + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        {
-            out.push(byte);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

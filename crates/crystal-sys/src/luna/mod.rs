@@ -70,6 +70,18 @@ pub mod fs {
         luna_gap!("POSIX execute permission bits reported through std::fs::Metadata")
     }
 
+    pub fn device_id(metadata: &std::fs::Metadata) -> u64 {
+        luna_gap!("the volume identifier reported through std::fs::Metadata (st_dev)")
+    }
+
+    pub fn owner_id(metadata: &std::fs::Metadata) -> u32 {
+        luna_gap!("object owner reported through std::fs::Metadata")
+    }
+
+    pub fn mode_bits(metadata: &std::fs::Metadata) -> u32 {
+        luna_gap!("POSIX permission, setuid and sticky bits reported through std::fs::Metadata")
+    }
+
     pub fn is_root_owned_and_protected(metadata: &std::fs::Metadata) -> bool {
         luna_gap!("object owner and POSIX write bits reported through std::fs::Metadata")
     }
@@ -323,6 +335,13 @@ pub mod process {
         luna_gap!("TASK_CREATE(SPAWN_PROCESS, INHERIT_HANDLES) with a DUPLICATE_TO descriptor map")
     }
 
+    pub fn spawn_confined(
+        command: &mut Command,
+        limits: crate::process::Confinement,
+    ) -> io::Result<Child> {
+        luna_gap!("TASK_CREATE(SPAWN_PROCESS) with resource limits, no capabilities and no network")
+    }
+
     pub fn user_id() -> u32 {
         luna_gap!("OBJECT_QUERY(Handle::SELF, TASK_CREDENTIALS).uid")
     }
@@ -347,6 +366,10 @@ pub mod process {
 
     pub fn prefer_efficiency_cores() -> io::Result<bool> {
         luna_gap!("setting task CPU affinity to efficiency cores")
+    }
+
+    pub fn raise_open_file_limit() -> io::Result<u64> {
+        luna_gap!("per-task descriptor limit query and raise")
     }
 
     pub fn set_timer_slack(slack: std::time::Duration) -> io::Result<()> {
@@ -834,8 +857,16 @@ pub mod drm {
 pub mod input {
     use crate::input::{AbsRange, InputConfig, KeyboardLeds, RawInputEvent, SeatEvent};
     use std::io;
-    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
     use std::path::Path;
+
+    pub fn open_seat_device(path: &Path) -> io::Result<OwnedFd> {
+        luna_gap!("opening a seat input device for a session broker")
+    }
+
+    pub fn revoke_device(fd: BorrowedFd<'_>) -> io::Result<()> {
+        luna_gap!("revoking a handed-out input device handle")
+    }
 
     pub struct InputSession {
         _private: (),
@@ -936,6 +967,26 @@ pub mod input {
 pub mod vt {
     use std::io;
 
+    pub struct ActiveVtWatch {
+        _private: (),
+    }
+
+    impl ActiveVtWatch {
+        pub fn open() -> io::Result<Self> {
+            luna_gap!("a pollable notification of the session on screen")
+        }
+
+        pub fn active(&mut self) -> io::Result<u16> {
+            luna_gap!("the session on screen")
+        }
+    }
+
+    impl std::os::fd::AsFd for ActiveVtWatch {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a pollable notification of the session on screen")
+        }
+    }
+
     pub struct Console {
         _private: (),
     }
@@ -1031,13 +1082,20 @@ pub mod system {
     }
 }
 
-pub mod auth {
+pub mod users {
+    use crate::users::{Group, User};
     use std::io;
-    pub fn current_username() -> io::Result<String> {
-        luna_gap!("current login username")
+    pub fn by_name(_name: &str) -> io::Result<User> {
+        luna_gap!("a user database lookup by name, with the user's groups")
     }
-    pub fn verify_password(_username: &str, _password: &str) -> io::Result<bool> {
-        luna_gap!("user password verification for screen lock")
+    pub fn by_uid(_uid: u32) -> io::Result<User> {
+        luna_gap!("a user database lookup by user ID, with the user's groups")
+    }
+    pub fn list(_keep: &mut dyn FnMut(&User) -> bool, _limit: usize) -> Vec<User> {
+        luna_gap!("listing the user database's accounts")
+    }
+    pub fn group(_name: &str) -> io::Result<Group> {
+        luna_gap!("a group database lookup by name")
     }
 }
 
@@ -1449,6 +1507,10 @@ pub mod xkb {
         pub fn key_utf8(&self, _evdev_key: u32) -> Option<String> {
             luna_gap!("XKB UTF-8 key lookup")
         }
+
+        pub fn key_level_char(&self, _evdev_key: u32, _layout: u32, _level: u32) -> Option<char> {
+            luna_gap!("XKB per-layout key lookup")
+        }
     }
 
     impl ComposeState {
@@ -1510,15 +1572,12 @@ pub mod session {
         }
     }
 
-    pub fn user(name: &str) -> io::Result<User> {
-        luna_gap!("a user database lookup")
-    }
-
     pub fn spawn(
         user: &User,
         tty: &Path,
         env: &[(String, String)],
         argv: &[String],
+        inherit: Option<std::os::fd::BorrowedFd<'_>>,
     ) -> io::Result<Child> {
         luna_gap!("TASK_CREATE with credentials, a session, and a controlling terminal")
     }

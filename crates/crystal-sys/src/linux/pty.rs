@@ -79,6 +79,7 @@ impl Pty {
             command.pre_exec(move || {
                 super::process::reset_signal_mask();
                 super::process::reset_cpu_affinity();
+                super::process::reset_open_file_limit();
                 let dfl = ffi::KernelSigaction {
                     sa_handler: ffi::SIG_DFL,
                     sa_flags: 0,

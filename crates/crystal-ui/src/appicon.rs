@@ -43,20 +43,19 @@ impl PartialEq for AppLogo {
 /// The base directories icon themes live in (the XDG icon theme spec).
 fn icon_bases() -> Vec<PathBuf> {
     let mut bases = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crystal_sys::dirs::home();
     if let Some(home) = &home {
         bases.push(home.join(".icons"));
     }
-    match std::env::var_os("XDG_DATA_HOME") {
-        Some(data) => bases.push(PathBuf::from(data).join("icons")),
-        None => bases.extend(home.as_ref().map(|home| home.join(".local/share/icons"))),
-    }
+    bases.extend(crystal_sys::dirs::data_home().map(|data| data.join("icons")));
     if let Some(home) = &home {
         bases.push(home.join(".local/share/flatpak/exports/share/icons"));
     }
-    let data_dirs =
-        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    bases.extend(std::env::split_paths(&data_dirs).map(|dir| dir.join("icons")));
+    bases.extend(
+        crystal_sys::dirs::data_dirs()
+            .into_iter()
+            .map(|dir| dir.join("icons")),
+    );
     let system_flatpak = PathBuf::from("/var/lib/flatpak/exports/share/icons");
     if !bases.contains(&system_flatpak) {
         bases.push(system_flatpak);
@@ -111,11 +110,6 @@ fn other_themes(base: &Path) -> Vec<PathBuf> {
     }
     themes.sort();
     themes
-}
-
-/// The PNG (or explicit `.ico`) file for `icon` (an `Icon=` value), if there is one.
-pub fn find_png(icon: &str) -> Option<PathBuf> {
-    find_png_in(icon, &icon_bases())
 }
 
 fn find_png_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
@@ -365,32 +359,13 @@ fn read_bounded_string(path: &Path, limit: u64) -> Option<String> {
 }
 
 fn parse_flatpakref_icon(contents: &str) -> (Option<&str>, Option<&str>) {
-    let mut in_ref = false;
-    let mut name = None;
-    let mut icon = None;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_ref = line == "[Flatpak Ref]";
-            continue;
-        }
-        if !in_ref || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        if value.is_empty() {
-            continue;
-        }
-        match key.trim() {
-            "Name" => name = Some(value),
-            "Icon" => icon = Some(value),
-            _ => {}
-        }
-    }
-    (name, icon)
+    let value = |wanted: &str| {
+        crystal_config::desktop_entry::group(contents, "Flatpak Ref")
+            .filter(|&(key, value)| key == wanted && !value.is_empty())
+            .map(|(_, value)| value)
+            .last()
+    };
+    (value("Name"), value("Icon"))
 }
 
 /// Decodes an ARGB32 network-byte-order (big-endian `[a, r, g, b]`) pixmap
@@ -444,14 +419,23 @@ fn from_file(path: &Path) -> Option<AppLogo> {
 /// installed. Returns `None` cleanly if `rsvg-convert` is unavailable.
 fn from_svg_file(path: &Path) -> Option<AppLogo> {
     let size = LOGO_PIXELS.to_string();
-    let mut child = Command::new("rsvg-convert")
-        .args(["-w", &size, "-h", &size, "--keep-aspect-ratio"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
+    logo_from_helper(
+        Command::new("rsvg-convert")
+            .args(["-w", &size, "-h", &size, "--keep-aspect-ratio"])
+            .arg(path),
+    )
+}
+
+/// Runs `command` and decodes the image it writes to stdout, or `None`
+/// when it fails, is missing, or writes more than [`MAX_ICON_BYTES`].
+fn logo_from_helper(command: &mut Command) -> Option<AppLogo> {
+    let mut child = crystal_sys::process::spawn(
+        command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped()),
+    )
+    .ok()?;
     let mut bytes = Vec::new();
     let stdout = child.stdout.take()?;
     let read_ok = stdout
@@ -900,28 +884,14 @@ fn from_appimage(path: &Path) -> Option<AppLogo> {
 }
 
 fn unsquashfs_cat_logo(path: &Path, offset: u64, member: &str) -> Option<AppLogo> {
-    let mut child = Command::new("unsquashfs")
-        .arg("-o")
-        .arg(offset.to_string())
-        .arg("-cat")
-        .arg(path)
-        .arg(member)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let mut bytes = Vec::new();
-    let stdout = child.stdout.take()?;
-    let read_ok = stdout
-        .take(MAX_ICON_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .is_ok();
-    let status = child.wait().ok()?;
-    if !read_ok || !status.success() || bytes.len() > MAX_ICON_BYTES {
-        return None;
-    }
-    from_bytes(&bytes)
+    logo_from_helper(
+        Command::new("unsquashfs")
+            .arg("-o")
+            .arg(offset.to_string())
+            .arg("-cat")
+            .arg(path)
+            .arg(member),
+    )
 }
 
 fn unsquashfs_symlink_target(path: &Path, offset: u64, member: &str) -> Option<String> {
@@ -997,13 +967,7 @@ pub fn from_appdir(appdir: &Path) -> Option<AppLogo> {
 /// Directory holding persisted logos for pinned taskbar items and desktop
 /// programs (`$XDG_DATA_HOME/crystal/pin-logos`).
 pub fn pin_logo_cache_dir() -> Option<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-        })?;
-    Some(data_home.join("crystal/pin-logos"))
+    Some(crystal_sys::dirs::data_home()?.join("crystal/pin-logos"))
 }
 
 /// Stable cache file path for a pinned taskbar app's or desktop program's logo

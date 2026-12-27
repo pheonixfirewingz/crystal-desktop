@@ -2,6 +2,7 @@
 //! can start (`wayland-sessions`), what it remembers between logins, and the
 //! people it lists.
 
+use crystal_config::desktop_entry::DesktopEntry;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG: &str = "/etc/crystal/greeter.conf";
@@ -118,66 +119,14 @@ pub struct Session {
     pub desktop_names: String,
 }
 
-/// Splits a desktop entry `Exec` line into words, dropping field codes.
-pub fn exec_words(exec: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let (mut quoted, mut escaped, mut any) = (false, false, false);
-    for c in exec.chars() {
-        if escaped {
-            word.push(c);
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == '"' {
-            quoted = !quoted;
-            any = true;
-        } else if c.is_whitespace() && !quoted {
-            if any || !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-            any = false;
-        } else {
-            word.push(c);
-        }
-    }
-    if any || !word.is_empty() {
-        words.push(word);
-    }
-    words
-        .into_iter()
-        .filter(|word| !(word.len() == 2 && word.starts_with('%')))
-        .collect()
-}
-
 pub fn parse_session(id: &str, text: &str) -> Option<Session> {
-    let (mut name, mut exec, mut names, mut hidden, mut in_entry) =
-        (None, None, String::new(), false, false);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("Name=") {
-            name.get_or_insert_with(|| value.to_owned());
-        } else if let Some(value) = line.strip_prefix("Exec=") {
-            exec = Some(exec_words(value));
-        } else if let Some(value) = line.strip_prefix("DesktopNames=") {
-            names = value.trim_end_matches(';').replace(';', ":");
-        } else if line == "Hidden=true" || line == "NoDisplay=true" {
-            hidden = true;
-        }
-    }
-    let exec = exec.filter(|words| !words.is_empty())?;
-    (!hidden).then(|| Session {
+    let entry = DesktopEntry::parse(text)?;
+    let exec = entry.command()?;
+    (!entry.is_hidden()).then(|| Session {
         id: id.to_owned(),
-        name: name.unwrap_or_else(|| id.to_owned()),
+        name: entry.name.unwrap_or_else(|| id.to_owned()),
         exec,
-        desktop_names: names,
+        desktop_names: entry.desktop_names.join(":"),
     })
 }
 
@@ -274,58 +223,33 @@ pub struct Person {
     pub avatar: Option<PathBuf>,
 }
 
-/// People's accounts in `passwd` text, in the `login.defs` UID range, with
-/// a login shell, by name.
-pub fn people(passwd: &str, login_defs: &str) -> Vec<Person> {
-    let value = |key: &str, default: u32| {
-        values_ws(login_defs)
-            .filter(|(k, _)| *k == key)
-            .filter_map(|(_, v)| v.parse().ok())
-            .next_back()
-            .unwrap_or(default)
-    };
-    let (low, high) = (value("UID_MIN", 1000), value("UID_MAX", 60000));
-    let mut people: Vec<Person> = passwd
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split(':').collect();
-            let [user, _, uid, _, gecos, home, shell] = fields[..] else {
-                return None;
-            };
-            let uid: u32 = uid.parse().ok()?;
-            let nologin = shell.ends_with("/nologin") || shell.ends_with("/false");
-            ((low..=high).contains(&uid) && !nologin && valid_user(user)).then(|| {
-                let name = gecos.split(',').next().unwrap_or_default().trim();
-                let home_path = (!home.is_empty()).then(|| Path::new(home));
-                Person {
-                    user: user.to_owned(),
-                    name: if name.is_empty() {
-                        user.to_owned()
-                    } else {
-                        name.to_owned()
-                    },
-                    // Stat only: the root daemon must not open users' files here.
-                    avatar: crystal_config::avatar_candidates(user, home_path)
-                        .into_iter()
-                        .next(),
-                }
-            })
+/// Most people the login screen lists.
+const MAX_PEOPLE: usize = 64;
+
+/// People's accounts ([`crystal_sys::users::people`]) with a valid login
+/// name, by name.
+pub fn people() -> Vec<Person> {
+    people_from(crystal_sys::users::people(MAX_PEOPLE))
+}
+
+fn people_from(users: Vec<crystal_sys::users::User>) -> Vec<Person> {
+    let mut people: Vec<Person> = users
+        .into_iter()
+        .filter(|user| valid_user(&user.name))
+        .map(|user| {
+            let home = (!user.home.as_os_str().is_empty()).then_some(user.home.as_path());
+            Person {
+                name: user.display_name().to_owned(),
+                // Stat only: the root daemon must not open users' files here.
+                avatar: crystal_config::avatar_candidates(&user.name, home)
+                    .into_iter()
+                    .next(),
+                user: user.name,
+            }
         })
-        .take(64)
         .collect();
     people.sort_by_key(|person| person.name.to_lowercase());
     people
-}
-
-fn values_ws(text: &str) -> impl DoubleEndedIterator<Item = (&str, &str)> {
-    text.lines()
-        .filter_map(|line| line.split('#').next())
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            Some((words.next()?, words.next()?))
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
 }
 
 #[cfg(test)]
@@ -354,8 +278,12 @@ mod tests {
         .unwrap();
         assert_eq!(session.exec, ["/home/ada/.local/bin/crystal-session"]);
         assert_eq!(session.desktop_names, "Crystal");
-        assert_eq!(exec_words("sh -c 'x y'"), ["sh", "-c", "'x", "y'"]);
-        assert_eq!(exec_words(r#"run "a b" c\ d"#), ["run", "a b", "c d"]);
+        let session = parse_session(
+            "sway",
+            "[Desktop Entry]\nName=Sway\nExec=sh -c 'x y' \"a b\" c\\\\ d\n",
+        )
+        .unwrap();
+        assert_eq!(session.exec, ["sh", "-c", "x y", "a b", "c d"]);
         assert!(parse_session("x", "[Desktop Entry]\nName=X\n").is_none());
     }
 
@@ -372,11 +300,20 @@ mod tests {
 
     #[test]
     fn lists_people() {
-        let people = people(
-            "root:x:0:0::/root:/bin/bash\nzoe:x:1001:1001:Zoë Ng:/home/zoe:/bin/zsh\n\
-             ada:x:1000:1000::/home/ada:/bin/bash\nsvc:x:1002:1002::/:/usr/bin/nologin\n",
-            "UID_MIN 1000\n",
-        );
+        let user = |name: &str, gecos: &str| crystal_sys::users::User {
+            name: name.into(),
+            uid: 1000,
+            gid: 1000,
+            gecos: gecos.into(),
+            home: format!("/home/{name}").into(),
+            shell: "/bin/bash".into(),
+            groups: vec![1000],
+        };
+        let people = people_from(vec![
+            user("zoe", "Zoë Ng,,,"),
+            user("ada", ""),
+            user("-x", ""),
+        ]);
         let names: Vec<&str> = people.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["ada", "Zoë Ng"]);
     }

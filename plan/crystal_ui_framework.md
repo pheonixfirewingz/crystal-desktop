@@ -33,6 +33,7 @@ memory rules come from `CLAUDE.md` and override everything here.
 ```
 crates/crystal-ui/
   src/lib.rs         App trait, run loop, window
+  src/config.rs      the session configuration the runner follows
   src/client.rs      Wayland client: one connection, many surfaces
   src/geom.rs        Rect, Size, Insets, logical/physical scale
   src/tree.rs        retained widget tree, stable ids, dirty flags
@@ -46,7 +47,9 @@ crates/crystal-ui/
                      compositor's window frames)
   src/a11y.rs        semantics and accessibility export
   src/widgets/       one file per widget family
-  src/dnd.rs         drag-and-drop (text/uri-list)
+  src/dnd.rs         drag-and-drop (text/uri-list), file:// URIs,
+                     percent escapes, shell quoting
+  src/format.rs      byte sizes, file names, natural name order
   src/gpu.rs         GPU-drawn surfaces for apps that need them
   src/task.rs        background jobs on short-lived threads
   src/apps.rs        installed apps (desktop entries)
@@ -56,9 +59,10 @@ crates/crystal-ui/
   src/userdirs.rs    XDG user directories
   src/wallpaper.rs   the built-in wallpapers
   src/sound.rs       event sounds
-  src/dbus.rs, dbus/ D-Bus wire support and clients (BlueZ,
-                     NetworkManager, power modes, logind and other
-                     system services)
+  src/dbus.rs, dbus/ D-Bus: one connection and wire format (dbus/bus.rs),
+                     the notification service on it, and clients
+                     (BlueZ, NetworkManager, power modes, logind and
+                     other system services)
   src/pulse.rs       PulseAudio native-protocol client
   src/pipewire.rs    PipeWire native-protocol client
   src/ipp.rs         IPP client for CUPS
@@ -83,23 +87,66 @@ loop {
   Apps register their own descriptors (a PTY, inotify, netlink) through
   `App::sources()`.
 - The only timer is the earliest deadline among running animations,
-  banner/long-press timers the app owns, and app deadlines. With no
-  deadline, the loop sleeps with no timeout.
+  banner/long-press timers the app owns, the focused field's caret blink,
+  and app deadlines. With no deadline, the loop sleeps with no timeout.
 - Rendering waits for the compositor's frame callback, so a hidden or
   unchanged window draws nothing.
+- `run_with_options` returns large freed allocations to the system
+  (`crystal_sys::process::return_large_allocations`), so an app's `main`
+  does not.
 
 ```rust
 pub trait App {
     type Msg;
     fn view(&self, cx: &mut ViewCx<Self::Msg>) -> Node;  // build or diff the tree
     fn update(&mut self, msg: Self::Msg, cx: &mut UpdateCx) -> Redraw;
-    fn sources(&self) -> &[Source] { &[] }                // extra fds to poll
+    fn sources(&self) -> SourceSet<'_>;                   // extra fds to poll
+    fn on_config(&mut self, config: &Settings, cx: &mut UpdateCx) -> Redraw;
+    fn on_config_error(&mut self, error: &ConfigError, cx: &mut UpdateCx) -> Redraw;
+    fn accepts_files(&self) -> bool;                      // false
+    fn on_files(&mut self, paths: Vec<PathBuf>, cx: &mut UpdateCx) -> Redraw;
+    // … and the other hooks, each with a default
 }
 ```
 
 `view` runs only when the app reports a change. Its result is diffed
 against the retained tree by widget id, so only nodes that really changed
 are marked dirty.
+
+### What the runner does for every app
+
+- **Configuration.** An app passes a `config::Settings` in
+  `RunOptions::config` (`Settings::open()` for the session file). The
+  runner watches the file in its own poll set, reloads it, and applies
+  the shared preferences to every surface, including ones opened later:
+  text size, bold text, reduced transparency, the double-click time, and
+  the motion policy. Then it calls `App::on_config` once right after
+  `init` and again after every change. A change is a reload that differs,
+  a damaged file that parses again, or a `Settings::save` (or `reload`)
+  through any clone of the handle, which the runner sees after the
+  current callback without waiting for the file watch. A file that no
+  longer parses calls `App::on_config_error` and keeps the last valid
+  configuration; `Settings::file_is_valid` says whether the file parsed
+  when last read or written. Apps keep a clone of the
+  `Settings` to read or save it later; clones share one store and one
+  `Arc<Config>`. Without `RunOptions::config` (the greeter, capture,
+  tests) the runner reads no file.
+- **Motion.** `config::animations_disabled()` is the only reader of
+  `CRYSTAL_DISABLE_ANIMATIONS` and `--no-animations`.
+  `config::motion_policy` combines it with `animations` and power saver;
+  apps that run their own tweens take the policy from
+  `Settings::motion_policy`. While motion is off, carets do not blink.
+- **Caret blink.** The runner ticks the focused field (the one last
+  given `set_focus(true)`) itself. It blinks for 10 s after the last
+  input, then stays on; with no focused field, or with motion off, there
+  is no blink deadline.
+- **Dropped files.** An app whose `accepts_files` is true gets
+  `text/uri-list` drags accepted for it, an accent outline around its
+  primary surface while one hovers, and the dropped paths in
+  `on_files`. The outline is a border on a panel that always wraps the
+  primary view, so a hover repaints only the border. The `on_drag_*`
+  and `on_drop` hooks stay for apps with their own drag and drop
+  (Lattice).
 
 ## GPU content
 
@@ -173,6 +220,15 @@ anything themselves.
   come from the font's `tnum` alternates where present.
 - Editing (`TextField`, `TextArea`): caret, selection, clipboard through
   `crystal-ui::client`, word and line motion, undo for the last 100 edits.
+  A password field (`TextField::password`) keeps no undo history, takes
+  no composed text even while shown, and zeroes every buffer it frees;
+  `take_secret` moves its text into a `SecretString` without a copy.
+  `node_with(fn(EditorPointer) -> Msg)` builds an editor's node with one
+  message for presses and drags (and, multi-line only, the wheel).
+  `FieldBox` draws a single-line field's box: the `Window2` fill, an
+  `Edge` border that turns `Accent` while focused, an optional leading
+  icon, and a placeholder while the field is empty (`prompt_field` uses
+  it).
 
 ## Icons
 
@@ -198,7 +254,8 @@ Built in the order the apps need them:
 | Containers | Group (bubble), Row with label/value/control, Footnote, Card, Hero | Refract |
 | Inputs | Switch, Slider, Select (popup list), Segmented, RadioCards, TextField, TextArea, Swatches | Refract, Beryl |
 | Data | Grid view, List view, SubGroup header (Windows 11 style, collapsible), Gauge, UsageBar, SegmentedBar, SignalBars | Lattice, Refract |
-| Navigation | Sidebar, Toolbar (back/forward, title), Breadcrumb, Tabs (pills and attached), Drawer, PushStack (iOS list → detail) | Lattice, Refract |
+| Navigation | Sidebar, Toolbar (back/forward, title), Breadcrumb, Tabs (pills and attached) and the TabSet model, Drawer, PushStack (iOS list → detail) | Lattice, Refract |
+| Find | FindBar (query, `n / m` count, previous/next/close, optional replace row) | Beryl, Onyx |
 | Overlays | ContextMenu (strip + rows + flyouts), ActionSheet, Popover, Dialog (Properties), Tooltip, Toast/OSD | Lattice |
 | Choosers | FileChooser (Places, breadcrumb, filtered list, image preview), Thumbnail | Refract |
 | Feedback | Focus ring, scroll bars that auto-hide, pressed and hover states | all |
@@ -219,6 +276,29 @@ pub struct Action { label, icon, shortcut, checked, disabled, danger, in_strip, 
   grouped rows, and a separate Cancel. Submenus push with a back row.
 - Long-press (480ms, 8px slop) opens the compact form. The tap that follows
   is swallowed.
+- `MenuState` holds the open menu; the app keeps it as an overlay layer
+  over its view, sends `MenuEvent`s back to it, and acts on the
+  `MenuResult`. The menu is laid out inside the window: it moves to stay
+  in view and scrolls when the window is shorter than it.
+
+### Tabs and find
+
+- `TabSet<T>` holds an app's open tabs: at least one, at most a limit,
+  the active one, and the hovered one. It derefs to a slice, so only
+  `open` and `close` change the count; both keep the active index on the
+  right tab and drop the hover. Closing the last tab is the app's choice
+  (Onyx quits, Beryl opens a fresh scratch tab, Lattice keeps it).
+  `switch_key` maps Ctrl+Tab and Ctrl+PageDown to the next tab and
+  Ctrl+Shift+Tab and Ctrl+PageUp to the previous one. Apps draw the strip
+  with `Tabs`.
+- `FindBar<M>` holds a find bar's query and replace `TextField`s, whether
+  the replace row and match case are on, and the app's matches of any
+  type `M` with the active one. The app finds the matches; the bar steps
+  through them with wrap-around, shows `n / m`, and maps Escape (close),
+  Enter and Shift+Enter (next, previous), Enter in the replace field, and
+  Tab between the fields (`FindBar::key`). `FindBar::view` adds the
+  match-case chip and replace row when asked; `inline` draws it on the
+  window's own glass (Onyx) instead of a panel layer.
 
 ### Navigation patterns
 
@@ -239,9 +319,10 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
 
 - Writes go to a same-directory temporary file, then fsync, atomic rename,
   and a parent-directory fsync.
-- Readers watch the file with inotify and apply changes live. A malformed
-  edit keeps the last valid configuration and shows a configuration-error
-  notification.
+- Readers watch the file with inotify and apply changes live (apps
+  through the runner, see "What the runner does for every app"). A
+  malformed edit keeps the last valid configuration and shows a
+  configuration-error notification.
 - `crystal-refract` flags edit the same store for scripts and tests, for
   example `--accent '#00d4ff' --blur 12`, `--banner-seconds 8`,
   `--notifications crystal.onyx off`, or `--night-light on`.
@@ -259,8 +340,9 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
 - Only the motions in the spec's motion table, all with one ease-out curve.
   Each animation is a deadline the loop wakes for. When the last one ends,
   the loop sleeps again.
-- `reduce_motion`, power saver, and the `animations` config set every
-  duration to zero.
+- `reduce_motion`, power saver, the `animations` config,
+  `CRYSTAL_DISABLE_ANIMATIONS`, and `--no-animations` set every duration
+  to zero. The runner applies the policy to every surface itself.
 
 ## Accessibility and input
 
@@ -268,12 +350,20 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
   Arrow keys move within lists, menus, and grids.
 - Keyboard shortcuts are declared per window and shown in menus. Global
   shortcuts (Super) belong to the compositor, never to apps.
+- Letter and digit shortcuts match `KeyEvent::shortcut`, the base-level
+  character of the active XKB layout, not the key's US position: Ctrl+Z is
+  the key marked Z on QWERTZ and AZERTY alike. A key whose active layout is
+  not Latin (Cyrillic, Greek) uses the first configured Latin layout, then
+  the US position, as GTK and Qt do; a digit-row key whose base level is a
+  symbol (AZERTY) gives its digit. With Ctrl or Alt held, `mapped` follows
+  the same rule, so terminals send the layout's control characters.
+  Function and navigation keys still match by position.
 - Text size and bold text from Refract › Accessibility scale the type
   tokens.
 - **Composed input and the emoji picker** (`zwp_text_input_v3`): the
   focused `TextArea` or `TextField` (the one last given `set_focus(true)`
   or typed into) is enabled with its caret, its text around the caret, and
-  its kind (multiline; masked fields are passwords and share no text).
+  its kind (multiline; password fields, shown or not, share no text).
   The input method's committed text reaches the app as typed characters
   through `on_key` (deletions as Backspace and Delete), so the app's own
   change handling runs; composed text is drawn underlined at the caret.
@@ -300,8 +390,8 @@ app side.
   The shared builders set it on menus (`Menu`, `MenuItem`), tabs (`TabList`,
   `Tab`), dialogs and prompts (`Dialog`), the scrim (`Dismiss`), switches,
   and toggle tiles (`Toggle`).
-- `Sensitivity::Secret` applies to the whole subtree, and a masked
-  `TextField` is secret automatically. A secret node exports its role, its
+- `Sensitivity::Secret` applies to the whole subtree, and a password
+  `TextField` is secret automatically, also while shown. A secret node exports its role, its
   explicit `Semantics::label`, and its flags. Its widget text is never read
   into a `String`. `Private` is flagged for the compositor to enforce.
 - `CustomWidget::describe` (default `None`) gives a custom widget a label.

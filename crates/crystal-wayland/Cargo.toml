@@ -8,6 +8,9 @@ license.workspace = true
 [dependencies]
 crystal-sys = { path = "../crystal-sys" }
 
+[dev-dependencies]
+crystal-protocol-gen = { path = "../crystal-protocol-gen" }
+
 [lints]
 workspace = true
 

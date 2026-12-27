@@ -1,9 +1,11 @@
 //! Direct DRM/KMS + evdev backend: Crystal as the session on a Linux VT.
 //!
 //! Start `crystal-comp --backend drm` from a text-console login. The user
-//! needs access to `/dev/dri/card*` and `/dev/input/event*`: logind's seat
-//! ACLs for the active session (`session/71-crystal-input.rules` adds input
-//! devices to them), or the `video` and `input` groups. No root, seatd, or
+//! needs access to `/dev/dri/card*` (logind's seat ACL, or the `video`
+//! group) and to input devices: under crystal-greeter they come from the
+//! session's root worker (`crystal_sys::input::use_device_broker`), which
+//! revokes them on a VT switch; otherwise from the seat ACL
+//! (`session/71-crystal-input.rules`) or the `input` group. No seatd or
 //! logind API is used.
 //!
 //! Energy rules this backend follows:
@@ -559,7 +561,8 @@ impl DrmBackend {
         if no_devices {
             eprintln!(
                 "crystal-drm: no readable keyboard or pointer under {INPUT_DIRECTORY}; \
-                 add the user to the `input` group"
+                 crystal-greeter hands them over, other display managers need \
+                 session/71-crystal-input.rules"
             );
         }
         // Clients implement repeat themselves; 25 Hz after 600 ms.

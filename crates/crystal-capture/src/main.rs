@@ -1,7 +1,10 @@
 //! `crystal-capture`: the only program the compositor gives screen pixels
-//! to (`crystal_capture_v1`, offered only to this executable when it is a
-//! root-owned install next to `crystal-comp`). It asks the user before
-//! every capture and never remembers the answer.
+//! to. `crystal_capture_v1` is offered only on the connection the
+//! compositor passes as descriptor 3 (`CRYSTAL_CAPTURE_FD`) when it starts
+//! this executable itself, from the root-owned install next to
+//! `crystal-comp` with an allowlisted environment. Started any other way it
+//! only asks the compositor to start one (`launch`). It asks the user
+//! before every capture and never remembers the answer.
 //!
 //! ```text
 //! crystal-capture            screenshot: screen, window, or region, with a delay;
@@ -12,6 +15,7 @@
 //! ```
 
 mod grab;
+mod launch;
 mod portal;
 mod record;
 mod stream;
@@ -23,7 +27,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 use ui::{Area, Delivery, Editor, Mode, Outcome, Prompt, Request};
 
-/// Time for the compositor to show a frame without the prompt in it.
+/// Time for the compositor to show a frame without the prompt in it. It is
+/// waited out in one blocking wait, not in a poll set: nothing of this
+/// process may reach the screen before the grab (a second portal call's
+/// prompt would land in the frame), and the prompt and the editor block the
+/// same thread for far longer anyway.
 const SETTLE: Duration = Duration::from_millis(350);
 
 /// The local time as `YYYY-MM-DD HH-MM-SS`, for file names.
@@ -41,9 +49,9 @@ fn local_stamp() -> String {
 /// The directory in `env`, else `fallback` under `$HOME`, else `.`.
 fn user_dir(env: &str, fallback: &str) -> PathBuf {
     std::env::var_os(env)
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(fallback)))
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| crystal_sys::dirs::home().map(|home| home.join(fallback)))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -161,15 +169,29 @@ fn screenshot() -> std::io::Result<()> {
 fn main() -> ExitCode {
     let _ = crystal_sys::process::return_large_allocations();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
-        None => screenshot(),
-        Some("--record") => record::run(),
-        Some("--portal") => portal::run(),
+    let mode = match args.first().map(String::as_str) {
+        None => Ok(launch::Mode::Screenshot),
+        Some("--record") => Ok(launch::Mode::Record),
+        Some("--portal") => Ok(launch::Mode::Portal),
         Some(other) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("unknown argument {other}"),
         )),
     };
+    // Only the compositor's own start carries its connection; any other
+    // start asks the compositor for one and exits.
+    let from_compositor = std::env::var("CRYSTAL_CAPTURE_FD").as_deref() == Ok("3");
+    let result = mode.and_then(|mode| {
+        if !from_compositor {
+            return launch::run(mode);
+        }
+        grab::take_root()?;
+        match mode {
+            launch::Mode::Screenshot => screenshot(),
+            launch::Mode::Record => record::run(),
+            launch::Mode::Portal => portal::run(),
+        }
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -34,12 +34,14 @@ pub fn value<M>(value: impl Into<String>) -> Node<M> {
     )
 }
 
+/// A labelled row; a switch or slider in it is named by `label` for
+/// assistive technology ([`Node::named`]).
 pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
     Node::row(
         Row::new(vec![
             Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true)))
                 .grow(1.0),
-            control,
+            control.named(label),
         ])
         .with_align(Align::Center)
         .with_gap(10.0),
@@ -49,11 +51,12 @@ pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
     .fill_width()
 }
 
+/// A label over its control, named as in [`row`].
 pub fn stacked_row<M>(label: &str, control: Node<M>) -> Node<M> {
     Node::column(
         Column::new(vec![
             Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))),
-            control,
+            control.named(label),
         ])
         .with_gap(8.0),
     )
@@ -63,11 +66,9 @@ pub fn stacked_row<M>(label: &str, control: Node<M>) -> Node<M> {
 
 pub fn footnote<M>(text: &str) -> Node<M> {
     let mut node = Node::label(
-        Label::new(text).secondary().with_style(
-            TextStyle::caption()
-                .with_size(11.5)
-                .with_wrap(TextWrap::Word),
-        ),
+        Label::new(text)
+            .secondary()
+            .with_style(TextStyle::note().with_wrap(TextWrap::Word)),
     )
     .padding(Insets::xy(6.0, 0.0));
     node.layout.max_width = Some(400.0);
@@ -262,14 +263,31 @@ pub fn category<M>(
     .on_click(msg)
 }
 
-pub fn sidebar<M>(content: Node<M>) -> Node<M> {
-    Node::row(Row::new(vec![
-        Node::scroll(Scroll::vertical(content))
+/// Width of a settings-style sidebar (Refract).
+pub const SIDEBAR_WIDTH: f32 = 220.0;
+
+/// A `width`-wide sidebar glass: `content` scrolls, and a vertical divider
+/// closes its trailing edge.
+pub fn sidebar<M>(content: Node<M>, width: f32) -> Node<M> {
+    sidebar_with_footer(content, None, width)
+}
+
+/// [`sidebar`] with `footer` pinned under the scrolling `content`.
+pub fn sidebar_with_footer<M>(content: Node<M>, footer: Option<Node<M>>, width: f32) -> Node<M> {
+    let scroll = Node::scroll(Scroll::vertical(content))
+        .grow(1.0)
+        .fill_height();
+    let rail = match footer {
+        Some(footer) => Node::column(Column::new(vec![scroll, footer]))
             .grow(1.0)
             .fill_height(),
+        None => scroll,
+    };
+    Node::row(Row::new(vec![
+        rail,
         Node::divider(Divider::vertical()).fill_height(),
     ]))
-    .width_px(220.0)
+    .width_px(width)
     .fill_height()
     .glass(WidgetGlass::Sidebar)
 }
@@ -587,7 +605,7 @@ impl crate::widgets::CustomWidget for WallpaperPreview {
     ) {
         let (pixels, tokens) = self.sample();
         let px = scale.to_physical_rect(rect);
-        canvas.blit_scaled_rounded(
+        canvas.blit_scaled(
             px.x,
             px.y,
             px.width,
@@ -597,6 +615,7 @@ impl crate::widgets::CustomWidget for WallpaperPreview {
             pixels,
             false,
             scale.to_physical_u32(10.0),
+            crystal_renderer::RoundCorners::All,
             None,
         );
         if !self.label.is_empty() {
@@ -765,7 +784,7 @@ pub fn detail_row<M>(
         Node::label(
             Label::new(subtitle)
                 .secondary()
-                .with_style(TextStyle::caption().with_size(11.5).with_ellipsis(true)),
+                .with_style(TextStyle::note().with_ellipsis(true)),
         ),
     ]))
     .grow(1.0);

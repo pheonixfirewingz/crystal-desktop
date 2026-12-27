@@ -145,13 +145,11 @@ pub fn apply(message: &[&str], admin: &Path) -> Option<Vec<String>> {
             None
         }
         ["setup-timezone", zone] if valid_zone(zone) => {
-            system_call(
-                "org.freedesktop.timedate1",
-                "/org/freedesktop/timedate1",
-                "org.freedesktop.timedate1",
-                "SetTimezone",
-                &[Value::str(*zone), Value::Bool(false)],
-            );
+            if let Err(error) =
+                crystal_ui::dbus::system::set_timezone_unattended(zone, Duration::from_secs(5))
+            {
+                eprintln!("crystal-greeter: setup SetTimezone: {error}");
+            }
             None
         }
         [
@@ -233,16 +231,17 @@ fn create_account(admin: &Path, account: Account<'_>) -> Result<(), String> {
         .filter(|c| !c.is_control() && *c != ':' && *c != ',')
         .take(64)
         .collect();
-    let mut child = std::process::Command::new(admin)
-        .args(["add-user", account.user, full_name.trim(), "1"])
-        // crystal-admin refuses runs that pkexec did not start. The daemon is
-        // already root, so it vouches for itself as uid 0.
-        .env("PKEXEC_UID", "0")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Cannot create the account: {error}"))?;
+    let mut child = crystal_sys::process::spawn(
+        std::process::Command::new(admin)
+            .args(["add-user", account.user, full_name.trim(), "1"])
+            // crystal-admin refuses runs that pkexec did not start. The daemon is
+            // already root, so it vouches for itself as uid 0.
+            .env("PKEXEC_UID", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .map_err(|error| format!("Cannot create the account: {error}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(account.password.as_bytes());
@@ -289,7 +288,7 @@ fn valid_face(face: &str) -> Option<PathBuf> {
 
 /// The privacy choices and keyboard as the new person's Crystal settings.
 fn write_user_config(account: &Account<'_>) {
-    let Ok(user) = crystal_sys::session::user(account.user) else {
+    let Ok(user) = crystal_sys::users::by_name(account.user) else {
         return;
     };
     let mut config = crystal_config::Config::default();
@@ -621,7 +620,7 @@ impl Setup {
         let Some(network) = self.network.and_then(|i| self.networks.get(i)).cloned() else {
             return;
         };
-        let password = self.fields[WIFI_PASSWORD].take_text();
+        let password = self.fields[WIFI_PASSWORD].take_secret();
         self.wifi_status = Some(format!("Connecting to {}…", network.ssid));
         let (wifi, waker) = (Arc::clone(&self.wifi), Arc::clone(&self.waker));
         let _ = std::thread::Builder::new()
@@ -633,7 +632,7 @@ impl Setup {
                     // `nmcli` reads the password from its arguments only;
                     // they are visible to this user's processes for the
                     // moment it runs, on a machine with no other account.
-                    command.args(["password", &password]);
+                    command.args(["password", password.as_str()]);
                 }
                 let result = command
                     .stdin(std::process::Stdio::null())
@@ -740,15 +739,18 @@ impl Setup {
                 if user.is_empty() {
                     user = suggest_user(&name);
                 }
-                let (password, confirm) =
-                    (text(&self.fields[PASSWORD]), text(&self.fields[CONFIRM]));
+                // Compared in place: no copy of either password is made.
+                let password = &self.fields[PASSWORD];
+                let empty = password.with_text(str::is_empty);
+                let same = password
+                    .with_text(|password| self.fields[CONFIRM].with_text(|c| c == password));
                 self.error = if name.trim().is_empty() {
                     Some("Enter your name".into())
                 } else if !valid_user(&user) {
                     Some("User names use lowercase letters, digits, - and _".into())
-                } else if password.is_empty() {
+                } else if empty {
                     Some("Choose a password".into())
-                } else if password != confirm {
+                } else if !same {
                     Some("The passwords do not match".into())
                 } else {
                     None
@@ -764,8 +766,8 @@ impl Setup {
                 if user.is_empty() {
                     user = suggest_user(&name);
                 }
-                let password = self.fields[PASSWORD].take_text();
-                let _ = self.fields[CONFIRM].take_text();
+                let password = self.fields[PASSWORD].take_secret();
+                drop(self.fields[CONFIRM].take_secret());
                 let face = self
                     .face
                     .and_then(|i| self.faces.get(i))
@@ -777,7 +779,7 @@ impl Setup {
                     "setup-account",
                     &user,
                     name.trim(),
-                    &password,
+                    password.as_str(),
                     &face,
                     on(self.location),
                     on(self.weather),

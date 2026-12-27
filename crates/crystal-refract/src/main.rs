@@ -12,6 +12,7 @@ mod firmware;
 mod gui;
 mod hardware;
 mod live;
+mod page_tasks;
 mod pages;
 mod power;
 mod printing;
@@ -22,8 +23,6 @@ mod thunderbolt;
 mod updates;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.as_slice() == ["--check-updates-notify"] {
         let automatic = config_path()

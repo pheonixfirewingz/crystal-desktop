@@ -8,8 +8,11 @@ fn test_shell(name: &str) -> Shell {
         std::env::temp_dir().join(format!("crystal-shell-test-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("config.json");
-    let (config, _) = ConfigStore::open_resilient(path).unwrap();
-    let config_watcher = ConfigWatcher::new(config.path()).unwrap();
+    let (mut config, _) = Settings::open_at(path).unwrap();
+    // Tests run without animations unless they turn them on.
+    let mut still = config.current().clone();
+    still.animations = false;
+    config.save(still).unwrap();
     let applied_quick = config.current().quick;
     let mut status = Status {
         network: Some("crystal-home".into()),
@@ -47,13 +50,11 @@ fn test_shell(name: &str) -> Shell {
         theme_tokens: None,
         exported_look: None,
         config,
-        config_watcher,
         apps_watcher: None,
         config_error: None,
         applied_quick,
         applied_environment: None,
         deterministic: true,
-        animations_env: false,
         system_session: false,
         a11y_reading: 0,
         apps: vec![
@@ -109,7 +110,7 @@ fn test_shell(name: &str) -> Shell {
         phone: PhoneMode::Off,
         phone_initialized: false,
         status_strip_mapped: false,
-        dock_fade: Fade::settled(1.0),
+        dock_fade: Tween::settled(1.0),
         dock_y: None,
         output: (1920, 1080),
         status,
@@ -137,10 +138,10 @@ fn test_shell(name: &str) -> Shell {
         menu: None,
         notifications: Notifications::default(),
         banner_mapped: false,
-        banner_fade: Fade::settled(0.0),
+        banner_fade: Tween::settled(0.0),
         osd: None,
         osd_mapped: false,
-        osd_fade: Fade::settled(0.0),
+        osd_fade: Tween::settled(0.0),
         unsaved_volume: None,
         unsaved_brightness: None,
         notification_rx: None,
@@ -817,56 +818,14 @@ fn power_actions_never_touch_the_machine_outside_a_system_session() {
 }
 
 #[test]
-fn protocol_xml_matches_shell_opcode_tables() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
-    for (file, expected_name, expected_version, expected_reqs, expected_evts) in [
-        (
-            "crystal_shell_v1.xml",
-            "crystal_shell_v1",
-            protocol::CRYSTAL_SHELL_VERSION,
-            protocol::SHELL_REQUESTS,
-            protocol::SHELL_EVENTS,
-        ),
-        (
-            "crystal_theme_v1.xml",
-            "crystal_theme_v1",
-            protocol::CRYSTAL_THEME_VERSION,
-            protocol::THEME_REQUESTS,
-            protocol::THEME_EVENTS,
-        ),
-    ] {
-        let xml = std::fs::read_to_string(root.join(file)).unwrap();
-        let interfaces = crystal_protocol_gen::parse(&xml).unwrap();
-        assert_eq!(interfaces.len(), 1, "{file}");
-        let iface = &interfaces[0];
-        assert_eq!(iface.name, expected_name);
-        assert_eq!(iface.version, expected_version);
-        let reqs = iface
-            .requests
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (i as u16, m.name.as_str()))
-            .collect::<Vec<_>>();
-        let evts = iface
-            .events
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (i as u16, m.name.as_str()))
-            .collect::<Vec<_>>();
-        assert_eq!(reqs, expected_reqs, "{file} requests");
-        assert_eq!(evts, expected_evts, "{file} events");
-    }
-}
-
-#[test]
 fn fades_are_timed_and_reversible() {
     let start = Instant::now();
-    let mut fade = Fade::settled(0.0);
-    fade.retarget(1.0, start, POPOVER_DURATION);
+    let mut fade = Tween::settled(0.0);
+    fade.retarget(1.0, start, POPOVER_DURATION, RESOLVED);
     assert_eq!(fade.value(start), 0.0);
     let middle = fade.value(start + POPOVER_DURATION / 2);
     assert!(middle > 0.5 && middle < 1.0);
-    assert!(!fade.running(start + Duration::from_secs(1)));
+    assert!(!fade.is_active(start + Duration::from_secs(1)));
     assert_eq!(fade.value(start + Duration::from_secs(1)), 1.0);
 }
 
@@ -1373,7 +1332,9 @@ fn phone_status_strip_dock_and_panel_fits() {
 #[test]
 fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
     let mut shell = test_shell("phone-dock");
-    shell.animations_env = true;
+    let mut animated = shell.config.current().clone();
+    animated.animations = true;
+    shell.config.save(animated).unwrap();
 
     let mut cx = UpdateCx::detached(TASKBAR);
     shell
@@ -2139,6 +2100,7 @@ fn notification_actions_replies_and_dismissals_reach_the_sender() {
             modifiers: Default::default(),
             text: Some(ch),
             mapped: Some(ch),
+            shortcut: None,
         };
         shell.on_key(CENTRE, &key, &mut cx);
     }

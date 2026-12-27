@@ -34,7 +34,7 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 
 ### Desktop Mode
 - **Architecture**: A special borderless, transparent instance of Lattice runs full-screen pinned to the bottom of the window stack (just above the wallpaper layer) to render the desktop icons and handle drag-and-drop / lasso selection.
-- **Clicks**: a click selects an icon; pressing an icon selects it, and dragging it moves it (the whole selection when the icon is part of one). A double click within the double-click time (Refract › Mouse & Touchpad) opens it: a folder in a Lattice window; a program (an executable file, an AppImage, a `.desktop` or `.flatpakref` file) runs (an AppImage after a one-time confirmation); any other file opens in its default app. A file without the executable bit (other than an AppImage) never runs. On phones one tap opens.
+- **Clicks**: a click selects an icon; pressing an icon selects it, and dragging it moves it (the whole selection when the icon is part of one). A double click within the double-click time (Refract › Mouse & Touchpad) opens it: a folder in a Lattice window; a program (an executable file, an AppImage, a `.desktop` or `.flatpakref` file) runs (an AppImage, launcher, or Flatpak reference after a one-time confirmation); any other file opens in its default app. A file without the executable bit (other than an AppImage, launcher, or Flatpak reference, which always ask first) never runs. On phones one tap opens.
 - **Placement Logic**: Icon placement supports a hybrid mode. By default, icons can be placed freely, but a "Snap to Grid" toggle is available in Refract (Settings) and via the desktop context menu to force strict grid alignment.
   - **Free (Snap to Grid off)**: icons not placed freely fill the grid in order. Dropping an icon on a cell that shows a grid icon (or Trash) moves it to that place in the order, as below, and takes it out of free placement. Dropping it on empty space places it freely, where it stays. Grid icons have "Move earlier" and "Move later"; freely placed ones do not.
   - **Ordered grid (Snap to Grid on)**: icons fill the grid column by column, Trash first. Dropping an icon on any cell moves it to that place in the order and the icons after it shift along. The icon menu adds "Move earlier" and "Move later". Moving an icon switches Sort by to **Custom**; choosing Name or Date modified leaves it, and Custom returns to the saved order. Files the custom order does not list yet follow it, as sorted.
@@ -46,10 +46,10 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 
 File and folder representation mimics the taskbar logic for consistency.
 
-- **Grouping**: All files and folders share one bubble: a `window panel` card with a 14px radius, a 1px `edge` ring, and 6–8px padding. Inside it are two sub-groups, Folders first, then Files, each sorted by name. Files are never split by extension: `.txt`, `.md`, images, and everything else share the Files group. A sub-group with no items is hidden.
+- **Grouping**: All files and folders share one bubble: a `window panel` card with a 14px radius, a 1px `edge` ring, and 6–8px padding. Inside it are two sub-groups, Folders first, then Files, each in natural name order (case ignored, `file2` before `file10`). Files are never split by extension: `.txt`, `.md`, images, and everything else share the Files group. A sub-group with no items is hidden.
 - **Sub-group header**: A 30px row with a 12px chevron, the group name in semibold, the count in `text 2` ("Folders (4)"), and a 1px `edge` rule filling the rest of the row. Clicking the header collapses or expands that sub-group. The chevron points down when the group is open and right when it is closed. Each window remembers its collapsed groups.
 - **Default (Rest)**: Items inside a group are flat: an icon with its label below, on no fill of their own, in a grid with a 4px gap.
-- **Thumbnails**: in the grid, images, videos, documents, and audio with cover art show a 48px thumbnail with 6px corners in place of the glyph. They come from the shared freedesktop.org cache (`~/.cache/thumbnails`); missing ones are made on one background thread, at most 256 per folder (PNGs scaled by Lattice, everything else by the installed thumbnailers, each given 10 seconds). Failures are remembered, and at most 128 decoded thumbnails stay in memory, only for the folder on screen.
+- **Thumbnails**: in the grid, images, videos, documents, and audio with cover art show a 48px thumbnail with 6px corners in place of the glyph. They come from the shared freedesktop.org cache (`~/.cache/thumbnails`); missing ones are made on one background thread, at most 256 per folder (PNGs scaled by Lattice, everything else by the installed thumbnailers, each given 10 seconds). Thumbnailers run under bubblewrap, as in GNOME: no network, no home, a read-only `/usr`, the one input file, and an empty `/tmp` for the output, with limits on memory, CPU time, and file size. Without a working bubblewrap they get only those limits, an empty environment, and no network where the kernel allows it, and files from Downloads, Trash, the cache, other disks, removable media, network mounts, and anywhere outside home get no thumbnailer. Failures are remembered, and at most 128 decoded thumbnails stay in memory, only for the folder on screen.
 - **Hover**: A `hover` fill with a 12px radius. There is no scale animation, so hovering costs one small repaint.
 - **Selected**: A faint `accent` fill with a 1px `accent` ring at 50% opacity.
 
@@ -82,7 +82,31 @@ here · Properties.
 - **Rename** happens in place. The label becomes a field with the name
   selected up to the extension. Enter or clicking away saves, Escape
   cancels. New folders and files start in rename.
+- **Copying, moving, trashing, restoring, and deleting** run on a
+  background thread, so a large folder, a full Trash, or a hung network
+  mount never stops the window. A card shows the item, a progress bar,
+  and the bytes done, with **Stop** and **Hide** (Escape, or a click
+  outside, hides it and the status line shows the percentage). Stop
+  removes an unfinished copy at once; a move keeps its source until the
+  copy is on the other disk. Operations started meanwhile wait their turn
+  (at most 16).
+- **Folders are read on a helper thread**, which also sets up the
+  folder's watch. The window waits 150 ms for it, then goes on and shows
+  "Waiting for the folder…" until it arrives, so a slow or hung network
+  mount never freezes it. A folder that fails at once leaves the window
+  where it was. At most four reads may be stuck at once; past that a
+  folder "is not responding".
 - **Trash** remembers where each item came from, so Restore puts it back.
+  Each disk has its own Trash, as the freedesktop.org Trash specification
+  says: the home Trash for the disk that holds it, and `.Trash/$uid` (when
+  an administrator made a sticky `.Trash`) or `.Trash-$uid` at the top of
+  any other disk, so trashing on a USB drive never copies to the home disk.
+  A disk with no Trash (read-only, or no permission) says so. The Trash
+  view and Empty Trash take in the Trashes of the mounted disks too
+  (never network mounts).
+- **Delete forever** and **Empty Trash** ask first ("Delete “name”
+  forever?", "Empty Trash?": This cannot be undone), with Cancel and
+  Delete (Enter deletes, Escape cancels).
 - **Add to Places** pins a folder to the sidebar with a star glyph.
 - **Compress…** asks for the archive name and its format: ZIP
   (DEFLATE-compressed, already-compressed files stored) or tar.gz, written
@@ -98,9 +122,14 @@ here · Properties.
   (`config.json` `runners`, for example Wine for `.exe`), then an AppImage
   (ELF with an `.AppImage` name or the `AI` magic), then a native ELF whose
   execute bit is set. An ELF without the bit opens like any other file.
-  AppImages, and configured runners unless they set `"confirm": false`,
-  ask first: a "Run “name”?" card with Cancel and Run (Enter runs, Escape
-  cancels). Confirmed files are kept in `$XDG_DATA_HOME/crystal/trusted-apps`
+  AppImages, `.desktop` launchers, `.flatpakref` references, and configured
+  runners unless they set `"confirm": false`, ask first: a "Run “name”?"
+  card with Cancel and Run (Enter runs, Escape cancels). A launcher or
+  reference needs no execute bit, so one saved from a browser would
+  otherwise run its `Exec` on a double-click; its card shows the command it
+  runs (control and bidi-override characters shown as `?`). A launcher or
+  reference only root can have written (`/usr/share/applications`) runs
+  without asking. Confirmed files are kept in `$XDG_DATA_HOME/crystal/trusted-apps`
   (at most 256). Replacing or editing the file asks again. An AppImage
   without its execute bit gets one when it runs. Programs start in their
   own folder.

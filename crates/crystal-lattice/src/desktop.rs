@@ -1,4 +1,4 @@
-use super::{ClipOp, Lattice, Msg, Target, files, view};
+use super::{ClipOp, Lattice, Msg, Target, files, ops, view};
 use crystal_sys::{fd::RawFd, fs, watch::DirectoryWatcher};
 use crystal_ui::{
     Breakpoint, Redraw, RunOptions, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx, ViewCx,
@@ -153,7 +153,7 @@ pub(super) struct Desktop {
 
 impl Desktop {
     pub(super) fn new() -> Self {
-        let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
+        let deterministic = crystal_config::deterministic();
         let logo_watch = (!deterministic)
             .then(appicon::pin_logo_cache_dir)
             .flatten()
@@ -234,7 +234,7 @@ impl Desktop {
     }
 
     /// Saves the order and placements, dropping files that are gone.
-    fn save_layout(&self) {
+    pub(super) fn save_layout(&self) {
         let Some(file) = &self.layout_file else {
             return;
         };
@@ -325,7 +325,12 @@ impl Desktop {
 
     /// Moves `paths` so the first lands at `index` among the files (Trash
     /// not counted), and switches to the custom order. Whether it changed.
-    fn move_to(&mut self, files: &[super::Entry], paths: &[PathBuf], index: usize) -> bool {
+    pub(super) fn move_to(
+        &mut self,
+        files: &[super::Entry],
+        paths: &[PathBuf],
+        index: usize,
+    ) -> bool {
         let mut order: Vec<PathBuf> = ordered(self, files)
             .into_iter()
             .map(|entry| entry.path.clone())
@@ -353,10 +358,7 @@ impl Desktop {
 
 /// `$XDG_STATE_HOME/crystal/desktop-layout` (default `~/.local/state`).
 fn layout_path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
+    let state = crystal_sys::dirs::state_home()?;
     Some(state.join("crystal/desktop-layout"))
 }
 
@@ -478,6 +480,7 @@ pub(super) fn run(app: Lattice) -> io::Result<()> {
         },
         RunOptions {
             stream: Some(Arc::new(stream)),
+            config: Some(app.config.clone()),
             ..RunOptions::default()
         },
         app,
@@ -656,7 +659,7 @@ impl Lattice {
         let snap_grid = self.config.current().desktop_snap_to_grid;
         let desktop_dir = self.path().to_path_buf();
         let is_copy = action == dnd::action::COPY;
-        let mut needs_reload = false;
+        let mut batch = Vec::new();
         let mut layout_changed = false;
         let mut arrived = Vec::new();
         // A drop on the grid (always with Snap to grid, else on a cell that
@@ -725,12 +728,30 @@ impl Lattice {
             let Some(name) = src.file_name() else {
                 continue;
             };
+            // The name is picked here, so the icon can be placed now; the
+            // worker refuses it if something took it meanwhile.
             let dest = files::unique_destination(&desktop_dir, name);
-            if is_copy {
-                files::copy_item(src, &dest)?;
-            } else {
-                files::move_path(src, &dest)?;
+            if batch.iter().any(|op| match op {
+                ops::Op::Copy(_, ops::Dest::At(at)) | ops::Op::Move(_, ops::Dest::At(at)) => {
+                    *at == dest
+                }
+                _ => false,
+            }) {
+                // Two dropped items of one name: the second gets its own.
+                let into = ops::Dest::Into(desktop_dir.clone());
+                batch.push(if is_copy {
+                    ops::Op::Copy(src.clone(), into)
+                } else {
+                    ops::Op::Move(src.clone(), into)
+                });
+                continue;
             }
+            let at = ops::Dest::At(dest.clone());
+            batch.push(if is_copy {
+                ops::Op::Copy(src.clone(), at)
+            } else {
+                ops::Op::Move(src.clone(), at)
+            });
             let raw = Point::new(
                 point.x - cell_size * 0.5,
                 point.y - cell_size * 0.5 + idx as f32 * cell_size,
@@ -744,22 +765,18 @@ impl Lattice {
                     .insert(dest, place_at(raw, cell_size, output, snap_grid));
                 layout_changed = true;
             }
-            needs_reload = true;
-        }
-        if needs_reload {
-            self.reload()?;
-        }
-        // New icons land in the ordered grid where they were dropped.
-        if let Some(desk) = self.desktop.as_mut()
-            && !arrived.is_empty()
-        {
-            let slot = desk.slot_at(point).saturating_sub(1);
-            layout_changed |= desk.move_to(&self.entries, &arrived, slot);
         }
         if layout_changed && let Some(desk) = &self.desktop {
             desk.save_layout();
         }
-        Ok(())
+        // New icons land in the ordered grid where they were dropped, once
+        // the worker has made them.
+        let arrivals = self
+            .desktop
+            .as_ref()
+            .filter(|_| !arrived.is_empty())
+            .map(|desk| (arrived, desk.slot_at(point).saturating_sub(1)));
+        self.start_ops(batch, arrivals)
     }
 
     fn move_gesture(&mut self, point: Point, done: bool, cx: &mut UpdateCx) {

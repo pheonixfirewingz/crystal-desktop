@@ -3,6 +3,7 @@
 //! socket that carries frames and descriptors.
 
 pub mod a11y;
+pub mod protocol;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -566,11 +567,6 @@ impl Connection {
             trace_role: inner_trace_enabled().then(|| "inner".into()),
             interfaces: HashMap::new(),
         })
-    }
-
-    /// Traces this connection's frames to stderr, labelled `role`.
-    pub fn set_trace_role(&mut self, role: impl Into<String>) {
-        self.trace_role = Some(role.into());
     }
 
     /// Marks this connection as the host-facing connection. This also clears

@@ -6,24 +6,24 @@ mod grid;
 mod pty;
 mod terminal;
 
-use crystal_config::{ConfigStore, ConfigWatcher};
 use crystal_sys::fd::AsFd;
 use crystal_ui::anim::MotionPolicy;
+use crystal_ui::config::Settings;
 #[cfg(test)]
 use crystal_ui::event::PointerButton;
 use crystal_ui::event::{Key, KeyEvent};
-use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
+use crystal_ui::geom::{Point, Radii, Scale, Size};
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, PanelBox, PressStyle, Row, Stack};
-use crystal_ui::text::{TextEngine, TextStyle};
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::layout::{Align, Column, PanelBox, Stack};
+use crystal_ui::text::TextEngine;
+use crystal_ui::theme::WidgetGlass;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Divider, Icon, Label, Scrollbar, TabItem, Tabs, menu, menu_item, menu_separator,
+    Divider, EditorPointer, FindBar, FindField, FindKey, FindMsgs, MenuAction, MenuAnchor,
+    MenuEvent, MenuItem, MenuResult, MenuSpec, MenuState, Prompt, Scrollbar, TabItem, TabSet, Tabs,
 };
 use crystal_ui::{
-    App, Breakpoint, Redraw, Source, SourceSet, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx,
-    ViewCx,
+    App, Breakpoint, Redraw, Source, SourceSet, SurfaceId, SurfaceSpec, UpdateCx, ViewCx,
 };
 use grid::{GRID_PADDING, TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, TerminalGrid, hit_test_cell};
 use pty::{Session, key_bytes_for_mode};
@@ -35,33 +35,14 @@ use terminal::SearchMatch;
 /// before the screen is drawn anyway.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
-const CONTEXT_MENU_SURFACE: SurfaceId = SurfaceId(2);
-const SOURCE_CONFIG: u32 = 0;
-
-const FIND_BAR_HEIGHT: f32 = 36.0;
-const MENU_WIDTH: f32 = 240.0;
-const MENU_HEIGHT: f32 = 190.0;
-const SHADOW_SIDE: i32 = 24;
-const SHADOW_TOP: i32 = 12;
-const SHADOW_BOTTOM: i32 = 36;
-
-/// Linux evdev keycodes for `Ctrl+Shift+<key>` shortcuts.
-const KEY_W: u32 = 17;
-const KEY_T: u32 = 20;
-const KEY_F: u32 = 33;
-const KEY_C: u32 = 46;
-const KEY_V: u32 = 47;
+/// Open tabs. Each holds a PTY on the one poll set, which keeps room for
+/// hyperlink openers and the runner's own descriptors.
+const MAX_TABS: usize = 16;
 
 #[derive(Clone, Copy)]
 enum ScrollDirection {
     Up,
     Down,
-}
-
-#[derive(Clone, Copy)]
-enum SearchDirection {
-    Next,
-    Previous,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,12 +59,39 @@ enum Msg {
     PointerUp(Point),
     MiddleClick(Point),
     OpenMenu(Point),
+    Menu(MenuEvent),
     MenuCopy,
     MenuPaste,
     MenuFind,
+    FindPointer(EditorPointer),
     FindPrev,
     FindNext,
     FindClose,
+    ClipboardAllow,
+    ClipboardDeny,
+    ClipboardInside,
+}
+
+/// A program's first request to set the clipboard (OSC 52), waiting for
+/// the user. Anything printed can send one (`cat` of a download, `ssh`
+/// output), and the next paste would run it, so each tab asks once.
+struct ClipboardAsk {
+    session: u32,
+    text: String,
+}
+
+/// The start of `text` on one line, for the question.
+fn clipboard_preview(text: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let mut preview: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_CHARS)
+        .collect();
+    if text.chars().nth(MAX_CHARS).is_some() {
+        preview.push('\u{2026}');
+    }
+    preview
 }
 
 /// A spawned hyperlink opener watched on Onyx's single poll set until it exits.
@@ -121,12 +129,9 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let mut args = std::env::args().skip(1);
     let mut command = None;
     let mut initial_tabs = 1usize;
-    let mut no_animations = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--command" => command = Some(args.next().ok_or("--command requires a shell command")?),
@@ -136,7 +141,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("--tabs requires 1..8".into());
                 }
             }
-            "--no-animations" => no_animations = true,
+            // Read by the runner (`crystal_ui::config::animations_disabled`).
+            "--no-animations" => {}
             "--help" | "-h" => {
                 println!("crystal-onyx [--command SHELL-COMMAND] [--tabs 1..8] [--no-animations]");
                 return Ok(());
@@ -145,9 +151,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let app = OnyxApp::new(command, initial_tabs, no_animations)?;
-    crystal_ui::run(
+    let app = OnyxApp::new(command, initial_tabs)?;
+    crystal_ui::run_with_options(
         SurfaceSpec::toplevel("Onyx", "crystal.onyx", (760, 470)),
+        crystal_ui::RunOptions {
+            config: crystal_ui::config::Settings::open()
+                .ok()
+                .map(|(settings, _)| settings),
+            ..crystal_ui::RunOptions::default()
+        },
         app,
     )?;
     Ok(())
@@ -155,11 +167,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 struct OnyxApp {
     command: Option<String>,
-    no_animations: bool,
-    sessions: Vec<Session>,
+    sessions: TabSet<Session>,
     next_session_id: u32,
-    active: usize,
-    hovered_tab: Option<usize>,
     viewport: Size,
     scale: Scale,
     cell_size: Size,
@@ -171,27 +180,25 @@ struct OnyxApp {
     last_mouse_cell: Option<(usize, usize)>,
     /// Redraw deadline while the active tab holds a synchronized update.
     sync_deadline: Option<Instant>,
-    searching: bool,
-    search: String,
-    search_matches: Vec<SearchMatch>,
-    search_match_idx: usize,
+    find: Option<FindBar<SearchMatch>>,
+    /// The clipboard read in flight was asked for by the find field.
+    paste_to_find: bool,
     scroll_activity: u64,
-    menu_open: bool,
-    drag_over: bool,
-    config: Option<ConfigStore>,
-    config_watcher: Option<ConfigWatcher>,
+    menu: Option<MenuState<Msg>>,
+    /// The runner's motion policy, for the compact action sheet.
+    motion: MotionPolicy,
     openers: Vec<Opener>,
+    clipboard_ask: Option<ClipboardAsk>,
 }
 
 impl OnyxApp {
     fn new(
         command: Option<String>,
         initial_tabs: usize,
-        no_animations: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut next_session_id = 1u32;
         let mut sessions = Vec::with_capacity(initial_tabs);
-        for _ in 0..initial_tabs {
+        for _ in 0..initial_tabs.min(MAX_TABS) {
             let id = next_session_id;
             next_session_id += 1;
             sessions.push(Session::new(
@@ -204,23 +211,11 @@ impl OnyxApp {
                 None,
             )?);
         }
-        let (config, config_watcher) = match crystal_config::config_path() {
-            Ok(path) => match ConfigStore::open_resilient(path) {
-                Ok((store, _)) => {
-                    let watcher = ConfigWatcher::new(store.path()).ok();
-                    (Some(store), watcher)
-                }
-                Err(_) => (None, None),
-            },
-            Err(_) => (None, None),
-        };
+        let sessions = TabSet::from_vec(sessions, 0, MAX_TABS).ok_or("no tabs")?;
         Ok(Self {
             command,
-            no_animations,
             sessions,
             next_session_id,
-            active: 0,
-            hovered_tab: None,
             viewport: Size::new(760.0, 470.0),
             scale: Scale::ONE,
             cell_size: Size::new(7.5, 19.0),
@@ -229,38 +224,19 @@ impl OnyxApp {
             mouse_button_down: false,
             last_mouse_cell: None,
             sync_deadline: None,
-            searching: false,
-            search: String::new(),
-            search_matches: Vec::new(),
-            search_match_idx: 0,
+            find: None,
+            paste_to_find: false,
             scroll_activity: 0,
-            menu_open: false,
-            drag_over: false,
-            config,
-            config_watcher,
+            menu: None,
+            // Until `on_config`: the session's `--no-animations` alone.
+            motion: crystal_ui::config::motion_policy(None),
             openers: Vec::new(),
+            clipboard_ask: None,
         })
     }
 
     fn write_active(&mut self, bytes: &[u8]) {
-        self.sessions[self.active].write_bytes(bytes);
-    }
-
-    fn sync_config(&self, cx: &mut UpdateCx) {
-        if let Some(store) = &self.config {
-            let cfg = store.current();
-            cx.set_motion_policy(MotionPolicy {
-                animations: !self.no_animations && cfg.animations,
-                reduce_motion: false,
-                power_saver: cfg.quick.power_saver,
-            });
-            cx.apply_accessibility(cfg);
-        } else if self.no_animations {
-            cx.set_motion_policy(MotionPolicy {
-                animations: false,
-                ..MotionPolicy::default()
-            });
-        }
+        self.sessions.current_mut().write_bytes(bytes);
     }
 
     fn grid_dimensions(&self) -> (usize, usize) {
@@ -270,7 +246,11 @@ impl OnyxApp {
         } else {
             0.0
         };
-        let find_h = if self.searching { FIND_BAR_HEIGHT } else { 0.0 };
+        // The bar and the divider above it.
+        let find_h = self
+            .find
+            .as_ref()
+            .map_or(0.0, |find| find.bar_height() + 1.0);
         let avail_w = (self.viewport.width - GRID_PADDING.horizontal()).max(self.cell_size.width);
         let avail_h = (self.viewport.height - tab_h - find_h - GRID_PADDING.vertical())
             .max(self.cell_size.height);
@@ -302,7 +282,7 @@ impl OnyxApp {
                 let _ = pty.resize(cols_u16, rows_u16, phys_w, phys_h);
             }
         }
-        if self.searching {
+        if self.find.is_some() {
             self.refresh_search(false);
         }
     }
@@ -320,9 +300,9 @@ impl OnyxApp {
             return;
         }
         // Keep tracked openers within `crystal-ui`'s extra-fd poll capacity so
-        // every accepted child's exit notification is deliverable.
-        let used =
-            usize::from(self.config_watcher.is_some()) + self.sessions.len() + self.openers.len();
+        // every accepted child's exit notification is deliverable (one goes
+        // to the runner's configuration watch).
+        let used = 1 + self.sessions.len() + self.openers.len();
         if used >= crystal_sys::poll::MAX_FDS.saturating_sub(3) {
             return;
         }
@@ -350,13 +330,13 @@ impl OnyxApp {
     }
 
     fn add_tab(&mut self) -> Redraw {
+        if self.sessions.is_full() {
+            return Redraw::None;
+        }
         let (cols, rows) = self.grid_dimensions();
         let (phys_w, phys_h) = self.phys_grid_size(cols, rows);
         let id = self.alloc_source_id();
-        let cwd = self
-            .sessions
-            .get(self.active)
-            .and_then(|s| s.terminal.cwd.clone());
+        let cwd = self.sessions.current().terminal.cwd.clone();
         let Ok(session) = Session::new(
             id,
             cols,
@@ -369,14 +349,12 @@ impl OnyxApp {
             return Redraw::None;
         };
         let was_single = self.sessions.len() == 1;
-        self.sessions.push(session);
-        self.active = self.sessions.len() - 1;
-        self.hovered_tab = None;
+        if self.sessions.open(session).is_err() {
+            return Redraw::None;
+        }
         self.selection = None;
         self.selecting = false;
-        self.searching = false;
-        self.search.clear();
-        self.search_matches.clear();
+        self.close_find();
         if was_single {
             self.sync_terminal_size();
         }
@@ -388,46 +366,81 @@ impl OnyxApp {
             return Redraw::None;
         }
         if self.sessions.len() == 1 {
-            self.close_menu(cx);
+            self.menu = None;
             cx.quit();
             return Redraw::None;
         }
         let was_two = self.sessions.len() == 2;
-        self.sessions.remove(index);
-        if self.active >= self.sessions.len() {
-            self.active = self.sessions.len() - 1;
-        } else if index < self.active {
-            self.active -= 1;
+        if self
+            .clipboard_ask
+            .as_ref()
+            .is_some_and(|ask| ask.session == self.sessions[index].id)
+        {
+            self.clipboard_ask = None;
         }
-        self.hovered_tab = None;
+        self.sessions.close(index);
         self.selection = None;
         self.selecting = false;
         if was_two {
             self.sync_terminal_size();
-        } else if self.searching {
+        } else if self.find.is_some() {
             self.refresh_search(false);
         }
         Redraw::View
+    }
+
+    /// Answers the clipboard question: an allowed tab sets the clipboard
+    /// from now on, a refused one never does.
+    fn answer_clipboard(&mut self, allow: bool, cx: &mut UpdateCx) -> Redraw {
+        let Some(ask) = self.clipboard_ask.take() else {
+            return Redraw::None;
+        };
+        let Some(session) = self.sessions.iter_mut().find(|s| s.id == ask.session) else {
+            return Redraw::View;
+        };
+        session.clipboard_allowed = Some(allow);
+        if allow {
+            cx.set_clipboard(ask.text);
+        }
+        Redraw::View
+    }
+
+    fn clipboard_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let ask = self.clipboard_ask.as_ref()?;
+        let tab = self
+            .sessions
+            .iter()
+            .find(|s| s.id == ask.session)
+            .and_then(|s| s.terminal.title.clone())
+            .map_or_else(|| "this tab".to_owned(), |t| format!("\u{201c}{t}\u{201d}"));
+        let count = ask.text.chars().count();
+        Some(
+            Prompt {
+                title: "Let this tab set the clipboard?".into(),
+                message: Some(format!(
+                    "A program in {tab} wants to replace the clipboard with                      {count} characters: \u{201c}{}\u{201d}. Your next paste                      would be this text. Allow it only for a program you                      started yourself.",
+                    clipboard_preview(&ask.text)
+                )),
+                icon: Some(IconName::ShieldHalved),
+                field: None,
+                confirm: Some(("Allow for this tab".into(), Msg::ClipboardAllow)),
+                cancel: ("Don't allow".into(), Msg::ClipboardDeny),
+                inside: Msg::ClipboardInside,
+            }
+            .view(cx.viewport(), cx.breakpoint()),
+        )
     }
 
     fn select_tab(&mut self, index: usize) -> Redraw {
-        if index >= self.sessions.len() || index == self.active {
+        if !self.sessions.select(index) {
             return Redraw::None;
         }
-        self.active = index;
         self.selection = None;
         self.selecting = false;
-        if self.searching {
+        if self.find.is_some() {
             self.refresh_search(false);
         }
         Redraw::View
-    }
-
-    fn close_menu(&mut self, cx: &mut UpdateCx) {
-        if self.menu_open {
-            self.menu_open = false;
-            cx.close_surface(CONTEXT_MENU_SURFACE);
-        }
     }
 
     fn tab_bar_offset(&self) -> f32 {
@@ -438,94 +451,106 @@ impl OnyxApp {
         }
     }
 
-    fn open_menu(&mut self, pos: Point, cx: &mut UpdateCx) {
-        self.close_menu(cx);
+    /// Opens the context menu at `point` in window coordinates.
+    fn open_menu(&mut self, point: Point, breakpoint: Breakpoint) {
         self.selecting = false;
-        let tab_offset = self.tab_bar_offset();
-        let max_x = (self.viewport.width - MENU_WIDTH - 8.0).max(8.0);
-        let max_y = (self.viewport.height - MENU_HEIGHT - 8.0).max(8.0);
-        let menu_x = pos.x.clamp(8.0, max_x).round() as i32;
-        let menu_y = (pos.y + tab_offset).clamp(8.0, max_y).round() as i32;
-        let surf_w = MENU_WIDTH as u32 + SHADOW_SIDE as u32 * 2;
-        let surf_h = MENU_HEIGHT as u32 + SHADOW_TOP as u32 + SHADOW_BOTTOM as u32;
-        cx.open_surface(
-            CONTEXT_MENU_SURFACE,
-            SurfaceSpec {
-                role: SurfaceRoleSpec::Popup {
-                    parent: SurfaceId::PRIMARY,
-                    anchor_x: menu_x - SHADOW_SIDE - 1,
-                    anchor_y: menu_y - SHADOW_TOP - 1,
-                    anchor_w: 1,
-                    anchor_h: 1,
-                    width: surf_w,
-                    height: surf_h,
-                },
-                initial_size: (surf_w, surf_h),
-                min_size: None,
-                argb: true,
-            },
-        );
-        self.menu_open = true;
+        let action = |label, glyph, shortcut, msg| {
+            MenuItem::Action(MenuAction::new(label, Some(glyph), msg).with_shortcut(shortcut))
+        };
+        let close = Msg::CloseTab(self.sessions.active());
+        let spec = MenuSpec::new(vec![
+            action("New tab", IconName::Plus, "Ctrl+Shift+T", Msg::NewTab),
+            MenuItem::Separator,
+            action("Copy", IconName::Copy, "Ctrl+Shift+C", Msg::MenuCopy),
+            action("Paste", IconName::Paste, "Ctrl+Shift+V", Msg::MenuPaste),
+            action(
+                "Find",
+                IconName::MagnifyingGlass,
+                "Ctrl+Shift+F",
+                Msg::MenuFind,
+            ),
+            MenuItem::Separator,
+            action("Close tab", IconName::Xmark, "Ctrl+Shift+W", close),
+        ]);
+        self.menu = Some(MenuState::new(
+            spec,
+            breakpoint,
+            MenuAnchor::Point(point),
+            Instant::now(),
+            self.motion,
+        ));
     }
 
+    fn menu_result(&mut self, result: MenuResult<Msg>, cx: &mut UpdateCx) -> Redraw {
+        match result {
+            MenuResult::Ignored => Redraw::None,
+            MenuResult::Changed => Redraw::View,
+            MenuResult::Dismiss => {
+                self.menu = None;
+                Redraw::View
+            }
+            MenuResult::Action(msg) => {
+                self.menu = None;
+                self.update(msg, cx);
+                Redraw::View
+            }
+        }
+    }
+
+    /// Finds the query again in the active tab. `jump_to_last` starts on
+    /// the newest match, as a query being typed does.
     fn refresh_search(&mut self, jump_to_last: bool) {
-        self.search_matches = self.sessions[self.active]
-            .terminal
-            .find_matches(&self.search);
-        if self.search_matches.is_empty() {
-            self.search_match_idx = 0;
+        let Some(find) = &mut self.find else {
             return;
-        }
-        if jump_to_last {
-            self.search_match_idx = self.search_matches.len() - 1;
+        };
+        let session = self.sessions.current_mut();
+        let matches = session.terminal.find_matches(&find.query_text());
+        let active = if jump_to_last {
+            matches.len().checked_sub(1)
         } else {
-            self.search_match_idx = self.search_match_idx.min(self.search_matches.len() - 1);
-        }
-        let target = self.search_matches[self.search_match_idx].abs_line;
-        if self.sessions[self.active]
-            .terminal
-            .scroll_to_abs_line(target)
+            Some(find.active().unwrap_or(0))
+        };
+        find.set_matches(matches, active);
+        if let Some(target) = find.active_match().map(|m| m.abs_line)
+            && session.terminal.scroll_to_abs_line(target)
         {
             self.scroll_activity = self.scroll_activity.wrapping_add(1);
         }
     }
 
     fn open_find(&mut self) {
-        let was_searching = self.searching;
-        self.searching = true;
-        self.search.clear();
-        self.search_matches.clear();
-        self.search_match_idx = 0;
-        if !was_searching {
-            self.sync_terminal_size();
+        match &self.find {
+            Some(find) => find.set_query(""),
+            None => {
+                self.find = Some(FindBar::new(String::new(), false));
+                self.sync_terminal_size();
+            }
+        }
+        if let Some(find) = &mut self.find {
+            find.set_matches(Vec::new(), None);
+            find.query().set_focus(true);
         }
     }
 
     fn close_find(&mut self) {
-        self.searching = false;
-        self.search.clear();
-        self.search_matches.clear();
-        self.sync_terminal_size();
+        if let Some(find) = self.find.take() {
+            find.query().set_focus(false);
+            self.sync_terminal_size();
+        }
     }
 
-    fn step_search(&mut self, direction: SearchDirection) {
-        if self.search_matches.is_empty() {
+    fn step_search(&mut self, forward: bool) {
+        let Some(target) = self
+            .find
+            .as_mut()
+            .and_then(|find| find.step(forward))
+            .map(|m| m.abs_line)
+        else {
             return;
-        }
-        match direction {
-            SearchDirection::Next => {
-                self.search_match_idx = (self.search_match_idx + 1) % self.search_matches.len();
-            }
-            SearchDirection::Previous => {
-                if self.search_match_idx == 0 {
-                    self.search_match_idx = self.search_matches.len() - 1;
-                } else {
-                    self.search_match_idx -= 1;
-                }
-            }
-        }
-        let target = self.search_matches[self.search_match_idx].abs_line;
-        if self.sessions[self.active]
+        };
+        if self
+            .sessions
+            .current_mut()
             .terminal
             .scroll_to_abs_line(target)
         {
@@ -539,9 +564,8 @@ impl OnyxApp {
         direction: ScrollDirection,
         cx: &mut UpdateCx,
     ) -> Redraw {
-        self.close_menu(cx);
         let shift = cx.modifiers().shift;
-        let session = &mut self.sessions[self.active];
+        let session = self.sessions.current_mut();
         let (col, row) = hit_test_cell(
             local,
             self.cell_size,
@@ -580,157 +604,26 @@ impl OnyxApp {
         }
     }
 
-    fn view_find_bar(&self) -> Node<Msg> {
-        let count_text = if self.search.is_empty() {
-            String::new()
-        } else if self.search_matches.is_empty() {
-            "0/0".to_owned()
-        } else {
-            format!(
-                "{}/{}",
-                self.search_match_idx + 1,
-                self.search_matches.len()
-            )
-        };
-        let (query_str, query_color) = if self.search.is_empty() {
-            ("Find in terminal…", ColorToken::Text3)
-        } else {
-            (self.search.as_str(), ColorToken::Text)
-        };
-        let mut items = vec![
-            Node::icon(
-                Icon::new(IconName::MagnifyingGlass)
-                    .with_size(13.0)
-                    .with_box_size(16.0)
-                    .with_color(ColorToken::Accent),
-            ),
-            Node::label(
-                Label::new(query_str)
-                    .with_style(TextStyle::mono(12.5).with_ellipsis(true))
-                    .with_color(query_color),
-            )
-            .grow(1.0),
-        ];
-        if !count_text.is_empty() {
-            items.push(Node::label(
-                Label::new(count_text)
-                    .with_style(TextStyle::caption().with_tabular(true))
-                    .secondary(),
-            ));
-        }
-        items.push(
-            Node::panel_box(
-                PanelBox::new(Node::icon(
-                    Icon::new(IconName::ChevronLeft)
-                        .with_size(11.0)
-                        .with_box_size(24.0)
-                        .with_color(ColorToken::Text2),
-                ))
-                .pressable(PressStyle::Hover)
-                .with_radii(Radii::uniform(6.0)),
-            )
-            .width_px(24.0)
-            .height_px(24.0)
-            .key("find_prev")
-            .on_click(Msg::FindPrev),
-        );
-        items.push(
-            Node::panel_box(
-                PanelBox::new(Node::icon(
-                    Icon::new(IconName::ChevronRight)
-                        .with_size(11.0)
-                        .with_box_size(24.0)
-                        .with_color(ColorToken::Text2),
-                ))
-                .pressable(PressStyle::Hover)
-                .with_radii(Radii::uniform(6.0)),
-            )
-            .width_px(24.0)
-            .height_px(24.0)
-            .key("find_next")
-            .on_click(Msg::FindNext),
-        );
-        items.push(
-            Node::panel_box(
-                PanelBox::new(Node::icon(
-                    Icon::new(IconName::Xmark)
-                        .with_size(11.0)
-                        .with_box_size(24.0)
-                        .with_color(ColorToken::Text2),
-                ))
-                .pressable(PressStyle::Hover)
-                .with_radii(Radii::uniform(6.0)),
-            )
-            .width_px(24.0)
-            .height_px(24.0)
-            .key("find_close")
-            .on_click(Msg::FindClose),
-        );
-        Node::column(Column::new(vec![
-            Node::divider(Divider::horizontal()),
-            Node::panel_box(
-                PanelBox::new(Node::row(
-                    Row::new(items).with_gap(8.0).with_align(Align::Center),
-                ))
-                .with_background(ColorToken::Hover)
-                .with_padding(Insets::xy(10.0, 0.0)),
-            )
-            .height_px(FIND_BAR_HEIGHT - 1.0)
-            .fill_width(),
-        ]))
-        .height_px(FIND_BAR_HEIGHT)
-        .fill_width()
-        .key("find_bar")
+    /// Asks for the clipboard to paste into the terminal.
+    fn request_paste(&mut self, cx: &mut UpdateCx) {
+        self.paste_to_find = false;
+        cx.request_clipboard();
     }
 
-    fn view_context_menu(&self) -> Node<Msg> {
-        let rows = vec![
-            menu_item(
-                Some(IconName::Plus),
-                "New tab",
-                Some("Ctrl+Shift+T"),
-                false,
-                Msg::NewTab,
-            ),
-            menu_separator(),
-            menu_item(
-                Some(IconName::Copy),
-                "Copy",
-                Some("Ctrl+Shift+C"),
-                false,
-                Msg::MenuCopy,
-            ),
-            menu_item(
-                Some(IconName::Paste),
-                "Paste",
-                Some("Ctrl+Shift+V"),
-                false,
-                Msg::MenuPaste,
-            ),
-            menu_item(
-                Some(IconName::MagnifyingGlass),
-                "Find",
-                Some("Ctrl+Shift+F"),
-                false,
-                Msg::MenuFind,
-            ),
-            menu_separator(),
-            menu_item(
-                Some(IconName::Xmark),
-                "Close tab",
-                Some("Ctrl+Shift+W"),
-                false,
-                Msg::CloseTab(self.active),
-            ),
-        ];
-        Node::column(
-            Column::new(vec![menu(rows, MENU_WIDTH)]).with_padding(Insets::new(
-                SHADOW_TOP as f32,
-                SHADOW_SIDE as f32,
-                SHADOW_BOTTOM as f32,
-                SHADOW_SIDE as f32,
-            )),
-        )
+    /// The find bar at the bottom, on the terminal's own glass.
+    fn view_find_bar(find: &FindBar<SearchMatch>) -> Node<Msg> {
+        let bar = find
+            .view(FindMsgs {
+                query: Msg::FindPointer,
+                previous: Msg::FindPrev,
+                next: Msg::FindNext,
+                close: Msg::FindClose,
+            })
+            .placeholder("Find in terminal…")
+            .focus(Some(FindField::Query))
+            .inline(true)
+            .node();
+        Node::column(Column::new(vec![Node::divider(Divider::horizontal()), bar])).fill_width()
     }
 }
 
@@ -743,7 +636,7 @@ impl App for OnyxApp {
         if surface != SurfaceId::PRIMARY {
             return None;
         }
-        let terminal = &self.sessions.get(self.active)?.terminal;
+        let terminal = &self.sessions.current().terminal;
         let (column, row) = terminal.cursor;
         let cell = self.cell_size;
         Some(crystal_ui::TextEntry {
@@ -758,11 +651,11 @@ impl App for OnyxApp {
         })
     }
 
-    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
-        self.sync_config(cx);
+    fn init(&mut self, _: &mut UpdateCx) -> Redraw {
         let mut any = false;
+        let active = self.sessions.active();
         for (idx, session) in self.sessions.iter_mut().enumerate() {
-            if session.pump() && idx == self.active {
+            if session.pump() && idx == active {
                 any = true;
             }
         }
@@ -787,8 +680,22 @@ impl App for OnyxApp {
         Redraw::View
     }
 
+    fn on_config(&mut self, config: &Settings, _cx: &mut UpdateCx) -> Redraw {
+        self.motion = config.motion_policy();
+        Redraw::None
+    }
+
     fn on_clipboard(&mut self, text: String, _cx: &mut UpdateCx) -> Redraw {
-        let terminal = &mut self.sessions[self.active].terminal;
+        if std::mem::take(&mut self.paste_to_find)
+            && let Some(find) = &self.find
+        {
+            let pasted = find.query().paste(&text);
+            if pasted.changed {
+                self.refresh_search(true);
+            }
+            return pasted.redraw();
+        }
+        let terminal = &mut self.sessions.current_mut().terminal;
         let scrolled = terminal.scroll_to_bottom();
         let bytes = paste_bytes(&text, terminal.bracketed_paste);
         self.write_active(&bytes);
@@ -802,9 +709,6 @@ impl App for OnyxApp {
 
     fn sources(&self) -> SourceSet<'_> {
         let mut set = SourceSet::new();
-        if let Some(watcher) = &self.config_watcher {
-            set.push(Source::new(SOURCE_CONFIG, watcher.as_fd()));
-        }
         for session in &self.sessions {
             if let Some(fd) = session.master_fd() {
                 // Queued input wakes Onyx when the PTY has room for it.
@@ -818,20 +722,6 @@ impl App for OnyxApp {
     }
 
     fn on_source(&mut self, source_id: u32, cx: &mut UpdateCx) -> Redraw {
-        if source_id == SOURCE_CONFIG {
-            if self
-                .config_watcher
-                .as_mut()
-                .is_some_and(|w| w.changed().unwrap_or(false))
-            {
-                if let Some(store) = self.config.as_mut() {
-                    let _ = store.reload();
-                }
-                self.sync_config(cx);
-                return Redraw::View;
-            }
-            return Redraw::None;
-        }
         if let Some(pos) = self.openers.iter().position(|o| o.id == source_id) {
             let mut opener = self.openers.swap_remove(pos);
             let _ = opener.child.wait();
@@ -849,23 +739,45 @@ impl App for OnyxApp {
         let received = session.pump();
         let title_changed = session.terminal.title_changed;
         session.terminal.title_changed = false;
+        let mut asked = false;
         if let Some(text) = session.terminal.clipboard_request.take() {
-            cx.set_clipboard(text);
+            match session.clipboard_allowed {
+                Some(true) => cx.set_clipboard(text),
+                Some(false) => {}
+                // One question at a time; a later request from the same
+                // tab replaces the text.
+                None => match &mut self.clipboard_ask {
+                    Some(ask) if ask.session == session.id => ask.text = text,
+                    Some(_) => {}
+                    None => {
+                        self.clipboard_ask = Some(ClipboardAsk {
+                            session: session.id,
+                            text,
+                        });
+                        asked = true;
+                    }
+                },
+            }
         }
         let synchronized = session.terminal.synchronized;
         let tab_bar_visible = self.sessions.len() > 1;
-        if idx == self.active && received && synchronized {
+        let active = self.sessions.active();
+        if idx == active && received && synchronized {
             // Mid-update: draw once the application ends it or the timeout passes.
             self.sync_deadline
                 .get_or_insert_with(|| Instant::now() + SYNC_TIMEOUT);
             Redraw::None
-        } else if idx == self.active && received {
+        } else if idx == active && received {
             self.sync_deadline = None;
-            if self.searching && !self.search.is_empty() {
+            if self
+                .find
+                .as_ref()
+                .is_some_and(|find| !find.query().with_text(str::is_empty))
+            {
                 self.refresh_search(false);
             }
             Redraw::View
-        } else if tab_bar_visible && title_changed {
+        } else if (tab_bar_visible && title_changed) || asked {
             Redraw::View
         } else {
             Redraw::None
@@ -873,71 +785,86 @@ impl App for OnyxApp {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.sync_deadline
+        let menu = self
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.next_deadline(self.motion));
+        self.sync_deadline.into_iter().chain(menu).min()
     }
 
     fn on_deadline(&mut self, now: Instant, _cx: &mut UpdateCx) -> Redraw {
+        let mut redraw = Redraw::None;
+        if let Some(menu) = &mut self.menu
+            && menu.advance(now, self.motion)
+        {
+            redraw = Redraw::View;
+        }
         match self.sync_deadline {
             Some(deadline) if deadline <= now => {
                 self.sync_deadline = None;
                 Redraw::View
             }
-            _ => Redraw::None,
+            _ => redraw,
         }
     }
 
     fn on_keyboard_focus(&mut self, focused: bool, _cx: &mut UpdateCx) -> Redraw {
-        if self.sessions[self.active].terminal.focus_events {
+        let redraw = match &self.find {
+            Some(find) => {
+                find.query().set_focus(focused);
+                Redraw::View
+            }
+            None => Redraw::None,
+        };
+        if self.sessions.current().terminal.focus_events {
             let report: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
             self.write_active(report);
         }
-        Redraw::None
+        redraw
     }
 
-    fn on_key(&mut self, surface: SurfaceId, key: &KeyEvent, cx: &mut UpdateCx) -> Option<Redraw> {
+    fn on_key(&mut self, _: SurfaceId, key: &KeyEvent, cx: &mut UpdateCx) -> Option<Redraw> {
         if key.modifiers.super_key {
-            return None;
-        }
-        if surface == CONTEXT_MENU_SURFACE {
-            if key.pressed && key.key == Key::Escape {
-                self.close_menu(cx);
-                return Some(Redraw::View);
-            }
             return None;
         }
         if !key.pressed {
             return Some(Redraw::None);
         }
-        if self.menu_open && key.key == Key::Escape {
-            self.close_menu(cx);
-            return Some(Redraw::View);
+        // The clipboard question is modal: keys answer it, never reach the
+        // program that asked.
+        if self.clipboard_ask.is_some() {
+            return Some(match key.key {
+                Key::Enter => self.answer_clipboard(true, cx),
+                Key::Escape => self.answer_clipboard(false, cx),
+                _ => Redraw::None,
+            });
+        }
+        if let Some(menu) = &mut self.menu {
+            match menu.key(key, Instant::now(), self.motion) {
+                // Any other key goes on to the terminal and closes the menu.
+                MenuResult::Ignored => self.menu = None,
+                result => return Some(self.menu_result(result, cx)),
+            }
         }
 
         let ctrl = key.modifiers.ctrl;
         let shift = key.modifiers.shift;
-        if ctrl && shift && key.code == KEY_T {
-            self.close_menu(cx);
+        if ctrl && shift && key.is_shortcut('t') {
             return Some(self.add_tab());
         }
-        if ctrl && shift && key.code == KEY_W {
-            self.close_menu(cx);
-            return Some(self.close_tab(self.active, cx));
+        if ctrl && shift && key.is_shortcut('w') {
+            return Some(self.close_tab(self.sessions.active(), cx));
         }
-        if ctrl && key.key == Key::Tab {
-            self.close_menu(cx);
-            let next = if shift {
-                if self.active == 0 {
-                    self.sessions.len() - 1
-                } else {
-                    self.active - 1
-                }
-            } else {
-                (self.active + 1) % self.sessions.len()
-            };
+        // Ctrl+PageUp and Ctrl+PageDown stay with the terminal's programs.
+        if key.key == Key::Tab
+            && let Some(next) = self.sessions.switch_key(key)
+        {
             return Some(self.select_tab(next));
         }
-        if ctrl && shift && key.code == KEY_C {
-            if let Some(text) = self.sessions[self.active]
+        if ctrl && shift && key.is_shortcut('c') {
+            if let Some(text) = self
+                .sessions
+                .current()
                 .terminal
                 .selected_text(self.selection)
             {
@@ -945,22 +872,22 @@ impl App for OnyxApp {
             }
             return Some(Redraw::None);
         }
-        if ctrl && shift && key.code == KEY_V {
-            cx.request_clipboard();
+        if ctrl && shift && key.is_shortcut('v') {
+            self.request_paste(cx);
             return Some(Redraw::None);
         }
-        if ctrl && shift && key.code == KEY_F {
-            self.close_menu(cx);
+        if ctrl && shift && key.is_shortcut('f') {
             self.open_find();
             return Some(Redraw::View);
         }
         if shift && matches!(key.key, Key::PageUp | Key::PageDown | Key::Home | Key::End) {
-            let half = (self.sessions[self.active].terminal.rows / 2).max(1);
+            let terminal = &mut self.sessions.current_mut().terminal;
+            let half = (terminal.rows / 2).max(1);
             let changed = match key.key {
-                Key::PageUp => self.sessions[self.active].terminal.scroll_up(half),
-                Key::PageDown => self.sessions[self.active].terminal.scroll_down(half),
-                Key::Home => self.sessions[self.active].terminal.scroll_to_top(),
-                Key::End => self.sessions[self.active].terminal.scroll_to_bottom(),
+                Key::PageUp => terminal.scroll_up(half),
+                Key::PageDown => terminal.scroll_down(half),
+                Key::Home => terminal.scroll_to_top(),
+                Key::End => terminal.scroll_to_bottom(),
                 _ => false,
             };
             if changed {
@@ -970,43 +897,32 @@ impl App for OnyxApp {
             return Some(Redraw::None);
         }
 
-        if self.searching {
-            match key.key {
-                Key::Escape => {
+        if let Some(find) = &self.find {
+            // A paste the field asks for lands in the field.
+            self.paste_to_find = true;
+            let redraw = match find.key(key, FindField::Query, cx) {
+                FindKey::Close => {
                     self.close_find();
-                    return Some(Redraw::View);
+                    Redraw::View
                 }
-                Key::Enter => {
-                    self.step_search(if shift {
-                        SearchDirection::Previous
-                    } else {
-                        SearchDirection::Next
-                    });
-                    return Some(Redraw::View);
+                FindKey::Next | FindKey::Previous => {
+                    self.step_search(!key.modifiers.shift);
+                    Redraw::View
                 }
-                Key::Backspace => {
-                    self.search.pop();
-                    self.refresh_search(true);
-                    return Some(Redraw::View);
-                }
-                _ => {
-                    if let Some(ch) = key.text
-                        && !ctrl
-                        && !key.modifiers.alt
-                    {
-                        self.search.push(ch);
+                FindKey::Edit(result) => {
+                    if result.changed {
                         self.refresh_search(true);
-                        return Some(Redraw::View);
                     }
+                    result.redraw()
                 }
-            }
-            return Some(Redraw::None);
+                FindKey::Replace | FindKey::Focus(_) => Redraw::None,
+            };
+            return Some(redraw);
         }
 
-        let app_cursor = self.sessions[self.active].terminal.application_cursor_keys;
+        let app_cursor = self.sessions.current().terminal.application_cursor_keys;
         if let Some(bytes) = key_bytes_for_mode(key.code, key.modifiers, key.mapped, app_cursor) {
-            self.close_menu(cx);
-            let scrolled = self.sessions[self.active].terminal.scroll_to_bottom();
+            let scrolled = self.sessions.current_mut().terminal.scroll_to_bottom();
             self.write_active(&bytes);
             if scrolled {
                 self.scroll_activity = self.scroll_activity.wrapping_add(1);
@@ -1016,12 +932,8 @@ impl App for OnyxApp {
         Some(Redraw::None)
     }
 
-    fn on_surface_close(&mut self, surface: SurfaceId, cx: &mut UpdateCx) {
-        if surface == CONTEXT_MENU_SURFACE {
-            self.close_menu(cx);
-        } else {
-            cx.quit();
-        }
+    fn on_surface_close(&mut self, _: SurfaceId, cx: &mut UpdateCx) {
+        cx.quit();
     }
 
     fn view(&self, cx: &mut ViewCx<'_, Self::Msg>) -> Node<Self::Msg> {
@@ -1046,22 +958,22 @@ impl App for OnyxApp {
             })
             .collect();
 
-        let tabs_node = Tabs::pills(tab_items, self.active)
-            .hovered(self.hovered_tab)
+        let tabs_node = Tabs::pills(tab_items, self.sessions.active())
+            .hovered(self.sessions.hovered())
             .on_new(Msg::NewTab)
             .build(cx.breakpoint());
 
-        let term = &self.sessions[self.active].terminal;
+        let term = &self.sessions.current().terminal;
         let search_query = self
-            .searching
-            .then(|| Arc::<str>::from(self.search.as_str()));
-        let active_match = if self.searching {
-            self.search_matches.get(self.search_match_idx).copied()
-        } else {
-            None
-        };
+            .find
+            .as_ref()
+            .map(|find| find.query().with_text(|query| Arc::<str>::from(query)));
+        let active_match = self
+            .find
+            .as_ref()
+            .and_then(|find| find.active_match().copied());
         let grid_widget = TerminalGrid::from_terminal(
-            self.sessions[self.active].id,
+            self.sessions.current().id,
             term,
             self.cell_size,
             self.selection,
@@ -1103,110 +1015,57 @@ impl App for OnyxApp {
             children.push(tabs);
         }
         children.push(body_stack);
-        if self.searching {
-            children.push(self.view_find_bar());
+        if let Some(find) = &self.find {
+            children.push(Self::view_find_bar(find));
         }
 
-        let mut root_panel = PanelBox::new(Node::column(Column::new(children)))
+        let root_panel = PanelBox::new(Node::column(Column::new(children)))
             .with_radii(Radii::ZERO)
             .with_glass(WidgetGlass::Onyx);
-        if self.drag_over {
-            root_panel = root_panel.with_border(ColorToken::Accent);
+        let mut layers = vec![
+            Node::panel_box(root_panel)
+                .fill_width()
+                .fill_height()
+                .key("onyx_root"),
+        ];
+        if let Some(menu) = &self.menu {
+            layers.push(menu.view(cx.viewport(), Msg::Menu));
         }
-        Node::panel_box(root_panel)
+        layers.extend(self.clipboard_prompt(cx));
+        Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
-            .key("onyx_root")
     }
 
-    fn on_drag_enter(
-        &mut self,
-        _: SurfaceId,
-        _: Point,
-        mime_types: &[String],
-        _: u32,
-        cx: &mut UpdateCx,
-    ) -> Redraw {
-        if mime_types
-            .iter()
-            .any(|m| m == crystal_ui::dnd::MIME_URI_LIST)
-        {
-            self.drag_over = true;
-            cx.accept_drag(
-                Some(crystal_ui::dnd::MIME_URI_LIST.to_owned()),
-                crystal_ui::dnd::action::COPY,
-                crystal_ui::dnd::action::COPY,
-            );
-            Redraw::View
-        } else {
-            cx.accept_drag(
-                None,
-                crystal_ui::dnd::action::NONE,
-                crystal_ui::dnd::action::NONE,
-            );
-            Redraw::None
-        }
+    fn accepts_files(&self) -> bool {
+        true
     }
 
-    fn on_drag_leave(&mut self, _: SurfaceId, _: &mut UpdateCx) -> Redraw {
-        if std::mem::take(&mut self.drag_over) {
-            Redraw::View
-        } else {
-            Redraw::None
-        }
-    }
-
-    fn on_drop(
-        &mut self,
-        _: SurfaceId,
-        _: Point,
-        _: u32,
-        paths: Vec<std::path::PathBuf>,
-        _: &mut UpdateCx,
-    ) -> Redraw {
-        self.drag_over = false;
-        if !paths.is_empty() {
-            let mut quoted = crystal_ui::dnd::shell_quote_paths(&paths);
-            quoted.push(' ');
-            self.write_active(quoted.as_bytes());
-        }
+    fn on_files(&mut self, paths: Vec<std::path::PathBuf>, _: &mut UpdateCx) -> Redraw {
+        let mut quoted = crystal_ui::dnd::shell_quote_paths(&paths);
+        quoted.push(' ');
+        self.write_active(quoted.as_bytes());
         Redraw::View
-    }
-
-    fn view_surface(&self, surface: SurfaceId, cx: &mut ViewCx<'_, Self::Msg>) -> Node<Self::Msg> {
-        if surface == CONTEXT_MENU_SURFACE {
-            self.view_context_menu()
-        } else {
-            self.view(cx)
-        }
     }
 
     fn update(&mut self, msg: Self::Msg, cx: &mut UpdateCx) -> Redraw {
         match msg {
-            Msg::SelectTab(idx) => {
-                self.close_menu(cx);
-                self.select_tab(idx)
-            }
-            Msg::CloseTab(idx) => {
-                self.close_menu(cx);
-                self.close_tab(idx, cx)
-            }
+            Msg::SelectTab(idx) => self.select_tab(idx),
+            Msg::CloseTab(idx) => self.close_tab(idx, cx),
             Msg::HoverTab(hovered) => {
-                if self.hovered_tab != hovered {
-                    self.hovered_tab = hovered;
+                if self.sessions.set_hovered(hovered) {
                     Redraw::View
                 } else {
                     Redraw::None
                 }
             }
-            Msg::NewTab => {
-                self.close_menu(cx);
-                self.add_tab()
-            }
+            Msg::NewTab => self.add_tab(),
             Msg::ScrollUp(local) => self.handle_scroll(local, ScrollDirection::Up, cx),
             Msg::ScrollDown(local) => self.handle_scroll(local, ScrollDirection::Down, cx),
             Msg::ScrollTo(fraction) => {
-                if self.sessions[self.active]
+                if self
+                    .sessions
+                    .current_mut()
                     .terminal
                     .scroll_to_fraction(fraction)
                 {
@@ -1217,9 +1076,8 @@ impl App for OnyxApp {
                 }
             }
             Msg::PointerDown(local) => {
-                self.close_menu(cx);
                 let mods = cx.modifiers();
-                let session = &self.sessions[self.active];
+                let session = self.sessions.current();
                 let term = &session.terminal;
                 if let Some((col, row)) =
                     hit_test_cell(local, self.cell_size, term.columns, term.rows)
@@ -1257,7 +1115,7 @@ impl App for OnyxApp {
             }
             Msg::PointerDrag(local) => {
                 if self.mouse_button_down {
-                    let session = &self.sessions[self.active];
+                    let session = self.sessions.current();
                     let term = &session.terminal;
                     if term.mouse_motion
                         && let Some(cell) =
@@ -1273,7 +1131,7 @@ impl App for OnyxApp {
                 if !self.selecting {
                     return Redraw::None;
                 }
-                let term = &self.sessions[self.active].terminal;
+                let term = &self.sessions.current().terminal;
                 if let Some((col, row)) =
                     hit_test_cell(local, self.cell_size, term.columns, term.rows)
                 {
@@ -1293,7 +1151,7 @@ impl App for OnyxApp {
                 self.selecting = false;
                 self.mouse_button_down = false;
                 if !was_selecting && was_mouse_down {
-                    let session = &self.sessions[self.active];
+                    let session = self.sessions.current();
                     let term = &session.terminal;
                     if let Some((col, row)) =
                         hit_test_cell(local, self.cell_size, term.columns, term.rows)
@@ -1313,9 +1171,8 @@ impl App for OnyxApp {
                 }
             }
             Msg::MiddleClick(local) => {
-                self.close_menu(cx);
                 let shift = cx.modifiers().shift;
-                let session = &self.sessions[self.active];
+                let session = self.sessions.current();
                 let term = &session.terminal;
                 if !shift
                     && term.mouse_reporting
@@ -1328,13 +1185,13 @@ impl App for OnyxApp {
                     self.last_mouse_cell = Some((col, row));
                     return Redraw::None;
                 }
-                cx.request_clipboard();
+                self.request_paste(cx);
                 Redraw::None
             }
             Msg::OpenMenu(pos) => {
                 // An application that tracks the mouse gets the right button unless Shift is held.
                 let shift = cx.modifiers().shift;
-                let session = &self.sessions[self.active];
+                let session = self.sessions.current();
                 let term = &session.terminal;
                 let local = Point::new(pos.x, pos.y - self.tab_bar_offset());
                 if !shift
@@ -1348,12 +1205,26 @@ impl App for OnyxApp {
                     self.last_mouse_cell = Some((col, row));
                     return Redraw::None;
                 }
-                self.open_menu(pos, cx);
-                Redraw::None
+                let point = cx
+                    .pointer()
+                    .unwrap_or(Point::new(pos.x, pos.y + self.tab_bar_offset()));
+                let breakpoint = cx
+                    .breakpoint()
+                    .unwrap_or(Breakpoint::from_logical_width(self.viewport.width));
+                self.open_menu(point, breakpoint);
+                Redraw::View
+            }
+            Msg::Menu(event) => {
+                let Some(menu) = &mut self.menu else {
+                    return Redraw::None;
+                };
+                let result = menu.update(event, Instant::now(), self.motion);
+                self.menu_result(result, cx)
             }
             Msg::MenuCopy => {
-                self.close_menu(cx);
-                if let Some(text) = self.sessions[self.active]
+                if let Some(text) = self
+                    .sessions
+                    .current()
                     .terminal
                     .selected_text(self.selection)
                 {
@@ -1362,27 +1233,35 @@ impl App for OnyxApp {
                 Redraw::None
             }
             Msg::MenuPaste => {
-                self.close_menu(cx);
-                cx.request_clipboard();
+                self.request_paste(cx);
                 Redraw::None
             }
             Msg::MenuFind => {
-                self.close_menu(cx);
                 self.open_find();
                 Redraw::View
             }
+            Msg::FindPointer(event) => {
+                let Some(find) = &self.find else {
+                    return Redraw::None;
+                };
+                find.query().set_focus(true);
+                find.query().pointer(event, cx.modifiers().shift)
+            }
             Msg::FindPrev => {
-                self.step_search(SearchDirection::Previous);
+                self.step_search(false);
                 Redraw::View
             }
             Msg::FindNext => {
-                self.step_search(SearchDirection::Next);
+                self.step_search(true);
                 Redraw::View
             }
             Msg::FindClose => {
                 self.close_find();
                 Redraw::View
             }
+            Msg::ClipboardAllow => self.answer_clipboard(true, cx),
+            Msg::ClipboardDeny => self.answer_clipboard(false, cx),
+            Msg::ClipboardInside => Redraw::None,
         }
     }
 }
@@ -1408,10 +1287,7 @@ mod tests {
     use std::time::Duration;
 
     fn test_app(tabs: usize, command: Option<&str>) -> OnyxApp {
-        let mut app = OnyxApp::new(command.map(str::to_owned), tabs, false).unwrap();
-        app.config = None;
-        app.config_watcher = None;
-        app
+        OnyxApp::new(command.map(str::to_owned), tabs).unwrap()
     }
 
     fn minimal_mono_ttf() -> Vec<u8> {
@@ -1570,7 +1446,7 @@ mod tests {
             Some(Redraw::View)
         );
         assert_eq!(app.sessions.len(), 2);
-        assert_eq!(app.active, 1);
+        assert_eq!(app.sessions.active(), 1);
 
         surface.render_app(&app);
         assert!(
@@ -1684,7 +1560,7 @@ mod tests {
         );
         assert_eq!(app.on_key(SurfaceId::PRIMARY, &super_q, &mut cx), None);
 
-        // Right-click opens popup surface.
+        // Right-click opens the shared context menu inside the window.
         let grid_rect = surface
             .surface
             .tree
@@ -1697,38 +1573,44 @@ mod tests {
         for msg in msgs {
             app.update(msg, &mut cx);
         }
-        assert!(app.menu_open);
-        assert_eq!(cx.opened(), vec![CONTEXT_MENU_SURFACE]);
+        assert!(app.menu.is_some());
+        surface.render_app(&app);
+        let menu = surface
+            .surface
+            .tree
+            .rect_of(WidgetId::from_str("context-0"))
+            .unwrap();
+        assert!(menu.right() <= 760.0 && menu.bottom() <= 470.0);
 
-        let surf_w = MENU_WIDTH as u32 + SHADOW_SIDE as u32 * 2;
-        let surf_h = MENU_HEIGHT as u32 + SHADOW_TOP as u32 + SHADOW_BOTTOM as u32;
-        let mut menu_surface = HeadlessSurface::new(
-            surf_w,
-            surf_h,
-            Scale::ONE,
-            SoftwareFont::from_bytes(minimal_mono_ttf()).unwrap(),
-        );
-        let mut menu_cx = ViewCx::new(
-            CONTEXT_MENU_SURFACE,
-            &menu_surface.surface.theme,
-            Size::new(surf_w as f32, surf_h as f32),
-            Scale::ONE,
-            Breakpoint::Desktop,
-            menu_surface.surface.motion_policy,
-        );
-        let menu_node = app.view_surface(CONTEXT_MENU_SURFACE, &mut menu_cx);
-        let menu_frame = menu_surface.render_node(menu_node);
-        assert_eq!(menu_frame.width, surf_w);
-        assert_eq!(menu_frame.height, surf_h);
-
-        let mut close_cx = UpdateCx::detached(SurfaceId::PRIMARY);
-        let esc = KeyEvent::new(1, true, Modifiers::default());
+        // Down then Enter picks the first row, New tab.
+        let down = KeyEvent::new(108, true, Modifiers::default());
         assert_eq!(
-            app.on_key(SurfaceId::PRIMARY, &esc, &mut close_cx),
+            app.on_key(SurfaceId::PRIMARY, &down, &mut cx),
             Some(Redraw::View)
         );
-        assert!(!app.menu_open);
-        assert_eq!(close_cx.closed(), vec![CONTEXT_MENU_SURFACE]);
+        let enter = KeyEvent::new(28, true, Modifiers::default());
+        assert_eq!(
+            app.on_key(SurfaceId::PRIMARY, &enter, &mut cx),
+            Some(Redraw::View)
+        );
+        assert!(app.menu.is_none());
+        assert_eq!(app.sessions.len(), 2);
+
+        // Escape closes a menu opened near the corner, which stays inside.
+        app.update(Msg::OpenMenu(Point::new(750.0, 460.0)), &mut cx);
+        surface.render_app(&app);
+        let menu = surface
+            .surface
+            .tree
+            .rect_of(WidgetId::from_str("context-0"))
+            .unwrap();
+        assert!(menu.right() <= 760.0 && menu.bottom() <= 470.0);
+        let esc = KeyEvent::new(1, true, Modifiers::default());
+        assert_eq!(
+            app.on_key(SurfaceId::PRIMARY, &esc, &mut cx),
+            Some(Redraw::View)
+        );
+        assert!(app.menu.is_none());
     }
 
     #[test]
@@ -1784,9 +1666,10 @@ mod tests {
                 Some(Redraw::View)
             );
         }
-        assert_eq!(app.search, "needle");
-        assert_eq!(app.search_matches.len(), 2);
-        assert_eq!(app.search_match_idx, 1);
+        let find = app.find.as_ref().unwrap();
+        assert_eq!(find.query_text(), "needle");
+        assert_eq!(find.matches().len(), 2);
+        assert_eq!(find.active(), Some(1));
 
         // Shift+Enter steps backward to scrollback match #0 and scrolls to reveal it.
         assert_eq!(
@@ -1804,12 +1687,12 @@ mod tests {
             ),
             Some(Redraw::View)
         );
-        assert_eq!(app.search_match_idx, 0);
+        assert_eq!(app.find.as_ref().unwrap().active(), Some(0));
         assert!(app.sessions[0].terminal.scroll_from_bottom() > 0);
 
         // Msg::FindNext wraps forward to match #1, and Msg::FindClose closes.
         assert_eq!(app.update(Msg::FindNext, &mut cx), Redraw::View);
-        assert_eq!(app.search_match_idx, 1);
+        assert_eq!(app.find.as_ref().unwrap().active(), Some(1));
         assert_eq!(app.update(Msg::FindClose, &mut cx), Redraw::View);
         surface.render_app(&app);
         assert!(
@@ -1856,30 +1739,49 @@ mod tests {
     }
 
     #[test]
-    fn drag_and_drop_accepts_uri_list_and_clears_highlight() {
+    fn osc_52_asks_once_per_tab_before_setting_the_clipboard() {
+        let mut app = test_app(2, Some("sleep 5"));
+        let (first, second) = (app.sessions[0].id, app.sessions[1].id);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.sessions[0].terminal.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(app.on_source(first, &mut cx), Redraw::View);
+        assert!(cx.clipboard_sets().is_empty());
+        // Typing does not reach the program while the question shows.
+        let typed = KeyEvent::new(30, true, crystal_ui::event::Modifiers::default());
+        assert_eq!(
+            app.on_key(SurfaceId::PRIMARY, &typed, &mut cx),
+            Some(Redraw::None)
+        );
+        assert!(app.clipboard_ask.is_some());
+        app.update(Msg::ClipboardAllow, &mut cx);
+        assert_eq!(cx.clipboard_sets(), vec!["hello"]);
+        // Allowed: later requests from that tab go straight through.
+        let mut later = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.sessions[0].terminal.feed(b"\x1b]52;c;aGk=\x07");
+        app.on_source(first, &mut later);
+        assert_eq!(later.clipboard_sets(), vec!["hi"]);
+        assert!(app.clipboard_ask.is_none());
+        // Another tab asks for itself; refused, it never sets it.
+        let mut refused = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.sessions[1].terminal.feed(b"\x1b]52;c;aGk=\x07");
+        app.on_source(second, &mut refused);
+        app.update(Msg::ClipboardDeny, &mut refused);
+        app.sessions[1].terminal.feed(b"\x1b]52;c;aGk=\x07");
+        app.on_source(second, &mut refused);
+        assert!(refused.clipboard_sets().is_empty());
+        assert!(app.clipboard_ask.is_none());
+        assert_eq!(clipboard_preview("a\nb"), "a b");
+    }
+
+    #[test]
+    fn dropped_files_are_accepted_and_typed() {
         let mut app = test_app(1, Some("true"));
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert!(app.accepts_files());
         assert_eq!(
-            app.on_drag_enter(
-                SurfaceId::PRIMARY,
-                Point::new(40.0, 40.0),
-                &[crystal_ui::dnd::MIME_URI_LIST.to_owned()],
-                crystal_ui::dnd::action::COPY | crystal_ui::dnd::action::MOVE,
-                &mut cx,
-            ),
+            app.on_files(vec![std::path::PathBuf::from("/tmp/a b")], &mut cx),
             Redraw::View
         );
-        assert!(app.drag_over);
-        assert_eq!(
-            cx.drag_acceptances(),
-            vec![(
-                Some(crystal_ui::dnd::MIME_URI_LIST),
-                crystal_ui::dnd::action::COPY,
-                crystal_ui::dnd::action::COPY
-            )]
-        );
-        assert_eq!(app.on_drag_leave(SurfaceId::PRIMARY, &mut cx), Redraw::View);
-        assert!(!app.drag_over);
     }
 
     #[test]

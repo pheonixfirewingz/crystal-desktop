@@ -415,7 +415,7 @@ pub fn start_extract(archive: PathBuf) -> io::Result<Job> {
         match result {
             Ok(skipped) => Ok((super::files::directory_size(&dest), skipped)),
             Err(error) => {
-                let _ = super::files::remove_path(&dest);
+                let _ = super::files::remove_path(&dest, &mut |_| Ok(()));
                 Err(error)
             }
         }
@@ -499,7 +499,17 @@ struct Progress<'a> {
     reported: u64,
 }
 
-impl Progress<'_> {
+impl<'a> Progress<'a> {
+    fn new(shared: &'a Shared, wake: &'a mut File) -> Self {
+        Self {
+            shared,
+            wake,
+            done_files: 0,
+            done_bytes: 0,
+            reported: 0,
+        }
+    }
+
     fn publish(&mut self, current: Option<&str>) {
         if let Ok(mut snap) = self.shared.snapshot.lock() {
             snap.done_files = self.done_files;
@@ -594,11 +604,12 @@ impl<W: Write> Write for Counted<'_, W> {
     }
 }
 
-/// Copies a file into an archive writer, checksumming and reporting it.
+/// Copies a file into an archive writer, reporting it and checksumming it
+/// into `crc` when given; returns the bytes copied.
 fn copy_file(
-    input: &mut File,
+    input: &mut impl Read,
     output: &mut dyn Write,
-    crc: &mut Crc,
+    mut crc: Option<&mut Crc>,
     progress: &mut Progress<'_>,
 ) -> io::Result<u64> {
     let mut buffer = vec![0u8; 32 * 1024];
@@ -609,7 +620,9 @@ fn copy_file(
         if n == 0 {
             return Ok(size);
         }
-        crc.update(&buffer[..n]);
+        if let Some(crc) = crc.as_deref_mut() {
+            crc.update(&buffer[..n]);
+        }
         output.write_all(&buffer[..n])?;
         size += n as u64;
         progress.bytes(n);
@@ -637,13 +650,7 @@ fn compress_zip(
     let mut offset: u64 = 0;
     let mut central = Vec::new();
     let mut count: u16 = 0;
-    let mut progress = Progress {
-        shared,
-        wake,
-        done_files: 0,
-        done_bytes: 0,
-        reported: 0,
-    };
+    let mut progress = Progress::new(shared, wake);
     walk(
         source,
         super::view::basename(source),
@@ -692,11 +699,11 @@ fn compress_zip(
                 };
                 let size = if deflate {
                     let mut deflater = Deflater::new(&mut sink);
-                    let size = copy_file(&mut input, &mut deflater, &mut crc, &mut progress)?;
+                    let size = copy_file(&mut input, &mut deflater, Some(&mut crc), &mut progress)?;
                     deflater.finish()?;
                     size
                 } else {
-                    copy_file(&mut input, &mut sink, &mut crc, &mut progress)?
+                    copy_file(&mut input, &mut sink, Some(&mut crc), &mut progress)?
                 };
                 let compressed = sink.written;
                 let crc = crc.value();
@@ -812,13 +819,7 @@ fn compress_tar_gz(
         .write(true)
         .open(destination)?;
     let mut gzip = GzipWriter::new(io::BufWriter::new(file))?;
-    let mut progress = Progress {
-        shared,
-        wake,
-        done_files: 0,
-        done_bytes: 0,
-        reported: 0,
-    };
+    let mut progress = Progress::new(shared, wake);
     walk(
         source,
         super::view::basename(source),
@@ -844,18 +845,7 @@ fn compress_tar_gz(
             let size = meta.len();
             gzip.write_all(&tar_header(name, size, mode, mtime, b'0'))?;
             let mut input = File::open(path)?.take(size);
-            let mut buffer = vec![0u8; 32 * 1024];
-            let mut written = 0u64;
-            loop {
-                check_cancelled(progress.shared)?;
-                let n = input.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                gzip.write_all(&buffer[..n])?;
-                written += n as u64;
-                progress.bytes(n);
-            }
+            let written = copy_file(&mut input, &mut gzip, None, &mut progress)?;
             // A file that shrank while being read is padded to its header.
             let pad = (size - written) + (size.div_ceil(512) * 512 - size);
             io::copy(&mut io::repeat(0).take(pad), &mut gzip)?;
@@ -1025,6 +1015,16 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+/// DEFLATE expands at most 1032 to 1 (258 bytes from every 2 bits).
+const MAX_DEFLATE_RATIO: u64 = 1032;
+
+fn damaged(name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{name} is damaged in the archive"),
+    )
+}
+
 fn out_of_space() -> io::Error {
     io::Error::new(
         io::ErrorKind::OutOfMemory,
@@ -1155,19 +1155,34 @@ fn extract_zip(
         // Encrypted or unusual compression: libarchive or 7-Zip handle it.
         return Err(io::Error::new(io::ErrorKind::Unsupported, "encrypted"));
     }
+    // Refuse a bomb before writing anything: what the entries declare must
+    // fit the free space, and no entry may declare more than its method can
+    // expand to. Each inflate is then held to its declared size.
+    let declared = entries
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.size));
+    if declared > limit {
+        return Err(out_of_space());
+    }
+    if let Some(entry) = entries.iter().find(|entry| {
+        let most = match entry.method {
+            8 => entry
+                .compressed
+                .saturating_mul(MAX_DEFLATE_RATIO)
+                .saturating_add(1024),
+            _ => entry.compressed,
+        };
+        entry.size > most
+    }) {
+        return Err(damaged(&entry.name));
+    }
     if let Ok(mut snap) = shared.snapshot.lock() {
         snap.phase = Phase::Writing;
         snap.total_files = entries.iter().filter(|e| !e.name.ends_with('/')).count();
-        snap.total_bytes = entries.iter().map(|e| e.size).sum();
+        snap.total_bytes = declared;
     }
     wake_ui(wake);
-    let mut progress = Progress {
-        shared,
-        wake,
-        done_files: 0,
-        done_bytes: 0,
-        reported: 0,
-    };
+    let mut progress = Progress::new(shared, wake);
     let mut remaining = limit;
     let mut skipped = 0;
     for entry in entries {
@@ -1206,27 +1221,32 @@ fn extract_zip(
             .create_new(true)
             .write(true)
             .open(&target)?;
+        // Never more than the entry says it holds.
+        let cap = entry.size.min(remaining);
         let mut writer = flate::CrcWriter {
             inner: Limited {
                 inner: io::BufWriter::new(output),
-                remaining,
+                remaining: cap,
             },
             crc: Crc::default(),
         };
         let data = BufReader::new((&mut file).take(entry.compressed));
         let written = if entry.method == 8 {
-            flate::inflate(data, &mut writer, remaining)?
+            flate::inflate(data, &mut writer, cap).map_err(|error| {
+                if error.kind() == io::ErrorKind::OutOfMemory {
+                    damaged(&entry.name)
+                } else {
+                    error
+                }
+            })?
         } else {
             io::copy(&mut data.take(entry.compressed), &mut writer)?
         };
         writer.flush()?;
         if writer.crc.value() != entry.crc || written != entry.size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} is damaged in the archive", entry.name),
-            ));
+            return Err(damaged(&entry.name));
         }
-        remaining = writer.inner.remaining;
+        remaining -= written;
         if entry.mode & 0o111 != 0 {
             let _ = crystal_sys::fs::set_executable(&target);
         }
@@ -1616,6 +1636,56 @@ mod tests {
             );
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// Sets the uncompressed size every header of a one-file zip declares.
+    fn declare_size(zip: &mut [u8], size: u32) {
+        for (magic, offset) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+            let at = zip.windows(4).position(|w| w == magic).unwrap() + offset;
+            zip[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        }
+    }
+
+    fn extract_direct(archive: &Path, destination: &Path, limit: u64) -> io::Result<usize> {
+        let shared = Shared {
+            snapshot: Mutex::new(Snapshot::default()),
+            cancelled: AtomicBool::new(false),
+            cancel_waker: None,
+        };
+        let (_read, mut wake) = pipe::nonblocking_read_pipe().unwrap();
+        fs::create_dir_all(destination).unwrap();
+        extract_zip(archive, destination, limit, &shared, &mut wake)
+    }
+
+    #[test]
+    fn refuses_zip_bombs_before_they_fill_the_disk() {
+        let root = std::env::temp_dir().join(format!("lattice-bomb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/zeros"), vec![0u8; 4 << 20]).unwrap();
+        let zip = root.join("bomb.zip");
+        let mut job = start(root.join("src/zeros"), zip.clone(), Format::Zip).unwrap();
+        assert!(matches!(run(&mut job).phase, Phase::Done { .. }));
+        let honest = fs::read(&zip).unwrap();
+        // Honest, but larger than the free space: nothing is written.
+        let error = extract_direct(&zip, &root.join("full"), 1 << 20).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(fs::read_dir(root.join("full")).unwrap().count(), 0);
+        // Declares 10 bytes: inflating stops there.
+        let mut lying = honest.clone();
+        declare_size(&mut lying, 10);
+        fs::write(&zip, &lying).unwrap();
+        let error = extract_direct(&zip, &root.join("small"), u64::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(fs::metadata(root.join("small/zeros")).unwrap().len() <= 10);
+        // Declares more than DEFLATE can expand to.
+        let mut impossible = honest;
+        declare_size(&mut impossible, 0x7fff_ffff);
+        fs::write(&zip, &impossible).unwrap();
+        let error = extract_direct(&zip, &root.join("huge"), u64::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_dir(root.join("huge")).unwrap().count(), 0);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

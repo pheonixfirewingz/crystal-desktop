@@ -10,12 +10,12 @@ use crystal_ui::ViewCx;
 use crystal_ui::geom::{Insets, Point, Radii};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, PanelBox, PressStyle, Row, Scroll, Stack};
-use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
+use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Button, Chip, Dialog, Divider, EditorPointer, Icon, IconButton, Label, Prompt, TabItem, Tabs,
-    TextArea, empty_state,
+    Button, Dialog, Divider, EditorPointer, FieldBox, FindField, FindMsgs, Icon, IconButton, Label,
+    Prompt, ReplaceMsgs, TabItem, Tabs, TextArea, empty_state,
 };
 
 const SIDEBAR_WIDTH: f32 = 228.0;
@@ -29,30 +29,10 @@ fn editor_node(editor: &TextArea, target: FocusTarget) -> Node<Message> {
             Message::EditorPointer(EditorPointer::Scroll(3)),
             |f: f32| Message::EditorPointer(EditorPointer::ScrollTo(f)),
         ),
-        FocusTarget::SidebarFilter => editor.node(
-            |p: Point| Message::FilterPointer(EditorPointer::Press(p)),
-            |p: Point| Message::FilterPointer(EditorPointer::Drag(p)),
-            Message::Noop,
-            Message::Noop,
-        ),
-        FocusTarget::FindQuery => editor.node(
-            |p: Point| Message::FindQueryPointer(EditorPointer::Press(p)),
-            |p: Point| Message::FindQueryPointer(EditorPointer::Drag(p)),
-            Message::Noop,
-            Message::Noop,
-        ),
-        FocusTarget::FindReplace => editor.node(
-            |p: Point| Message::FindReplacePointer(EditorPointer::Press(p)),
-            |p: Point| Message::FindReplacePointer(EditorPointer::Drag(p)),
-            Message::Noop,
-            Message::Noop,
-        ),
-        FocusTarget::PromptField => editor.node(
-            |p: Point| Message::PromptPointer(EditorPointer::Press(p)),
-            |p: Point| Message::PromptPointer(EditorPointer::Drag(p)),
-            Message::Noop,
-            Message::Noop,
-        ),
+        FocusTarget::SidebarFilter => editor.node_with(Message::FilterPointer),
+        FocusTarget::FindQuery => editor.node_with(Message::FindQueryPointer),
+        FocusTarget::FindReplace => editor.node_with(Message::FindReplacePointer),
+        FocusTarget::PromptField => editor.node_with(Message::PromptPointer),
     }
 }
 
@@ -62,43 +42,11 @@ fn input_box(
     active: bool,
     placeholder: &str,
 ) -> Node<Message> {
-    let empty = field.with_text(str::is_empty);
-    let inner = editor_node(field, target)
-        .glass(WidgetGlass::None)
-        .fill_width()
-        .fill_height();
-    let content = if empty && !placeholder.is_empty() {
-        Node::stack(
-            Stack::new(vec![
-                Node::label(
-                    Label::new(placeholder)
-                        .with_color(ColorToken::Text3)
-                        .with_style(TextStyle::body().with_size(13.0))
-                        .ellipsis(true),
-                )
-                .padding(Insets::xy(8.0, 7.0))
-                .fill_width(),
-                inner,
-            ])
-            .with_align(Align::Stretch, Align::Stretch),
-        )
-        .fill_width()
-        .fill_height()
-    } else {
-        inner
-    };
-    Node::panel_box(
-        PanelBox::new(content)
-            .with_background(ColorToken::Window2)
-            .with_border(if active {
-                ColorToken::Accent
-            } else {
-                ColorToken::Edge
-            })
-            .with_radii(Radii::uniform(8.0)),
-    )
-    .height_px(32.0)
-    .fill_width()
+    FieldBox::new(editor_node(field, target))
+        .focused(active)
+        .placeholder(field, placeholder)
+        .height(32.0)
+        .node()
 }
 
 fn toolbar_icon(
@@ -148,19 +96,9 @@ impl Beryl {
         }
         top_stack.push(body);
 
-        let main_layout = if self.drag_over {
-            Node::panel_box(
-                PanelBox::new(Node::column(Column::new(top_stack)))
-                    .with_radii(Radii::ZERO)
-                    .with_border(ColorToken::Accent),
-            )
+        let main_layout = Node::column(Column::new(top_stack))
             .fill_width()
-            .fill_height()
-        } else {
-            Node::column(Column::new(top_stack))
-                .fill_width()
-                .fill_height()
-        };
+            .fill_height();
 
         let Some(overlay) = &self.overlay else {
             return main_layout;
@@ -214,6 +152,42 @@ impl Beryl {
                 inside: Message::Noop,
             }
             .view(viewport, breakpoint),
+            Overlay::Overwrite { target, .. } => Prompt {
+                title: format!(
+                    "Replace \u{201c}{}\u{201d}?",
+                    target.file_name().map_or_else(
+                        || target.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    )
+                ),
+                message: Some(format!(
+                    "A file of that name already exists in {}. Replacing it \
+                     overwrites its contents.",
+                    target
+                        .parent()
+                        .map_or_else(String::new, |p| p.display().to_string())
+                )),
+                icon: Some(IconName::CircleInfo),
+                field: None,
+                confirm: Some(("Replace".into(), Message::ConfirmOverlay)),
+                cancel: ("Cancel".into(), Message::DismissOverlay),
+                inside: Message::Noop,
+            }
+            .view(viewport, breakpoint),
+            Overlay::ChangedOnDisk => Prompt {
+                title: format!("\u{201c}{}\u{201d} changed on disk", tab.display_name()),
+                message: Some(
+                    "Another program changed this file since Beryl opened it. \
+                     Saving replaces its changes with yours. Use Save As to keep both."
+                        .into(),
+                ),
+                icon: Some(IconName::CircleInfo),
+                field: None,
+                confirm: Some(("Replace".into(), Message::ConfirmOverlay)),
+                cancel: ("Cancel".into(), Message::DismissOverlay),
+                inside: Message::Noop,
+            }
+            .view(viewport, breakpoint),
             Overlay::Info => self.info_dialog().view(
                 viewport,
                 breakpoint,
@@ -251,8 +225,8 @@ impl Beryl {
             })
             .collect();
 
-        let tabs = Tabs::attached(items, self.active_tab)
-            .hovered(self.hovered_tab)
+        let tabs = Tabs::attached(items, self.tabs.active())
+            .hovered(self.tabs.hovered())
             .hide_single(false)
             .on_new(Message::NewTab)
             .build(breakpoint)?;
@@ -628,110 +602,27 @@ impl Beryl {
     }
 
     fn find_bar(&self, find: &FindState, compact: bool) -> Node<Message> {
-        let count_text = if find.query.with_text(str::is_empty) {
-            String::new()
-        } else if find.matches.is_empty() {
-            "0 / 0".into()
-        } else {
-            let current = find.active.map_or(1, |i| i + 1);
-            format!("{current} / {}", find.matches.len())
+        let focus = match self.focus {
+            FocusTarget::FindQuery => Some(FindField::Query),
+            FocusTarget::FindReplace => Some(FindField::Replace),
+            _ => None,
         };
-
-        let row1 = Node::row(
-            Row::new(vec![
-                input_box(
-                    &find.query,
-                    FocusTarget::FindQuery,
-                    self.focus == FocusTarget::FindQuery,
-                    "Find…",
-                )
-                .grow(1.0),
-                Node::label(
-                    Label::new(count_text).secondary().with_style(
-                        TextStyle::caption()
-                            .with_tabular(true)
-                            .with_align(TextAlign::End),
-                    ),
-                ),
-                Node::chip(
-                    Chip::new("Aa")
-                        .selected(find.case_sensitive)
-                        .on_click(Message::ToggleFindCase),
-                ),
-                toolbar_icon(
-                    IconName::ChevronLeft,
-                    "Previous match",
-                    28.0,
-                    false,
-                    false,
-                    Message::FindPrev,
-                ),
-                toolbar_icon(
-                    IconName::ChevronRight,
-                    "Next match",
-                    28.0,
-                    false,
-                    false,
-                    Message::FindNext,
-                ),
-                toolbar_icon(
-                    IconName::PenToSquare,
-                    "Toggle replace",
-                    28.0,
-                    find.show_replace,
-                    false,
-                    Message::ToggleReplaceRow,
-                ),
-                toolbar_icon(
-                    IconName::Xmark,
-                    "Close find",
-                    28.0,
-                    false,
-                    false,
-                    Message::CloseFind,
-                ),
-            ])
-            .with_gap(6.0)
-            .with_align(Align::Center),
-        )
-        .fill_width();
-
-        let mut rows = vec![row1];
-        if find.show_replace {
-            let has_matches = !find.matches.is_empty();
-            let row2 = Node::row(
-                Row::new(vec![
-                    input_box(
-                        &find.replace,
-                        FocusTarget::FindReplace,
-                        self.focus == FocusTarget::FindReplace,
-                        "Replace with…",
-                    )
-                    .grow(1.0),
-                    Node::button(
-                        Button::new("Replace")
-                            .disabled(!has_matches)
-                            .on_click(Message::ReplaceCurrent),
-                    ),
-                    Node::button(
-                        Button::new(if compact { "All" } else { "Replace all" })
-                            .disabled(!has_matches)
-                            .on_click(Message::ReplaceAll),
-                    ),
-                ])
-                .with_gap(6.0)
-                .with_align(Align::Center),
-            )
-            .fill_width();
-            rows.push(row2);
-        }
-
-        Node::panel_box(
-            PanelBox::new(Node::column(Column::new(rows).with_gap(6.0)).fill_width())
-                .with_padding(Insets::xy(10.0, 8.0))
-                .with_glass(WidgetGlass::Panel),
-        )
-        .fill_width()
+        find.view(FindMsgs {
+            query: Message::FindQueryPointer,
+            previous: Message::FindPrev,
+            next: Message::FindNext,
+            close: Message::CloseFind,
+        })
+        .focus(focus)
+        .case_toggle(Message::ToggleFindCase)
+        .replace(ReplaceMsgs {
+            field: Message::FindReplacePointer,
+            toggle: Message::ToggleReplaceRow,
+            replace: Message::ReplaceCurrent,
+            replace_all: Message::ReplaceAll,
+        })
+        .compact(compact)
+        .node()
     }
 
     fn status_bar(&self, tab: &Tab, compact: bool) -> Node<Message> {

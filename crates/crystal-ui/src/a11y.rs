@@ -92,16 +92,12 @@ impl Semantics {
         Self::new().with_sensitivity(Sensitivity::Private)
     }
 
-    pub fn with_role(mut self, role: Role) -> Self {
-        self.role = Some(role);
-        self
-    }
-
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
         self
     }
 
+    #[cfg(test)]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
@@ -889,6 +885,33 @@ mod tests {
     }
 
     #[test]
+    fn settings_rows_name_their_switches_and_sliders() {
+        use crate::widgets::settings;
+        let tree = tree_of(Node::column(Column::new(vec![
+            settings::row("Bluetooth", settings::switch(true, Msg::Wifi)),
+            settings::stacked_row("Text size", Node::slider(Slider::new(0.4))),
+            settings::row(
+                "Theme",
+                settings::switch(false, Msg::Wifi)
+                    .semantics(Semantics::role(Role::Toggle).with_label("Dark theme")),
+            ),
+        ])));
+        let snapshot = snapshot(&tree);
+        let control = |role: Role, label: &str| {
+            snapshot
+                .nodes
+                .iter()
+                .find(|node| node.role == role && node.label == label)
+                .unwrap_or_else(|| panic!("no {role:?} {label:?} in {snapshot:#?}"))
+        };
+        let bluetooth = control(Role::Toggle, "Bluetooth");
+        assert!(bluetooth.states.contains(StateFlags::CHECKED));
+        let text_size = control(Role::Slider, "Text size");
+        assert_eq!(text_size.value.as_deref(), Some("40%"));
+        control(Role::Toggle, "Dark theme");
+    }
+
+    #[test]
     fn widgets_report_default_roles_labels_and_actions() {
         let snapshot = snapshot(&tree_of(controls()));
         let root = &snapshot.nodes[0];
@@ -988,7 +1011,10 @@ mod tests {
 
     #[test]
     fn composite_menus_tabs_and_switches_carry_roles() {
-        use crate::widgets::{TabItem, Tabs, menu, menu_item, settings};
+        use crate::anim::MotionPolicy;
+        use crate::widgets::{
+            MenuAction, MenuAnchor, MenuSpec, MenuState, TabItem, Tabs, settings,
+        };
         let tabs = Tabs::pills(
             vec![
                 TabItem::new(WidgetId::from_str("t1"), "One", Msg::Open),
@@ -999,16 +1025,18 @@ mod tests {
         .build(Breakpoint::Desktop)
         .unwrap();
         let tree = tree_of(Node::column(Column::new(vec![
-            menu(
-                vec![menu_item(
-                    Some(IconName::Gear),
-                    "Copy",
-                    Some("Ctrl+C"),
-                    false,
-                    Msg::Save,
-                )],
-                200.0,
-            ),
+            MenuState::new(
+                MenuSpec::new(vec![
+                    MenuAction::new("Copy", Some(IconName::Gear), Msg::Save)
+                        .with_shortcut("Ctrl+C")
+                        .into(),
+                ]),
+                Breakpoint::Desktop,
+                MenuAnchor::Point(Point::ZERO),
+                std::time::Instant::now(),
+                MotionPolicy::default(),
+            )
+            .view(Size::new(400.0, 300.0), |_| Msg::Open),
             tabs,
             settings::switch(true, Msg::Wifi),
         ])));

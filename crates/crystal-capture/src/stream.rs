@@ -8,12 +8,11 @@
 
 use crate::grab::Grabber;
 use crystal_sys::fd::{AsFd, BorrowedFd};
-use crystal_sys::poll::PollFd;
+use crystal_sys::poll::{PollFd, Waker};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -147,10 +146,11 @@ pub struct Stream {
     pub size: (u32, u32),
     child: Child,
     pump: Option<JoinHandle<()>>,
-    stop: Arc<AtomicBool>,
+    /// Rung to stop the pump; it waits for the next frame on this.
+    stop: Arc<Waker>,
     /// Rung by the pump when it stops (asked to, or the screen or the
     /// encoder went away).
-    pub ended: Arc<crystal_sys::poll::Waker>,
+    pub ended: Arc<Waker>,
     /// The file a recording is written to.
     output: Option<PathBuf>,
     reaped: bool,
@@ -171,13 +171,14 @@ impl Stream {
             .next(false, &mut bytes)?
             .ok_or_else(|| io::Error::other("the compositor sent no frame"))?;
         let args = pipeline_args(width, height, &sink);
-        let stop = Arc::new(AtomicBool::new(false));
-        let ended = Arc::new(crystal_sys::poll::Waker::new()?);
-        let mut child = Command::new(gst)
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
+        let stop = Arc::new(Waker::new()?);
+        let ended = Arc::new(Waker::new()?);
+        let mut child = crystal_sys::process::spawn(
+            Command::new(gst)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null()),
+        )?;
         let mut stdin = child
             .stdin
             .take()
@@ -188,14 +189,22 @@ impl Stream {
             .spawn(move || {
                 let interval = Duration::from_secs(1) / RATE;
                 let mut next = Instant::now();
-                while !pump_stop.load(Ordering::Relaxed) {
+                loop {
                     if stdin.write_all(&bytes).is_err() {
                         break;
                     }
                     next += interval;
-                    match next.checked_duration_since(Instant::now()) {
-                        Some(wait) => std::thread::sleep(wait),
-                        None => next = Instant::now(),
+                    // The next frame's deadline, cut short by a stop. A
+                    // pump that fell behind only checks for one.
+                    let wait = next.checked_duration_since(Instant::now());
+                    if wait.is_none() {
+                        next = Instant::now();
+                    }
+                    let mut fds = [PollFd::readable(pump_stop.as_fd())];
+                    let stopped = crystal_sys::poll::wait(&mut fds, Some(wait.unwrap_or_default()))
+                        .map_or(true, |_| fds[0].is_ready());
+                    if stopped {
+                        break;
                     }
                     match grabber.next(true, &mut bytes) {
                         Ok(None) => {}
@@ -234,7 +243,7 @@ impl Stream {
     /// closed properly. GStreamer is killed only when it makes no progress
     /// for [`STALL_TIMEOUT`]. Returns whether it exited cleanly.
     pub fn stop(mut self) -> io::Result<bool> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.wake();
         // The pump finishes its current write and closes GStreamer's input.
         let pumped = wait_while_growing(self.ended.as_fd(), self.output.as_deref(), STALL_TIMEOUT);
         if !matches!(pumped, Ok(true)) {
@@ -265,7 +274,7 @@ impl Stream {
     }
 
     fn kill_and_reap(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.wake();
         // Kill before joining the pump so a blocked stdin write unblocks at once.
         let _ = self.child.kill();
         if let Some(pump) = self.pump.take() {

@@ -1,8 +1,8 @@
-//! Basic `crystal-ui` widgets (`Label`, `Icon`, `Button`, `IconButton`,
-//! `Chip`, `Divider`).
-//!
-//! Additional widget families (`Group`, `Switch`, `Slider`, `TextArea`,
-//! `ContextMenu`, etc.) are added here as downstream apps need them.
+//! The `crystal-ui` widgets: leaf widgets (`Label`, `Icon`, `Button`,
+//! `IconButton`, `Chip`, `Divider`, `TextField`, `TextArea`, `LineGraph`,
+//! `PictureView`, `QrView`, `Scrollbar`) and composites built from them
+//! (menus, overlays, notification cards, settings rows, tabs, the find
+//! bar, the file chooser). Widget families are added here as the apps need them.
 
 pub mod button;
 pub mod chip;
@@ -12,6 +12,7 @@ pub mod custom;
 pub mod divider;
 mod editor;
 pub mod file_chooser;
+pub mod find_bar;
 pub mod graph;
 pub mod icon;
 pub mod icon_button;
@@ -20,6 +21,7 @@ pub mod menu;
 pub mod notification;
 pub mod overlays;
 pub mod picture;
+mod pressable;
 pub mod qr;
 pub mod scrollbar;
 pub mod tabs;
@@ -27,10 +29,10 @@ pub mod tabs;
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
 pub use composite::{
-    AppIcon, MediaControls, MonthDay, app_tile, file_icon, folder_icon, folder_icon_with_halo,
-    icon_chip, list_row, media_card, menu, menu_item, menu_separator, month_grid, popover,
-    radio_cards, section_header, slider_row, status_strip, status_strip_button, taskbar_app,
-    taskbar_button, tile_grid, toggle_tile, workspace_pill,
+    AppIcon, MediaControls, MonthDay, app_tile, dialog_card, file_icon, folder_icon,
+    folder_icon_with_halo, icon_chip, list_row, media_card, menu_separator, month_grid, popover,
+    progress_bar, radio_cards, section_header, slider_row, status_strip, status_strip_button,
+    taskbar_app, taskbar_button, tile_grid, toggle_tile, workspace_pill,
 };
 pub use controls::{
     AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,
@@ -39,9 +41,10 @@ pub use controls::{
 pub use custom::{Custom, CustomDiff, CustomWidget};
 pub use divider::Divider;
 pub use editor::{EditResult, EditorPointer, TextArea, TextField, TextStats};
-pub(crate) use editor::{FieldInput, input_field};
+pub(crate) use editor::{FieldInput, input_field, set_steady_caret};
 pub(crate) use editor::{editor_masked, editor_semantics};
 pub use file_chooser::{FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, Thumbnail};
+pub use find_bar::{FindBar, FindField, FindKey, FindMsgs, FindView, ReplaceMsgs};
 pub use graph::LineGraph;
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonVariant};
@@ -52,15 +55,13 @@ pub use menu::{
 };
 pub use notification::{
     CardStyle, NotificationContent, NotificationFooter, empty_state, empty_state_with_hint,
-    notification_card, notification_card_with, notification_stack, pill_button, text_button,
+    notification_card_with, notification_stack, pill_button, text_button,
 };
-pub use overlays::{
-    Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip, prompt_field, reveal_field,
-};
+pub use overlays::{Dialog, Drawer, FieldBox, Prompt, Tooltip, prompt_field, reveal_field};
 pub use picture::{MAX_ZOOM, MIN_ZOOM, PictureView, Zoom};
 pub use qr::{QrCode, QrView, wifi_join_text};
 pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};
-pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabStyle, Tabs};
+pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabSet, TabStyle, Tabs};
 
 use crate::event::Breakpoint;
 use crate::geom::{Constraints, Point, Rect, Scale, Size};
@@ -122,6 +123,9 @@ pub struct Interaction<Msg> {
     pub pointer_drag: Option<fn(Point) -> Msg>,
     /// Primary-button release with node-local logical coordinates.
     pub pointer_up: Option<fn(Point) -> Msg>,
+    /// A text editor's presses and drags (see [`TextArea::node_with`]),
+    /// used where `pointer_down` and `pointer_drag` are unset.
+    pub editor_pointer: Option<fn(EditorPointer) -> Msg>,
     /// Right-button click with surface-local logical coordinates.
     pub secondary_at: Option<fn(Point) -> Msg>,
     /// Long-press with surface-local logical coordinates.
@@ -150,6 +154,7 @@ impl<Msg> Default for Interaction<Msg> {
             pointer_down: None,
             pointer_drag: None,
             pointer_up: None,
+            editor_pointer: None,
             secondary_at: None,
             long_press_at: None,
         }
@@ -179,6 +184,7 @@ impl<Msg: Clone> Interaction<Msg> {
             pointer_down: self.pointer_down.or(base.pointer_down),
             pointer_drag: self.pointer_drag.or(base.pointer_drag),
             pointer_up: self.pointer_up.or(base.pointer_up),
+            editor_pointer: self.editor_pointer.or(base.editor_pointer),
             secondary_at: self.secondary_at.or(base.secondary_at),
             long_press_at: self.long_press_at.or(base.long_press_at),
         }

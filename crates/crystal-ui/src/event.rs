@@ -88,6 +88,7 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
+    #[cfg(test)]
     pub const fn from_wayland(depressed: u32, locked: u32) -> Self {
         Self::from_wayland_full(depressed, 0, locked, 0)
     }
@@ -181,7 +182,16 @@ pub struct KeyEvent {
     pub text: Option<char>,
     /// The character mapped by the active keymap for `(code, shift, caps_lock)`,
     /// even when Ctrl or Alt is held (used by terminals for `Ctrl+\`, `Alt+key`, etc.).
+    /// With Ctrl, Alt, or Super held, a key whose active layout is not Latin
+    /// maps through the first Latin layout, as GTK and Qt do.
     pub mapped: Option<char>,
+    /// The character shortcuts match this key by: the base level of the
+    /// active layout, lower-case, so Ctrl+Z is the key marked Z on QWERTZ and
+    /// AZERTY alike. A key whose active layout gives no Latin character (a
+    /// Cyrillic or Greek letter) falls back to the first layout that does,
+    /// then to the US position; a digit-row key whose base level is a symbol
+    /// (AZERTY `&`) gives its shifted digit. See [`KeyEvent::is_shortcut`].
+    pub shortcut: Option<char>,
 }
 
 impl KeyEvent {
@@ -201,8 +211,51 @@ impl KeyEvent {
             modifiers,
             text,
             mapped,
+            shortcut: key_text(code, false).filter(char::is_ascii_graphic),
         }
     }
+
+    /// Whether this key is the shortcut key `letter` (lower-case ASCII) under
+    /// the active layout; modifiers are the caller's to check.
+    pub fn is_shortcut(&self, letter: char) -> bool {
+        self.shortcut == Some(letter)
+    }
+}
+
+/// The shortcut character of one layout for a key, from its levels: the
+/// base level lower-cased when it is a Latin letter or digit, the shifted
+/// digit when the base level is a symbol over one (AZERTY), any other ASCII
+/// symbol as it is, and `None` when the layout is not Latin there.
+fn layout_shortcut(level: impl Fn(u32) -> Option<char>) -> Option<char> {
+    let base = level(0)?;
+    if base.is_ascii_alphanumeric() {
+        return Some(base.to_ascii_lowercase());
+    }
+    if let Some(digit) = level(1).filter(char::is_ascii_digit) {
+        return Some(digit);
+    }
+    base.is_ascii_graphic().then_some(base)
+}
+
+/// What a key gives at its shift level in one layout (Caps Lock inverting
+/// letters), or `None` when the layout gives it no Latin character.
+fn layout_latin(level: impl Fn(u32) -> Option<char>, shift: bool, caps_lock: bool) -> Option<char> {
+    let base = level(0)?;
+    let shifted = if base.is_alphabetic() {
+        shift ^ caps_lock
+    } else {
+        shift
+    };
+    let c = if shifted { level(1)? } else { base };
+    c.is_ascii().then_some(c)
+}
+
+/// The most XKB layout groups a keymap can have.
+const MAX_LAYOUTS: u32 = 4;
+
+/// `pick` applied to the active layout, then to the other layouts in order.
+fn latin_first(active: u32, pick: impl Fn(u32) -> Option<char>) -> Option<char> {
+    pick(active).or_else(|| (0..MAX_LAYOUTS).filter(|&l| l != active).find_map(&pick))
 }
 
 /// The navigation key a keypad key acts as when it does not type a digit
@@ -316,6 +369,13 @@ impl XkbInput {
         let digits = modifiers.num_lock && !modifiers.shift;
         let nav_keypad = code != 96 && keypad_key(code, digits).is_some();
         let key = keypad_key(code, digits).unwrap_or(Key::from_evdev(code));
+        let level = |layout: u32| move |level: u32| state.key_level_char(code, layout, level);
+        let shortcut = if nav_keypad {
+            None
+        } else {
+            latin_first(modifiers.group, |layout| layout_shortcut(level(layout)))
+                .or_else(|| key_text(code, false).filter(char::is_ascii_graphic))
+        };
         if !pressed || nav_keypad {
             return vec![KeyEvent {
                 key,
@@ -324,13 +384,17 @@ impl XkbInput {
                 modifiers,
                 text: None,
                 mapped: None,
+                shortcut,
             }];
         }
 
         let shortcut_mod = modifiers.ctrl || modifiers.alt || modifiers.super_key;
         if shortcut_mod {
-            let mapped = key_text_with_caps(code, modifiers.shift, modifiers.caps_lock)
-                .or_else(|| keypad_text(code, digits));
+            let mapped = latin_first(modifiers.group, |layout| {
+                layout_latin(level(layout), modifiers.shift, modifiers.caps_lock)
+            })
+            .or_else(|| key_text_with_caps(code, modifiers.shift, modifiers.caps_lock))
+            .or_else(|| keypad_text(code, digits));
             return vec![KeyEvent {
                 key,
                 code,
@@ -338,6 +402,7 @@ impl XkbInput {
                 modifiers,
                 text: None,
                 mapped,
+                shortcut,
             }];
         }
 
@@ -353,6 +418,7 @@ impl XkbInput {
                         modifiers,
                         text: None,
                         mapped: None,
+                        shortcut,
                     }];
                 }
                 crystal_sys::xkb::ComposeStatus::Composed(text) => Some(text),
@@ -375,6 +441,7 @@ impl XkbInput {
                         modifiers,
                         text: Some(ch),
                         mapped: Some(ch),
+                        shortcut,
                     })
                     .collect();
             }
@@ -387,6 +454,7 @@ impl XkbInput {
             modifiers,
             text: None,
             mapped: None,
+            shortcut,
         }]
     }
 }
@@ -1499,5 +1567,80 @@ mod tests {
         let mods_altgr = Modifiers::from_wayland_full(1 << 7, 0, 0, 1);
         assert!(mods_altgr.alt_gr);
         assert_eq!(input.translate(18, true, mods_altgr)[0].text, Some('€'));
+    }
+
+    #[test]
+    fn shortcuts_follow_the_layout_with_a_latin_fallback() {
+        let input = |layout: &str| {
+            let km = crystal_sys::xkb::Keymap::from_names(&crystal_sys::xkb::RuleNames {
+                layout: Some(layout),
+                ..crystal_sys::xkb::RuleNames::default()
+            })
+            .expect("compile keymap");
+            XkbInput::from_xkb_text(&km.to_string().expect("serialize"))
+        };
+        let ctrl = Modifiers::from_wayland(1 << 2, 0);
+        let ctrl_shift = Modifiers::from_wayland((1 << 2) | 1, 0);
+        let press = |input: &mut XkbInput, code: u32, mods: Modifiers| {
+            input.update_modifiers(0, 0, 0, mods.group);
+            input.translate(code, true, mods).remove(0)
+        };
+
+        // German QWERTZ: the key in the US Y position (21) is Z, so Ctrl+Z
+        // there undoes, and Ctrl+Shift+Z still names z.
+        let mut de = input("de");
+        assert!(press(&mut de, 21, ctrl).is_shortcut('z'));
+        assert!(press(&mut de, 44, ctrl).is_shortcut('y'));
+        assert!(press(&mut de, 21, ctrl_shift).is_shortcut('z'));
+        assert_eq!(press(&mut de, 21, ctrl).mapped, Some('z'));
+
+        // AZERTY: A and Q swap; the digit row's base level is a symbol, so
+        // shortcuts get the digit printed over it.
+        let mut fr = input("fr");
+        assert!(press(&mut fr, 16, ctrl).is_shortcut('a'));
+        assert!(press(&mut fr, 30, ctrl).is_shortcut('q'));
+        assert!(press(&mut fr, 2, ctrl).is_shortcut('1'));
+        assert!(press(&mut fr, 3, Modifiers::default()).is_shortcut('2'));
+
+        // Russian alone: no Latin layout, so the US position.
+        let mut ru = input("ru");
+        assert!(press(&mut ru, 46, ctrl).is_shortcut('c'));
+        assert_eq!(press(&mut ru, 46, ctrl).mapped, Some('c'));
+
+        // Greek beside German: Greek keys use the German layout, as GTK
+        // does; with German active it is used directly.
+        let mut gr = input("de,gr");
+        let greek = Modifiers::from_wayland_full(1 << 2, 0, 0, 1);
+        assert!(press(&mut gr, 21, greek).is_shortcut('z'));
+        let german = Modifiers::from_wayland_full(1 << 2, 0, 0, 0);
+        assert!(press(&mut gr, 21, german).is_shortcut('z'));
+
+        // Without a keymap, the US table.
+        assert!(KeyEvent::new(30, true, ctrl).is_shortcut('a'));
+        assert_eq!(KeyEvent::new(1, true, ctrl).shortcut, None);
+        assert_eq!(KeyEvent::new(57, true, ctrl).shortcut, None);
+    }
+
+    #[test]
+    fn shortcut_levels_pick_letters_digits_and_symbols() {
+        let levels = |base: char, shifted: char| {
+            move |level: u32| match level {
+                0 => Some(base),
+                1 => Some(shifted),
+                _ => None,
+            }
+        };
+        assert_eq!(layout_shortcut(levels('Z', 'z')), Some('z'));
+        assert_eq!(layout_shortcut(levels('&', '1')), Some('1'));
+        assert_eq!(layout_shortcut(levels('-', '_')), Some('-'));
+        assert_eq!(layout_shortcut(levels('я', 'Я')), None);
+        assert_eq!(layout_latin(levels('a', 'A'), true, true), Some('a'));
+        assert_eq!(layout_latin(levels('a', 'A'), false, true), Some('A'));
+        assert_eq!(layout_latin(levels('1', '!'), false, true), Some('1'));
+        assert_eq!(layout_latin(levels('я', 'Я'), false, false), None);
+        let pick = |layout: u32| (layout == 2).then_some('x');
+        assert_eq!(latin_first(0, pick), Some('x'));
+        assert_eq!(latin_first(2, pick), Some('x'));
+        assert_eq!(latin_first(0, |_| None), None);
     }
 }

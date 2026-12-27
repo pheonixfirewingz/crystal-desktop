@@ -37,11 +37,14 @@ use crystal_ui::runner::{self, Launch};
 use crystal_ui::wallpaper;
 
 use apps::AppEntry;
-use crystal_config::{ConfigStore, ConfigWatcher, QuickSettings};
+use crystal_config::{ConfigError, QuickSettings};
 use crystal_renderer::Theme;
 use crystal_sys::fd::{AsFd, OwnedFd, RawFd};
-use crystal_ui::anim::{BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION};
+use crystal_ui::anim::{
+    BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION, Tween,
+};
 use crystal_ui::appicon::IconFile;
+use crystal_ui::config::Settings;
 use crystal_ui::event::{Key, KeyEvent, PointerButton};
 use crystal_ui::geom::{Point, Size};
 use crystal_ui::tree::Node;
@@ -62,123 +65,11 @@ use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub mod protocol {
-    pub const CRYSTAL_SHELL_VERSION: u32 = 1;
-    pub const SHELL_REQ_ACTIVATE: u16 = 0;
-    pub const SHELL_REQ_MINIMIZE: u16 = 1;
-    pub const SHELL_REQ_CLOSE: u16 = 2;
-    pub const SHELL_REQ_MOVE_TO_WORKSPACE: u16 = 3;
-    pub const SHELL_REQ_SET_MAXIMIZED: u16 = 4;
-    pub const SHELL_REQ_SET_FULLSCREEN: u16 = 5;
-    pub const SHELL_REQ_SET_ROLE: u16 = 6;
-    pub const SHELL_REQ_RESERVE_EDGE: u16 = 7;
-    pub const SHELL_REQ_READY: u16 = 8;
-    pub const SHELL_REQ_SET_WORKSPACE: u16 = 9;
-    pub const SHELL_REQ_SET_ACTIVE_PANEL: u16 = 10;
-    pub const SHELL_REQ_SET_POSITION: u16 = 11;
-    pub const SHELL_REQ_LOGOUT: u16 = 12;
-    pub const SHELL_REQ_SET_LAYOUT_MODE: u16 = 13;
-    pub const SHELL_REQ_SET_FLOATING: u16 = 14;
-    pub const SHELL_REQ_CLIPBOARD_PASTE: u16 = 15;
-    pub const SHELL_REQ_CLIPBOARD_PIN: u16 = 16;
-    pub const SHELL_REQ_CLIPBOARD_DELETE: u16 = 17;
-    pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
-    pub const SHELL_REQ_LOCK: u16 = 19;
-    pub const SHELL_REQ_SET_PORTAL_INHIBIT: u16 = 20;
-    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 21;
-    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 22;
-    pub const SHELL_REQ_OPEN_OVERVIEW: u16 = 23;
-    pub const SHELL_REQ_SHOW_DESKTOP: u16 = 24;
-    pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 25;
-    pub const SHELL_REQ_SET_PIP: u16 = 26;
-    pub const SHELL_REQ_SNAP_WINDOW: u16 = 27;
-    pub const SHELL_REQ_SET_LOCK_INFO: u16 = 28;
-
-    pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
-    pub const SHELL_EVT_WINDOW: u16 = 1;
-    pub const SHELL_EVT_STATE: u16 = 2;
-    pub const SHELL_EVT_OPEN_PANEL: u16 = 3;
-    pub const SHELL_EVT_WINDOW_MENU: u16 = 4;
-    pub const SHELL_EVT_CLIPBOARD_CLEAR: u16 = 5;
-    pub const SHELL_EVT_CLIPBOARD_ITEM: u16 = 6;
-    pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
-    pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
-    pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
-    /// Which accessibility consumers read windows (I8 reading indicator).
-    pub const SHELL_EVT_A11Y_READING: u16 = 10;
-    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
-    pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
-    pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
-    pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
-
-    pub const SHELL_REQUESTS: &[(u16, &str)] = &[
-        (SHELL_REQ_ACTIVATE, "activate"),
-        (SHELL_REQ_MINIMIZE, "minimize"),
-        (SHELL_REQ_CLOSE, "close"),
-        (SHELL_REQ_MOVE_TO_WORKSPACE, "move_to_workspace"),
-        (SHELL_REQ_SET_MAXIMIZED, "set_maximized"),
-        (SHELL_REQ_SET_FULLSCREEN, "set_fullscreen"),
-        (SHELL_REQ_SET_ROLE, "set_role"),
-        (SHELL_REQ_RESERVE_EDGE, "reserve_edge"),
-        (SHELL_REQ_READY, "ready"),
-        (SHELL_REQ_SET_WORKSPACE, "set_workspace"),
-        (SHELL_REQ_SET_ACTIVE_PANEL, "set_active_panel"),
-        (SHELL_REQ_SET_POSITION, "set_position"),
-        (SHELL_REQ_LOGOUT, "logout"),
-        (SHELL_REQ_SET_LAYOUT_MODE, "set_layout_mode"),
-        (SHELL_REQ_SET_FLOATING, "set_floating"),
-        (SHELL_REQ_CLIPBOARD_PASTE, "clipboard_paste"),
-        (SHELL_REQ_CLIPBOARD_PIN, "clipboard_pin"),
-        (SHELL_REQ_CLIPBOARD_DELETE, "clipboard_delete"),
-        (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
-        (SHELL_REQ_LOCK, "lock"),
-        (SHELL_REQ_SET_PORTAL_INHIBIT, "set_portal_inhibit"),
-        (SHELL_REQ_REGISTER_SHORTCUT, "register_shortcut"),
-        (SHELL_REQ_UNREGISTER_SHORTCUT, "unregister_shortcut"),
-        (SHELL_REQ_OPEN_OVERVIEW, "open_overview"),
-        (SHELL_REQ_SHOW_DESKTOP, "show_desktop"),
-        (SHELL_REQ_SET_ALWAYS_ON_TOP, "set_always_on_top"),
-        (SHELL_REQ_SET_PIP, "set_pip"),
-        (SHELL_REQ_SNAP_WINDOW, "snap_window"),
-        (SHELL_REQ_SET_LOCK_INFO, "set_lock_info"),
-    ];
-    pub const SHELL_EVENTS: &[(u16, &str)] = &[
-        (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
-        (SHELL_EVT_WINDOW, "window"),
-        (SHELL_EVT_STATE, "state"),
-        (SHELL_EVT_OPEN_PANEL, "open_panel"),
-        (SHELL_EVT_WINDOW_MENU, "window_menu"),
-        (SHELL_EVT_CLIPBOARD_CLEAR, "clipboard_clear"),
-        (SHELL_EVT_CLIPBOARD_ITEM, "clipboard_item"),
-        (SHELL_EVT_WINDOW_ICON, "window_icon"),
-        (SHELL_EVT_MEDIA_KEY, "media_key"),
-        (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
-        (SHELL_EVT_A11Y_READING, "a11y_reading"),
-        (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
-        (SHELL_EVT_SYSTEM_BELL, "system_bell"),
-        (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
-        (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
-    ];
-
-    /// `open_panel` / `set_active_panel` panel numbers.
-    pub const PANEL_START: u32 = 0;
-    pub const PANEL_START_SEARCH: u32 = 1;
-    pub const PANEL_QUICK_SETTINGS: u32 = 2;
-    pub const PANEL_NOTIFICATION_CENTRE: u32 = 3;
-    pub const PANEL_SWITCHER: u32 = 4;
-    pub const PANEL_CLOSE: u32 = 5;
-    pub const PANEL_MENU: u32 = 6;
-    pub const PANEL_USAGE: u32 = 7;
-    pub const PANEL_CLIPBOARD: u32 = 8;
-    pub const PANEL_MODAL: u32 = 9;
+    pub use crystal_wayland::protocol::*;
 
     /// `state.layout` modes.
     pub const LAYOUT_TILING: u32 = 0;
     pub const LAYOUT_FLOATING: u32 = 1;
-
-    /// `state.phone` modes.
-    pub const PHONE_OFF: u32 = 0;
-    pub const PHONE_APP: u32 = 1;
-    pub const PHONE_HOME: u32 = 2;
 
     /// `crystal_shell_v1` surface roles.
     pub const ROLE_WALLPAPER: u32 = 0;
@@ -189,18 +80,6 @@ pub mod protocol {
 
     /// `reserve_edge` edges.
     pub const EDGE_BOTTOM: u32 = 3;
-
-    pub const CRYSTAL_THEME_VERSION: u32 = 2;
-    pub const THEME_REQ_DESTROY: u16 = 0;
-    pub const THEME_EVT_TOKENS: u16 = 0;
-    pub const THEME_EVT_SURFACE_TOKENS: u16 = 1;
-    pub const THEME_EVT_LAYOUT: u16 = 2;
-    pub const THEME_REQUESTS: &[(u16, &str)] = &[(THEME_REQ_DESTROY, "destroy")];
-    pub const THEME_EVENTS: &[(u16, &str)] = &[
-        (THEME_EVT_TOKENS, "tokens"),
-        (THEME_EVT_SURFACE_TOKENS, "surface_tokens"),
-        (THEME_EVT_LAYOUT, "layout"),
-    ];
 }
 
 /// Shell surfaces. The taskbar is the run loop's primary surface.
@@ -274,7 +153,6 @@ const CLOSED_DISMISSED: u32 = 2;
 const APP_RUNNING: u32 = 1;
 const APP_ACTIVE: u32 = 2;
 
-const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
 const SOURCE_PULSE: u32 = 3;
 const SOURCE_NOTIFY: u32 = 4;
@@ -527,53 +405,20 @@ const PANELS: [Panel; 5] = [
     Panel::Clipboard,
 ];
 
-/// A popover surface's fade (opacity 0–1) and the 8px rise that goes with it.
-#[derive(Clone, Copy, Debug)]
-struct Fade {
-    from: f32,
-    to: f32,
-    started: Instant,
-    duration: Duration,
-}
-
-impl Fade {
-    fn settled(value: f32) -> Self {
-        Self {
-            from: value,
-            to: value,
-            started: Instant::now(),
-            duration: Duration::ZERO,
-        }
-    }
-
-    fn value(&self, now: Instant) -> f32 {
-        if self.duration.is_zero() {
-            return self.to;
-        }
-        let t = (now.saturating_duration_since(self.started).as_secs_f32()
-            / self.duration.as_secs_f32())
-        .clamp(0.0, 1.0);
-        self.from + (self.to - self.from) * crystal_ui::anim::spec_ease_out(t)
-    }
-
-    fn running(&self, now: Instant) -> bool {
-        !self.duration.is_zero() && now.saturating_duration_since(self.started) < self.duration
-    }
-
-    fn retarget(&mut self, to: f32, now: Instant, duration: Duration) {
-        self.from = self.value(now);
-        self.to = to;
-        self.started = now;
-        self.duration = duration;
-    }
-}
+/// The policy for retargeting a fade whose duration the shell already
+/// resolved (`Shell::motion_duration`, zero when animations are off).
+const RESOLVED: MotionPolicy = MotionPolicy {
+    animations: true,
+    reduce_motion: false,
+    power_saver: false,
+};
 
 /// One popover surface (Start or Quick Settings) and its motion.
 struct Popover {
     id: SurfaceId,
     open: bool,
     mapped: bool,
-    fade: Fade,
+    fade: Tween,
 }
 
 impl Popover {
@@ -582,7 +427,7 @@ impl Popover {
             id,
             open: false,
             mapped: false,
-            fade: Fade::settled(0.0),
+            fade: Tween::settled(0.0),
         }
     }
 }
@@ -668,15 +513,13 @@ pub struct Shell {
     /// The last theme the compositor sent, and the look exported from it.
     theme_tokens: Option<crystal_renderer::Tokens>,
     exported_look: Option<theme_export::Look>,
-    config: ConfigStore,
-    config_watcher: ConfigWatcher,
+    config: Settings,
     apps_watcher: Option<AppWatcher>,
     config_error: Option<String>,
     applied_quick: QuickSettings,
     /// The variables handed to children and the session, once set.
     applied_environment: Option<Vec<(&'static str, Option<String>)>>,
     deterministic: bool,
-    animations_env: bool,
     system_session: bool,
     pub apps: Vec<AppEntry>,
     pub windows: Vec<Window>,
@@ -705,7 +548,7 @@ pub struct Shell {
     pub phone: PhoneMode,
     phone_initialized: bool,
     status_strip_mapped: bool,
-    dock_fade: Fade,
+    dock_fade: Tween,
     dock_y: Option<i32>,
     pub output: (u32, u32),
     pub status: Status,
@@ -744,11 +587,11 @@ pub struct Shell {
     pub notifications: Notifications,
     /// The banner surface and its enter/exit motion (opacity 0–1).
     banner_mapped: bool,
-    banner_fade: Fade,
+    banner_fade: Tween,
     /// The level OSD while it shows, and its fade (opacity 0–1).
     pub osd: Option<osd::Osd>,
     osd_mapped: bool,
-    osd_fade: Fade,
+    osd_fade: Tween,
     /// Levels changed by keys, saved to the configuration once the OSD
     /// goes so a held key does not rewrite it on every step.
     unsaved_volume: Option<u8>,
@@ -824,15 +667,11 @@ impl Shell {
     }
 
     fn animations(&self) -> bool {
-        self.animations_env && self.config.current().motion_enabled()
+        self.motion_policy().enabled()
     }
 
     fn motion_policy(&self) -> MotionPolicy {
-        MotionPolicy {
-            animations: self.animations(),
-            reduce_motion: false,
-            power_saver: self.quick().power_saver,
-        }
+        self.config.motion_policy()
     }
 
     pub fn panel(&self) -> Option<Panel> {
@@ -929,7 +768,7 @@ impl Shell {
                     &path.display().to_string(),
                 );
             }
-            Ok(Some(Launch::Confirm(_))) => self.launch_id(
+            Ok(Some(Launch::Confirm { .. })) => self.launch_id(
                 "crystal.lattice",
                 &[std::ffi::OsStr::new("--run"), path.as_os_str()],
             ),
@@ -1153,46 +992,44 @@ impl Shell {
             });
     }
 
-    fn reload_config(&mut self, cx: &mut UpdateCx) {
+    /// A configuration from the runner: read from disk, or saved here.
+    fn reload_config(&mut self, config: &Settings, cx: &mut UpdateCx) {
         let layout_before = self
             .config
             .current()
             .preference("window_layout", "")
             .to_owned();
-        match self.config.reload() {
-            Ok(changed) => {
-                self.config_error = None;
-                if changed {
-                    self.apply_quick_from_config();
-                    let location = self.config.current().preference("location", "off") == "on";
-                    if let Some(radios) = &mut self.radios {
-                        radios.set_location(location);
-                    }
-                    let layout = self.config.current().preference("window_layout", "");
-                    if layout != layout_before
-                        && let Some(mode) = Layout::from_name(layout)
-                    {
-                        self.set_layout(mode, cx);
-                    }
-                    self.status
-                        .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
-                    self.status.refresh_sink();
-                    self.status.refresh_backlight();
-                    self.load_pin_logos();
-                    self.invalidate_chrome(cx);
-                }
-            }
-            Err(error) => {
-                self.config_error = Some(format!(
-                    "{error}. The last valid configuration remains active."
-                ));
-            }
+        let changed = self.config.current() != config.current();
+        self.config = config.clone();
+        if config.file_is_valid() {
+            self.config_error = None;
         }
-        // After the reload: both follow the new values.
+        if changed {
+            self.apply_quick_from_config();
+            let location = self.config.current().preference("location", "off") == "on";
+            if let Some(radios) = &mut self.radios {
+                radios.set_location(location);
+            }
+            let layout = self.config.current().preference("window_layout", "");
+            if layout != layout_before
+                && let Some(mode) = Layout::from_name(layout)
+            {
+                self.set_layout(mode, cx);
+            }
+            self.status
+                .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
+            self.status.refresh_sink();
+            self.status.refresh_backlight();
+            self.load_pin_logos();
+            self.invalidate_chrome(cx);
+        }
+        self.follow_config(cx);
+    }
+
+    /// After a reload, good or not: what follows the configuration.
+    fn follow_config(&mut self, cx: &mut UpdateCx) {
         self.export_look();
         self.apply_environment();
-        cx.set_motion_policy(self.motion_policy());
-        cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
         self.sync_lock_info(cx);
         self.sync_config_error(cx);
@@ -1366,7 +1203,7 @@ impl Shell {
             popover.open = open;
             popover
                 .fade
-                .retarget(if open { 1.0 } else { 0.0 }, now, duration);
+                .retarget(if open { 1.0 } else { 0.0 }, now, duration, RESOLVED);
             if open && !popover.mapped {
                 popover.mapped = true;
                 let id = popover.id;
@@ -1431,7 +1268,7 @@ impl Shell {
         notifications.date = status::long_date();
         if notifications.banner.is_some() {
             notifications.banner = None;
-            self.banner_fade = Fade::settled(0.0);
+            self.banner_fade = Tween::settled(0.0);
         }
         if let Some(today) = &mut self.today {
             today.reset_month();
@@ -1518,7 +1355,7 @@ impl Shell {
             (visible_y, 1.0, false)
         } else {
             let value = self.dock_fade.value(now);
-            let running = self.dock_fade.running(now);
+            let running = self.dock_fade.is_active(now);
             let y = visible_y + ((1.0 - value) * surface_h as f32).round() as i32;
             (y, value, running)
         };
@@ -1540,7 +1377,7 @@ impl Shell {
                 continue;
             }
             let value = popover.fade.value(now);
-            let (id, open, running) = (popover.id, popover.open, popover.fade.running(now));
+            let (id, open, running) = (popover.id, popover.open, popover.fade.is_active(now));
             running_any |= running;
             if !open && !running {
                 cx.close_surface(id);
@@ -1582,9 +1419,9 @@ impl Shell {
             hovered,
             leaving: false,
         });
-        self.banner_fade = Fade::settled(0.0);
+        self.banner_fade = Tween::settled(0.0);
         self.banner_fade
-            .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION));
+            .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION), RESOLVED);
         cx.invalidate_surface(BANNER, Redraw::View);
         self.play_alert();
         self.animate(now, cx);
@@ -1629,7 +1466,7 @@ impl Shell {
             );
             self.invalidate_chrome(cx);
         }
-        self.banner_fade.retarget(0.0, now, duration);
+        self.banner_fade.retarget(0.0, now, duration, RESOLVED);
         self.animate(now, cx);
     }
 
@@ -1666,7 +1503,7 @@ impl Shell {
         if self.output.0 == 0 {
             return false;
         }
-        let running = self.banner_fade.running(now);
+        let running = self.banner_fade.is_active(now);
         if banner.leaving && !running {
             self.notifications.banner = None;
             self.banner_mapped = false;
@@ -1805,7 +1642,7 @@ impl Shell {
         self.osd = Some(next);
         if !showing {
             self.osd_fade
-                .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION));
+                .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION), RESOLVED);
         }
         cx.invalidate_surface(OSD, Redraw::View);
         self.animate(now, cx);
@@ -1817,8 +1654,12 @@ impl Shell {
             return;
         };
         osd.deadline = None;
-        self.osd_fade
-            .retarget(0.0, now, self.motion_duration(BANNER_OUT_DURATION));
+        self.osd_fade.retarget(
+            0.0,
+            now,
+            self.motion_duration(BANNER_OUT_DURATION),
+            RESOLVED,
+        );
         let volume = self.unsaved_volume.take();
         let brightness = self.unsaved_brightness.take();
         if volume.is_some() || brightness.is_some() {
@@ -1867,7 +1708,7 @@ impl Shell {
         if self.output.0 == 0 {
             return false;
         }
-        let running = self.osd_fade.running(now);
+        let running = self.osd_fade.is_active(now);
         if osd.leaving() && !running {
             self.osd = None;
             self.osd_mapped = false;
@@ -2580,7 +2421,7 @@ impl Shell {
                 {
                     let cookie = modal.request.cookie.clone();
                     let username = modal.username().to_owned();
-                    let password = modal.password.take();
+                    let password = modal.take_password();
                     modal.busy = true;
                     modal.error = None;
                     if let Some(agent) = &self.polkit {
@@ -2601,6 +2442,20 @@ impl Shell {
                 if let Some(modal) = &mut self.polkit_modal {
                     modal.next_identity();
                     cx.invalidate_surface(MODAL, Redraw::View);
+                }
+            }
+            polkit::PolkitMsg::ToggleReveal => {
+                if let Some(modal) = &mut self.polkit_modal {
+                    modal.toggle_reveal();
+                    cx.invalidate_surface(MODAL, Redraw::View);
+                }
+            }
+            polkit::PolkitMsg::Field(event) => {
+                if let Some(modal) = &mut self.polkit_modal {
+                    let redraw = modal.pointer(event, cx.modifiers().shift);
+                    if redraw != Redraw::None {
+                        cx.invalidate_surface(MODAL, redraw);
+                    }
                 }
             }
         }
@@ -2985,7 +2840,7 @@ impl Shell {
         let target_dock = if phone == PhoneMode::App { 0.0 } else { 1.0 };
         if !self.phone_initialized {
             self.phone_initialized = true;
-            self.dock_fade = Fade::settled(target_dock);
+            self.dock_fade = Tween::settled(target_dock);
         } else if phone != prev_phone {
             let between_home_and_app = matches!(
                 (prev_phone, phone),
@@ -2996,7 +2851,8 @@ impl Shell {
             } else {
                 Duration::ZERO
             };
-            self.dock_fade.retarget(target_dock, now, duration);
+            self.dock_fade
+                .retarget(target_dock, now, duration, RESOLVED);
         }
         if output_changed || phone != prev_phone {
             self.animate(now, cx);
@@ -3396,7 +3252,7 @@ impl Shell {
                 self.close_all(cx);
                 if self.notifications.banner.is_some() {
                     self.notifications.banner = None;
-                    self.banner_fade = Fade::settled(0.0);
+                    self.banner_fade = Tween::settled(0.0);
                 }
                 if self.banner_mapped {
                     self.banner_mapped = false;
@@ -3713,7 +3569,6 @@ impl Shell {
                 }
                 start::Action::PowerSaver => {
                     self.save_quick(|quick| quick.power_saver = !quick.power_saver);
-                    cx.set_motion_policy(self.motion_policy());
                 }
                 start::Action::BlockSleep => {
                     self.save_quick(|quick| quick.block_sleep = !quick.block_sleep);
@@ -4035,12 +3890,6 @@ impl App for Shell {
             surrounding: Some((text.to_owned(), text.len() as u32, text.len() as u32)),
             ..crystal_ui::TextEntry::default()
         };
-        if surface == MODAL && self.polkit_modal.is_some() {
-            return Some(crystal_ui::TextEntry {
-                masked: true,
-                ..crystal_ui::TextEntry::default()
-            });
-        }
         if surface == START && self.panel() == Some(Panel::Start) {
             return Some(entry(&self.start.query));
         }
@@ -4152,8 +4001,6 @@ impl App for Shell {
         }
         self.status
             .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
-        cx.set_motion_policy(self.motion_policy());
-        cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
         self.load_pin_logos();
         // The history from before a shell restart, unread counts aside.
@@ -4421,7 +4268,6 @@ impl App for Shell {
                         cx,
                     );
                 }
-                cx.set_motion_policy(self.motion_policy());
                 self.invalidate_chrome(cx);
                 if self.panel() == Some(Panel::Centre) {
                     cx.invalidate_surface(CENTRE, Redraw::View);
@@ -4789,11 +4635,11 @@ impl App for Shell {
         let policy = self.motion_policy();
         if surface == MODAL {
             if let Some(modal) = &mut self.polkit_modal {
-                let (changed, msg) = modal.key(key);
+                let (redraw, msg) = modal.key(key, cx);
                 if let Some(msg) = msg {
                     self.handle_polkit_msg(msg, cx);
-                } else if changed {
-                    cx.invalidate_surface(MODAL, Redraw::View);
+                } else if redraw != Redraw::None {
+                    cx.invalidate_surface(MODAL, redraw);
                 }
                 return Some(Redraw::None);
             }
@@ -4805,7 +4651,7 @@ impl App for Shell {
                 return Some(Redraw::None);
             }
             if let Some(dialog) = &mut self.portal_dialog {
-                let outcome = dialog.key(key);
+                let outcome = dialog.key(key, cx);
                 self.apply_portal_dialog_outcome(outcome, cx);
                 return Some(Redraw::None);
             }
@@ -4878,7 +4724,6 @@ impl App for Shell {
 
     fn sources(&self) -> SourceSet<'_> {
         let mut sources = SourceSet::new();
-        sources.push(Source::new(SOURCE_CONFIG, self.config_watcher.as_fd()));
         if let Some(watcher) = &self.apps_watcher {
             sources.push(Source::new(SOURCE_APPS, watcher.as_fd()));
         }
@@ -4937,6 +4782,19 @@ impl App for Shell {
         sources
     }
 
+    fn on_config(&mut self, config: &Settings, cx: &mut UpdateCx) -> Redraw {
+        self.reload_config(config, cx);
+        Redraw::View
+    }
+
+    fn on_config_error(&mut self, error: &ConfigError, cx: &mut UpdateCx) -> Redraw {
+        self.config_error = Some(format!(
+            "{error}. The last valid configuration remains active."
+        ));
+        self.follow_config(cx);
+        Redraw::View
+    }
+
     fn on_source(&mut self, source_id: u32, cx: &mut UpdateCx) -> Redraw {
         match source_id {
             SOURCE_SEARCH => {
@@ -4946,14 +4804,6 @@ impl App for Shell {
                     cx.invalidate_surface(START, Redraw::View);
                 }
                 Redraw::None
-            }
-            SOURCE_CONFIG => {
-                match self.config_watcher.changed() {
-                    Ok(true) => self.reload_config(cx),
-                    Ok(false) => return Redraw::None,
-                    Err(error) => eprintln!("crystal-shell: config watch failed: {error}"),
-                }
-                Redraw::View
             }
             SOURCE_APPS => {
                 if let Some(watcher) = &mut self.apps_watcher {
@@ -5311,8 +5161,6 @@ impl App for Shell {
 }
 
 fn main() -> Result<()> {
-    // Surface buffers are large; give them back to the system when freed.
-    let _ = crystal_sys::process::return_large_allocations();
     let fd: RawFd = std::env::var("CRYSTAL_SHELL_FD")?.parse()?;
     // crystal-comp passes its authenticated socket; apps launched by the
     // shell must never inherit it (it is taken close-on-exec).
@@ -5323,8 +5171,7 @@ fn main() -> Result<()> {
     let mut first_usage = usage::Usage::default();
     first_usage.sample(&apps, deterministic);
     eprintln!("crystal-shell: discovered {} applications", apps.len());
-    let (config, config_error) = ConfigStore::open_resilient(crystal_config::config_path()?)?;
-    let config_watcher = ConfigWatcher::new(config.path())?;
+    let (config, config_error) = Settings::open()?;
     let notification_waker = Arc::new(crystal_sys::poll::Waker::new()?);
     let notification_filter = Arc::new(crystal_ui::dbus::NotificationFilter::default());
     let (notification_tx, notification_rx) = std::sync::mpsc::channel();
@@ -5390,13 +5237,11 @@ fn main() -> Result<()> {
         theme_tokens: None,
         exported_look: None,
         applied_environment: None,
-        config,
-        config_watcher,
+        config: config.clone(),
         apps_watcher: (!deterministic).then(AppWatcher::open).flatten(),
         config_error: config_error.map(|e| e.to_string()),
         applied_quick,
         deterministic,
-        animations_env: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_none(),
         system_session: std::env::var_os("CRYSTAL_SYSTEM_SESSION").is_some(),
         apps,
         windows: Vec::new(),
@@ -5413,7 +5258,7 @@ fn main() -> Result<()> {
         phone: PhoneMode::Off,
         phone_initialized: false,
         status_strip_mapped: false,
-        dock_fade: Fade::settled(1.0),
+        dock_fade: Tween::settled(1.0),
         dock_y: None,
         output: (0, 0),
         radios: (!deterministic).then(|| radios::Radios::open(location_on)),
@@ -5449,10 +5294,10 @@ fn main() -> Result<()> {
         menu: None,
         notifications: Notifications::default(),
         banner_mapped: false,
-        banner_fade: Fade::settled(0.0),
+        banner_fade: Tween::settled(0.0),
         osd: None,
         osd_mapped: false,
-        osd_fade: Fade::settled(0.0),
+        osd_fade: Tween::settled(0.0),
         unsaved_volume: None,
         unsaved_brightness: None,
         notification_rx: Some(notification_rx),
@@ -5486,6 +5331,7 @@ fn main() -> Result<()> {
     };
     let options = RunOptions {
         stream: Some(Arc::new(stream)),
+        config: Some(config),
         ..RunOptions::default()
     };
     crystal_ui::run_with_options(

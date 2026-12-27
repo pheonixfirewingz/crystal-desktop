@@ -18,7 +18,8 @@
 //! when the page closes; if Refract dies, CUPS drops it when the lease runs
 //! out.
 
-use crate::admin::{self, Task};
+use crate::admin;
+use crate::page_tasks::PageTasks;
 use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::{Bus, BusKind, Value};
 use crystal_ui::ipp::{
@@ -547,9 +548,7 @@ fn read_scanners() -> Result<Vec<Scanner>, String> {
 
 /// Scans one page at 300 dpi into `~/Pictures/Scan YYYY-MM-DD HH.MM.SS.png`.
 fn scan(device: &str) -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("no home")?;
+    let home = crystal_sys::dirs::home().ok_or("no home")?;
     let pictures = crystal_ui::userdirs::load(&home)
         .into_iter()
         .find(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Pictures)
@@ -632,8 +631,7 @@ fn read_snapshot(lease: Lease, scanners: Option<Result<Vec<Scanner>, String>>) -
 /// The Printers page's live state.
 pub struct Printing {
     pub snapshot: Option<Snapshot>,
-    loader: Option<Task<Snapshot>>,
-    job: Option<Task<ActionResult>>,
+    tasks: PageTasks<Snapshot, ActionResult>,
     /// The system bus, for CUPS's change signals.
     bus: Option<Bus>,
     subscription: Option<i32>,
@@ -660,8 +658,7 @@ impl Printing {
             });
         let mut this = Self {
             snapshot: None,
-            loader: None,
-            job: None,
+            tasks: PageTasks::new(),
             bus,
             subscription: None,
             renew_at: None,
@@ -686,7 +683,7 @@ impl Printing {
     }
 
     fn load(&mut self, scanners: bool) {
-        if self.loader.is_some() {
+        if self.tasks.loading() {
             self.queued = Some(self.queued.unwrap_or(false) || scanners);
             return;
         }
@@ -703,7 +700,8 @@ impl Printing {
                 .as_ref()
                 .map(|snapshot| snapshot.scanners.clone())
         };
-        self.loader = Task::spawn("refract-printing", move || read_snapshot(lease, known)).ok();
+        self.tasks
+            .load("refract-printing", move || read_snapshot(lease, known));
     }
 
     /// When the change subscription must be renewed.
@@ -721,11 +719,11 @@ impl Printing {
     }
 
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.tasks.busy()
     }
 
     pub fn start(&mut self, action: Action) {
-        if self.job.is_some() {
+        if self.tasks.busy() {
             return;
         }
         match &action {
@@ -736,14 +734,16 @@ impl Printing {
             Action::Scan(_) => self.status = Some("Scanning…".into()),
             _ => {}
         }
-        self.job = Task::spawn("refract-printing-job", move || run_action(&action)).ok();
+        self.tasks
+            .start("refract-printing-job", move || run_action(&action));
     }
 
     /// The loader, the action, and the bus descriptors.
     pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 3] {
+        let [loader, job] = self.tasks.fds();
         [
-            self.loader.as_ref().map(Task::as_fd),
-            self.job.as_ref().map(Task::as_fd),
+            loader,
+            job,
             self.bus.as_ref().map(crystal_sys::fd::AsFd::as_fd),
         ]
     }
@@ -763,8 +763,7 @@ impl Printing {
                 }
             }
         }
-        if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
-            self.loader = None;
+        if let Some(snapshot) = self.tasks.loaded() {
             self.subscription = snapshot.subscription;
             self.renew_at = match (self.subscription, self.renew_at) {
                 (None, _) => None,
@@ -779,8 +778,7 @@ impl Printing {
                 self.load(scanners);
             }
         }
-        if let Some(result) = self.job.as_ref().and_then(Task::take) {
-            self.job = None;
+        if let Some(result) = self.tasks.finished() {
             changed = true;
             match result {
                 ActionResult::Done(message) => {

@@ -115,6 +115,16 @@ unsafe extern "C" fn open_restricted(
     flags: c_int,
     _user_data: *mut c_void,
 ) -> c_int {
+    // Through Crystal's device broker when the session has one.
+    // SAFETY: libinput passes a valid NUL-terminated device path.
+    let name = unsafe { CStr::from_ptr(path) };
+    let device = super::fs::path_from_bytes(name.to_bytes().to_vec());
+    if let Some(opened) = crate::input::broker::open(&device) {
+        return match opened {
+            Ok(fd) => std::os::fd::IntoRawFd::into_raw_fd(fd),
+            Err(err) => -err.raw_os_error().unwrap_or(1),
+        };
+    }
     // SAFETY: libinput passes a valid NUL-terminated device path.
     match unsafe { ffi::openat(ffi::AT_FDCWD, path, flags | ffi::O_CLOEXEC, 0) } {
         Ok(fd) => fd,
@@ -123,6 +133,7 @@ unsafe extern "C" fn open_restricted(
 }
 
 unsafe extern "C" fn close_restricted(fd: c_int, _user_data: *mut c_void) {
+    crate::input::broker::closed(fd);
     // SAFETY: `fd` was returned by `open_restricted` and is now owned by libinput.
     let _ = unsafe { ffi::close(fd) };
 }

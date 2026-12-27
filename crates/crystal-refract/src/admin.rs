@@ -15,33 +15,7 @@ const TRUSTED_BIN_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// Most stderr kept from a command, enough for its error message.
 const MAX_STDERR: usize = 16 * 1024;
 
-/// A password buffer that overwrites its memory with zeroes when dropped and
-/// never formats its contents in `Debug`.
-pub struct SecretString(String);
-
-impl SecretString {
-    pub fn new(value: String) -> Self {
-        Self(value)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for SecretString {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SecretString([redacted])")
-    }
-}
-
-impl Drop for SecretString {
-    fn drop(&mut self) {
-        let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
-        std::hint::black_box(&bytes);
-    }
-}
+pub use crystal_sys::secret::SecretString;
 
 /// Resolves a privileged executable strictly from root-owned, non-writable
 /// system binary directories so a user-controlled `$PATH` cannot hijack

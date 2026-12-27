@@ -1,12 +1,12 @@
 //! Notes library scanning, persistence, and safe atomic file I/O for Beryl.
 
-use crystal_sys::fs;
+use crystal_config::calendar;
+use crystal_sys::fs::{self, write_atomic};
 use crystal_ui::widgets::TextArea;
 use std::collections::HashSet;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 pub(crate) const NOTE_LIMIT: usize = 1024 * 1024;
 pub(crate) const MAX_TABS: usize = 16;
@@ -15,8 +15,6 @@ const PREVIEW_BYTES: usize = 256;
 const MAX_PREVIEW_CHARS: usize = 72;
 const MAX_RECENT: usize = 16;
 const MAX_PINNED: usize = 64;
-
-static TEMP_ID: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NoteEntry {
@@ -84,7 +82,7 @@ impl BerylState {
         );
         let payload = serde_json::to_string_pretty(&serde_json::Value::Object(map))
             .map_err(io::Error::other)?;
-        write_atomic(path, &payload)
+        write_atomic(path, payload.as_bytes(), None)
     }
 
     pub(crate) fn is_pinned(&self, path: &Path) -> bool {
@@ -127,7 +125,7 @@ impl BerylState {
 }
 
 pub(crate) fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from)
+    crystal_sys::dirs::home().unwrap_or_default()
 }
 
 pub(crate) fn notes_dir() -> PathBuf {
@@ -147,11 +145,9 @@ pub(crate) fn session_dir_path() -> PathBuf {
 }
 
 fn config_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("crystal")
-    } else {
-        home_dir().join(".config").join("crystal")
-    }
+    crystal_sys::dirs::config_home()
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("crystal")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,7 +174,7 @@ pub(crate) fn scratch_backup_path(session_dir: &Path, id: u64) -> PathBuf {
 }
 
 pub(crate) fn save_scratch(session_dir: &Path, id: u64, text: &str) -> io::Result<()> {
-    write_atomic(&scratch_backup_path(session_dir, id), text)
+    write_atomic(&scratch_backup_path(session_dir, id), text.as_bytes(), None)
 }
 
 pub(crate) fn load_scratch(session_dir: &Path, id: u64) -> Option<String> {
@@ -366,21 +362,11 @@ pub(crate) fn save_session(session_dir: &Path, data: &SessionData) -> io::Result
     }
     let payload =
         serde_json::to_string_pretty(&serde_json::Value::Object(map)).map_err(io::Error::other)?;
-    write_atomic(&session_dir.join("session.json"), &payload)
+    write_atomic(&session_dir.join("session.json"), payload.as_bytes(), None)
 }
 
-pub(crate) fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-pub(crate) fn filename(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
+pub(crate) use crystal_sys::time::now_unix_secs;
+pub(crate) use crystal_ui::format::{basename as filename, format_bytes};
 
 pub(crate) fn display_title(path: &Path) -> String {
     let name = filename(path);
@@ -588,56 +574,6 @@ pub(crate) fn open_note(path: &Path) -> io::Result<(PathBuf, TextArea)> {
     Ok((destination, TextArea::new(text, NOTE_LIMIT)))
 }
 
-fn commit_temp_file(
-    output: &mut fs::File,
-    temp: &Path,
-    path: &Path,
-    parent: &Path,
-    metadata: Option<fs::Metadata>,
-    text: &str,
-) -> io::Result<()> {
-    if let Some(metadata) = metadata {
-        output.set_permissions(metadata.permissions())?;
-    }
-    output.write_all(text.as_bytes())?;
-    output.sync_all()?;
-    fs::rename(temp, path)?;
-    fs::File::open(parent)?.sync_all()
-}
-
-pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("note path has no parent directory"))?;
-    if !parent.as_os_str().is_empty() {
-        fs::create_dir_all(parent)?;
-    }
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Some(metadata),
-        Ok(_) => return Err(io::Error::other("destination is no longer a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let (temp, mut output) = loop {
-        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(".beryl-{}-{id}.tmp", std::process::id()));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
-            Ok(file) => break (temp, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let result = commit_temp_file(&mut output, &temp, path, parent, metadata, text);
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
-}
-
 pub(crate) fn rename_note(old_path: &Path, new_name: &str) -> io::Result<PathBuf> {
     let trimmed = new_name.trim();
     if trimmed.is_empty()
@@ -684,53 +620,20 @@ pub(crate) fn delete_note(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Converts a Unix timestamp in seconds to `(year, month, day)` in UTC
-/// using Howard Hinnant's civil-from-days algorithm.
-pub(crate) fn civil_date(unix_secs: u64) -> (i64, u32, u32) {
-    let z = (unix_secs / 86_400) as i64 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
-}
-
 pub(crate) fn format_date(unix_secs: u64) -> String {
-    let (y, m, d) = civil_date(unix_secs);
+    let (y, m, d) = calendar::civil_from_days((unix_secs / 86_400) as i64);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// `now`, `5 min ago`, `2 h ago`, `3 d ago`, then the date after a week.
 pub(crate) fn format_relative_time(modified_secs: u64, now_secs: u64) -> String {
     if modified_secs == 0 {
         return String::new();
     }
     let delta = now_secs.saturating_sub(modified_secs);
-    if delta < 60 {
-        "Just now".into()
-    } else if delta < 3600 {
-        format!("{}m", delta / 60)
-    } else if delta < 86_400 {
-        format!("{}h", delta / 3600)
-    } else if delta < 2 * 86_400 {
-        "Yesterday".into()
-    } else if delta < 7 * 86_400 {
-        format!("{}d", delta / 86_400)
+    if delta < 7 * 86_400 {
+        calendar::relative_time(delta)
     } else {
         format_date(modified_secs)
-    }
-}
-
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }

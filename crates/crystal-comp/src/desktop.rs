@@ -806,6 +806,11 @@ impl DesktopState {
         self.frame_stats = enabled;
     }
 
+    /// F12 in a nested session.
+    pub fn toggle_debug_overlay(&mut self) {
+        self.set_debug_overlay(!self.debug_overlay);
+    }
+
     pub fn set_debug_overlay(&mut self, enabled: bool) {
         if self.debug_overlay != enabled {
             self.debug_overlay = enabled;
@@ -916,12 +921,11 @@ impl DesktopState {
     pub fn overall_luma(&self) -> f32 {
         self.overall_luma
     }
-    pub fn surface_luma(&self, client_id: u64, surface_id: u32) -> Option<f32> {
-        self.surface_lumas.get(&(client_id, surface_id)).copied()
-    }
+    #[cfg(test)]
     pub fn glass_cache_rebuilds(&self) -> u64 {
         self.glass_cache.rebuilds()
     }
+    #[cfg(test)]
     pub fn glass_cache_hits(&self) -> u64 {
         self.glass_cache.hits()
     }
@@ -934,9 +938,11 @@ impl DesktopState {
     pub fn has_pending_damage(&self) -> bool {
         !self.pending_damage.is_empty() || self.view() != self.shown_view
     }
+    #[cfg(test)]
     pub fn blur_cache_hits(&self) -> u64 {
         self.blur_cache.hits()
     }
+    #[cfg(test)]
     /// Live glass regions updated only around damage.
     pub fn blur_partial_updates(&self) -> u64 {
         self.blur_cache.partial_updates()
@@ -1395,10 +1401,6 @@ impl DesktopState {
                 self.pointer_y = y;
                 self.damage_cursor();
             }
-            InputEvent::Key {
-                key: 88,
-                pressed: true,
-            } => self.set_debug_overlay(!self.debug_overlay),
             InputEvent::Close => return false,
             _ => {}
         }
@@ -3532,8 +3534,18 @@ fn draw_titlebar(
             if icon_size == 16 {
                 canvas.blit_argb(glyph_x, glyph_y, 16, 16, pixels);
             } else {
-                canvas.blit_scaled_rounded(
-                    glyph_x, glyph_y, icon_size, icon_size, 16, 16, pixels, true, 0, None,
+                canvas.blit_scaled(
+                    glyph_x,
+                    glyph_y,
+                    icon_size,
+                    icon_size,
+                    16,
+                    16,
+                    pixels,
+                    true,
+                    0,
+                    crystal_renderer::RoundCorners::All,
+                    None,
                 );
             }
         }
@@ -4202,6 +4214,13 @@ pub trait Backend {
     /// What the output can show and is showing.
     fn color_info(&self) -> OutputColorInfo {
         OutputColorInfo::default()
+    }
+    /// Whether the backend is a window on a host desktop, which then keeps
+    /// F11 (its fullscreen) and F12 (the debug overlay) for itself. On
+    /// every other backend both keys go to apps (browsers' fullscreen and
+    /// developer tools, Opal's fullscreen).
+    fn owns_window_keys(&self) -> bool {
+        false
     }
     fn toggle_fullscreen(&mut self) -> io::Result<()> {
         Ok(())

@@ -1,24 +1,16 @@
-//! Minimal D-Bus session-bus wire support used by Crystal's shell services.
+//! D-Bus for Crystal: the bus connection ([`Bus`]) and its values, clients
+//! of system services, and the `org.freedesktop.Notifications` service the
+//! shell runs on its own thread.
 use crystal_sys::fd::AsFd;
 use crystal_sys::net::UnixStream;
-use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const METHOD_CALL: u8 = 1;
-const METHOD_RETURN: u8 = 2;
-const ERROR: u8 = 3;
-const SIGNAL: u8 = 4;
-const FIELD_PATH: u8 = 1;
-const FIELD_INTERFACE: u8 = 2;
-const FIELD_MEMBER: u8 = 3;
-const FIELD_ERROR_NAME: u8 = 4;
-const FIELD_REPLY_SERIAL: u8 = 5;
-const FIELD_DESTINATION: u8 = 6;
-const FIELD_SENDER: u8 = 7;
-const FIELD_SIGNATURE: u8 = 8;
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 
 #[derive(Clone, Debug)]
 pub enum NotificationEvent {
@@ -36,13 +28,6 @@ const MAX_HINT: usize = 128;
 const MAX_SENDERS: usize = 256;
 /// Replies waiting for the service thread; more are dropped.
 const MAX_OUTBOX: usize = 64;
-/// Largest message body kept. A bigger one is read past and refused.
-const MAX_BODY: usize = 16 * 1024 * 1024;
-/// Largest header kept, as [`MAX_BODY`].
-const MAX_FIELDS: usize = 64 * 1024;
-/// The specification's limit on a whole message. The bus passes on no
-/// larger one, so past it the stream cannot be trusted.
-const MAX_WIRE_MESSAGE: u64 = 128 * 1024 * 1024;
 /// Largest `image-path` file read (PNG only).
 const MAX_IMAGE_FILE: u64 = 8 * 1024 * 1024;
 
@@ -82,6 +67,7 @@ pub struct IncomingNotification {
 }
 
 impl IncomingNotification {
+    #[cfg(test)]
     pub fn has_action(&self, key: &str) -> bool {
         self.actions.iter().any(|(k, _)| k == key)
     }
@@ -152,38 +138,6 @@ impl NotificationOutbox {
             .unwrap_or_else(|poison| poison.into_inner())
             .drain(..)
             .collect()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FieldValue {
-    Text(String),
-    Uint(u32),
-}
-
-#[derive(Debug)]
-struct WireMessage {
-    kind: u8,
-    serial: u32,
-    fields: HashMap<u8, FieldValue>,
-    body: Vec<u8>,
-    /// The message was over a limit: `body` is empty, and so are `fields`
-    /// if the header was the part that was too large.
-    oversized: bool,
-}
-
-impl WireMessage {
-    fn text(&self, field: u8) -> Option<&str> {
-        match self.fields.get(&field) {
-            Some(FieldValue::Text(value)) => Some(value),
-            _ => None,
-        }
-    }
-    fn uint(&self, field: u8) -> Option<u32> {
-        match self.fields.get(&field) {
-            Some(FieldValue::Uint(value)) => Some(*value),
-            _ => None,
-        }
     }
 }
 
@@ -268,50 +222,23 @@ impl Senders {
     }
 }
 
-fn send_reply(
-    stream: &UnixStream,
-    serial: &mut u32,
-    senders: &mut Senders,
-    reply: NotificationReply,
-) -> io::Result<()> {
-    let id = match &reply {
-        NotificationReply::Action { id, .. }
-        | NotificationReply::Replied { id, .. }
-        | NotificationReply::Closed { id, .. } => *id,
+fn send_reply(bus: &mut Bus, senders: &mut Senders, reply: NotificationReply) -> io::Result<()> {
+    let (id, member, detail) = match reply {
+        NotificationReply::Action { id, key } => (id, "ActionInvoked", Value::Str(key)),
+        NotificationReply::Replied { id, text } => (id, "NotificationReplied", Value::Str(text)),
+        NotificationReply::Closed { id, reason } => (id, "NotificationClosed", Value::U32(reason)),
     };
     let destination = senders.get(id).map(str::to_owned);
-    let (member, signature, body) = match reply {
-        NotificationReply::Action { id, key } => {
-            let mut body = u32_body(id);
-            put_string(&mut body, &key);
-            ("ActionInvoked", "us", body)
-        }
-        NotificationReply::Replied { id, text } => {
-            let mut body = u32_body(id);
-            put_string(&mut body, &text);
-            ("NotificationReplied", "us", body)
-        }
-        NotificationReply::Closed { id, reason } => {
-            senders.forget(id);
-            let mut body = u32_body(id);
-            put_u32(&mut body, 4, reason);
-            ("NotificationClosed", "uu", body)
-        }
-    };
-    send_signal(
-        stream,
-        serial,
+    if member == "NotificationClosed" {
+        senders.forget(id);
+    }
+    bus.signal_to(
         destination.as_deref(),
+        NOTIFICATIONS_PATH,
+        NOTIFICATIONS,
         member,
-        signature,
-        &body,
+        &[Value::U32(id), detail],
     )
-}
-
-/// Whether more bytes already wait on `stream` (a zero-timeout poll).
-fn more_waiting(stream: &UnixStream) -> io::Result<bool> {
-    let mut fds = [crystal_sys::poll::PollFd::readable(stream.as_fd())];
-    Ok(crystal_sys::poll::wait(&mut fds, Some(Duration::ZERO))? > 0)
 }
 
 fn serve_notifications(
@@ -320,63 +247,28 @@ fn serve_notifications(
     filter: &NotificationFilter,
     outbox: &NotificationOutbox,
 ) -> io::Result<()> {
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "session bus address is unset"))?;
-    let path = session_bus_path(&address)?;
-    let stream = UnixStream::connect(path)?;
-    authenticate(&stream)?;
-    let mut reader = BufReader::with_capacity(16 * 1024, &stream);
-    let stream = &stream;
-    let mut serial = 1;
-    call_and_wait(
-        stream,
-        &mut reader,
-        &mut serial,
+    let mut bus = Bus::open(BusKind::Session)?;
+    bus.serve_raw_calls();
+    let reply = bus.call_wait(
+        bus::DBUS,
         "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "Hello",
-        "org.freedesktop.DBus",
-        "",
-        &[],
-    )?;
-    let mut request_body = Vec::new();
-    put_string(&mut request_body, "org.freedesktop.Notifications");
-    put_u32(&mut request_body, 4, 0);
-    let reply = call_and_wait(
-        stream,
-        &mut reader,
-        &mut serial,
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
+        bus::DBUS,
         "RequestName",
-        "org.freedesktop.DBus",
-        "su",
-        &request_body,
+        &[Value::str(NOTIFICATIONS), Value::U32(0)],
+        Duration::from_secs(5),
     )?;
-    let mut reply_body = BodyReader::new(&reply.body);
-    if reply_body.uint()? != 1 {
+    if reply.args.first().and_then(Value::as_u32) != Some(1) {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "org.freedesktop.Notifications already has an owner",
         ));
     }
-
-    serve_calls(
-        stream,
-        &mut reader,
-        &mut serial,
-        sender,
-        waker,
-        filter,
-        outbox,
-    )
+    serve_calls(&mut bus, sender, waker, filter, outbox)
 }
 
 /// Answers calls and sends the shell's replies until the bus goes away.
 fn serve_calls(
-    stream: &UnixStream,
-    reader: &mut BufReader<&UnixStream>,
-    serial: &mut u32,
+    bus: &mut Bus,
     sender: &Sender<NotificationEvent>,
     waker: &crystal_sys::poll::Waker,
     filter: &NotificationFilter,
@@ -385,56 +277,41 @@ fn serve_calls(
     let mut unwoken = false;
     let mut senders = Senders::default();
     loop {
-        if reader.buffer().is_empty() {
-            if unwoken && !more_waiting(stream)? {
-                waker.wake();
-                unwoken = false;
-            }
-            let mut fds = [
-                crystal_sys::poll::PollFd::readable(stream.as_fd()),
-                crystal_sys::poll::PollFd::readable(outbox.waker.as_fd()),
-            ];
-            crystal_sys::poll::wait(&mut fds, None)?;
-            if fds[1].is_ready() {
-                for reply in outbox.take() {
-                    send_reply(stream, serial, &mut senders, reply)?;
-                }
-            }
-            if !fds[0].is_ready() {
+        for message in bus.receive()? {
+            if message.kind != Some(Kind::Call) {
                 continue;
             }
-        }
-        let message = read_message(reader)?;
-        if message.oversized {
-            // Without its header there is nobody to answer.
-            if message.kind == METHOD_CALL
-                && let Some(destination) = message.text(FIELD_SENDER)
-            {
-                send_error(
-                    stream,
-                    serial,
-                    &message,
-                    destination,
-                    "org.freedesktop.DBus.Error.LimitsExceeded",
-                    "The message is too large",
-                )?;
+            if message.oversized {
+                // Without its header there is nobody to answer.
+                if !message.sender.is_empty() {
+                    bus.reply_error(
+                        &message,
+                        "org.freedesktop.DBus.Error.LimitsExceeded",
+                        "The message is too large",
+                    )?;
+                }
+                continue;
             }
-            continue;
+            if message.path != NOTIFICATIONS_PATH {
+                continue;
+            }
+            unwoken |=
+                handle_notification_call(bus, &message, sender, filter, outbox, &mut senders)?;
         }
-        if message.kind != METHOD_CALL
-            || message.text(FIELD_PATH) != Some("/org/freedesktop/Notifications")
-        {
-            continue;
+        if unwoken && !bus.pending()? {
+            waker.wake();
+            unwoken = false;
         }
-        unwoken |= handle_notification_call(
-            stream,
-            serial,
-            &message,
-            sender,
-            filter,
-            outbox,
-            &mut senders,
-        )?;
+        let mut fds = [
+            crystal_sys::poll::PollFd::readable(bus.as_fd()),
+            crystal_sys::poll::PollFd::readable(outbox.waker.as_fd()),
+        ];
+        crystal_sys::poll::wait(&mut fds, None)?;
+        if fds[1].is_ready() {
+            for reply in outbox.take() {
+                send_reply(bus, &mut senders, reply)?;
+            }
+        }
     }
 }
 
@@ -442,29 +319,20 @@ fn serve_calls(
 /// it queued an event for the shell. Malformed arguments from a client get
 /// an `InvalidArgs` error; only bus failures end the service.
 fn handle_notification_call(
-    stream: &UnixStream,
-    serial: &mut u32,
-    message: &WireMessage,
+    bus: &mut Bus,
+    message: &Message,
     sender: &Sender<NotificationEvent>,
     filter: &NotificationFilter,
     outbox: &NotificationOutbox,
     senders: &mut Senders,
 ) -> io::Result<bool> {
-    let destination = message.text(FIELD_SENDER).unwrap_or("");
-    let invalid = |stream, serial: &mut u32, what: &str| {
-        send_error(
-            stream,
-            serial,
-            message,
-            destination,
-            "org.freedesktop.DBus.Error.InvalidArgs",
-            what,
-        )
+    let invalid = |bus: &mut Bus, what: &str| {
+        bus.reply_error(message, "org.freedesktop.DBus.Error.InvalidArgs", what)
     };
-    match message.text(FIELD_MEMBER).unwrap_or("") {
+    match message.member.as_str() {
         "Notify" => {
             let Some(mut notification) = parse_notify(&message.body) else {
-                invalid(stream, serial, "Malformed Notify arguments")?;
+                invalid(bus, "Malformed Notify arguments")?;
                 return Ok(false);
             };
             notification.id = if notification.id == 0 {
@@ -478,58 +346,55 @@ fn handle_notification_call(
                 && (notification.desktop_entry.is_empty()
                     || filter.allows(&notification.desktop_entry))
             {
-                senders.remember(id, destination);
+                senders.remember(id, &message.sender);
                 let _ = sender.send(NotificationEvent::Show(Box::new(notification)));
                 queued = true;
             }
-            send_return(stream, serial, message, destination, "u", &u32_body(id))?;
+            bus.reply(message, &[Value::U32(id)])?;
             Ok(queued)
         }
         "CloseNotification" => {
             let Ok(id) = BodyReader::new(&message.body).uint() else {
-                invalid(stream, serial, "Malformed CloseNotification arguments")?;
+                invalid(bus, "Malformed CloseNotification arguments")?;
                 return Ok(false);
             };
             let _ = sender.send(NotificationEvent::Close { id });
-            send_return(stream, serial, message, destination, "", &[])?;
+            bus.reply(message, &[])?;
             let to = senders.get(id).map(str::to_owned);
             senders.forget(id);
-            let mut body = u32_body(id);
-            put_u32(&mut body, 4, 3);
-            send_signal(
-                stream,
-                serial,
+            bus.signal_to(
                 to.as_deref(),
+                NOTIFICATIONS_PATH,
+                NOTIFICATIONS,
                 "NotificationClosed",
-                "uu",
-                &body,
+                &[Value::U32(id), Value::U32(3)],
             )?;
             Ok(true)
         }
         "GetCapabilities" => {
-            let body = string_array_body(&["actions", "body", "inline-reply", "persistence"]);
-            send_return(stream, serial, message, destination, "as", &body)?;
+            let capabilities = ["actions", "body", "inline-reply", "persistence"];
+            bus.reply(
+                message,
+                &[Value::Array {
+                    item: "s".into(),
+                    items: capabilities.into_iter().map(Value::str).collect(),
+                }],
+            )?;
             Ok(false)
         }
         "GetServerInformation" => {
-            let mut body = Vec::new();
-            for value in [
+            let information = [
                 "Crystal",
                 "Crystal Desktop",
                 env!("CARGO_PKG_VERSION"),
                 "1.2",
-            ] {
-                put_string(&mut body, value);
-            }
-            send_return(stream, serial, message, destination, "ssss", &body)?;
+            ];
+            bus.reply(message, &information.map(Value::str))?;
             Ok(false)
         }
         _ => {
-            send_error(
-                stream,
-                serial,
+            bus.reply_error(
                 message,
-                destination,
                 "org.freedesktop.DBus.Error.UnknownMethod",
                 "Unknown notification method",
             )?;
@@ -710,127 +575,6 @@ fn image_from_path(path: &str) -> Option<Arc<crate::widgets::Thumbnail>> {
     crate::widgets::Thumbnail::load_png(path, IMAGE_PIXELS, IMAGE_PIXELS).ok()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn call_and_wait(
-    stream: &UnixStream,
-    reader: &mut impl BufRead,
-    serial: &mut u32,
-    path: &str,
-    interface: &str,
-    member: &str,
-    destination: &str,
-    signature: &str,
-    body: &[u8],
-) -> io::Result<WireMessage> {
-    let call_serial = *serial;
-    let mut writer = stream;
-    writer.write_all(&method(
-        call_serial,
-        path,
-        interface,
-        member,
-        destination,
-        signature,
-        body,
-    ))?;
-    *serial = serial.wrapping_add(1).max(1);
-    loop {
-        let reply = read_message(reader)?;
-        if reply.uint(FIELD_REPLY_SERIAL) == Some(call_serial) {
-            if reply.kind == ERROR {
-                return Err(io::Error::other(
-                    reply.text(FIELD_ERROR_NAME).unwrap_or("D-Bus method error"),
-                ));
-            }
-            if reply.oversized {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "large D-Bus reply",
-                ));
-            }
-            return Ok(reply);
-        }
-    }
-}
-
-fn send_return(
-    stream: &UnixStream,
-    serial: &mut u32,
-    request: &WireMessage,
-    destination: &str,
-    signature: &str,
-    body: &[u8],
-) -> io::Result<()> {
-    let fields = vec![
-        (FIELD_REPLY_SERIAL, 'u', FieldValue::Uint(request.serial)),
-        (FIELD_DESTINATION, 's', FieldValue::Text(destination.into())),
-        (FIELD_SIGNATURE, 'g', FieldValue::Text(signature.into())),
-    ];
-    let mut writer = stream;
-    writer.write_all(&encode_message(METHOD_RETURN, *serial, &fields, body))?;
-    *serial = serial.wrapping_add(1).max(1);
-    Ok(())
-}
-
-fn send_error(
-    stream: &UnixStream,
-    serial: &mut u32,
-    request: &WireMessage,
-    destination: &str,
-    name: &str,
-    description: &str,
-) -> io::Result<()> {
-    let fields = vec![
-        (FIELD_ERROR_NAME, 's', FieldValue::Text(name.into())),
-        (FIELD_REPLY_SERIAL, 'u', FieldValue::Uint(request.serial)),
-        (FIELD_DESTINATION, 's', FieldValue::Text(destination.into())),
-        (FIELD_SIGNATURE, 'g', FieldValue::Text("s".into())),
-    ];
-    let mut body = Vec::new();
-    put_string(&mut body, description);
-    let mut writer = stream;
-    writer.write_all(&encode_message(ERROR, *serial, &fields, &body))?;
-    *serial = serial.wrapping_add(1).max(1);
-    Ok(())
-}
-
-/// Emits a `org.freedesktop.Notifications` signal, to `destination` only
-/// when given (so other clients are not woken).
-fn send_signal(
-    stream: &UnixStream,
-    serial: &mut u32,
-    destination: Option<&str>,
-    member: &str,
-    signature: &str,
-    body: &[u8],
-) -> io::Result<()> {
-    let mut fields = vec![
-        (
-            FIELD_PATH,
-            'o',
-            FieldValue::Text("/org/freedesktop/Notifications".into()),
-        ),
-        (
-            FIELD_INTERFACE,
-            's',
-            FieldValue::Text("org.freedesktop.Notifications".into()),
-        ),
-        (FIELD_MEMBER, 's', FieldValue::Text(member.into())),
-        (FIELD_SIGNATURE, 'g', FieldValue::Text(signature.into())),
-    ];
-    if let Some(destination) = destination.filter(|d| !d.is_empty()) {
-        fields.push((FIELD_DESTINATION, 's', FieldValue::Text(destination.into())));
-    }
-    let mut writer = stream;
-    writer.write_all(&encode_message(SIGNAL, *serial, &fields, body))?;
-    *serial = serial.wrapping_add(1).max(1);
-    Ok(())
-}
-
-fn authenticate(stream: &UnixStream) -> io::Result<()> {
-    authenticate_with_fds(stream, false).map(|_| ())
-}
-
 fn authenticate_with_fds(stream: &UnixStream, negotiate_fd: bool) -> io::Result<bool> {
     let mut stream = stream;
     let uid = crystal_sys::process::user_id().to_string();
@@ -881,151 +625,10 @@ fn session_bus_path(address: &str) -> io::Result<String> {
         .split(';')
         .find_map(|entry| entry.strip_prefix("unix:path="))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported bus address"))?;
-    percent_decode(path.split(',').next().unwrap_or(path))
-}
-
-fn percent_decode(value: &str) -> io::Result<String> {
-    let bytes = value.as_bytes();
-    let mut result = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let encoded = bytes
-                .get(index + 1..index + 3)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad percent escape"))?;
-            let text = std::str::from_utf8(encoded)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad percent escape"))?;
-            result.push(
-                u8::from_str_radix(text, 16).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "bad percent escape")
-                })?,
-            );
-            index += 3;
-        } else {
-            result.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(result)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 bus path"))
-}
-
-fn encode_message(
-    kind: u8,
-    serial: u32,
-    fields: &[(u8, char, FieldValue)],
-    body: &[u8],
-) -> Vec<u8> {
-    let mut encoded_fields = Vec::new();
-    for (code, signature, value) in fields {
-        align(&mut encoded_fields, 8);
-        encoded_fields.push(*code);
-        encoded_fields.extend([1, *signature as u8, 0]);
-        match value {
-            FieldValue::Text(text) if *signature == 'g' => put_signature(&mut encoded_fields, text),
-            FieldValue::Text(text) => put_string(&mut encoded_fields, text),
-            FieldValue::Uint(value) => put_u32(&mut encoded_fields, 4, *value),
-        }
-    }
-    let mut message = vec![b'l', kind, 0, 1];
-    message.extend((body.len() as u32).to_le_bytes());
-    message.extend(serial.to_le_bytes());
-    message.extend((encoded_fields.len() as u32).to_le_bytes());
-    message.extend(encoded_fields);
-    align(&mut message, 8);
-    message.extend(body);
-    message
-}
-
-fn read_message(stream: &mut impl Read) -> io::Result<WireMessage> {
-    let mut fixed = [0u8; 16];
-    stream.read_exact(&mut fixed)?;
-    if fixed[0] != b'l' || fixed[3] != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported D-Bus header",
-        ));
-    }
-    let body_len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) as usize;
-    let serial = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]);
-    let fields_len = u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
-    let padded_fields = (fields_len + 7) & !7;
-    let length = (padded_fields as u64).saturating_add(body_len as u64);
-    if length > MAX_WIRE_MESSAGE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "large D-Bus message",
-        ));
-    }
-    let mut message = WireMessage {
-        kind: fixed[1],
-        serial,
-        fields: HashMap::new(),
-        body: Vec::new(),
-        oversized: true,
-    };
-    if fields_len > MAX_FIELDS {
-        skip(stream, length)?;
-        return Ok(message);
-    }
-    let mut fields = vec![0; padded_fields];
-    stream.read_exact(&mut fields)?;
-    message.fields = decode_fields(&fields[..fields_len])?;
-    if body_len > MAX_BODY {
-        skip(stream, body_len as u64)?;
-        return Ok(message);
-    }
-    message.body = vec![0; body_len];
-    stream.read_exact(&mut message.body)?;
-    message.oversized = false;
-    Ok(message)
-}
-
-/// Reads past `length` bytes without keeping them.
-fn skip(stream: &mut impl Read, length: u64) -> io::Result<()> {
-    if io::copy(&mut stream.take(length), &mut io::sink())? == length {
-        Ok(())
-    } else {
-        Err(short())
-    }
-}
-
-fn decode_fields(bytes: &[u8]) -> io::Result<HashMap<u8, FieldValue>> {
-    let mut fields = HashMap::new();
-    let mut offset = 0;
-    while offset < bytes.len() {
-        offset = align_offset(offset, 8);
-        if offset >= bytes.len() {
-            break;
-        }
-        let code = bytes[offset];
-        offset += 1;
-        let signature_len = *bytes.get(offset).ok_or_else(short)? as usize;
-        offset += 1;
-        let signature = *bytes.get(offset).ok_or_else(short)? as char;
-        offset += signature_len + 1;
-        let value = if signature == 'u' {
-            offset = align_offset(offset, 4);
-            let value = read_u32(bytes, offset)?;
-            offset += 4;
-            FieldValue::Uint(value)
-        } else if signature == 'g' {
-            let length = *bytes.get(offset).ok_or_else(short)? as usize;
-            offset += 1;
-            let value = read_text(bytes, offset, length)?.to_owned();
-            offset += length + 1;
-            FieldValue::Text(value)
-        } else {
-            offset = align_offset(offset, 4);
-            let length = read_u32(bytes, offset)? as usize;
-            offset += 4;
-            let value = read_text(bytes, offset, length)?.to_owned();
-            offset += length + 1;
-            FieldValue::Text(value)
-        };
-        fields.insert(code, value);
-    }
-    Ok(fields)
+    let bad = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
+    let bytes = crate::dnd::percent_decode(path.split(',').next().unwrap_or(path))
+        .ok_or_else(|| bad("bad percent escape"))?;
+    String::from_utf8(bytes).map_err(|_| bad("non-UTF-8 bus path"))
 }
 
 struct BodyReader<'a> {
@@ -1052,37 +655,6 @@ impl<'a> BodyReader<'a> {
     }
 }
 
-fn string_array_body(values: &[&str]) -> Vec<u8> {
-    let mut array = Vec::new();
-    for value in values {
-        put_string(&mut array, value);
-    }
-    let mut body = Vec::new();
-    put_u32(&mut body, 4, array.len() as u32);
-    body.extend(array);
-    body
-}
-fn u32_body(value: u32) -> Vec<u8> {
-    value.to_le_bytes().to_vec()
-}
-fn put_string(bytes: &mut Vec<u8>, value: &str) {
-    align(bytes, 4);
-    bytes.extend((value.len() as u32).to_le_bytes());
-    bytes.extend(value.as_bytes());
-    bytes.push(0);
-}
-fn put_signature(bytes: &mut Vec<u8>, value: &str) {
-    bytes.push(value.len() as u8);
-    bytes.extend(value.as_bytes());
-    bytes.push(0);
-}
-fn put_u32(bytes: &mut Vec<u8>, alignment: usize, value: u32) {
-    align(bytes, alignment);
-    bytes.extend(value.to_le_bytes());
-}
-fn align(bytes: &mut Vec<u8>, alignment: usize) {
-    bytes.resize(align_offset(bytes.len(), alignment), 0);
-}
 fn align_offset(offset: usize, alignment: usize) -> usize {
     (offset + alignment - 1) & !(alignment - 1)
 }
@@ -1106,36 +678,50 @@ fn short() -> io::Error {
 mod tests {
     use super::*;
 
+    /// The next message `bus` receives, waiting up to 30 s for it.
+    fn next(bus: &mut Bus, queue: &mut VecDeque<Message>) -> Message {
+        loop {
+            if let Some(message) = queue.pop_front() {
+                return message;
+            }
+            let mut fds = [crystal_sys::poll::PollFd::readable(bus.as_fd())];
+            assert!(
+                crystal_sys::poll::wait(&mut fds, Some(Duration::from_secs(30))).unwrap() > 0,
+                "no message within 30 s"
+            );
+            queue.extend(bus.receive().unwrap());
+        }
+    }
+
+    fn notify_call(body: Vec<u8>) -> Message {
+        Message {
+            kind: Some(Kind::Call),
+            serial: 7,
+            path: NOTIFICATIONS_PATH.into(),
+            member: "Notify".into(),
+            sender: ":1.42".into(),
+            body,
+            ..Message::default()
+        }
+    }
+
     #[test]
     fn malformed_notify_gets_an_error_and_the_service_keeps_running() {
         let (service, client) = UnixStream::pair().unwrap();
+        let mut service = Bus::for_test(service);
+        let mut client = Bus::for_test(client);
+        let mut replies = VecDeque::new();
         let (sender, events) = std::sync::mpsc::channel();
         let filter = NotificationFilter::default();
         let outbox = NotificationOutbox::new().unwrap();
-        let mut serial = 1;
-        let call = |member: &str, body: Vec<u8>| WireMessage {
-            kind: METHOD_CALL,
-            serial: 7,
-            fields: HashMap::from([
-                (FIELD_MEMBER, FieldValue::Text(member.into())),
-                (FIELD_SENDER, FieldValue::Text(":1.42".into())),
-            ]),
-            body,
-            oversized: false,
-        };
         // A Notify carrying only a uint, and a non-UTF-8 summary.
-        for body in [vec![1, 0, 0, 0], {
-            let mut body = Vec::new();
-            put_string(&mut body, "app");
-            put_u32(&mut body, 4, 0);
-            put_string(&mut body, "");
-            body.extend([2, 0, 0, 0, 0xff, 0xfe, 0]);
-            body
-        }] {
+        let (_, mut bad_utf8) =
+            value::encode_body(&[Value::str("app"), Value::U32(0), Value::str("")]);
+        bad_utf8.extend([2, 0, 0, 0, 0xff, 0xfe, 0]);
+        for body in [vec![1, 0, 0, 0], bad_utf8] {
             let queued = handle_notification_call(
-                &service,
-                &mut serial,
-                &call("Notify", body),
+                &mut service,
+                &notify_call(body),
                 &sender,
                 &filter,
                 &outbox,
@@ -1143,18 +729,19 @@ mod tests {
             )
             .unwrap();
             assert!(!queued);
-            let reply = read_message(&mut &client).unwrap();
-            assert_eq!(reply.kind, ERROR);
-            assert_eq!(
-                reply.text(FIELD_ERROR_NAME),
-                Some("org.freedesktop.DBus.Error.InvalidArgs")
-            );
+            let reply = next(&mut client, &mut replies);
+            assert_eq!(reply.kind, Some(Kind::Error));
+            assert_eq!(reply.error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+            assert_eq!(reply.reply_serial, Some(7));
         }
+        let close = Message {
+            member: "CloseNotification".into(),
+            ..notify_call(Vec::new())
+        };
         assert!(
             handle_notification_call(
-                &service,
-                &mut serial,
-                &call("CloseNotification", Vec::new()),
+                &mut service,
+                &close,
                 &sender,
                 &filter,
                 &outbox,
@@ -1162,23 +749,20 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(read_message(&mut &client).unwrap().kind, ERROR);
+        assert_eq!(next(&mut client, &mut replies).kind, Some(Kind::Error));
         assert!(events.try_recv().is_err());
 
         // A well-formed one afterwards still shows.
-        let mut body = Vec::new();
-        for text in ["Onyx", ""] {
-            put_string(&mut body, text);
-            if text == "Onyx" {
-                put_u32(&mut body, 4, 0);
-            }
-        }
-        put_string(&mut body, "Done");
-        put_string(&mut body, "Build finished");
+        let (_, body) = value::encode_body(&[
+            Value::str("Onyx"),
+            Value::U32(0),
+            Value::str(""),
+            Value::str("Done"),
+            Value::str("Build finished"),
+        ]);
         let queued = handle_notification_call(
-            &service,
-            &mut serial,
-            &call("Notify", body),
+            &mut service,
+            &notify_call(body),
             &sender,
             &filter,
             &outbox,
@@ -1190,22 +774,23 @@ mod tests {
             events.try_recv(),
             Ok(NotificationEvent::Show(n)) if n.id == 1
         ));
+        let reply = next(&mut client, &mut replies);
+        assert_eq!(reply.kind, Some(Kind::Return));
+        assert_eq!(reply.args, [Value::U32(1)]);
     }
 
     #[test]
     fn an_oversized_message_is_refused_and_the_service_keeps_serving() {
         let (service, client) = UnixStream::pair().unwrap();
-        // A service that ended fails the test instead of blocking it.
-        client
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
+        let writer = client.try_clone().unwrap();
+        let mut client = Bus::for_test(client);
+        let mut replies = VecDeque::new();
         let (sender, _events) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let mut reader = BufReader::with_capacity(16 * 1024, &service);
+            let mut bus = Bus::for_test(service);
+            bus.serve_raw_calls();
             serve_calls(
-                &service,
-                &mut reader,
-                &mut 1,
+                &mut bus,
                 &sender,
                 &crystal_sys::poll::Waker::new().unwrap(),
                 &NotificationFilter::default(),
@@ -1213,61 +798,34 @@ mod tests {
             )
         });
         let call = |serial: u32, member: &str, padding: usize, body: &[u8]| {
-            let fields = [
-                (
-                    FIELD_PATH,
-                    'o',
-                    FieldValue::Text("/org/freedesktop/Notifications".into()),
-                ),
-                (FIELD_MEMBER, 's', FieldValue::Text(member.into())),
-                (FIELD_SENDER, 's', FieldValue::Text(":1.42".into())),
-                (
-                    FIELD_INTERFACE,
-                    's',
-                    FieldValue::Text("x".repeat(padding + 1)),
-                ),
+            let fields = vec![
+                (1, Value::path(NOTIFICATIONS_PATH)),
+                (3, Value::str(member)),
+                (7, Value::str(":1.42")),
+                (2, Value::str("x".repeat(padding + 1))),
             ];
-            let message = encode_message(METHOD_CALL, serial, &fields, body);
+            let message = bus::encode_message(Kind::Call, 0, serial, fields, body);
             // The service may have ended: the reply below tells.
-            let _ = (&client).write_all(&message);
+            let _ = (&writer).write_all(&message);
         };
-        call(7, "Notify", 0, &vec![0; MAX_BODY + 1]);
-        let refused = read_message(&mut &client).unwrap();
-        assert_eq!(refused.kind, ERROR);
-        assert_eq!(refused.uint(FIELD_REPLY_SERIAL), Some(7));
-        assert_eq!(refused.text(FIELD_DESTINATION), Some(":1.42"));
+        call(7, "Notify", 0, &vec![0; 16 * 1024 * 1024 + 1]);
+        let refused = next(&mut client, &mut replies);
+        assert_eq!(refused.kind, Some(Kind::Error));
+        assert_eq!(refused.reply_serial, Some(7));
         assert_eq!(
-            refused.text(FIELD_ERROR_NAME),
-            Some("org.freedesktop.DBus.Error.LimitsExceeded")
+            refused.error_name,
+            "org.freedesktop.DBus.Error.LimitsExceeded"
         );
         // Too large a header names nobody to answer, but is read past too.
-        call(8, "Notify", MAX_FIELDS, &[1; 100]);
+        call(8, "Notify", 64 * 1024, &[1; 100]);
         call(9, "GetServerInformation", 0, &[]);
-        let answered = read_message(&mut &client).unwrap();
-        assert_eq!(answered.kind, METHOD_RETURN);
-        assert_eq!(answered.uint(FIELD_REPLY_SERIAL), Some(9));
-        drop(client);
+        let answered = next(&mut client, &mut replies);
+        assert_eq!(answered.kind, Some(Kind::Return));
+        assert_eq!(answered.reply_serial, Some(9));
+        assert_eq!(answered.args[1], Value::str("Crystal Desktop"));
+        drop((client, writer));
         let ended = thread.join().unwrap().unwrap_err();
         assert_eq!(ended.kind(), io::ErrorKind::UnexpectedEof);
-    }
-
-    #[test]
-    fn method_call_header_and_body_round_trip() {
-        let mut body = Vec::new();
-        put_string(&mut body, "org.freedesktop.Notifications");
-        put_u32(&mut body, 4, 0);
-        let fields = vec![
-            (FIELD_PATH, 'o', FieldValue::Text("/org/test".into())),
-            (FIELD_MEMBER, 's', FieldValue::Text("RequestName".into())),
-            (FIELD_SIGNATURE, 'g', FieldValue::Text("su".into())),
-        ];
-        let encoded = encode_message(METHOD_CALL, 42, &fields, &body);
-        let message = read_message(&mut std::io::Cursor::new(encoded)).unwrap();
-        assert_eq!(message.serial, 42);
-        assert_eq!(message.text(FIELD_MEMBER), Some("RequestName"));
-        let mut body = BodyReader::new(&message.body);
-        assert_eq!(body.string().unwrap(), "org.freedesktop.Notifications");
-        assert_eq!(body.uint().unwrap(), 0);
     }
 
     #[test]
@@ -1352,7 +910,7 @@ pub mod power_profiles;
 pub mod system;
 mod value;
 pub use bluez::{Bluetooth, BluetoothDevice};
-pub use bus::{Bus, BusKind, Kind, Message, error_of, reply_result};
+pub use bus::{Bus, BusKind, Kind, Message, error_of, name_owner_match_rule, reply_result};
 pub use value::Value;
 
 pub fn send_test_notification() -> io::Result<()> {
@@ -1363,58 +921,28 @@ pub fn send_test_notification() -> io::Result<()> {
     )
 }
 
+/// Shows a notification through whichever server owns
+/// `org.freedesktop.Notifications`, without waiting for its answer.
 pub fn send_notification(app_id: &str, summary: &str, message: &str) -> io::Result<()> {
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(io::Error::other)?;
-    let stream = UnixStream::connect(session_bus_path(&address)?)?;
-    authenticate(&stream)?;
-    // D-Bus processes queued calls in order. No reply is needed by the UI.
-    let mut writer = &stream;
-    writer.write_all(&method(
-        1,
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "Hello",
-        "org.freedesktop.DBus",
-        "",
-        &[],
-    ))?;
-    let mut body = Vec::new();
-    put_string(&mut body, app_id);
-    put_u32(&mut body, 4, 0);
-    for text in ["", summary, message] {
-        put_string(&mut body, text);
-    }
-    put_u32(&mut body, 4, 0); // actions
-    put_u32(&mut body, 4, 0); // hints
-    align(&mut body, 8);
-    put_u32(&mut body, 4, u32::MAX); // server decides expiration
-    writer.write_all(&method(
-        2,
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
+    // The bus delivers queued calls in order; the UI needs no reply.
+    Bus::open(BusKind::Session)?.call_no_reply(
+        NOTIFICATIONS,
+        NOTIFICATIONS_PATH,
+        NOTIFICATIONS,
         "Notify",
-        "org.freedesktop.Notifications",
-        "susssasa{sv}i",
-        &body,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn method(
-    serial: u32,
-    path: &str,
-    interface: &str,
-    member: &str,
-    destination: &str,
-    signature: &str,
-    body: &[u8],
-) -> Vec<u8> {
-    let fields = [
-        (FIELD_PATH, 'o', FieldValue::Text(path.into())),
-        (FIELD_INTERFACE, 's', FieldValue::Text(interface.into())),
-        (FIELD_MEMBER, 's', FieldValue::Text(member.into())),
-        (FIELD_DESTINATION, 's', FieldValue::Text(destination.into())),
-        (FIELD_SIGNATURE, 'g', FieldValue::Text(signature.into())),
-    ];
-    encode_message(METHOD_CALL, serial, &fields, body)
+        &[
+            Value::str(app_id),
+            Value::U32(0),
+            Value::str(""),
+            Value::str(summary),
+            Value::str(message),
+            Value::Array {
+                item: "s".into(),
+                items: Vec::new(),
+            },
+            Value::properties([]),
+            // The server decides when it expires.
+            Value::I32(-1),
+        ],
+    )
 }

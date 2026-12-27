@@ -2,6 +2,7 @@
 //! autostart / systemd service discovery for Quartz (Crystal Task Manager).
 
 use crystal_sys::route::Link;
+use crystal_sys::system::common_cgroup;
 use crystal_sys::system::{
     CpuTimes, DetailedMemory, DiskStat, GpuStat, NetStat, PowerStat, ProcessInfo, ProcessState,
     SystemSummary,
@@ -658,12 +659,10 @@ impl TelemetryState {
         for stat in raw {
             let prev = self.last_disks.get(&stat.name);
             let (read_bps, write_bps, active_percent) = if let Some(prev) = prev {
-                let dr = stat.read_bytes.saturating_sub(prev.read_bytes);
-                let dw = stat.write_bytes.saturating_sub(prev.write_bytes);
                 let dio = stat.io_ms.saturating_sub(prev.io_ms);
                 (
-                    (dr as f64 / elapsed_secs) as u64,
-                    (dw as f64 / elapsed_secs) as u64,
+                    rate(stat.read_bytes, prev.read_bytes, elapsed_secs),
+                    rate(stat.write_bytes, prev.write_bytes, elapsed_secs),
                     ((dio as f64 / (elapsed_secs * 1000.0)) * 100.0).clamp(0.0, 100.0) as f32,
                 )
             } else {
@@ -684,14 +683,10 @@ impl TelemetryState {
             entry.total_read = stat.read_bytes;
             entry.total_write = stat.write_bytes;
             entry.active_percent = active_percent;
-            // Normalize graph against 100 MB/s ceiling or active%
-            let scale_max = (100.0 * 1024.0 * 1024.0) as f32;
-            entry
-                .read_history
-                .push((read_bps as f32 / scale_max).clamp(0.0, 1.0));
-            entry
-                .write_history
-                .push((write_bps as f32 / scale_max).clamp(0.0, 1.0));
+            // Graphs top out at 100 MB/s.
+            let ceiling = 100.0 * 1024.0 * 1024.0;
+            entry.read_history.push(graph_level(read_bps, ceiling));
+            entry.write_history.push(graph_level(write_bps, ceiling));
         }
         self.last_disks = raw.iter().map(|d| (d.name.clone(), d.clone())).collect();
         self.total_disk_bps = total_bps;
@@ -702,11 +697,9 @@ impl TelemetryState {
         for stat in raw {
             let prev = self.last_nets.get(&stat.name);
             let (rx_bps, tx_bps) = if let Some(prev) = prev {
-                let drx = stat.rx_bytes.saturating_sub(prev.rx_bytes);
-                let dtx = stat.tx_bytes.saturating_sub(prev.tx_bytes);
                 (
-                    (drx as f64 / elapsed_secs) as u64,
-                    (dtx as f64 / elapsed_secs) as u64,
+                    rate(stat.rx_bytes, prev.rx_bytes, elapsed_secs),
+                    rate(stat.tx_bytes, prev.tx_bytes, elapsed_secs),
                 )
             } else {
                 (0, 0)
@@ -734,14 +727,10 @@ impl TelemetryState {
             entry.tx_bps = tx_bps;
             entry.total_rx = stat.rx_bytes;
             entry.total_tx = stat.tx_bytes;
-            // Normalize graph against 12.5 MB/s (100 Mbps) dynamic ceiling
-            let scale_max = (12.5 * 1024.0 * 1024.0) as f32;
-            entry
-                .rx_history
-                .push((rx_bps as f32 / scale_max).clamp(0.0, 1.0));
-            entry
-                .tx_history
-                .push((tx_bps as f32 / scale_max).clamp(0.0, 1.0));
+            // Graphs top out at 12.5 MB/s (100 Mbps).
+            let ceiling = 12.5 * 1024.0 * 1024.0;
+            entry.rx_history.push(graph_level(rx_bps, ceiling));
+            entry.tx_history.push(graph_level(tx_bps, ceiling));
         }
         self.last_nets = raw.iter().map(|n| (n.name.clone(), n.clone())).collect();
         self.total_net_bps = total_bps;
@@ -892,6 +881,16 @@ impl TelemetryState {
 
 /// Whether a lower-cased command line is an AppImage's background FUSE mount
 /// daemon (`arg0` ends in `.appimage` and has not `exec`ed into `/.mount_`).
+/// Bytes per second between two readings of a byte counter.
+fn rate(now: u64, before: u64, elapsed_secs: f64) -> u64 {
+    (now.saturating_sub(before) as f64 / elapsed_secs) as u64
+}
+
+/// `bps` as a graph level, full at `ceiling` bytes per second.
+fn graph_level(bps: u64, ceiling: f32) -> f32 {
+    (bps as f32 / ceiling).clamp(0.0, 1.0)
+}
+
 fn is_appimage_mount(lower_cmd: &str) -> bool {
     !lower_cmd.contains("/.mount_")
         && lower_cmd
@@ -1040,26 +1039,6 @@ fn apply_cgroup_totals(
         if pids == listed {
             group.memory_kib = usage.private_kib;
         }
-    }
-}
-
-/// The deepest control group containing both `a` and `b`.
-fn common_cgroup<'a>(a: &'a str, b: &str) -> &'a str {
-    let mut end = 0;
-    for ((index, x), y) in a.char_indices().zip(b.chars()) {
-        if x != y {
-            return &a[..end];
-        }
-        if x == '/' {
-            end = index;
-        }
-    }
-    let shorter = a.len().min(b.len());
-    let at_boundary = |text: &str| text.len() == shorter || text[shorter..].starts_with('/');
-    if at_boundary(a) && at_boundary(b) {
-        &a[..shorter]
-    } else {
-        &a[..end]
     }
 }
 
@@ -1346,52 +1325,32 @@ fn startup_entry(entry: AutostartEntry) -> Option<StartupEntry> {
     })
 }
 
-/// Formats kibibytes as `12.4 MB` or `5.2 GB`.
+/// Formats kibibytes in the shared IEC units ([`format_bytes`]).
 pub fn format_kib(kib: u64) -> String {
-    if kib >= 1_048_576 {
-        format!("{:.1} GB", kib as f64 / 1_048_576.0)
-    } else if kib >= 1024 {
-        format!("{:.1} MB", kib as f64 / 1024.0)
-    } else {
-        format!("{kib} KB")
-    }
+    format_bytes(kib.saturating_mul(1024))
 }
 
-/// Formats a `used / total` kibibyte pair compactly (`8.2 / 16.0 GB`) without
+/// Formats a `used / total` kibibyte pair compactly (`8.2 / 16.0 GiB`) without
 /// repeating the unit so it never clips in narrow tiles or summary cards.
 pub fn format_kib_pair(used_kib: u64, total_kib: u64) -> String {
     if total_kib >= 1_048_576 {
         format!(
-            "{:.1} / {:.1} GB",
+            "{:.1} / {:.1} GiB",
             used_kib as f64 / 1_048_576.0,
             total_kib as f64 / 1_048_576.0
         )
     } else if total_kib >= 1024 {
         format!(
-            "{:.0} / {:.0} MB",
+            "{:.0} / {:.0} MiB",
             used_kib as f64 / 1024.0,
             total_kib as f64 / 1024.0
         )
     } else {
-        format!("{used_kib} / {total_kib} KB")
+        format!("{used_kib} / {total_kib} KiB")
     }
 }
 
-/// Formats raw bytes as `1.2 GB`, `42.0 MB`, `128 KB`, or `512 B`.
-pub fn format_bytes(bytes: u64) -> String {
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const KIB: f64 = 1024.0;
-    if bytes as f64 >= GIB {
-        format!("{:.2} GB", bytes as f64 / GIB)
-    } else if bytes as f64 >= MIB {
-        format!("{:.1} MB", bytes as f64 / MIB)
-    } else if bytes as f64 >= KIB {
-        format!("{:.0} KB", bytes as f64 / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
+pub use crystal_ui::format::format_bytes;
 
 /// Formats byte/sec disk throughput as `0.0 MB/s` or `12.4 MB/s`.
 pub fn format_disk_rate(bps: u64) -> String {
@@ -1806,9 +1765,9 @@ mod tests {
 
     #[test]
     fn formats_units_and_uptime() {
-        assert_eq!(format_kib(512), "512 KB");
-        assert_eq!(format_kib(1024 * 12), "12.0 MB");
-        assert_eq!(format_kib(1_048_576 * 2), "2.0 GB");
+        assert_eq!(format_kib(512), "512 KiB");
+        assert_eq!(format_kib(1024 * 12), "12 MiB");
+        assert_eq!(format_kib(1_048_576 * 2), "2 GiB");
         assert_eq!(format_uptime(90_061), "1:01:01:01");
         assert_eq!(format_cpu_ticks(366_100), "1:01:01");
         assert_eq!(format_net_rate(1_250_000), "10.0 Mbps");

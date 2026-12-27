@@ -9,12 +9,13 @@
 //! every 2 seconds.
 
 use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
+use crystal_sys::system::common_cgroup;
 use crystal_sys::system::{CpuTimes, Memory, ProcessInfo, ProcessUsage};
 use crystal_ui::apps::AppEntry;
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::{IconName, app_glyph};
 use crystal_ui::layout::{Align, Column, Row};
-use crystal_ui::text::{FontWeight, TextStyle};
+use crystal_ui::text::TextStyle;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::usage_bar;
@@ -175,7 +176,7 @@ impl Usage {
             .map_or_else(|| "–".into(), format_tenths_percent)
     }
 
-    /// `5.2 GB` used.
+    /// `5.2 GiB` used.
     pub fn memory_text(&self) -> String {
         self.memory.map_or_else(
             || "–".into(),
@@ -279,25 +280,6 @@ fn shared_cgroup<'a>(members: &[(u32, &'a str)]) -> Option<&'a str> {
     common.filter(|cg| !cg.is_empty() && *cg != "/" && !cg.ends_with(".slice"))
 }
 
-fn common_cgroup<'a>(a: &'a str, b: &str) -> &'a str {
-    let mut end = 0;
-    for ((index, x), y) in a.char_indices().zip(b.chars()) {
-        if x != y {
-            return &a[..end];
-        }
-        if x == '/' {
-            end = index;
-        }
-    }
-    if a.len() == b.len() || b.as_bytes().get(a.len()) == Some(&b'/') {
-        a
-    } else if a.as_bytes().get(b.len()) == Some(&b'/') {
-        &a[..b.len()]
-    } else {
-        &a[..end]
-    }
-}
-
 fn rounded_share_tenths(ticks: u64, total_ticks: u64) -> u16 {
     if total_ticks == 0 {
         return 0;
@@ -364,20 +346,21 @@ fn app_name(process: &str, apps: &[AppEntry]) -> (String, String) {
     }
 }
 
-/// `5.2 GB` (1 GB = 2^20 KiB, as other desktops show it).
+/// `5.2 GiB`, always to a tenth below 10 GiB so the taskbar text keeps its
+/// width as memory use changes.
 fn gigabytes(kib: u64) -> String {
     let tenths = (kib * 10 + 524_288) / 1_048_576;
     if tenths >= 100 {
-        format!("{} GB", tenths / 10)
+        format!("{} GiB", tenths / 10)
     } else {
-        format!("{}.{} GB", tenths / 10, tenths % 10)
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
     }
 }
 
-/// `840 MB` below one gigabyte, otherwise `1.2 GB`.
+/// `840 MiB` below one gibibyte, otherwise `1.2 GiB`.
 fn size_text(kib: u64) -> String {
     if kib < 1_048_576 {
-        format!("{} MB", (kib + 512) / 1024)
+        format!("{} MiB", (kib + 512) / 1024)
     } else {
         gigabytes(kib)
     }
@@ -386,7 +369,7 @@ fn size_text(kib: u64) -> String {
 fn caption(text: String) -> Node<Msg> {
     Node::label(
         Label::new(text)
-            .with_style(TextStyle::caption().with_size(12.0).with_tabular(true))
+            .with_style(TextStyle::small().with_tabular(true))
             .secondary(),
     )
 }
@@ -404,11 +387,7 @@ fn meter(icon: IconName, title: &str, value: String, fraction: f32, detail: Stri
                     ),
                     Node::label(Label::new(title).with_style(TextStyle::label())).grow(1.0),
                     Node::label(
-                        Label::new(value).with_style(
-                            TextStyle::body()
-                                .with_weight(FontWeight::Semibold)
-                                .with_tabular(true),
-                        ),
+                        Label::new(value).with_style(TextStyle::label().with_tabular(true)),
                     ),
                 ])
                 .with_gap(8.0)
@@ -539,9 +518,9 @@ mod tests {
             app_name("t3code", &apps),
             ("T3 Code".into(), "t3code".into())
         );
-        assert_eq!(gigabytes(5_452_595), "5.2 GB");
-        assert_eq!(gigabytes(16 * 1_048_576), "16 GB");
-        assert_eq!(size_text(12_000), "12 MB");
+        assert_eq!(gigabytes(5_452_595), "5.2 GiB");
+        assert_eq!(gigabytes(16 * 1_048_576), "16 GiB");
+        assert_eq!(size_text(12_000), "12 MiB");
     }
 
     #[test]
@@ -598,8 +577,8 @@ mod tests {
             gpu_in_ram_kib: 1_048_576,
             ..Usage::default()
         };
-        assert_eq!(usage.memory_text(), "5.0 GB");
+        assert_eq!(usage.memory_text(), "5.0 GiB");
         usage.gpu_in_ram_kib = 0;
-        assert_eq!(usage.memory_text(), "6.0 GB");
+        assert_eq!(usage.memory_text(), "6.0 GiB");
     }
 }

@@ -34,7 +34,7 @@ Beryl is a Notepad++-style tabbed text and notes editor.
 | Ctrl+N, Ctrl+T | New scratch tab |
 | Ctrl+O | Open a file with the file chooser, in a tab |
 | Ctrl+W | Close the find bar, else the tab |
-| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab (also Ctrl+PageDown, Ctrl+PageUp) |
 | Ctrl+S | Save (Save As for a scratch tab), with a "Note saved" notification |
 | Ctrl+Shift+S | Save As |
 | Ctrl+F, Ctrl+H | Find, Find and Replace (F3 and Shift+F3 move between matches) |
@@ -49,6 +49,12 @@ Beryl is a Notepad++-style tabbed text and notes editor.
 
 - Edits save silently a second after the last keystroke (5 seconds in
   power saver).
+- Save As onto a file that exists asks first ("Replace “name”?", with
+  Cancel back to the name and Replace).
+- A file another program changed since Beryl read or wrote it (its size
+  or modification time differ) is never written over silently: autosave
+  stops with an error, and Save asks ("“name” changed on disk": Replace,
+  or Cancel and use Save As to keep both).
 - One Beryl process owns the session, through an exclusive lock on
   `beryl-session/lock`. A second window opened without a file keeps its
   drafts only in memory and says so.

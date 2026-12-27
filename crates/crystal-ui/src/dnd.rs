@@ -1,5 +1,6 @@
 //! Wayland drag-and-drop helpers (`text/uri-list` encoding/decoding,
-//! `wl_data_device_manager` v3 DnD actions, and shell path quoting).
+//! `wl_data_device_manager` v3 DnD actions), and the `file://` URI,
+//! percent-encoding, and shell-quoting rules every Crystal program shares.
 
 use crystal_sys::fs;
 use std::path::{Path, PathBuf};
@@ -24,8 +25,7 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
         if !path.is_absolute() {
             continue;
         }
-        out.push_str("file://");
-        percent_encode_path(path, &mut out);
+        out.push_str(&file_uri(path));
         out.push_str("\r\n");
     }
     out
@@ -88,43 +88,62 @@ pub fn shell_quote_paths(paths: &[PathBuf]) -> String {
         if i > 0 {
             out.push(' ');
         }
-        let text = path.to_string_lossy();
-        if !text.is_empty()
-            && text.bytes().all(|b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(b, b'/' | b'.' | b'-' | b'_' | b'+' | b':' | b'@')
-            })
-        {
-            out.push_str(&text);
-        } else {
-            out.push('\'');
-            for ch in text.chars() {
-                if ch == '\'' {
-                    out.push_str("'\\''");
-                } else {
-                    out.push(ch);
-                }
-            }
-            out.push('\'');
-        }
+        out.push_str(&shell_quote(&path.to_string_lossy()));
     }
     out
 }
 
-fn percent_encode_path(path: &Path, out: &mut String) {
+/// `arg` as one POSIX shell word: unchanged when it holds only letters,
+/// digits, and `/ . - _ + : @ =`, otherwise in single quotes (a `'` inside
+/// becomes `'\''`).
+pub fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'-' | b'_' | b'+' | b':' | b'@' | b'=')
+        })
+    {
+        return arg.to_owned();
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// The `file://` URI of `path`, escaping every byte outside RFC 3986's
+/// unreserved characters and `/`, as GLib does.
+pub fn file_uri(path: &Path) -> String {
+    format!("file://{}", percent_encode_path(path))
+}
+
+/// `path`'s bytes with everything outside RFC 3986's unreserved characters
+/// and `/` percent-encoded (the path part of a `file://` URI, and the
+/// `Path=` of a trash `.trashinfo` file).
+pub fn percent_encode_path(path: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::new();
     for &byte in path.as_os_str().as_encoded_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
             out.push(byte as char);
         } else {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
             out.push('%');
             out.push(HEX[(byte >> 4) as usize] as char);
             out.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
+    out
 }
 
-fn percent_decode(input: &str) -> Option<Vec<u8>> {
+/// Decodes `%XX` escapes. `None` when an escape is cut short or not hex.
+pub fn percent_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len());
     let mut bytes = input.bytes();
     while let Some(byte) = bytes.next() {
@@ -177,5 +196,20 @@ mod tests {
             ]),
             "/home/user/readme.md '/home/user/my file.txt' '/tmp/it'\\''s here'"
         );
+        assert_eq!(shell_quote("a=b@c"), "a=b@c");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("$HOME"), "'$HOME'");
+    }
+
+    #[test]
+    fn percent_escapes_round_trip_and_bad_ones_are_refused() {
+        let path = Path::new("/tmp/My Notes/caf\u{00e9}~.txt");
+        assert_eq!(file_uri(path), "file:///tmp/My%20Notes/caf%C3%A9~.txt");
+        assert_eq!(
+            percent_decode(&percent_encode_path(path)).unwrap(),
+            path.as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(percent_decode("a%2"), None);
+        assert_eq!(percent_decode("a%zz"), None);
     }
 }

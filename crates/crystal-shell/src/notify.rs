@@ -343,14 +343,7 @@ pub fn startup_notifications() -> Vec<Notification> {
 
 /// `now`, `5 min ago`, `2 h ago`.
 pub fn ago(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    if seconds < 60 {
-        "now".into()
-    } else if seconds < 3600 {
-        format!("{} min ago", seconds / 60)
-    } else {
-        format!("{} h ago", seconds / 3600)
-    }
+    crystal_config::calendar::relative_time(elapsed.as_secs())
 }
 
 impl Notifications {
@@ -406,12 +399,6 @@ impl Notifications {
         self.unread = self.unread.min(self.list.len() as u32);
         self.prune();
         removed
-    }
-
-    pub fn clear_app(&mut self, app: &str) {
-        self.list.retain(|notification| notification.app != app);
-        self.unread = self.unread.min(self.list.len() as u32);
-        self.prune();
     }
 
     pub fn clear(&mut self) {
@@ -551,13 +538,7 @@ pub fn lock_lines(list: &VecDeque<Notification>, mode: &str) -> String {
 
 /// One saved notification (`$XDG_STATE_HOME/crystal/notifications.json`).
 fn history_path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-        })?;
-    Some(state.join("crystal/notifications.json"))
+    Some(crystal_sys::dirs::state_home()?.join("crystal/notifications.json"))
 }
 
 /// Whether a notification belongs in the saved history: those from apps.
@@ -710,7 +691,7 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
     }
     let caption = |text: String| {
         Label::new(text)
-            .with_style(TextStyle::caption().with_size(11.0))
+            .with_style(TextStyle::caption())
             .secondary()
     };
     if shell.notifications.expanded.contains(app) {
@@ -720,8 +701,7 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
                     Node::label(
                         Label::new(&newest.app_name)
                             .with_style(
-                                TextStyle::caption()
-                                    .with_size(12.0)
+                                TextStyle::small()
                                     .with_weight(FontWeight::Semibold)
                                     .with_ellipsis(true),
                             )
@@ -765,21 +745,12 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
     let header = Node::column(
         Column::new(vec![
             Node::label(
-                Label::new(&shell.status.clock).with_style(
-                    TextStyle::clock()
-                        .with_size(52.0)
-                        .with_weight(FontWeight::Light)
-                        .with_tabular(true)
-                        .with_line_height(1.0),
-                ),
+                Label::new(&shell.status.clock)
+                    .with_style(TextStyle::clock().with_tabular(true).with_line_height(1.0)),
             ),
             Node::label(
                 Label::new(&state.date)
-                    .with_style(
-                        TextStyle::body()
-                            .with_size(13.0)
-                            .with_weight(FontWeight::Medium),
-                    )
+                    .with_style(TextStyle::body().with_weight(FontWeight::Medium))
                     .secondary(),
             ),
         ])

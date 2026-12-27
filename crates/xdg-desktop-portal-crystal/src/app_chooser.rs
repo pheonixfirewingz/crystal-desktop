@@ -7,21 +7,22 @@
 //! optional "Show all apps" toggle when the user wants an application outside
 //! the recommended list.
 
+use crystal_ui::UpdateCx;
 use crystal_ui::apps::{AppEntry, app_for_window};
 use crystal_ui::event::{Key, KeyEvent};
-use crystal_ui::geom::{Insets, Radii, Size};
+use crystal_ui::geom::Size;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row};
+use crystal_ui::layout::{Align, Column, Justify, Row};
 use crystal_ui::text::TextStyle;
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{Button, Icon, Label};
+use crystal_ui::widgets::{Button, EditorPointer, FieldBox, Icon, Label, TextField};
 
 /// Maximum number of application choices accepted from a single portal call.
 pub const MAX_CHOICES: usize = 64;
 /// Number of visible rows in the modal list at once.
 const MAX_VISIBLE: usize = 8;
-/// Maximum length of the typed filter string.
+/// Maximum length of the typed filter string, in bytes.
 const MAX_QUERY: usize = 64;
 /// Width of the app chooser card (matches the other portal modals).
 const MODAL_WIDTH: f32 = 420.0;
@@ -39,12 +40,14 @@ pub struct AppChooserRequest {
 }
 
 /// UI messages for [`AppChooserDialog`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AppChooserMsg {
     Select(usize),
     ToggleAll,
     Confirm,
     Cancel,
+    /// A click or drag in the filter field.
+    Query(EditorPointer),
 }
 
 /// Result of handling input in [`AppChooserDialog`].
@@ -73,7 +76,7 @@ pub struct AppChooserDialog {
     recommended: Vec<AppOption>,
     all_apps: Vec<AppOption>,
     show_all: bool,
-    query: String,
+    query: TextField,
     selected: usize,
 }
 
@@ -88,6 +91,8 @@ impl AppChooserDialog {
         let recommended = resolve_choices(&req.choices, installed);
         let all_apps = installed_options(installed);
         let show_all = recommended.is_empty() && !all_apps.is_empty();
+        let query = TextField::new(String::new()).with_limit(MAX_QUERY);
+        query.set_focus(true);
 
         let mut dialog = Self {
             handle: req.handle,
@@ -95,7 +100,7 @@ impl AppChooserDialog {
             recommended,
             all_apps,
             show_all,
-            query: String::new(),
+            query,
             selected: 0,
         };
         if let Some(last) = req.last_choice.as_deref() {
@@ -118,22 +123,18 @@ impl AppChooserDialog {
         self.clamp_selection();
     }
 
-    /// Appends pasted text to the filter query.
+    /// Pastes text (its first line) into the filter query.
     pub fn type_text(&mut self, text: &str) -> bool {
-        let mut changed = false;
-        for ch in text.chars() {
-            if !ch.is_control() && self.query.chars().count() < MAX_QUERY {
-                self.query.push(ch);
-                changed = true;
-            }
-        }
+        let changed = self.query.paste(text).changed;
         if changed {
             self.selected = 0;
         }
         changed
     }
 
-    pub fn key(&mut self, event: &KeyEvent) -> AppChooserOutcome {
+    /// Up, Down, Enter and Escape drive the list; every other key edits the
+    /// filter query.
+    pub fn key(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> AppChooserOutcome {
         match event.key {
             Key::Escape => AppChooserOutcome::Done(None),
             Key::Enter => self.confirm(),
@@ -167,26 +168,16 @@ impl AppChooserDialog {
                     AppChooserOutcome::Unchanged
                 }
             }
-            Key::Backspace => {
-                if self.query.pop().is_some() {
+            _ => {
+                let result = self.query.key(event, cx);
+                if result.changed {
                     self.selected = 0;
+                }
+                if result.redraw {
                     AppChooserOutcome::Changed
                 } else {
                     AppChooserOutcome::Unchanged
                 }
-            }
-            _ => {
-                if !event.modifiers.ctrl
-                    && !event.modifiers.alt
-                    && let Some(ch) = event.text
-                    && !ch.is_control()
-                    && self.query.chars().count() < MAX_QUERY
-                {
-                    self.query.push(ch);
-                    self.selected = 0;
-                    return AppChooserOutcome::Changed;
-                }
-                AppChooserOutcome::Unchanged
             }
         }
     }
@@ -215,10 +206,24 @@ impl AppChooserDialog {
             }
             AppChooserMsg::Confirm => self.confirm(),
             AppChooserMsg::Cancel => AppChooserOutcome::Done(None),
+            AppChooserMsg::Query(event) => {
+                if self.query.pointer(event, false) == crystal_ui::Redraw::None {
+                    AppChooserOutcome::Unchanged
+                } else {
+                    AppChooserOutcome::Changed
+                }
+            }
         }
     }
 
-    pub fn view<M: Clone>(&self, viewport: Size, wrap: impl Fn(AppChooserMsg) -> M) -> Node<M> {
+    /// The card. `query` wraps [`AppChooserMsg::Query`] (a function, as
+    /// the editor node needs).
+    pub fn view<M: Clone>(
+        &self,
+        viewport: Size,
+        wrap: impl Fn(AppChooserMsg) -> M,
+        query: fn(EditorPointer) -> M,
+    ) -> Node<M> {
         let mut rows: Vec<Node<M>> = vec![
             Node::row(
                 Row::new(vec![
@@ -247,32 +252,18 @@ impl AppChooserDialog {
             );
         }
 
-        if !self.query.is_empty() {
-            rows.push(
-                Node::row(
-                    Row::new(vec![
-                        Node::icon(
-                            Icon::new(IconName::MagnifyingGlass)
-                                .with_size(14.0)
-                                .with_color(ColorToken::Text3),
-                        ),
-                        Node::label(
-                            Label::new(&self.query)
-                                .with_style(TextStyle::body())
-                                .with_color(ColorToken::Text),
-                        ),
-                    ])
-                    .with_gap(8.0)
-                    .with_align(Align::Center),
-                )
-                .fill_width(),
-            );
-        }
+        rows.push(
+            FieldBox::new(self.query.node_with(query))
+                .icon(IconName::MagnifyingGlass)
+                .placeholder(&self.query, "Filter applications")
+                .focused(true)
+                .node(),
+        );
 
         let source = self.active_list();
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
-            let empty_text = if self.query.is_empty() {
+            let empty_text = if self.query.with_text(str::is_empty) {
                 "No applications available."
             } else {
                 "No matching applications."
@@ -347,21 +338,7 @@ impl AppChooserDialog {
             .fill_width(),
         );
 
-        let card_width = MODAL_WIDTH.min((viewport.width - 32.0).max(260.0));
-        let card = Node::panel_box(
-            PanelBox::new(Node::column(Column::new(rows).with_gap(14.0)).fill_width())
-                .with_glass(WidgetGlass::Glass { floating: true })
-                .with_radii(Radii::uniform(16.0))
-                .with_padding(Insets::all(20.0)),
-        )
-        .width_px(card_width);
-        Node::column(
-            Column::new(vec![card])
-                .with_align(Align::Center)
-                .with_justify(Justify::Center),
-        )
-        .width_px(viewport.width)
-        .height_px(viewport.height)
+        crystal_ui::widgets::dialog_card(rows, 14.0, MODAL_WIDTH, viewport)
     }
 
     fn active_list(&self) -> &[AppOption] {
@@ -374,7 +351,7 @@ impl AppChooserDialog {
 
     fn filtered_indices(&self) -> Vec<usize> {
         let list = self.active_list();
-        let needle = self.query.trim().to_lowercase();
+        let needle = self.query.with_text(|query| query.trim().to_lowercase());
         if needle.is_empty() {
             return (0..list.len()).collect();
         }
@@ -539,6 +516,10 @@ mod tests {
         ]
     }
 
+    fn cx() -> UpdateCx {
+        UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY)
+    }
+
     fn key_event(key: Key, text: Option<char>) -> KeyEvent {
         KeyEvent {
             code: 0,
@@ -547,6 +528,7 @@ mod tests {
             modifiers: Modifiers::default(),
             pressed: true,
             mapped: text,
+            shortcut: None,
         }
     }
 
@@ -568,7 +550,7 @@ mod tests {
             "Choose an application to open “photo.png”."
         );
         assert_eq!(
-            dialog.key(&key_event(Key::Enter, None)),
+            dialog.key(&key_event(Key::Enter, None), &mut cx()),
             AppChooserOutcome::Done(Some("org.mozilla.firefox".into()))
         );
     }
@@ -591,7 +573,7 @@ mod tests {
             AppChooserOutcome::Changed
         );
         assert_eq!(
-            dialog.key(&key_event(Key::Raw(48), Some('b'))),
+            dialog.key(&key_event(Key::Raw(48), Some('b')), &mut cx()),
             AppChooserOutcome::Changed
         );
         assert_eq!(
@@ -637,7 +619,7 @@ mod tests {
         };
         let mut dialog = AppChooserDialog::new(req, &apps);
         assert_eq!(
-            dialog.key(&key_event(Key::Escape, None)),
+            dialog.key(&key_event(Key::Escape, None), &mut cx()),
             AppChooserOutcome::Done(None)
         );
     }

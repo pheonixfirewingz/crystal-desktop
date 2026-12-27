@@ -6,8 +6,9 @@
 //! consumers need.
 
 mod avatar;
-mod calendar;
+pub mod calendar;
 mod choices;
+pub mod desktop_entry;
 mod display_color;
 mod error;
 mod proxy;
@@ -16,8 +17,9 @@ mod store;
 mod wm;
 mod xkb;
 
-// TODO: list avatar's items once PR #1 (which edits avatar.rs) merges.
-pub use avatar::*;
+pub use avatar::{
+    avatar_candidates, avatar_path, current_user_avatar_path, parse_accounts_service_icon,
+};
 pub use choices::{
     COLOR_FILTER_CHOICES, DEFAULT_DOUBLE_CLICK, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_RATE,
     DISPLAY_SCALE_CHOICES, DWELL_CHOICES, KEY_DELAY_CHOICES, MAGNIFICATION_CHOICES,
@@ -56,6 +58,12 @@ pub use xkb::{
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Whether `CRYSTAL_DETERMINISTIC` is set: acceptance runs, where nothing
+/// shown may depend on the host (its hardware, clock, user, or files).
+pub fn deterministic() -> bool {
+    std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
+}
 
 /// Supported `config.json` schema version.
 pub const SCHEMA_VERSION: u64 = 1;

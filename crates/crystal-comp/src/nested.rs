@@ -98,7 +98,10 @@ enum ShortcutKey {
 }
 
 impl ShortcutState {
-    fn key(&mut self, key: u32, pressed: bool, inhibition_available: bool) -> ShortcutKey {
+    /// Right Alt is forwarded as itself: `right_alt_super` decides whether
+    /// it acts as Super, as on a VT, so AltGr keeps typing on layouts that
+    /// use it.
+    fn key(&mut self, key: u32, pressed: bool) -> ShortcutKey {
         match key {
             29 | 97 => self.control = pressed,
             56 => self.alt = pressed,
@@ -110,8 +113,6 @@ impl ShortcutState {
         } else if key == 34 && !pressed && self.capture_chord_g {
             self.capture_chord_g = false;
             ShortcutKey::ToggleCapture
-        } else if key == 100 && !inhibition_available {
-            ShortcutKey::Forward(125)
         } else {
             ShortcutKey::Forward(key)
         }
@@ -147,7 +148,7 @@ impl NestedBackend {
         {
             (width, height) = saved;
         }
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        let runtime = crystal_sys::dirs::runtime_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is unset"))?;
         let display = std::env::var_os("WAYLAND_DISPLAY")
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "WAYLAND_DISPLAY is unset"))?;
@@ -157,7 +158,7 @@ impl NestedBackend {
                 "WAYLAND_DISPLAY must be a display name",
             ));
         }
-        let mut path = PathBuf::from(runtime);
+        let mut path = runtime;
         path.push(display);
         let mut connection = Connection::connect(&path)?;
         connection.mark_outer();
@@ -288,10 +289,6 @@ impl NestedBackend {
             backend.initialize_input()?;
         }
         Ok(backend)
-    }
-
-    pub fn shortcut_capture_status(&self) -> (bool, bool) {
-        (self.shortcut_capture, self.inhibition_active)
     }
 
     pub fn shortcut_inhibition_available(&self) -> bool {
@@ -590,7 +587,7 @@ impl NestedBackend {
                     let _time = reader.uint()?;
                     let key = reader.uint()?;
                     let pressed = reader.uint()? == 1;
-                    match self.shortcut_state.key(key, pressed, self.inhibit_manager) {
+                    match self.shortcut_state.key(key, pressed) {
                         ShortcutKey::ToggleCapture if pressed => {
                             self.set_shortcut_capture(!self.shortcut_capture)?;
                         }
@@ -725,6 +722,9 @@ impl Backend for NestedBackend {
     fn take_keymap(&mut self) -> Option<Keymap> {
         self.host_keymap.take()
     }
+    fn owns_window_keys(&self) -> bool {
+        true
+    }
     fn toggle_fullscreen(&mut self) -> io::Result<()> {
         self.fullscreen = !self.fullscreen;
         if self.fullscreen {
@@ -832,13 +832,8 @@ fn decode_output_scale(body: &[u8]) -> io::Result<u32> {
 }
 
 fn nested_size_path() -> io::Result<PathBuf> {
-    let mut path = if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
-        PathBuf::from(state)
-    } else {
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is unset"))?;
-        PathBuf::from(home).join(".local/state")
-    };
+    let mut path = crystal_sys::dirs::state_home()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is unset"))?;
     path.push("crystal/nested-size");
     Ok(path)
 }
@@ -903,24 +898,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_chord_is_consumed_and_right_alt_falls_back_to_super() {
+    fn capture_chord_is_consumed_and_right_alt_stays_itself() {
         let mut state = ShortcutState::default();
-        assert_eq!(state.key(29, true, true), ShortcutKey::Forward(29));
-        assert_eq!(state.key(56, true, true), ShortcutKey::Forward(56));
-        assert_eq!(state.key(34, true, true), ShortcutKey::ToggleCapture);
-        assert_eq!(state.key(34, false, true), ShortcutKey::ToggleCapture);
-        assert_eq!(state.key(100, true, false), ShortcutKey::Forward(125));
-        assert_eq!(state.key(100, false, false), ShortcutKey::Forward(125));
-        assert_eq!(state.key(100, true, true), ShortcutKey::Forward(100));
+        assert_eq!(state.key(29, true), ShortcutKey::Forward(29));
+        assert_eq!(state.key(56, true), ShortcutKey::Forward(56));
+        assert_eq!(state.key(34, true), ShortcutKey::ToggleCapture);
+        assert_eq!(state.key(34, false), ShortcutKey::ToggleCapture);
+        assert_eq!(state.key(100, true), ShortcutKey::Forward(100));
+        assert_eq!(state.key(100, false), ShortcutKey::Forward(100));
     }
 
     #[test]
     fn focus_reset_prevents_stale_capture_chords() {
         let mut state = ShortcutState::default();
-        state.key(29, true, true);
-        state.key(56, true, true);
+        state.key(29, true);
+        state.key(56, true);
         state.reset();
-        assert_eq!(state.key(34, true, true), ShortcutKey::Forward(34));
+        assert_eq!(state.key(34, true), ShortcutKey::Forward(34));
     }
 
     #[test]

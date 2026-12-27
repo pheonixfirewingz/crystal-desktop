@@ -228,7 +228,7 @@ impl Painter<'_> {
             Self::Software(canvas) => {
                 canvas.set_opacity(layer.opacity_u8());
                 if layer.scale_buffer && buffer != (layer.width, layer.height) {
-                    canvas.blit_scaled_bottom_rounded(
+                    canvas.blit_scaled(
                         layer.x,
                         layer.y,
                         layer.width,
@@ -238,6 +238,7 @@ impl Painter<'_> {
                         &layer.pixels,
                         layer.argb,
                         radius,
+                        crystal_renderer::RoundCorners::Bottom,
                         None,
                     );
                 } else {
@@ -269,7 +270,7 @@ impl Painter<'_> {
             Self::Software(canvas) => {
                 canvas.set_opacity(layer.opacity_u8());
                 if layer.scale_buffer && buffer != (layer.width, layer.height) {
-                    canvas.blit_scaled_rounded(
+                    canvas.blit_scaled(
                         layer.x,
                         layer.y,
                         layer.width,
@@ -279,6 +280,7 @@ impl Painter<'_> {
                         &layer.pixels,
                         layer.argb,
                         0,
+                        crystal_renderer::RoundCorners::All,
                         None,
                     );
                 } else if layer.argb {
@@ -303,7 +305,7 @@ impl Painter<'_> {
         backdrop: Option<u32>,
     ) {
         match self {
-            Self::Software(canvas) => canvas.blit_scaled_rounded(
+            Self::Software(canvas) => canvas.blit_scaled(
                 rect.x,
                 rect.y,
                 rect.width,
@@ -313,6 +315,7 @@ impl Painter<'_> {
                 pixels,
                 argb,
                 radius,
+                crystal_renderer::RoundCorners::All,
                 backdrop,
             ),
             Self::Gpu(gpu) => gpu.scaled(rect, size, pixels, argb, radius, backdrop),

@@ -964,12 +964,7 @@ fn focus_box<M>(node: Node<M>, radius: f32, focused: bool) -> Node<M> {
 }
 
 pub(super) fn glyph<M>(name: IconName, size: f32, color: ColorToken) -> Node<M> {
-    Node::icon(
-        Icon::new(name)
-            .with_size(size)
-            .with_box_size(size)
-            .with_color(color),
-    )
+    Node::icon(Icon::sized(name, size, color))
 }
 
 pub(super) fn text<M>(value: &str, size: f32, color: ColorToken) -> Node<M> {

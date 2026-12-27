@@ -14,7 +14,9 @@ cabochon framing a landscape, with a glint), in `#a855f7`; its app ID is `crysta
 - **WebP** (`image-webp`), **JPEG XL** (`jxl-oxide`, single-threaded,
   converted to sRGB), and **SVG/SVGZ** (`resvg`) use registry crates that
   only Opal may depend on. `crystal-acceptance --audit-lock` lists them
-  (`OPAL_ONLY_PACKAGES`) and fails if another crate reaches them.
+  (`OPAL_ONLY_PACKAGES`) and fails if another crate reaches them. The audit
+  also fails on any package from git or another registry, and on any path
+  package that is not a workspace member.
 - Arithmetic-coded, lossless, and
   12-bit JPEG, RLE BMP, and CMYK JPEG XL are refused with a message.
 - The format comes from the file's first bytes, not its extension.

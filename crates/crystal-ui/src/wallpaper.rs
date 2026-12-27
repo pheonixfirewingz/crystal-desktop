@@ -85,9 +85,9 @@ pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
 /// `value` with a leading `~/` replaced by the home directory.
 pub fn expand_home(value: &str) -> PathBuf {
     if let Some(relative) = value.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = crystal_sys::dirs::home()
     {
-        return PathBuf::from(home).join(relative);
+        return home.join(relative);
     }
     PathBuf::from(value)
 }
@@ -97,15 +97,11 @@ fn nebula_candidates() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("CRYSTAL_DATA_DIR") {
         paths.push(PathBuf::from(dir).join("wallpaper.png"));
     }
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        paths.push(PathBuf::from(data_home).join("crystal/wallpaper.png"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        paths.push(PathBuf::from(home).join(".local/share/crystal/wallpaper.png"));
+    if let Some(data_home) = crystal_sys::dirs::data_home() {
+        paths.push(data_home.join("crystal/wallpaper.png"));
     }
-    let data_dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
-    for dir in data_dirs.split(':').filter(|entry| !entry.is_empty()) {
-        paths.push(PathBuf::from(dir).join("crystal/wallpaper.png"));
+    for dir in crystal_sys::dirs::data_dirs() {
+        paths.push(dir.join("crystal/wallpaper.png"));
     }
     paths.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/wallpaper.png"));
     paths

@@ -82,43 +82,13 @@ impl Engine {
     }
 }
 
-/// Inherited variables `crystal-ime` keeps: what it needs to reach the
-/// session bus and read its configuration. `LD_PRELOAD` and the rest are
-/// dropped; it sees every key typed into text fields.
-const ENV_ALLOW: &[&str] = &[
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "LANGUAGE",
-    "TZ",
-    "XDG_RUNTIME_DIR",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_CONFIG_DIRS",
-    "XDG_DATA_DIRS",
-    "DBUS_SESSION_BUS_ADDRESS",
-];
-
-/// The complete environment of `crystal-ime`, built from `inherited` by
-/// an allowlist ([`ENV_ALLOW`] and `LC_*`), a fixed `PATH`, and
+/// The complete environment of `crystal-ime`: the shared
+/// [`crate::a11y::helper_environment`] of `inherited`, and
 /// `CRYSTAL_IME_FD=3`. The caller clears the command's environment first.
 pub fn environment(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
-    let mut env: Vec<(OsString, OsString)> = inherited
-        .into_iter()
-        .filter(|(name, _)| {
-            name.to_str().is_some_and(|name| {
-                ENV_ALLOW.contains(&name)
-                    || (name.starts_with("LC_")
-                        && name[3..].bytes().all(|b| b.is_ascii_uppercase()))
-            })
-        })
-        .collect();
-    env.push(("PATH".into(), crate::a11y::CONSUMER_PATH.into()));
+    let mut env = crate::a11y::helper_environment(inherited);
     env.push(("CRYSTAL_IME_FD".into(), "3".into()));
     env
 }
@@ -127,36 +97,7 @@ pub fn environment(
 /// `insecure`, it and every directory above it are root-owned and not
 /// group- or world-writable.
 pub fn executable(own_executable: &Path, insecure: bool) -> io::Result<PathBuf> {
-    let mut executable = own_executable.to_path_buf();
-    executable.set_file_name(EXECUTABLE);
-    if !executable.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "compositor executable path unknown",
-        ));
-    }
-    if insecure {
-        return if executable.is_file() {
-            Ok(executable)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{} is not installed", executable.display()),
-            ))
-        };
-    }
-    match crystal_sys::fs::root_owned_file(&executable) {
-        Ok(_) => Ok(executable),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(error),
-        Err(error) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is not a root-owned install ({error}); install Crystal under a root-owned \
-                 directory such as /usr/lib/crystal",
-                executable.display()
-            ),
-        )),
-    }
+    crate::a11y::helper_executable(own_executable, EXECUTABLE, insecure)
 }
 
 struct Running {

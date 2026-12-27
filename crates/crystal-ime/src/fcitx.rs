@@ -8,9 +8,9 @@ use crate::engine::{
     HINT_TITLECASE, HINT_UPPERCASE, PURPOSE_ALPHA, PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_DIGITS,
     PURPOSE_EMAIL, PURPOSE_NAME, PURPOSE_NUMBER, PURPOSE_PASSWORD, PURPOSE_PHONE, PURPOSE_PIN,
     PURPOSE_TERMINAL, PURPOSE_TIME, PURPOSE_URL, PageDirection, Preedit, Reply, chars_before,
-    owner_changed,
+    context_path, engine_bus, not_running, owner_changed,
 };
-use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
+use crystal_ui::dbus::{Bus, Kind, Message, Value};
 use std::io;
 use std::time::Duration;
 
@@ -101,13 +101,7 @@ pub struct Fcitx {
 
 impl Fcitx {
     pub fn open() -> io::Result<Self> {
-        let mut bus = Bus::open(BusKind::Session)?;
-        bus.add_match(&format!(
-            "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{SERVICE}'"
-        ))?;
-        bus.add_match(&format!(
-            "type='signal',sender='{SERVICE}',interface='{CONTEXT_INTERFACE}'"
-        ))?;
+        let bus = engine_bus(SERVICE, CONTEXT_INTERFACE)?;
         let mut fcitx = Self {
             bus,
             context: None,
@@ -129,11 +123,7 @@ impl Fcitx {
     }
 
     fn created(&mut self, reply: &Message) -> io::Result<()> {
-        let path =
-            reply.args.first().and_then(Value::as_str).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "no input context path")
-            })?;
-        self.context = Some(path.to_owned());
+        self.context = Some(context_path(reply)?);
         let caps = self.capabilities;
         self.call("SetCapability", &[Value::U64(caps)])
     }
@@ -274,10 +264,7 @@ impl Engine for Fcitx {
         release: bool,
     ) -> io::Result<u32> {
         let Some(path) = self.context.as_deref() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "Fcitx5 is not running",
-            ));
+            return Err(not_running("Fcitx5"));
         };
         self.bus.call(
             SERVICE,

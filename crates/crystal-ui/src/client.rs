@@ -11,28 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod protocol {
-    pub const CRYSTAL_THEME_VERSION: u32 = 2;
-    pub const THEME_REQ_DESTROY: u16 = 0;
-    pub const THEME_EVT_TOKENS: u16 = 0;
-    pub const THEME_EVT_SURFACE_TOKENS: u16 = 1;
-    pub const THEME_EVT_LAYOUT: u16 = 2;
-    pub const LAYOUT_DESKTOP: u32 = 0;
-    pub const LAYOUT_COMPACT: u32 = 1;
-    pub const THEME_REQUESTS: &[(u16, &str)] = &[(THEME_REQ_DESTROY, "destroy")];
-    pub const THEME_EVENTS: &[(u16, &str)] = &[
-        (THEME_EVT_TOKENS, "tokens"),
-        (THEME_EVT_SURFACE_TOKENS, "surface_tokens"),
-        (THEME_EVT_LAYOUT, "layout"),
-    ];
-
-    pub const CRYSTAL_GLASS_VERSION: u32 = 1;
-    pub const GLASS_REQ_SET_REGIONS: u16 = 0;
-    pub const GLASS_REQ_DESTROY: u16 = 1;
-    pub const GLASS_REQUESTS: &[(u16, &str)] = &[
-        (GLASS_REQ_SET_REGIONS, "set_regions"),
-        (GLASS_REQ_DESTROY, "destroy"),
-    ];
-    pub const GLASS_EVENTS: &[(u16, &str)] = &[];
+    pub use crystal_wayland::protocol::*;
 
     /// `crystal_a11y_provider_v1` (`protocols/crystal_a11y_v1.xml`).
     pub const A11Y_PROVIDER_VERSION: u32 = 1;
@@ -862,11 +841,6 @@ impl WaylandRuntime {
         Ok(())
     }
 
-    /// Whether the compositor offered `crystal_a11y_provider_v1`.
-    pub fn has_a11y(&self) -> bool {
-        self.a11y
-    }
-
     /// Answers `snapshot_request` `serial` with `bytes` (an encoded
     /// snapshot) in a sealed memfd, which is closed once sent.
     pub fn a11y_snapshot(&mut self, serial: u32, bytes: &[u8]) -> io::Result<()> {
@@ -1411,10 +1385,6 @@ impl WaylandRuntime {
             }
         }
         Ok(())
-    }
-
-    pub fn wl_surface_id(&self, id: SurfaceId) -> Option<u32> {
-        self.surfaces.get(&id).map(|s| s.wl_surface)
     }
 
     pub fn commit_surface_only(&mut self, id: SurfaceId) -> io::Result<()> {
@@ -2744,9 +2714,9 @@ fn display_path() -> io::Result<PathBuf> {
     if display.is_absolute() {
         return Ok(display);
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+    let runtime = crystal_sys::dirs::runtime_dir()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is unset"))?;
-    Ok(PathBuf::from(runtime).join(display))
+    Ok(runtime.join(display))
 }
 
 fn from_fixed(value: i32) -> f64 {
@@ -2788,43 +2758,6 @@ mod tests {
     #[test]
     fn protocol_xml_matches_client_opcode_tables() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
-        for (file, expected_name, expected_version, expected_reqs, expected_evts) in [
-            (
-                "crystal_theme_v1.xml",
-                "crystal_theme_v1",
-                protocol::CRYSTAL_THEME_VERSION,
-                protocol::THEME_REQUESTS,
-                protocol::THEME_EVENTS,
-            ),
-            (
-                "crystal_glass_v1.xml",
-                "crystal_glass_v1",
-                protocol::CRYSTAL_GLASS_VERSION,
-                protocol::GLASS_REQUESTS,
-                protocol::GLASS_EVENTS,
-            ),
-        ] {
-            let xml = std::fs::read_to_string(root.join(file)).unwrap();
-            let interfaces = crystal_protocol_gen::parse(&xml).unwrap();
-            assert_eq!(interfaces.len(), 1, "{file}");
-            let iface = &interfaces[0];
-            assert_eq!(iface.name, expected_name);
-            assert_eq!(iface.version, expected_version);
-            let reqs = iface
-                .requests
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (i as u16, m.name.as_str()))
-                .collect::<Vec<_>>();
-            let evts = iface
-                .events
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (i as u16, m.name.as_str()))
-                .collect::<Vec<_>>();
-            assert_eq!(reqs, expected_reqs, "{file} requests");
-            assert_eq!(evts, expected_evts, "{file} events");
-        }
         let xml = std::fs::read_to_string(root.join("crystal_a11y_v1.xml")).unwrap();
         let interfaces = crystal_protocol_gen::parse(&xml).unwrap();
         let provider = &interfaces[0];

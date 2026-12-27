@@ -131,6 +131,18 @@ fn fa_circle_info_path() -> Path {
     p
 }
 
+/// A circle as four cubic quarter arcs (the renderer's own rounded corners
+/// use the same constant).
+fn push_circle(path: &mut Path, cx: f32, cy: f32, radius: f32) {
+    let k = radius * 0.552_284_8;
+    path.move_to(cx, cy - radius);
+    path.cubic_to(cx + k, cy - radius, cx + radius, cy - k, cx + radius, cy);
+    path.cubic_to(cx + radius, cy + k, cx + k, cy + radius, cx, cy + radius);
+    path.cubic_to(cx - k, cy + radius, cx - radius, cy + k, cx - radius, cy);
+    path.cubic_to(cx - radius, cy - k, cx - k, cy - radius, cx, cy - radius);
+    path.close();
+}
+
 #[test]
 fn path_goldens_at_1x_1_25x_and_2x() {
     let mut filler = PathFiller::new();
@@ -143,7 +155,7 @@ fn path_goldens_at_1x_1_25x_and_2x() {
         let ch = (48.0 * scale).round() as u32;
         let mut pixels = vec![BG; cw as usize * ch as usize];
         let mut circle = Path::new();
-        circle.push_circle(24.0, 24.0, 18.0);
+        push_circle(&mut circle, 24.0, 24.0, 18.0);
         {
             let mut canvas = Canvas::new(&mut pixels, cw, ch);
             filler.fill_canvas_transformed(

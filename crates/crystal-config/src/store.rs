@@ -1,26 +1,21 @@
 //! Locating, loading, atomically saving, and watching `config.json`.
 
 use crate::{Config, ConfigError};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+use std::sync::Arc;
 
 /// Where the configuration lives: `$XDG_CONFIG_HOME/crystal/config.json`,
 /// else `$HOME/.config/crystal/config.json`.
 ///
 /// # Errors
 ///
-/// [`ConfigError::Invalid`] when neither variable is set.
+/// [`ConfigError::Invalid`] when neither variable is set
+/// ([`crystal_sys::dirs::config_home`]).
 pub fn config_path() -> Result<PathBuf, ConfigError> {
-    if let Some(directory) = std::env::var_os("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(directory).join("crystal/config.json"));
-    }
-    let home = std::env::var_os("HOME")
-        .ok_or(ConfigError::Invalid("HOME and XDG_CONFIG_HOME are unset"))?;
-    Ok(PathBuf::from(home).join(".config/crystal/config.json"))
+    crystal_sys::dirs::config_home()
+        .map(|directory| directory.join("crystal/config.json"))
+        .ok_or(ConfigError::Invalid("HOME and XDG_CONFIG_HOME are unset"))
 }
 
 /// The configuration file and the last valid [`Config`] read from or
@@ -28,7 +23,7 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
 #[derive(Debug)]
 pub struct ConfigStore {
     path: PathBuf,
-    current: Config,
+    current: Arc<Config>,
 }
 
 impl ConfigStore {
@@ -45,7 +40,13 @@ impl ConfigStore {
             Ok(current) => (current, None),
             Err(error) => (environment_defaults(), Some(error)),
         };
-        Ok((Self { path, current }, error))
+        Ok((
+            Self {
+                path,
+                current: Arc::new(current),
+            },
+            error,
+        ))
     }
 
     /// Opens `path`, writing the locale's defaults there first when it does
@@ -58,11 +59,19 @@ impl ConfigStore {
     /// parse.
     pub fn open(path: PathBuf) -> Result<Self, ConfigError> {
         let current = read_or_create(&path)??;
-        Ok(Self { path, current })
+        Ok(Self {
+            path,
+            current: Arc::new(current),
+        })
     }
 
     /// The last valid configuration.
     pub fn current(&self) -> &Config {
+        &self.current
+    }
+
+    /// The last valid configuration, shared rather than copied.
+    pub fn shared(&self) -> &Arc<Config> {
         &self.current
     }
 
@@ -82,11 +91,11 @@ impl ConfigStore {
     /// on disk may already have been replaced.
     pub fn save(&mut self, config: Config) -> Result<(), ConfigError> {
         let bytes = config.to_validated_json()?;
-        if config == self.current {
+        if config == *self.current {
             return Ok(());
         }
         atomic_write(&self.path, &bytes)?;
-        self.current = config;
+        self.current = Arc::new(config);
         Ok(())
     }
 
@@ -97,10 +106,10 @@ impl ConfigStore {
     /// Any read or parse error; the last valid configuration is kept.
     pub fn reload(&mut self) -> Result<bool, ConfigError> {
         let candidate = Config::parse(&std::fs::read(&self.path)?)?;
-        if candidate == self.current {
+        if candidate == *self.current {
             return Ok(false);
         }
-        self.current = candidate;
+        self.current = Arc::new(candidate);
         Ok(true)
     }
 }
@@ -134,32 +143,21 @@ fn environment_defaults() -> Config {
 ///
 /// [`ConfigError::Invalid`] when `path` has no parent directory, and
 /// [`ConfigError::Io`] when creating, writing, syncing, or renaming fails.
+///
+/// A symbolic link at `path` (a dotfiles checkout, say) is followed, so the
+/// link stays and its target is replaced. The file belongs to the user, so
+/// following the link gives them nothing they could not write already.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
-    let parent = path
-        .parent()
-        .ok_or(ConfigError::Invalid("configuration path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(
-        ".config.json.{}.{}.tmp",
-        std::process::id(),
-        suffix
-    ));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    if path.parent().is_none() {
+        return Err(ConfigError::Invalid("configuration path has no parent"));
     }
-    result.map_err(ConfigError::Io)
+    let target = match crystal_sys::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            crystal_sys::fs::canonicalize(path).map_err(ConfigError::Io)?
+        }
+        _ => path.to_path_buf(),
+    };
+    crystal_sys::fs::write_atomic(&target, bytes, None).map_err(ConfigError::Io)
 }
 
 /// Inotify watcher on the configuration file's parent directory.
@@ -244,6 +242,29 @@ mod tests {
         let serialized = String::from_utf8(changed.to_pretty_json().unwrap()).unwrap();
         assert!(!serialized.contains("\"theme\""));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_keeps_a_symlinked_config() {
+        let dir = test_path("symlink");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let real = dir.join("dotfiles/config.json");
+        let link = dir.join("config.json");
+        ConfigStore::open(real.clone()).unwrap();
+        crystal_sys::fs::symlink(&real, &link).unwrap();
+        let mut store = ConfigStore::open(link.clone()).unwrap();
+        let mut changed = store.current().clone();
+        changed.wallpaper = "midnight".into();
+        store.save(changed.clone()).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(ConfigStore::open(real).unwrap().current(), &changed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
