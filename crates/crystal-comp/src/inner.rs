@@ -2858,18 +2858,15 @@ impl InnerServer {
                     }
                     let new_x = (x - drag.offset_x) as i32;
                     let new_y = (y - drag.offset_y) as i32;
-                    let mut size = (300u32, 120u32);
-                    let mut client_decorated = false;
-                    if let Some(window) = surfaces.iter_mut().find(|window| {
+                    let area = wm::work_area(output, reserved);
+                    let window = surfaces.iter_mut().find(|window| {
                         window.client_id == drag.client && window.surface_id == drag.surface
-                    }) {
-                        window.x = new_x;
-                        window.y = new_y;
-                        size = (window.width, window.height);
-                        client_decorated = window.client_decorated;
-                    }
-                    follow_anchors(&mut surfaces);
-                    let frame = frame_of(
+                    });
+                    let (size, client_decorated) =
+                        window.as_ref().map_or(((300u32, 120u32), false), |window| {
+                            ((window.width, window.height), window.client_decorated)
+                        });
+                    let wanted = frame_of(
                         Rect {
                             x: new_x,
                             y: new_y,
@@ -2880,12 +2877,19 @@ impl InnerServer {
                         false,
                         client_decorated,
                     );
+                    // The title bar never leaves the work area: dropped
+                    // under the taskbar, it could not be grabbed again.
+                    let frame = wm::reachable_frame(area, wanted);
+                    if let Some(window) = window {
+                        window.x = new_x + (frame.x - wanted.x);
+                        window.y = new_y + (frame.y - wanted.y);
+                    }
+                    follow_anchors(&mut surfaces);
                     if let Some(w) = hub.wm.window_mut((drag.client, drag.surface)) {
                         w.float_frame = frame;
                         w.target_frame = frame;
                         w.snapped = None;
                     }
-                    let area = wm::work_area(output, reserved);
                     let target = wm::snap_target_at(area, x, y);
                     drag.snap_target = target;
                     hub.dragging = Some(drag);

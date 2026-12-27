@@ -595,6 +595,56 @@ fn shm_client_commits_owned_surface_copy() {
 }
 
 #[test]
+fn a_window_dragged_onto_the_taskbar_keeps_its_title_bar_reachable() {
+    let mut window = drag_window(1, 2, 48);
+    window.y = 60;
+    (window.width, window.height) = (300, 120);
+    window.buffer_size = (300, 120);
+    window.pixels = vec![0; 36_000].into();
+    window.floating = true;
+    window.client_decorated = false;
+    let server = drag_server(vec![window]);
+    server.input.locked().reserved_bottom = 48;
+    server.set_layout_mode(LayoutMode::Floating);
+    let work_bottom = 600 - 48;
+    // Grab the title bar and drop it deep into the taskbar.
+    server.forward_input(InputEvent::PointerMotion { x: 80.0, y: 45.0 });
+    server.forward_input(InputEvent::PointerButton {
+        button: 0x110,
+        pressed: true,
+    });
+    server.forward_input(InputEvent::PointerMotion { x: 80.0, y: 590.0 });
+    server.forward_input(InputEvent::PointerButton {
+        button: 0x110,
+        pressed: false,
+    });
+    let frame = server.input.locked().wm.window((1, 2)).unwrap().float_frame;
+    assert!(
+        frame.y + 40 <= work_bottom,
+        "title bar under the taskbar: {frame:?}"
+    );
+    assert!(frame.y > 400, "the drag did not move the window: {frame:?}");
+    let content_y = server.surfaces()[0].y;
+    assert!(content_y > frame.y && content_y < work_bottom);
+    // The title bar can be grabbed again and the window brought back.
+    server.forward_input(InputEvent::PointerMotion {
+        x: 80.0,
+        y: f64::from(frame.y + 15),
+    });
+    server.forward_input(InputEvent::PointerButton {
+        button: 0x110,
+        pressed: true,
+    });
+    server.forward_input(InputEvent::PointerMotion { x: 80.0, y: 300.0 });
+    server.forward_input(InputEvent::PointerButton {
+        button: 0x110,
+        pressed: false,
+    });
+    let back = server.input.locked().wm.window((1, 2)).unwrap().float_frame;
+    assert_eq!(back.y, 300 - 15);
+}
+
+#[test]
 fn floating_move_and_workspace_switch_are_deterministic() {
     let window = SurfaceSnapshot {
         client_id: 1,

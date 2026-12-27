@@ -16,6 +16,7 @@ use super::{
 };
 use crate::desktop::ClientBuffer;
 use crate::sync::Locked;
+use crate::wm;
 use crystal_renderer::GlassRegion;
 use crystal_renderer::icon::CursorShape;
 use crystal_sys::fd::{AsFd, OwnedFd};
@@ -2006,7 +2007,10 @@ pub(super) fn move_dragged_toplevel(
         return;
     }
     (window.x, window.y) = position;
-    let frame = frame_of(content_rect(window), false, false, window.client_decorated);
+    let wanted = frame_of(content_rect(window), false, false, window.client_decorated);
+    let frame = wm::reachable_frame(wm::work_area(output, reserved), wanted);
+    window.x += frame.x - wanted.x;
+    window.y += frame.y - wanted.y;
     if let Some(w) = hub.wm.window_mut(id) {
         w.float_frame = frame;
         w.target_frame = frame;
