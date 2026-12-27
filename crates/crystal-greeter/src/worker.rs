@@ -10,13 +10,14 @@
 use crate::config;
 use crate::wire;
 use crystal_sys::fd::{AsFd, OwnedFd, RawFd};
-use crystal_sys::input::BrokerRequest;
+use crystal_sys::input::{BrokerReader, BrokerRequest};
 use crystal_sys::net::UnixStream;
 use crystal_sys::poll::PollFd;
 use crystal_sys::process::{ProcessSignal, signal_process};
 use crystal_sys::session::{self, Message, Pam, User};
 use crystal_sys::vt::ActiveVtWatch;
 use std::io;
+use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -43,6 +44,7 @@ const MAX_GRANTED: usize = 64;
 /// `crystal_sys::input::use_device_broker`).
 struct InputBroker {
     stream: UnixStream,
+    reader: BrokerReader,
     vt: u16,
     watch: Option<ActiveVtWatch>,
     granted: Vec<(PathBuf, OwnedFd)>,
@@ -60,6 +62,7 @@ impl InputBroker {
         Ok((
             Self {
                 stream,
+                reader: BrokerReader::default(),
                 vt,
                 watch,
                 granted: Vec::new(),
@@ -76,44 +79,50 @@ impl InputBroker {
         active.is_ok_and(|active| active == self.vt)
     }
 
-    /// Answers one request; `false` once the session closed its end.
+    /// Answers what the session sent; `false` once it closed its end or
+    /// sent garbage.
     fn serve(&mut self) -> bool {
-        match crystal_sys::input::read_broker_request(&self.stream) {
-            Ok(Some(BrokerRequest::Open(path))) => {
-                self.forget(&path);
-                let opened = if !self.on_screen() {
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "the session is not on screen",
-                    ))
-                } else if self.granted.len() >= MAX_GRANTED {
-                    Err(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "too many devices",
-                    ))
-                } else {
-                    crystal_sys::input::open_seat_device(&path)
-                };
-                let sent = crystal_sys::input::reply_broker_open(
-                    &self.stream,
-                    opened.as_ref().map(AsFd::as_fd),
-                );
-                if let Ok(fd) = opened {
-                    if sent.is_ok() {
-                        self.granted.push((path, fd));
-                    } else {
-                        let _ = crystal_sys::input::revoke_device(fd.as_fd());
-                    }
-                }
-                true
-            }
-            Ok(Some(BrokerRequest::Closed(path))) => {
-                self.forget(&path);
-                true
-            }
+        let requests = match self.reader.read(&self.stream) {
+            Ok(Some(requests)) => requests,
             Ok(None) | Err(_) => {
                 self.revoke_all();
-                false
+                // The compositor's opens then fail at once instead of each
+                // waiting out its answer timeout.
+                let _ = self.stream.shutdown(Shutdown::Both);
+                return false;
+            }
+        };
+        for request in requests {
+            match request {
+                BrokerRequest::Open(path) => self.open(path),
+                BrokerRequest::Closed(path) => self.forget(&path),
+            }
+        }
+        true
+    }
+
+    fn open(&mut self, path: PathBuf) {
+        self.forget(&path);
+        let opened = if !self.on_screen() {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the session is not on screen",
+            ))
+        } else if self.granted.len() >= MAX_GRANTED {
+            Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "too many devices",
+            ))
+        } else {
+            crystal_sys::input::open_seat_device(&path)
+        };
+        let sent =
+            crystal_sys::input::reply_broker_open(&self.stream, opened.as_ref().map(AsFd::as_fd));
+        if let Ok(fd) = opened {
+            if sent.is_ok() {
+                self.granted.push((path, fd));
+            } else {
+                let _ = crystal_sys::input::revoke_device(fd.as_fd());
             }
         }
     }

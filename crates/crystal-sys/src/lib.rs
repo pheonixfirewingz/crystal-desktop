@@ -1588,7 +1588,7 @@ pub mod gpu {
 pub mod input {
     pub use crate::platform::input::{InputDevice, InputSession, open_seat_device, revoke_device};
     pub use broker::{
-        BrokerRequest, read_broker_request, reply_broker_open, take_inherited_device_broker,
+        BrokerReader, BrokerRequest, reply_broker_open, take_inherited_device_broker,
         use_device_broker,
     };
 
@@ -1603,10 +1603,11 @@ pub mod input {
     /// ([`use_device_broker`]) opens every evdev device through it:
     /// [`InputSession`] and [`InputDevice::open`] alike.
     ///
-    /// Wire format, one message each way per request: the request is an op
-    /// byte (`o` open, `c` closed), a length byte, and the path; the reply
-    /// to `o` is a status byte (0 ok, with the descriptor attached; 1 error)
-    /// and the errno as a little-endian `i32`. `c` has no reply.
+    /// Wire format, over a stream socket (no message boundaries: the broker
+    /// reads with a [`BrokerReader`]): the request is an op byte (`o` open,
+    /// `c` closed), a length byte, and the path; the reply to `o` is a
+    /// status byte (0 ok, with the descriptor attached; 1 error) and the
+    /// errno as a little-endian `i32`. `c` has no reply.
     pub(crate) mod broker {
         use crate::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
         use crate::net::UnixStream;
@@ -1684,6 +1685,24 @@ pub mod input {
             let mut guard = BROKER.lock().unwrap_or_else(PoisonError::into_inner);
             let broker = guard.as_mut()?;
             Some((|| {
+                // A reply that came after its open timed out would otherwise
+                // answer this one with another device.
+                loop {
+                    let mut fds = [crate::poll::PollFd::readable(broker.stream.as_fd())];
+                    if crate::poll::wait(&mut fds, Some(Duration::ZERO))? == 0 {
+                        break;
+                    }
+                    let mut stale = [0u8; 5];
+                    let mut received = Vec::new();
+                    if crate::net::recv_with_fds(&broker.stream, &mut stale, &mut received)?.bytes
+                        == 0
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "the input device broker went away",
+                        ));
+                    }
+                }
                 crate::net::send(&broker.stream, &request(OPEN, path)?)?;
                 let mut fds = [crate::poll::PollFd::readable(broker.stream.as_fd())];
                 if crate::poll::wait(&mut fds, Some(ANSWER_TIMEOUT))? == 0 {
@@ -1735,30 +1754,51 @@ pub mod input {
             Closed(PathBuf),
         }
 
-        /// Reads one request on the broker side; `None` once the client
-        /// closed its end. A malformed request is an error.
-        pub fn read_broker_request(stream: &UnixStream) -> io::Result<Option<BrokerRequest>> {
-            let mut buffer = [0u8; 2 + MAX_PATH];
-            let mut fds = Vec::new();
-            let read = crate::net::recv_with_fds(stream, &mut buffer, &mut fds)?.bytes;
-            if read == 0 {
-                return Ok(None);
-            }
-            let length = usize::from(*buffer.get(1).unwrap_or(&0));
-            if read != 2 + length || length == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "bad broker request",
-                ));
-            }
-            let path = crate::platform::fs::path_from_bytes(buffer[2..read].to_vec());
-            match buffer[0] {
-                OPEN => Ok(Some(BrokerRequest::Open(path))),
-                CLOSED => Ok(Some(BrokerRequest::Closed(path))),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "bad broker request",
-                )),
+        /// The broker side of the connection. The stream keeps no message
+        /// boundaries and `c` gets no reply, so a client's `c` and its next
+        /// `o` often arrive in one read; this keeps the bytes of a request
+        /// that has not fully arrived until the rest comes.
+        #[derive(Debug, Default)]
+        pub struct BrokerReader {
+            /// At most one partial request (`2 + MAX_PATH` bytes) between
+            /// reads.
+            pending: Vec<u8>,
+        }
+
+        impl BrokerReader {
+            /// Reads what the client sent (one `recv`: call it when the
+            /// stream is readable) and returns the complete requests in it,
+            /// oldest first; `None` once the client closed its end. A
+            /// malformed request is an error.
+            pub fn read(&mut self, stream: &UnixStream) -> io::Result<Option<Vec<BrokerRequest>>> {
+                let mut buffer = [0u8; 4 * (2 + MAX_PATH)];
+                let mut fds = Vec::new();
+                let read = crate::net::recv_with_fds(stream, &mut buffer, &mut fds)?.bytes;
+                if read == 0 {
+                    return Ok(None);
+                }
+                self.pending.extend_from_slice(&buffer[..read]);
+                let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad broker request");
+                let mut requests = Vec::new();
+                let mut start = 0;
+                while let [op, length, rest @ ..] = &self.pending[start..] {
+                    let length = usize::from(*length);
+                    if !matches!(*op, OPEN | CLOSED) || length == 0 || length > MAX_PATH {
+                        return Err(bad());
+                    }
+                    let Some(bytes) = rest.get(..length) else {
+                        break;
+                    };
+                    let path = crate::platform::fs::path_from_bytes(bytes.to_vec());
+                    requests.push(if *op == OPEN {
+                        BrokerRequest::Open(path)
+                    } else {
+                        BrokerRequest::Closed(path)
+                    });
+                    start += 2 + length;
+                }
+                self.pending.drain(..start);
+                Ok(Some(requests))
             }
         }
 
@@ -1786,19 +1826,20 @@ pub mod input {
             #[test]
             fn requests_round_trip_and_errors_carry_errno() {
                 let (client, server) = UnixStream::pair().unwrap();
+                let mut reader = BrokerReader::default();
                 let path = Path::new("/dev/input/event3");
                 crate::net::send(&client, &request(OPEN, path).unwrap()).unwrap();
                 assert_eq!(
-                    read_broker_request(&server).unwrap(),
-                    Some(BrokerRequest::Open(path.into()))
+                    reader.read(&server).unwrap(),
+                    Some(vec![BrokerRequest::Open(path.into())])
                 );
                 crate::net::send(&client, &request(CLOSED, path).unwrap()).unwrap();
                 assert_eq!(
-                    read_broker_request(&server).unwrap(),
-                    Some(BrokerRequest::Closed(path.into()))
+                    reader.read(&server).unwrap(),
+                    Some(vec![BrokerRequest::Closed(path.into())])
                 );
                 crate::net::send(&client, &[b'x', 1, b'a']).unwrap();
-                assert!(read_broker_request(&server).is_err());
+                assert!(reader.read(&server).is_err());
                 let denied = io::Error::from_raw_os_error(13);
                 reply_broker_open(&server, Err(&denied)).unwrap();
                 let mut reply = [0u8; 5];
@@ -1806,7 +1847,36 @@ pub mod input {
                 crate::net::recv_with_fds(&client, &mut reply, &mut fds).unwrap();
                 assert_eq!(reply, [1, 13, 0, 0, 0]);
                 drop(client);
-                assert_eq!(read_broker_request(&server).unwrap(), None);
+                assert_eq!(BrokerReader::default().read(&server).unwrap(), None);
+            }
+
+            /// libinput closes a device it cannot use and opens the next
+            /// at once: the `c` and the `o` arrive in one read, and a
+            /// request can be split across two.
+            #[test]
+            fn requests_that_arrive_together_or_split_are_all_served() {
+                let (client, server) = UnixStream::pair().unwrap();
+                let mut reader = BrokerReader::default();
+                let closed = Path::new("/dev/input/event4");
+                let opened = Path::new("/dev/input/event5");
+                let mut both = request(CLOSED, closed).unwrap();
+                both.extend(request(OPEN, opened).unwrap());
+                crate::net::send(&client, &both).unwrap();
+                assert_eq!(
+                    reader.read(&server).unwrap(),
+                    Some(vec![
+                        BrokerRequest::Closed(closed.into()),
+                        BrokerRequest::Open(opened.into()),
+                    ])
+                );
+                let split = request(OPEN, opened).unwrap();
+                crate::net::send(&client, &split[..5]).unwrap();
+                assert_eq!(reader.read(&server).unwrap(), Some(Vec::new()));
+                crate::net::send(&client, &split[5..]).unwrap();
+                assert_eq!(
+                    reader.read(&server).unwrap(),
+                    Some(vec![BrokerRequest::Open(opened.into())])
+                );
             }
         }
     }
