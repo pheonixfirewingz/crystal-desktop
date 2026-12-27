@@ -1159,7 +1159,8 @@ pub mod process {
                 // into one (TIOCSTI).
                 let _ = ffi::setsid();
                 for &(resource, current, max) in &rlimits {
-                    ffi::set_rlimit(resource, &ffi::Rlimit64 { current, max })?;
+                    let limit = ffi::Rlimit { cur: current, max };
+                    ffi::prlimit64(resource, &limit, std::ptr::null_mut())?;
                 }
                 if limits.isolate {
                     ffi::prctl(ffi::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
