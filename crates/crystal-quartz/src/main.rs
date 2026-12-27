@@ -313,7 +313,19 @@ impl App for Quartz {
                     self.set_status("Refusing to signal Quartz itself.", now);
                     return Redraw::View;
                 }
-                match crystal_sys::process::signal_process(pid, signal) {
+                // The start time from the sample names the process the user
+                // picked; a pid reused since then is never signalled.
+                let Some(start_ticks) = self
+                    .telemetry
+                    .processes
+                    .iter()
+                    .find(|row| row.pid == pid)
+                    .map(|row| row.start_ticks)
+                else {
+                    self.set_status(format!("PID {pid} has exited."), now);
+                    return Redraw::View;
+                };
+                match crystal_sys::process::signal_process_started(pid, start_ticks, signal) {
                     Ok(()) => {
                         let verb = match signal {
                             ProcessSignal::Terminate => "Sent SIGTERM to",

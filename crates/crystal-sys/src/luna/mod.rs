@@ -364,6 +364,16 @@ pub mod process {
         luna_gap!("SIGNAL_CONTROL delivery to a target task by pid")
     }
 
+    pub fn signal_process_started(
+        pid: u32,
+        start_ticks: u64,
+        signal: crate::process::ProcessSignal,
+    ) -> io::Result<()> {
+        luna_gap!(
+            "SIGNAL_CONTROL through a task handle opened by pid and checked against its start time"
+        )
+    }
+
     pub fn efficiency_core_count() -> usize {
         luna_gap!("hybrid CPU topology query reporting efficiency cores")
     }

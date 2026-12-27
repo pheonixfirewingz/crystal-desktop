@@ -28,6 +28,7 @@ pub const F_SEAL_SEAL: i32 = 1;
 pub const F_SEAL_SHRINK: i32 = 2;
 pub const F_SEAL_GROW: i32 = 4;
 pub const F_SEAL_WRITE: i32 = 8;
+pub const ESRCH: i32 = 3;
 pub const EINVAL: i32 = 22;
 pub const ENOSYS: i32 = 38;
 pub const EOPNOTSUPP: i32 = 95;

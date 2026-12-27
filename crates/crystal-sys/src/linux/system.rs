@@ -381,6 +381,7 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             ppid,
             cpu_ticks,
             threads,
+            start_ticks,
         }) = parse_process_stat(&stat_buf)
         else {
             continue;
@@ -427,6 +428,7 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             cgroup,
             appimage_mount,
             gpu_kib,
+            start_ticks,
         });
         if list.len() == MAX_PROCESSES {
             break;
