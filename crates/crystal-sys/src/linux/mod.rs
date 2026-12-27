@@ -207,6 +207,10 @@ pub mod fs {
         std::os::unix::fs::FileTypeExt::is_socket(kind)
     }
 
+    pub fn is_block_device(kind: &std::fs::FileType) -> bool {
+        std::os::unix::fs::FileTypeExt::is_block_device(kind)
+    }
+
     pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
         std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0
     }

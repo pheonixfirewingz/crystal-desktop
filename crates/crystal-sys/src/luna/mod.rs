@@ -66,6 +66,10 @@ pub mod fs {
         luna_gap!("object_kind::SOCKET reported through std::fs::FileType (BASIC_METADATA)")
     }
 
+    pub fn is_block_device(kind: &std::fs::FileType) -> bool {
+        luna_gap!("object_kind::BLOCK_DEVICE reported through std::fs::FileType (BASIC_METADATA)")
+    }
+
     pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
         luna_gap!("POSIX execute permission bits reported through std::fs::Metadata")
     }

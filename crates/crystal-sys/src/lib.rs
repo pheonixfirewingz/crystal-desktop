@@ -85,6 +85,11 @@ pub mod fs {
         crate::platform::fs::is_socket(kind)
     }
 
+    /// Reports whether a directory entry is a block device node.
+    pub fn is_block_device(kind: &std::fs::FileType) -> bool {
+        crate::platform::fs::is_block_device(kind)
+    }
+
     /// Reports whether any execute permission bit is set.
     pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
         crate::platform::fs::is_executable(metadata)
@@ -3725,6 +3730,7 @@ mod parity {
             let _: fn(&b::fs::MappedFile) -> &[u8] = b::fs::MappedFile::bytes;
             let _: fn(Vec<u8>) -> std::path::PathBuf = b::fs::path_from_bytes;
             let _: fn(&FileType) -> bool = b::fs::is_socket;
+            let _: fn(&FileType) -> bool = b::fs::is_block_device;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_root_owned_and_protected;
             let _: fn(&std::fs::Metadata) -> u64 = b::fs::device_id;

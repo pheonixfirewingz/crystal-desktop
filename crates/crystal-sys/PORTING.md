@@ -46,6 +46,7 @@ other crate needs to change either way.
 | `fd::{OwnedFd, BorrowedFd, RawFd, As*/From*/IntoRawFd}` | wayland, inner, nested, client, shell, comp | `std::os::fd` | Owned/borrowed descriptor or handle types with close-on-exec semantics |
 | `fs::FileExt` (`read_exact_at`, `write_all_at`) | inner (SHM reads), nested (damage copies) | `pread` / `pwrite` | Positioned reads and writes at an explicit byte offset without moving the file cursor |
 | `fs::is_socket` | shell, refract | `FileTypeExt::is_socket` | Query whether a path is a local socket node |
+| `fs::is_block_device` | admin (disk encryption) | `FileTypeExt::is_block_device` | Query whether a path is a block device node |
 | `fs::{is_executable, set_executable, set_mode, chown, symlink}` | lattice, greeter | `chmod`, `chown`, `symlink(2)` | Read/update file permissions and ownership; create symbolic links |
 | `fs::{device_id, owner_id, mode_bits}` | lattice (per-disk trash, thumbnailer trust) | `stat` (`st_dev`, `st_uid`, `st_mode`) | Tell which filesystem a file is on, who owns it, and its sticky bit |
 | `fs::{create_private_dir, create_private_file, sync_filesystem}` | lattice (copying and moving) | `mkdir`/`open` with a mode, `syncfs` | Create files and directories that were never open to others, and flush one filesystem to its disk, reporting errors |
