@@ -74,6 +74,7 @@ pub const TIOCSPTLCK: usize = 0x4004_5431;
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
+pub const SIGKILL: i32 = 9;
 pub const SIGPIPE: i32 = 13;
 pub const SIG_DFL: usize = 0;
 pub const WNOHANG: i32 = 1;

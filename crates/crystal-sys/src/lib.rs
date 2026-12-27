@@ -2226,7 +2226,7 @@ pub mod vt {
 
 /// Pseudoterminal-backed child sessions.
 pub mod pty {
-    pub use crate::platform::pty::Pty;
+    pub use crate::platform::pty::{Pty, PtyChild};
 }
 
 /// Directory change notification.
@@ -3789,6 +3789,10 @@ mod parity {
             let _: fn(&b::pty::Pty, u16, u16, u16, u16) -> io::Result<()> = b::pty::Pty::resize;
             let _: fn(b::pty::Pty) -> io::Result<i32> = b::pty::Pty::wait;
             let _: fn(&b::pty::Pty) -> io::Result<OwnedFd> = b::pty::Pty::exit_notifier;
+            let _: fn(b::pty::Pty) -> Option<b::pty::PtyChild> = b::pty::Pty::hang_up;
+            let _: fn(b::pty::PtyChild) -> Option<b::pty::PtyChild> = b::pty::PtyChild::reap;
+            fn pollable<T: std::os::fd::AsFd>() {}
+            pollable::<b::pty::PtyChild>();
             let _: fn() -> io::Result<b::watch::DirectoryWatcher> =
                 b::watch::DirectoryWatcher::empty;
             let _: fn(&b::watch::DirectoryWatcher, &Path) -> io::Result<()> =

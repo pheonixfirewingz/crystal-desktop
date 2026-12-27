@@ -442,6 +442,27 @@ pub mod pty {
         pub fn wait(self) -> io::Result<i32> {
             luna_gap!("TASK_WAIT for the PTY session's child and its exit status")
         }
+
+        pub fn hang_up(self) -> Option<PtyChild> {
+            luna_gap!("hang-up delivery to the PTY session, then a WAIT_SET-registrable child task")
+        }
+    }
+
+    /// Requires a WAIT_SET-registrable handle for an exiting child task.
+    pub struct PtyChild {
+        _private: (),
+    }
+
+    impl PtyChild {
+        pub fn reap(self) -> Option<Self> {
+            luna_gap!("TASK_WAIT without blocking for the hung-up PTY child")
+        }
+    }
+
+    impl std::os::fd::AsFd for PtyChild {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable handle for the hung-up PTY child")
+        }
     }
 }
 

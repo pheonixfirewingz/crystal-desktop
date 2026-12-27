@@ -4,16 +4,91 @@ use super::ffi;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 /// A child process whose controlling terminal is a new PTY. Dropping the
-/// session hangs up the child and reaps it once it exits.
+/// session hangs up the child; see [`Pty::hang_up`] for reaping it.
 pub struct Pty {
     master: File,
     child: i32,
+    /// A pidfd for `child`, opened while it could not yet have been reaped.
+    exit: OwnedFd,
+}
+
+/// A hung-up PTY child that has not exited yet. Its descriptor (a pidfd)
+/// becomes readable when it exits; then [`PtyChild::reap`] collects it.
+/// The owner adds the descriptor to its own poll set, so no thread waits.
+/// Dropping it unreaped leaves it to be collected by a later `Pty` call.
+pub struct PtyChild {
+    pid: i32,
+    exit: OwnedFd,
+}
+
+/// Hung-up children whose owner did not keep a [`PtyChild`]. Each `Pty`
+/// spawn, hang-up and drop reaps the ones that exited. Bounded: past the
+/// cap a child stays a zombie until this process exits.
+static ORPHANS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+const MAX_ORPHANS: usize = 64;
+
+/// Reaps `pid` if it has exited. True when it is gone.
+fn try_reap(pid: i32) -> bool {
+    let mut status = 0;
+    loop {
+        // SAFETY: `pid` is an unreaped child of this process, so the pid
+        // cannot have been reused.
+        match unsafe { ffi::wait4(pid, &mut status, ffi::WNOHANG) } {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            // 0: still running. An error: already reaped elsewhere.
+            Ok(0) => return false,
+            _ => return true,
+        }
+    }
+}
+
+fn sweep_orphans() {
+    if let Ok(mut orphans) = ORPHANS.lock() {
+        orphans.retain(|&pid| !try_reap(pid));
+    }
+}
+
+fn adopt_orphan(pid: i32) {
+    if let Ok(mut orphans) = ORPHANS.lock()
+        && orphans.len() < MAX_ORPHANS
+    {
+        orphans.push(pid);
+    }
+}
+
+impl PtyChild {
+    /// Reaps the child when it has exited (its descriptor is readable).
+    /// Returns it again while it still runs.
+    pub fn reap(self) -> Option<Self> {
+        let this = std::mem::ManuallyDrop::new(self);
+        if try_reap(this.pid) {
+            // SAFETY: `exit` is read out exactly once; `this` is never dropped.
+            drop(unsafe { std::ptr::read(&this.exit) });
+            None
+        } else {
+            Some(std::mem::ManuallyDrop::into_inner(this))
+        }
+    }
+}
+
+impl AsFd for PtyChild {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.exit.as_fd()
+    }
+}
+
+impl Drop for PtyChild {
+    fn drop(&mut self) {
+        if !try_reap(self.pid) {
+            adopt_orphan(self.pid);
+        }
+    }
 }
 
 impl Pty {
@@ -109,10 +184,27 @@ impl Pty {
         }
 
         super::pipe::set_nonblocking(raw_master)?;
+        sweep_orphans();
         let child = command.spawn()?;
+        let pid = child.id() as i32;
+        // SAFETY: pidfd_open takes a pid and flags; `pid` is an unreaped child.
+        let exit = match unsafe { ffi::pidfd_open(pid as u32, 0) } {
+            // SAFETY: a successful pidfd_open returns a uniquely owned descriptor.
+            Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+            Err(error) => {
+                // SAFETY: as above; nothing else waits for `pid`.
+                unsafe {
+                    let _ = ffi::kill(pid, ffi::SIGKILL);
+                    let mut status = 0;
+                    let _ = ffi::wait4(pid, &mut status, 0);
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             master,
-            child: child.id() as i32,
+            child: pid,
+            exit,
         })
     }
 
@@ -124,11 +216,26 @@ impl Pty {
     /// A descriptor that becomes readable when the child exits (a pidfd),
     /// so a caller can stop reading when daemons the child left behind
     /// still hold the terminal open.
-    pub fn exit_notifier(&self) -> io::Result<std::os::fd::OwnedFd> {
-        // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
-        let fd = unsafe { ffi::pidfd_open(self.child as u32, 0) }?;
-        // SAFETY: a successful pidfd_open returns a uniquely owned descriptor.
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    pub fn exit_notifier(&self) -> io::Result<OwnedFd> {
+        self.exit.try_clone()
+    }
+
+    /// Hangs up the child (`SIGHUP`) and closes the master. Returns the
+    /// child while it has not exited yet: the caller polls its descriptor
+    /// and calls [`PtyChild::reap`], instead of a thread blocking for it.
+    pub fn hang_up(self) -> Option<PtyChild> {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: each field is read out exactly once; `this` is never dropped.
+        let (master, exit) = unsafe { (std::ptr::read(&this.master), std::ptr::read(&this.exit)) };
+        // SAFETY: the pidfd names exactly this child, even if it has exited.
+        let _ = unsafe { ffi::pidfd_send_signal(exit.as_raw_fd(), ffi::SIGHUP) };
+        drop(master);
+        sweep_orphans();
+        PtyChild {
+            pid: this.child,
+            exit,
+        }
+        .reap()
     }
 
     /// Waits for the child to exit and returns its exit code (128 plus the
@@ -136,8 +243,8 @@ impl Pty {
     pub fn wait(self) -> io::Result<i32> {
         let this = std::mem::ManuallyDrop::new(self);
         let child = this.child;
-        // SAFETY: `master` is read out exactly once; `this` is never dropped.
-        let master = unsafe { std::ptr::read(&this.master) };
+        // SAFETY: each field is read out exactly once; `this` is never dropped.
+        let (master, exit) = unsafe { (std::ptr::read(&this.master), std::ptr::read(&this.exit)) };
         let mut status = 0;
         let result = loop {
             // SAFETY: `child` is the process created and owned by this session.
@@ -154,6 +261,7 @@ impl Pty {
             }
         };
         drop(master);
+        drop(exit);
         result
     }
 
@@ -177,35 +285,15 @@ impl Pty {
 }
 
 impl Drop for Pty {
+    /// Hangs up the child. One that does not exit at once is reaped by a
+    /// later `Pty` call; owners that keep running use [`Pty::hang_up`] and
+    /// reap it from their poll set.
     fn drop(&mut self) {
-        let child = self.child;
-        let mut status = 0;
-        // SAFETY: `child` is the process created and owned by this session.
-        let reaped = unsafe {
-            let _ = ffi::kill(child, ffi::SIGHUP);
-            loop {
-                match ffi::wait4(child, &mut status, ffi::WNOHANG) {
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    other => break other,
-                }
-            }
-        };
-        // A shell rarely dies in the instant after the hangup. Reap it when
-        // it does, on a thread blocked in `wait4` (no wakeups), so closing a
-        // tab never leaves a zombie behind.
-        if matches!(reaped, Ok(0)) {
-            let _ = std::thread::Builder::new()
-                .name("pty-reaper".into())
-                .spawn(move || {
-                    let mut status = 0;
-                    loop {
-                        // SAFETY: as above; only this thread waits for `child` now.
-                        match unsafe { ffi::wait4(child, &mut status, 0) } {
-                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                            _ => break,
-                        }
-                    }
-                });
+        // SAFETY: the pidfd names exactly this child, even if it has exited.
+        let _ = unsafe { ffi::pidfd_send_signal(self.exit.as_raw_fd(), ffi::SIGHUP) };
+        sweep_orphans();
+        if !try_reap(self.child) {
+            adopt_orphan(self.child);
         }
     }
 }
@@ -221,19 +309,30 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_live_session_reaps_its_shell() {
-        let pty = Pty::spawn(c"sh", &[c"sh", c"-c", c"sleep 30"], &[]).unwrap();
+    fn a_hung_up_shell_is_reaped_through_its_descriptor() {
+        let pty = Pty::spawn(c"sh", &[c"sh", c"-c", c"trap '' HUP; sleep 0.2"], &[]).unwrap();
         let stat = format!("/proc/{}/stat", pty.child);
-        assert!(std::path::Path::new(&stat).exists());
-        drop(pty);
+        // It ignores the hangup, so it is still running afterwards.
+        let child = pty.hang_up().expect("the shell outlives the hangup");
+        let mut fds = [crate::poll::PollFd::readable(child.as_fd())];
+        crate::poll::wait(&mut fds, Some(std::time::Duration::from_secs(10))).unwrap();
+        assert!(fds[0].is_ready(), "the pidfd reports the exit");
+        assert!(child.reap().is_none());
         // Gone entirely: not left behind as a zombie (state `Z`).
-        for _ in 0..200 {
-            if !std::path::Path::new(&stat).exists() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let state = std::fs::read_to_string(&stat).unwrap_or_default();
-        panic!("shell not reaped: {state}");
+        assert!(!std::path::Path::new(&stat).exists());
+    }
+
+    #[test]
+    fn dropping_a_live_session_hangs_up_its_shell() {
+        let pty = Pty::spawn(c"sh", &[c"sh", c"-c", c"sleep 30"], &[]).unwrap();
+        let exit = pty.exit_notifier().unwrap();
+        let pid = pty.child;
+        drop(pty);
+        let mut fds = [crate::poll::PollFd::readable(exit.as_fd())];
+        crate::poll::wait(&mut fds, Some(std::time::Duration::from_secs(10))).unwrap();
+        assert!(fds[0].is_ready(), "the hangup ended the shell");
+        // The next `Pty` call reaps it.
+        drop(Pty::spawn(c"true", &[c"true"], &[]).unwrap().wait());
+        assert!(!std::path::Path::new(&format!("/proc/{pid}/stat")).exists());
     }
 }
