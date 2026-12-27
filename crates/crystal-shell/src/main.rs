@@ -2422,8 +2422,7 @@ impl Shell {
                     let cookie = modal.request.cookie.clone();
                     let username = modal.username().to_owned();
                     let password = modal.take_password();
-                    modal.busy = true;
-                    modal.error = None;
+                    modal.submitted();
                     if let Some(agent) = &self.polkit {
                         agent.submit(cookie, username, password);
                     }
@@ -2526,6 +2525,26 @@ impl Shell {
                         && modal.request.cookie == cookie
                     {
                         modal.fail(error);
+                        cx.invalidate_surface(MODAL, Redraw::View);
+                    }
+                }
+                polkit::PolkitEvent::Prompt { cookie, text, echo } => {
+                    if let Some(modal) = &mut self.polkit_modal
+                        && modal.request.cookie == cookie
+                    {
+                        modal.ask(text, echo);
+                        cx.invalidate_surface(MODAL, Redraw::View);
+                    }
+                }
+                polkit::PolkitEvent::Message {
+                    cookie,
+                    text,
+                    error,
+                } => {
+                    if let Some(modal) = &mut self.polkit_modal
+                        && modal.request.cookie == cookie
+                    {
+                        modal.message(text, error);
                         cx.invalidate_surface(MODAL, Redraw::View);
                     }
                 }
