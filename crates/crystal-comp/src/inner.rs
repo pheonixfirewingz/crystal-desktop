@@ -99,7 +99,7 @@ use self::events::{
     send_pending_keymap, send_pending_output, send_shell_state, send_surface_outputs,
     send_theme_state, send_xdg_output,
 };
-use self::globals::{GlobalOffer, announce_globals, run_security_context_listener};
+use self::globals::{GlobalOffer, SandboxListeners, announce_globals, run_accept_loop};
 
 const MAX_OBJECTS: usize = 4096;
 /// Objects holding a descriptor or a kernel object (pools, shm and dma-buf
@@ -1107,6 +1107,7 @@ pub struct InnerServer {
     protocol_errors: Arc<AtomicU64>,
     gpu: GpuShared,
     a11y: SharedHub,
+    sandbox: Arc<SandboxListeners>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1135,88 +1136,40 @@ impl InnerServer {
         let theme = Arc::new(Mutex::new(ThemeHub::default()));
         let protocol_errors = Arc::new(AtomicU64::new(0));
         let gpu = GpuShared::default();
-        let thread_gpu = gpu.clone();
         // H1: only a root-owned install has Crystal apps at all.
         let a11y_hub: SharedHub = Arc::new(Mutex::new(A11yHub::new(
             a11y::trusted_directory(false),
             SHELL_CLIENT,
         )));
-        let thread_a11y = Arc::clone(&a11y_hub);
-        let thread_surfaces = Arc::clone(&surfaces);
-        let thread_stop = Arc::clone(&stop);
-        let thread_presentation = Arc::clone(&presentation);
-        let thread_keymap = Arc::clone(&keymap);
-        let thread_output_size = Arc::clone(&output_size);
-        let thread_physical_output_size = Arc::clone(&physical_output_size);
-        let thread_output_scale_120 = Arc::clone(&output_scale_120);
-        let thread_input = Arc::clone(&input);
-        let thread_clipboard = Arc::clone(&clipboard);
-        let thread_theme = Arc::clone(&theme);
-        let thread_protocol_errors = Arc::clone(&protocol_errors);
         let bell = Arc::new(Bell::with_compositor()?);
         let stop_waker = Arc::new(Waker::new()?);
-        let thread_bell = Arc::clone(&bell);
+        let sandbox = Arc::new(SandboxListeners::new()?);
+        let accept_shared = ClientShared {
+            bell: Arc::clone(&bell),
+            surfaces: Arc::clone(&surfaces),
+            presentation: Arc::clone(&presentation),
+            keymap: Arc::clone(&keymap),
+            output_size: Arc::clone(&output_size),
+            physical_output_size: Arc::clone(&physical_output_size),
+            output_scale_120: Arc::clone(&output_scale_120),
+            input: Arc::clone(&input),
+            clipboard: Arc::clone(&clipboard),
+            theme: Arc::clone(&theme),
+            gpu: gpu.clone(),
+            a11y: Arc::clone(&a11y_hub),
+            sandbox: Arc::clone(&sandbox),
+        };
+        let thread_stop = Arc::clone(&stop);
         let thread_stop_waker = Arc::clone(&stop_waker);
+        let thread_protocol_errors = Arc::clone(&protocol_errors);
         let thread = std::thread::spawn(move || {
-            let mut next_client = 1u64;
-            // Held back so that running out of descriptors (`EMFILE`) cannot
-            // stop accepting for good: freeing it lets the pending
-            // connection be taken and refused.
-            let mut spare = File::open("/dev/null").ok();
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let client_id = next_client;
-                        next_client += 1;
-                        let shared = ClientShared {
-                            bell: Arc::clone(&thread_bell),
-                            surfaces: Arc::clone(&thread_surfaces),
-                            presentation: Arc::clone(&thread_presentation),
-                            keymap: Arc::clone(&thread_keymap),
-                            output_size: Arc::clone(&thread_output_size),
-                            physical_output_size: Arc::clone(&thread_physical_output_size),
-                            output_scale_120: Arc::clone(&thread_output_scale_120),
-                            input: Arc::clone(&thread_input),
-                            clipboard: Arc::clone(&thread_clipboard),
-                            theme: Arc::clone(&thread_theme),
-                            gpu: thread_gpu.clone(),
-                            a11y: Arc::clone(&thread_a11y),
-                        };
-                        let client_protocol_errors = Arc::clone(&thread_protocol_errors);
-                        std::thread::spawn(move || {
-                            if let Err(error) = serve_client(stream, client_id, false, shared)
-                                && !peer_shutdown(&error)
-                            {
-                                client_protocol_errors.fetch_add(1, Ordering::Relaxed);
-                                eprintln!(
-                                    "crystal-inner: client {client_id} protocol failure: {error}"
-                                );
-                            }
-                        });
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        let mut fds = [
-                            PollFd::readable(listener.as_fd()),
-                            PollFd::readable(thread_stop_waker.as_fd()),
-                        ];
-                        if crystal_sys::poll::wait(&mut fds, None).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) if spare.take().is_some() => {
-                        let retried = listener.accept();
-                        spare = File::open("/dev/null").ok();
-                        match retried {
-                            Ok(_) => {
-                                eprintln!("crystal-inner: out of descriptors, refused a client")
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(_) => break,
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
+            run_accept_loop(
+                listener,
+                &thread_stop,
+                &thread_stop_waker,
+                accept_shared,
+                thread_protocol_errors,
+            );
         });
         Ok(Self {
             bell,
@@ -1238,6 +1191,7 @@ impl InnerServer {
             protocol_errors,
             gpu,
             a11y: a11y_hub,
+            sandbox,
         })
     }
 
@@ -1456,6 +1410,7 @@ impl InnerServer {
             theme: Arc::clone(&self.theme),
             gpu: self.gpu.clone(),
             a11y: Arc::clone(&self.a11y),
+            sandbox: Arc::clone(&self.sandbox),
         }
     }
     /// Publishes the global adaptive theme wire state to connected Crystal
@@ -4855,6 +4810,9 @@ struct ClientShared {
     theme: Arc<Mutex<ThemeHub>>,
     gpu: GpuShared,
     a11y: SharedHub,
+    /// Committed `wp_security_context_v1` listeners, served by the accept
+    /// loop.
+    sandbox: Arc<SandboxListeners>,
 }
 
 /// GPU buffer sharing between client threads and the compositor.
@@ -5093,6 +5051,7 @@ fn serve_client_with_security(
         theme,
         gpu,
         a11y: a11y_hub,
+        sandbox: _,
     } = shared_state;
     let client_pid = crystal_sys::net::peer_pid(&stream).unwrap_or(0);
     if client_pid > 0 {

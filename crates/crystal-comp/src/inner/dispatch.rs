@@ -10,9 +10,8 @@ use super::{
     SurfaceKind, SurfaceRole, SurfaceSnapshot, WindowIcon, color_management, content_rect,
     dispatch_a11y_consumer, dispatch_a11y_provider, ensure_descriptor_room, ensure_new_id,
     follow_anchors, frame_of, input_method, popup_focus, presentation_hints, protocol,
-    protocol_error, queue_input, read_new_id, retire_dmabuf, run_security_context_listener,
-    send_xdg_output, set_keyboard_focus, sync_wm_to_surfaces_and_configure, unpack_size, with_a11y,
-    xdg_role_surface,
+    protocol_error, queue_input, read_new_id, retire_dmabuf, send_xdg_output, set_keyboard_focus,
+    sync_wm_to_surfaces_and_configure, unpack_size, with_a11y, xdg_role_surface,
 };
 use crate::desktop::ClientBuffer;
 use crate::sync::Locked;
@@ -1263,14 +1262,12 @@ fn dispatch_extension(
                 .map_err(|e| protocol_error(&format!("invalid listen_fd: {e}")))?;
             let shared_state = context
                 .shared_state
-                .clone()
+                .as_ref()
                 .ok_or_else(|| protocol_error("security context listener unavailable"))?;
-            std::thread::Builder::new()
-                .name("crystal-sec-ctx".into())
-                .spawn(move || {
-                    run_security_context_listener(listener, close_fd, sec_ctx, shared_state);
-                })
-                .map_err(|e| protocol_error(&format!("cannot spawn security listener: {e}")))?;
+            shared_state
+                .sandbox
+                .add(context.client_id, listener, close_fd, sec_ctx)
+                .map_err(protocol_error)?;
         }
 
         // zwp_idle_inhibit_manager_v1 & zwp_idle_inhibitor_v1

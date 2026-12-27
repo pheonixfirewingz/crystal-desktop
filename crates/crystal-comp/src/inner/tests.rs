@@ -145,6 +145,7 @@ fn shm_buffer_width_cannot_wrap_past_the_stride_check() {
                 theme: Arc::default(),
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
+                sandbox: Arc::default(),
             },
         )
     });
@@ -220,6 +221,7 @@ fn shm_client_commits_owned_surface_copy() {
                 theme: Arc::default(),
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
+                sandbox: Arc::default(),
             },
         )
     });
@@ -702,6 +704,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         protocol_errors: Arc::new(AtomicU64::new(0)),
         gpu: GpuShared::default(),
         a11y: Arc::default(),
+        sandbox: Arc::default(),
     };
     server.set_layout_mode(LayoutMode::Floating);
     server.forward_input(InputEvent::PointerMotion { x: 100.0, y: 35.0 });
@@ -967,6 +970,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
         protocol_errors: Arc::new(AtomicU64::new(0)),
         gpu: GpuShared::default(),
         a11y: Arc::default(),
+        sandbox: Arc::default(),
     };
     server.set_layout_mode(LayoutMode::Floating);
     let configures = || {
@@ -1125,6 +1129,7 @@ fn clipboard_forwards_transfer_fd_without_copying_payload() {
             theme: Arc::clone(&theme),
             gpu: GpuShared::default(),
             a11y: Arc::default(),
+            sandbox: Arc::default(),
         };
         let thread =
             std::thread::spawn(move || serve_client(server_stream, client_id, false, state));
@@ -1249,6 +1254,7 @@ fn malformed_client_isolated_from_following_valid_client() {
             theme: Arc::clone(&theme),
             gpu: GpuShared::default(),
             a11y: Arc::default(),
+            sandbox: Arc::default(),
         };
         let thread =
             std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
@@ -1383,6 +1389,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             theme: Arc::clone(&theme),
             gpu: GpuShared::default(),
             a11y: Arc::default(),
+            sandbox: Arc::default(),
         };
         let thread =
             std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
@@ -1460,6 +1467,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
         protocol_errors: Arc::new(AtomicU64::new(0)),
         gpu: GpuShared::default(),
         a11y: Arc::default(),
+        sandbox: Arc::default(),
     };
     server.forward_input(InputEvent::PointerButton {
         button: 0x110,
@@ -1878,6 +1886,7 @@ fn private_shell_global_streams_state_and_routes_actions() {
                 theme: Arc::default(),
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
+                sandbox: Arc::default(),
             },
         )
     });
@@ -2044,6 +2053,7 @@ fn presentation_dialog_and_toplevel_icon_protocols() {
             theme: Arc::default(),
             gpu: GpuShared::default(),
             a11y: Arc::default(),
+            sandbox: Arc::default(),
         };
         std::thread::spawn(move || serve_client(server_stream, 7, false, shared))
     };
@@ -2323,6 +2333,7 @@ fn drag_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         protocol_errors: Arc::new(AtomicU64::new(0)),
         gpu: GpuShared::default(),
         a11y: Arc::default(),
+        sandbox: Arc::default(),
     };
     server.input.locked().wm.set_layout_mode(
         LayoutMode::Floating,
@@ -2897,6 +2908,7 @@ pub(super) fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         protocol_errors: Arc::new(AtomicU64::new(0)),
         gpu: GpuShared::default(),
         a11y: Arc::default(),
+        sandbox: Arc::default(),
     }
 }
 
@@ -4328,6 +4340,7 @@ fn ordinary_clients_never_see_or_bind_the_capture_global() {
                 theme: Arc::default(),
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
+                sandbox: Arc::default(),
             },
         )
     });
@@ -4372,6 +4385,7 @@ fn capture_test_shared(input: Arc<Mutex<InputHub>>) -> ClientShared {
         theme: Arc::default(),
         gpu: GpuShared::default(),
         a11y: Arc::default(),
+        sandbox: Arc::default(),
     }
 }
 
@@ -4561,6 +4575,7 @@ fn crystal_theme_sends_on_bind_and_on_change_only() {
                 theme: server_theme,
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
+                sandbox: Arc::default(),
             },
         )
     });
@@ -4695,6 +4710,7 @@ fn crystal_glass_sets_and_validates_regions() {
                 theme: Arc::default(),
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
+                sandbox: Arc::default(),
             },
         )
     });
@@ -6360,6 +6376,7 @@ fn fractional_scale_and_hidpi_buffers_preserve_physical_resolution_and_update_li
         theme: Arc::default(),
         gpu: GpuShared::default(),
         a11y: Arc::default(),
+        sandbox: Arc::default(),
     };
     let thread = std::thread::spawn(move || serve_client(server_stream, 42, false, shared));
     let mut client = Connection::from_stream(client_stream).unwrap();
@@ -6543,6 +6560,7 @@ fn color_client(gpu_renderer: bool) -> ColorClient {
         theme: Arc::default(),
         gpu: gpu.clone(),
         a11y: Arc::default(),
+        sandbox: Arc::default(),
     };
     let thread = std::thread::spawn(move || serve_client(server_stream, 7, false, shared));
     let mut client = Connection::from_stream(client_stream).unwrap();

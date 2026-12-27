@@ -172,7 +172,7 @@ const SOURCE_TODAY: u32 = 17;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 /// Kept at 12 so the shell's fixed sources (17) plus watched children stay
-/// within `MAX_FDS - 3 = 29`.
+/// within 29 descriptors (`MAX_FDS` is larger).
 const MAX_WATCHED_CHILDREN: usize = 12;
 
 /// Window layout mode (`crystal_shell_v1`).

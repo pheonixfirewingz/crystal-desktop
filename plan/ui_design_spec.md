@@ -1442,7 +1442,8 @@ falls further behind is disconnected.
 
 - `wp_security_context_manager_v1` is offered to every app except those
   already inside a sandbox (Flatpak attaches their connections through
-  it).
+  it). The listening sockets share the public socket's accept loop, one
+  poll set: at most 30 are open at once, and 4 per connection.
 - `crystal_theme_v1`, `crystal_glass_v1`, and `crystal_a11y_provider_v1`
   go to every app. `crystal_shell_v1` goes only to the shell, over an
   inherited socket. `crystal_capture_v1` goes only to the root-owned
