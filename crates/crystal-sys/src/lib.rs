@@ -2525,7 +2525,9 @@ pub mod power {
         pub writable: bool,
     }
 
-    /// The first display backlight.
+    /// The panel backlight: the same device brightness reads, the sysfs
+    /// write sets, and logind's `SetBrightness` is asked for (`firmware`
+    /// before `platform` before `raw`, then by name).
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Backlight {
         /// The device name (`intel_backlight`), as session managers name it.
