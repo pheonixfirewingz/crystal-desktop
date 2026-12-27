@@ -4,7 +4,36 @@
 
 use crate::geom::{Scale, Size};
 use crystal_renderer::{Canvas, FontFace, Rect, SoftwareFont, TextRun};
+use std::cell::{Cell, RefCell};
 use std::io;
+
+thread_local! {
+    /// The UI face of this thread's text engine, for views that size a node
+    /// before layout runs (menus, tooltips).
+    static VIEW_MEASURE: RefCell<Option<crystal_renderer::FontMeasure>> =
+        const { RefCell::new(None) };
+    /// The theme's text scale, which layout applies to every text size.
+    static VIEW_TEXT_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+pub(crate) fn set_view_text_scale(scale: f32) {
+    VIEW_TEXT_SCALE.set(scale);
+}
+
+/// The logical width of one line of `text` in the UI face at `size`
+/// logical px, as layout will draw it. Falls back to an estimate of 0.55 em
+/// a character when no text engine exists on this thread.
+pub fn view_text_width(text: &str, size: f32) -> f32 {
+    let size = size * VIEW_TEXT_SCALE.get();
+    VIEW_MEASURE.with_borrow(|measure| match measure {
+        Some(measure) => {
+            // Measure at 4× and scale down, so rounding stays sub-pixel.
+            let px = (size * 4.0).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            measure.positions(text, px).last().map_or(0, |(_, w)| w) as f32 / 4.0
+        }
+        None => text.chars().count() as f32 * size * 0.55,
+    })
+}
 
 /// Typographic hierarchy tokens from `plan/ui_design_spec.md`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -283,6 +312,7 @@ impl TextEngine {
     }
 
     pub fn from_font(font: SoftwareFont) -> Self {
+        VIEW_MEASURE.set(Some(font.ui_measure()));
         Self {
             font,
             contrast_dump: std::env::var_os("CRYSTAL_TEST_CONTRAST").is_some(),
@@ -455,6 +485,9 @@ impl TextEngine {
             .measure_face_with_options(text, face, pixel_size, tabular)
     }
 
+    /// Greedy word wrap. Whitespace inside a line is kept as written
+    /// (repeated spaces and tabs included); the whitespace run where a line
+    /// breaks, and trailing whitespace, is dropped.
     fn wrap_paragraph(
         &self,
         paragraph: &str,
@@ -469,34 +502,32 @@ impl TextEngine {
         if max_w <= 0 {
             return vec![paragraph.to_owned()];
         }
+        let fits = |s: &str| self.measure_line(s, face, pixel_size, tabular) <= max_w;
         let mut lines = Vec::new();
         let mut current = String::new();
-        for word in paragraph.split_whitespace() {
-            if current.is_empty() {
-                if self.measure_line(word, face, pixel_size, tabular) <= max_w {
-                    current.push_str(word);
-                } else {
-                    let parts = self.break_long_word(word, face, pixel_size, tabular, max_w);
-                    if let Some((last, head)) = parts.split_last() {
-                        lines.extend(head.iter().cloned());
-                        current = last.clone();
-                    }
+        for (gap, word) in whitespace_words(paragraph) {
+            if word.is_empty() {
+                break; // Trailing whitespace.
+            }
+            if !current.is_empty() || !gap.is_empty() {
+                let start = current.len();
+                current.push_str(gap);
+                current.push_str(word);
+                if fits(&current) {
+                    continue;
                 }
-            } else {
-                let candidate = format!("{current} {word}");
-                if self.measure_line(&candidate, face, pixel_size, tabular) <= max_w {
-                    current = candidate;
-                } else {
+                current.truncate(start);
+                if !current.is_empty() {
                     lines.push(std::mem::take(&mut current));
-                    if self.measure_line(word, face, pixel_size, tabular) <= max_w {
-                        current.push_str(word);
-                    } else {
-                        let parts = self.break_long_word(word, face, pixel_size, tabular, max_w);
-                        if let Some((last, head)) = parts.split_last() {
-                            lines.extend(head.iter().cloned());
-                            current = last.clone();
-                        }
-                    }
+                }
+            }
+            if fits(word) {
+                current.push_str(word);
+            } else {
+                let mut parts = self.break_long_word(word, face, pixel_size, tabular, max_w);
+                if let Some(last) = parts.pop() {
+                    lines.extend(parts);
+                    current = last;
                 }
             }
         }
@@ -506,6 +537,9 @@ impl TextEngine {
         lines
     }
 
+    /// Splits `word` at grapheme boundaries into pieces no wider than
+    /// `max_w` (each piece holds at least one grapheme). Each cut is found
+    /// by binary search, so this measures O(pieces · log n) times.
     fn break_long_word(
         &self,
         word: &str,
@@ -514,24 +548,23 @@ impl TextEngine {
         tabular: bool,
         max_w: i32,
     ) -> Vec<String> {
+        let bounds = crystal_renderer::grapheme_boundaries(word);
         let mut parts = Vec::new();
-        let mut chunk = String::new();
-        for ch in word.chars() {
-            chunk.push(ch);
-            if chunk.chars().count() > 1
-                && self.measure_line(&chunk, face, pixel_size, tabular) > max_w
-            {
-                chunk.pop();
-                parts.push(std::mem::take(&mut chunk));
-                chunk.push(ch);
-            }
-        }
-        if !chunk.is_empty() {
-            parts.push(chunk);
+        let mut from = 0usize; // Index into `bounds`.
+        while from + 1 < bounds.len() {
+            let start = bounds[from];
+            let end = last_fitting(&bounds, from + 1, |b| {
+                self.measure_line(&word[start..b], face, pixel_size, tabular) <= max_w
+            })
+            .unwrap_or(from + 1);
+            parts.push(word[start..bounds[end]].to_owned());
+            from = end;
         }
         parts
     }
 
+    /// The longest grapheme-aligned prefix of `line` that fits `max_w` with
+    /// `…` appended, found by binary search over the boundaries.
     fn ellipsize_line(
         &self,
         line: &str,
@@ -543,23 +576,22 @@ impl TextEngine {
         if max_w <= 0 {
             return String::new();
         }
-        let mut shortened = line.trim_end().to_owned();
-        loop {
-            let candidate = if shortened.is_empty() {
-                "…".to_owned()
-            } else {
-                format!("{shortened}…")
-            };
-            if self.measure_line(&candidate, face, pixel_size, tabular) <= max_w {
-                return candidate;
+        let line = line.trim_end();
+        let bounds = crystal_renderer::grapheme_boundaries(line);
+        let mut candidate = String::with_capacity(line.len() + '…'.len_utf8());
+        let mut fits = |b: usize| {
+            candidate.clear();
+            candidate.push_str(line[..b].trim_end());
+            candidate.push('…');
+            self.measure_line(&candidate, face, pixel_size, tabular) <= max_w
+        };
+        match last_fitting(&bounds, 0, &mut fits) {
+            Some(i) => {
+                let mut out = line[..bounds[i]].trim_end().to_owned();
+                out.push('…');
+                out
             }
-            if shortened.is_empty() {
-                return String::new();
-            }
-            shortened.pop();
-            while shortened.ends_with(char::is_whitespace) {
-                shortened.pop();
-            }
+            None => String::new(),
         }
     }
 
@@ -598,6 +630,44 @@ impl TextEngine {
                 .draw_run(canvas, x, line_top + vertical_pad, &line.run, color);
         }
     }
+}
+
+/// `(whitespace before, word)` pairs of `text`. A trailing whitespace run
+/// comes as a final pair with an empty word.
+fn whitespace_words(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let gap_end = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        let (gap, tail) = rest.split_at(gap_end);
+        let word_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let (word, next) = tail.split_at(word_end);
+        rest = next;
+        Some((gap, word))
+    })
+}
+
+/// The largest index `i >= lo` into `bounds` with `fits(bounds[i])`, assuming
+/// `fits` holds for a prefix of the indices and then fails. `None` when even
+/// `bounds[lo]` does not fit.
+fn last_fitting(bounds: &[usize], lo: usize, mut fits: impl FnMut(usize) -> bool) -> Option<usize> {
+    if lo >= bounds.len() || !fits(bounds[lo]) {
+        return None;
+    }
+    let (mut good, mut bad) = (lo, bounds.len());
+    while bad - good > 1 {
+        let mid = good + (bad - good) / 2;
+        if fits(bounds[mid]) {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    Some(good)
 }
 
 #[cfg(test)]
@@ -692,5 +762,23 @@ mod tests {
             Scale::ONE,
         );
         assert_ne!(p0.width_px, p1.width_px);
+    }
+
+    #[test]
+    fn wrap_keeps_inner_spaces_and_ellipsis_cuts_by_grapheme() {
+        let engine = TextEngine::from_font(SoftwareFont::from_bytes(test_ttf_with_tnum()).unwrap());
+        let wrap = |t: &str, w: i32| engine.wrap_paragraph(t, FontFace::Ui, 20, false, w);
+        assert_eq!(wrap("ab  w", 400), ["ab  w"]);
+        assert_eq!(wrap("ab   ab", 25), ["ab", "ab"]);
+        assert_eq!(wrap("ab\tw ", 400), ["ab\tw"]);
+
+        // The combining mark is never separated from its base.
+        let cut = engine.ellipsize_line("aa\u{301}aaaa", FontFace::Ui, 20, false, 30);
+        assert!(!cut.starts_with("aa…"), "{cut}");
+        assert!(cut.ends_with('…'));
+        assert_eq!(
+            whitespace_words(" a  b ").collect::<Vec<_>>(),
+            [(" ", "a"), ("  ", "b"), (" ", "")]
+        );
     }
 }

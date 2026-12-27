@@ -44,8 +44,8 @@ impl Tooltip {
     /// middle of the triggering control's bottom edge.
     pub fn view<M>(label: impl Into<String>, anchor: Point, viewport: Size) -> Node<M> {
         let label = label.into();
-        let width =
-            (label.chars().count() as f32 * 7.0 + 16.0).min((viewport.width - 16.0).max(0.0));
+        let width = (crate::text::view_text_width(&label, TextStyle::caption().size) + 16.0 + 1.0)
+            .min((viewport.width - 16.0).max(0.0));
         let x = (anchor.x - width * 0.5).clamp(8.0, (viewport.width - width - 8.0).max(8.0));
         let y = if anchor.y + 34.0 <= viewport.height {
             anchor.y + 4.0

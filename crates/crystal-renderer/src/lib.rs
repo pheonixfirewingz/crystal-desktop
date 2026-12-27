@@ -11,6 +11,7 @@ mod coverage;
 mod decoration;
 mod font;
 mod glass;
+mod grapheme;
 mod image;
 mod jpeg;
 mod lru;
@@ -42,6 +43,7 @@ pub use glass::{
     GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET, GlassCache, GlassColors, GlassKind, GlassMask,
     GlassRegion, MAX_GLASS_REGIONS,
 };
+pub use grapheme::{grapheme_boundaries, prev_grapheme_boundary};
 pub use image::{
     ArgbImage, Frame, decode_png, downscale_argb_box, encode_png, frame_delay, open_png,
     scale_argb_contain, scale_argb_cover, scale_pixels,

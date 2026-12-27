@@ -287,6 +287,7 @@ impl Theme {
             return false;
         }
         self.text_scale = clamped;
+        crate::text::set_view_text_scale(clamped);
         true
     }
 

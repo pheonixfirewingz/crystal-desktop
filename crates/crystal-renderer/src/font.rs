@@ -167,6 +167,126 @@ fn regional_indicator(ch: char) -> bool {
 }
 
 impl FontMeasure {
+    /// Caret stops of one line as drawn: shaped, BiDi-reordered and with
+    /// font fallback, like [`SoftwareFont::layout`]. One `(byte offset, x)`
+    /// per grapheme boundary of `text`, in logical order, `0` and
+    /// `text.len()` included. A stop sits on the leading edge of the
+    /// grapheme after it (its right edge when that grapheme is
+    /// right-to-left); the last stop on the trailing edge of the last one.
+    /// Graphemes a ligature swallowed share its width evenly. A tab is
+    /// drawn as four spaces, as [`Self::positions`] measures it.
+    pub fn caret_stops(&self, text: &str, pixel_size: u16) -> Vec<(usize, i32)> {
+        let bounds = crate::grapheme::grapheme_boundaries(text);
+        let tabs: Vec<usize> = text.match_indices('\t').map(|(i, _)| i).collect();
+        let shaped: std::borrow::Cow<'_, str> = if tabs.is_empty() {
+            text.into()
+        } else {
+            text.replace('\t', "    ").into()
+        };
+        // A byte offset in `shaped` back to one in `text`.
+        let original = |at: usize| {
+            let mut shift = 0;
+            for &tab in &tabs {
+                let start = tab + shift;
+                if at < start {
+                    break;
+                }
+                if at < start + 4 {
+                    return tab;
+                }
+                shift += 3;
+            }
+            at - shift
+        };
+        let Ok(primary) = Face::parse(&self.ui, 0) else {
+            return bounds.into_iter().map(|b| (b, 0)).collect();
+        };
+        // Per grapheme: (left, right, rtl), or None when it drew nothing.
+        let mut extents: Vec<Option<(i32, i32, bool)>> = vec![None; bounds.len() - 1];
+        if pixel_size > 0 {
+            SoftwareFont::shape_text(
+                &primary,
+                &self.fallbacks,
+                &shaped,
+                pixel_size,
+                false,
+                BaseDirection::Auto,
+                |glyph, cluster, rtl| {
+                    let cluster = original(cluster as usize);
+                    let index = bounds.partition_point(|&b| b <= cluster);
+                    let Some(slot) = index.checked_sub(1).and_then(|i| extents.get_mut(i)) else {
+                        return;
+                    };
+                    let (left, right) = (glyph.x, glyph.x + glyph.advance.max(0));
+                    *slot = Some(match *slot {
+                        Some((l, r, _)) => (l.min(left), r.max(right), rtl),
+                        None => (left, right, rtl),
+                    });
+                },
+            );
+        }
+        // Graphemes a ligature took share its extent with it.
+        let mut i = 0;
+        while i < extents.len() {
+            let Some((left, right, rtl)) = extents[i] else {
+                i += 1;
+                continue;
+            };
+            let swallowed = extents[i + 1..]
+                .iter()
+                .zip(&bounds[i + 1..])
+                .take_while(|&(e, &b)| {
+                    e.is_none()
+                        && text[b..].chars().next().is_some_and(|ch| {
+                            !bidi::is_bidi_control(ch) && !crate::shaper::is_default_ignorable(ch)
+                        })
+                })
+                .count();
+            let parts = swallowed as i32 + 1;
+            for k in 0..=swallowed {
+                let k = k as i32;
+                let (a, b) = (
+                    left + (right - left) * k / parts,
+                    left + (right - left) * (k + 1) / parts,
+                );
+                // In a right-to-left run logical order goes right to left.
+                let (a, b) = if rtl {
+                    (right - (b - left), right - (a - left))
+                } else {
+                    (a, b)
+                };
+                extents[i + k as usize] = Some((a, b, rtl));
+            }
+            i += swallowed + 1;
+        }
+        let mut stops = Vec::with_capacity(bounds.len());
+        let mut last = 0;
+        for (i, &offset) in bounds.iter().enumerate() {
+            let x = match extents.get(i).copied().flatten() {
+                Some((left, right, rtl)) => {
+                    if rtl {
+                        right
+                    } else {
+                        left
+                    }
+                }
+                None => match i.checked_sub(1).and_then(|p| extents[p]) {
+                    Some((left, right, rtl)) => {
+                        if rtl {
+                            left
+                        } else {
+                            right
+                        }
+                    }
+                    None => last,
+                },
+            };
+            stops.push((offset, x));
+            last = x;
+        }
+        stops
+    }
+
     /// Byte offsets and pen positions after each character in a run.
     pub fn positions<'a>(
         &'a self,
@@ -482,7 +602,7 @@ impl SoftwareFont {
     /// caches fallback [`Face`]s in `fallback_faces` for the duration of the
     /// layout call.
     fn resolve_char<'a>(
-        &'a self,
+        fallbacks: &'a [FallbackSlot],
         primary: &Face<'_>,
         fallback_faces: &mut [Option<Option<Face<'a>>>],
         ch: char,
@@ -504,7 +624,7 @@ impl SoftwareFont {
         if let Some(sticky) = sticky_font
             && sticky > 0
             && let Some(fb) =
-                Self::fallback_face(&self.fallbacks, fallback_faces, usize::from(sticky - 1))
+                Self::fallback_face(fallbacks, fallback_faces, usize::from(sticky - 1))
             && let Some(gid) = lookup_in(fb)
         {
             return Some((sticky, gid));
@@ -517,11 +637,11 @@ impl SoftwareFont {
             {
                 return Some((0, gid));
             }
-            for idx in 0..self.fallbacks.len() {
-                if !self.fallbacks[idx].is_color_font() {
+            for idx in 0..fallbacks.len() {
+                if !fallbacks[idx].is_color_font() {
                     continue;
                 }
-                if let Some(fb) = Self::fallback_face(&self.fallbacks, fallback_faces, idx)
+                if let Some(fb) = Self::fallback_face(fallbacks, fallback_faces, idx)
                     && let Some(gid) = lookup_in(fb)
                 {
                     return Some(((idx + 1) as u16, gid));
@@ -535,8 +655,8 @@ impl SoftwareFont {
         }
 
         // Try fallback fonts in priority order.
-        for idx in 0..self.fallbacks.len() {
-            if let Some(fb) = Self::fallback_face(&self.fallbacks, fallback_faces, idx)
+        for idx in 0..fallbacks.len() {
+            if let Some(fb) = Self::fallback_face(fallbacks, fallback_faces, idx)
                 && let Some(gid) = lookup_in(fb)
             {
                 return Some(((idx + 1) as u16, gid));
@@ -637,10 +757,45 @@ impl SoftwareFont {
         let line_gap = (f32::from(primary.line_gap()) * primary_scale).round() as i32;
         let line_height = (ascender - descender + line_gap).max(i32::from(pixel_size));
 
-        let bidi_info = bidi::reorder_line(text, direction);
-        let mut fallback_faces: Vec<Option<Option<Face<'_>>>> = vec![None; self.fallbacks.len()];
-        let mut x = 0i32;
         let mut glyphs = Vec::with_capacity(text.len());
+        let (x, rtl) = Self::shape_text(
+            &primary,
+            &self.fallbacks,
+            text,
+            pixel_size,
+            tabular,
+            direction,
+            |glyph, _, _| glyphs.push(glyph),
+        );
+
+        TextRun {
+            face,
+            pixel_size,
+            baseline: ascender,
+            ascender,
+            descender,
+            line_height,
+            width: x,
+            rtl,
+            glyphs,
+        }
+    }
+
+    /// BiDi reordering, itemizing, fallback and shaping of one line. Hands
+    /// each positioned glyph and its source byte offset to `sink`, and
+    /// returns the pen width and whether the paragraph is right-to-left.
+    fn shape_text<'a>(
+        primary: &Face<'_>,
+        fallbacks: &'a [FallbackSlot],
+        text: &str,
+        pixel_size: u16,
+        tabular: bool,
+        direction: BaseDirection,
+        mut sink: impl FnMut(PositionedGlyph, u32, bool),
+    ) -> (i32, bool) {
+        let bidi_info = bidi::reorder_line(text, direction);
+        let mut fallback_faces: Vec<Option<Option<Face<'a>>>> = vec![None; fallbacks.len()];
+        let mut x = 0i32;
 
         for visual_run in &bidi_info.runs {
             let slice = &text[visual_run.start..visual_run.end];
@@ -694,9 +849,15 @@ impl SoftwareFont {
                     None
                 };
 
-                let Some((font_index, glyph_id)) =
-                    self.resolve_char(&primary, &mut fallback_faces, ch, vs, prefer_color, sticky)
-                else {
+                let Some((font_index, glyph_id)) = Self::resolve_char(
+                    fallbacks,
+                    primary,
+                    &mut fallback_faces,
+                    ch,
+                    vs,
+                    prefer_color,
+                    sticky,
+                ) else {
                     continue;
                 };
 
@@ -712,13 +873,9 @@ impl SoftwareFont {
 
                 if flush && let Some(fi) = item_font {
                     let parsed = if fi == 0 {
-                        Some(&primary)
+                        Some(primary)
                     } else {
-                        Self::fallback_face(
-                            &self.fallbacks,
-                            &mut fallback_faces,
-                            usize::from(fi - 1),
-                        )
+                        Self::fallback_face(fallbacks, &mut fallback_faces, usize::from(fi - 1))
                     };
                     if let Some(parsed) = parsed {
                         Self::shape_and_emit(
@@ -730,7 +887,7 @@ impl SoftwareFont {
                             tabular,
                             &item_inputs,
                             &mut x,
-                            &mut glyphs,
+                            &mut sink,
                         );
                     }
                     item_inputs.clear();
@@ -752,9 +909,9 @@ impl SoftwareFont {
                 && let Some(fi) = item_font
             {
                 let parsed = if fi == 0 {
-                    Some(&primary)
+                    Some(primary)
                 } else {
-                    Self::fallback_face(&self.fallbacks, &mut fallback_faces, usize::from(fi - 1))
+                    Self::fallback_face(fallbacks, &mut fallback_faces, usize::from(fi - 1))
                 };
                 if let Some(parsed) = parsed {
                     Self::shape_and_emit(
@@ -766,23 +923,13 @@ impl SoftwareFont {
                         tabular,
                         &item_inputs,
                         &mut x,
-                        &mut glyphs,
+                        &mut sink,
                     );
                 }
             }
         }
 
-        TextRun {
-            face,
-            pixel_size,
-            baseline: ascender,
-            ascender,
-            descender,
-            line_height,
-            width: x,
-            rtl: bidi_info.is_rtl(),
-            glyphs,
-        }
+        (x, bidi_info.is_rtl())
     }
 
     #[expect(
@@ -798,7 +945,7 @@ impl SoftwareFont {
         tabular: bool,
         inputs: &[ShapeInput],
         pen_x: &mut i32,
-        out: &mut Vec<PositionedGlyph>,
+        sink: &mut impl FnMut(PositionedGlyph, u32, bool),
     ) {
         let scale = f32::from(pixel_size) / f32::from(parsed.units_per_em().max(1));
         let shaped = shaper::shape_run(parsed, inputs, script, is_rtl, tabular);
@@ -816,13 +963,17 @@ impl SoftwareFont {
             let x_off = (g.x_offset as f32 * scale).round() as i32;
             // OpenType y_offset is +up; screen y is +down.
             let y_off = -(g.y_offset as f32 * scale).round() as i32;
-            out.push(PositionedGlyph {
-                glyph_id: g.glyph_id.0,
-                font_index,
-                x: *pen_x + x_off,
-                y: y_off,
-                advance,
-            });
+            sink(
+                PositionedGlyph {
+                    glyph_id: g.glyph_id.0,
+                    font_index,
+                    x: *pen_x + x_off,
+                    y: y_off,
+                    advance,
+                },
+                g.cluster,
+                is_rtl,
+            );
             *pen_x += advance;
         }
     }
@@ -887,7 +1038,8 @@ impl SoftwareFont {
         let mut max_right = 0i32;
         for &(col, character) in cells {
             let prefer_color = is_emoji_presentation(character);
-            let Some((font_index, glyph)) = self.resolve_char(
+            let Some((font_index, glyph)) = Self::resolve_char(
+                &self.fallbacks,
                 &parsed,
                 &mut fallback_faces,
                 character,
@@ -2010,6 +2162,33 @@ mod tests {
                 .any(|&p| ((p >> 8) & 0xff) > 200 && (p & 0xff) > 200 && ((p >> 16) & 0xff) < 40),
             "expected cyan foreground COLR layer after foreground color change"
         );
+    }
+
+    #[test]
+    fn caret_stops_follow_shaping_tabs_and_rtl() {
+        let Ok(font) = SoftwareFont::open_default() else {
+            return;
+        };
+        let measure = font.ui_measure();
+        // Left to right: stops match the measured pen positions.
+        let stops = measure.caret_stops("ab\tc", 20);
+        assert_eq!(stops.len(), 5);
+        assert_eq!(stops[0], (0, 0));
+        let spaces = font.measure_face("    ", FontFace::Ui, 20);
+        assert!(stops[3].1 - stops[2].1 >= spaces - 2, "{stops:?}");
+        let end = font.layout("ab    c", FontFace::Ui, 20).width;
+        assert!(stops[4].1.abs_diff(end) <= 2, "{stops:?} vs {end}");
+        // A combining mark is no stop of its own.
+        assert_eq!(measure.caret_stops("e\u{301}", 20).len(), 2);
+        // Right to left: the first logical stop is on the right.
+        if font.fallback_count() > 0 {
+            let hebrew = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
+            let run = font.layout(hebrew, FontFace::Ui, 20);
+            if run.rtl && run.width > 0 {
+                let stops = measure.caret_stops(hebrew, 20);
+                assert!(stops[0].1 > stops[stops.len() - 1].1, "{stops:?}");
+            }
+        }
     }
 
     #[test]
