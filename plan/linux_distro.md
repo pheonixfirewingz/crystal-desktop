@@ -284,7 +284,11 @@ from Arch's repositories (`mkosi`, `pacman`, `erofs-utils`, `systemd-ukify`,
   `crystal-update` rebuilds the image on the machine from Arch's own mirror,
   signs it with the TPM-sealed image key, and systemd-sysupdate installs
   it. `crystal-admin system-upgrade` starts it, and `remove-package`
-  refuses. `/etc`, `/var` and `/home` share one LUKS2
+  refuses. The image has no pacman database, so it carries its package list
+  in `/usr/lib/crystal-linux/packages` (`mkosi.postinst.chroot`), and
+  `crystal-update` writes the staged image's list to
+  `/var/lib/crystal-linux/staged`; Refract compares them with Arch's
+  repositories to list updates. `/etc`, `/var` and `/home` share one LUKS2
   root partition, made on first boot and sealed to the TPM by the UKI's
   signed PCR 11 policy.
 - `distro/stage-crystal.sh` installs the files from "Files the installer

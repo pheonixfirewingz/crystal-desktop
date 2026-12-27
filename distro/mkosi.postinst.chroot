@@ -58,6 +58,13 @@ LOCALES
 locale-gen
 rm /etc/locale.gen
 
+# The installed packages, for Refract's Software Update page: pacman's own
+# database stays behind (CleanPackageMetadata, and the image keeps only
+# /usr). One "name version [explicit]" line each.
+pacman -Q | awk 'NR == FNR { explicit[$1] = 1; next }
+    { print $1, $2 ($1 in explicit ? " explicit" : "") }' <(pacman -Qqe) - \
+    >/usr/lib/crystal-linux/packages
+
 # The kernel and initrd only live inside the UKI.
 rm -f /boot/vmlinuz-* /boot/initramfs-*.img
 
