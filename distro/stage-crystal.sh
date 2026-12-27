@@ -48,5 +48,6 @@ install -Dm 644 session/crystal-capture.portal "$dest/usr/share/xdg-desktop-port
 install -Dm 644 session/crystal-portals.conf "$dest/usr/share/xdg-desktop-portal/crystal-portals.conf"
 install -Dm 644 session/org.freedesktop.impl.portal.desktop.crystal.capture.service \
     "$dest/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.crystal.capture.service"
-install -Dm 644 session/71-crystal-input.rules "$dest/usr/lib/udev/rules.d/71-crystal-input.rules"
+# No 71-crystal-input.rules: crystal-greeter's worker hands the compositor its
+# input devices and revokes them on a VT switch, so they need no seat ACL.
 install -Dm 644 session/90-crystal-power.rules "$dest/usr/lib/udev/rules.d/90-crystal-power.rules"

@@ -530,10 +530,23 @@ accounts later.
 
 Screen pixels leave the compositor only through `crystal-capture`. The
 compositor offers `crystal_capture_v1` (one frame into a memory file, and
-the windows on the current workspace) only to that executable, and only
-when it is the root-owned install next to `crystal-comp` (the check the
-accessibility consumers pass). No other process, the shell included, can
-capture, and there is no third-party capture protocol.
+the windows on the current workspace) only on a connection it made itself
+(I1): it starts `crystal-capture` from the root-owned install next to
+`crystal-comp` (the check the accessibility consumers pass), with an
+allowlisted environment (no `LD_PRELOAD`, `LD_LIBRARY_PATH`, or tool
+hooks) and that connection on descriptor 3 (`CRYSTAL_CAPTURE_FD`). Each
+grab, share, or recording gets a connection of its own by passing one end
+of a socket pair over it (`connect`, at most 8 at once). No other process,
+the shell included, can capture, and there is no third-party capture
+protocol.
+
+- **Starting it.** The compositor starts it for Print. Started any other
+  way (D-Bus activation of the portal, `crystal-capture --record` from a
+  menu or a terminal), `crystal-capture` gets no pixels: it asks the
+  compositor through `crystal_capture_launcher_v1.launch` (offered to every
+  client outside a security context) to start its own for that mode, and
+  exits; for the portal it first waits until that one owns the bus name.
+  At most 4 run at once, one portal, and one recording.
 
 - It asks before every screenshot, recording, screen share, and colour
   pick, and never remembers the answer (no permission-store grant).
@@ -851,7 +864,16 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+Ctrl+1…4 | Snap to top-left, top-right, bottom-left, bottom-right quarter | Crystal |
 | Esc | Close the open panel | — |
 
-Right Alt also acts as Super on keyboards without a logo key.
+Right Alt also acts as Super, for keyboards without a logo key, but by
+default (`right_alt_super = auto`) only when no configured layout uses it as
+AltGr: on UK, German, Polish and most other layouts it stays AltGr and
+types its characters. Always and Never override that.
+
+Apps add global shortcuts through the GlobalShortcuts portal only after the
+user allows them: `BindShortcuts` opens the access prompt listing each key
+and what the app says it does, and nothing is bound before **Allow**. A
+trigger must hold Ctrl, Alt, or Super (the portal and the compositor both
+refuse others), so no app can take plain or Shift-only typing.
 
 Locking takes the keyboard and pointer from every window and releases what
 they hold. Unlocking gives them back with the current modifiers. A key still
@@ -1225,9 +1247,12 @@ never on the public inner socket.
 
 ### Direct session (DRM/KMS)
 
-- The user needs `/dev/dri/card*` and `/dev/input/event*`: logind's seat
-  ACL for the active session (`71-crystal-input.rules` adds input devices)
-  or the `video` and `input` groups. No root, seatd, or logind API.
+- The user needs `/dev/dri/card*` (logind's seat ACL, or the `video`
+  group) and input devices. Under crystal-greeter the session's root worker
+  opens `/dev/input/event*` for the compositor while the session is on
+  screen and revokes them on a VT switch (`linux_distro.md`); under another
+  display manager `71-crystal-input.rules` puts them in the seat ACL, or
+  the user is in `input`. No seatd or logind API.
 - Crystal prefers the built-in panel (eDP, LVDS, or DSI) and drives its
   preferred mode. Page flips are event driven.
 - The display powers down after `--idle-blank SECONDS` (default 300, `0`
@@ -1262,11 +1287,13 @@ never on the public inner socket.
   `$XDG_STATE_HOME/crystal/nested-size`. Each session has its own
   `$XDG_RUNTIME_DIR/crystal-wayland-$PID` socket.
 - When the host offers `zwp_keyboard_shortcuts_inhibit_manager_v1`,
-  `Ctrl+Alt+G` toggles shortcut capture; losing focus releases it. Without
-  it, Right Alt acts as Super.
+  `Ctrl+Alt+G` toggles shortcut capture; losing focus releases it. Right
+  Alt follows `right_alt_super` as on a VT.
 - `F11` toggles fullscreen. `F12` (`--debug-overlay`) shows FPS, frame
   time, damage, surface, focus, workspace, buffer age, and protocol-error
-  counts.
+  counts. Only the nested window keeps these two keys; on every other
+  backend they go to apps (browser fullscreen and developer tools, Opal's
+  fullscreen).
 - `--trace-wayland=outer|inner|all` logs direction, client, object,
   interface, opcode, byte count, and descriptor count, never payloads:
   no clipboard data, client pixels, or notification text. `--capture`

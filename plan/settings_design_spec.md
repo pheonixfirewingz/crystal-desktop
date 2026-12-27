@@ -272,7 +272,10 @@ and where it matters, how the setting saves energy.
 ### Keyboard
 - **Layout**, **Key repeat rate**, **Delay until repeat**.
 - **Caps Lock key** (Caps Lock, Escape, Control) and **Right Alt acts as
-  Super**.
+  Super** (`right_alt_super`: Automatic, Always, Never). Automatic, the
+  default, makes it Super only when no configured layout uses Right Alt as
+  AltGr (Level 3 or 5), so UK, German, Polish and other typists keep `€`,
+  `ł`, `ą` and the rest.
 - **Input method** (`input_method`: Automatic, Fcitx5, IBus, None), **In
   use** (the engine Automatic found, or none installed: only emoji and
   symbols), and **Languages and engines: Open…**, which starts the

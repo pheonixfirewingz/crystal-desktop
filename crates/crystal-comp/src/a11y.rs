@@ -193,8 +193,22 @@ pub fn consumer_executable(
     kind: ConsumerKind,
     insecure: bool,
 ) -> std::io::Result<PathBuf> {
+    helper_executable(own_executable, kind.executable(), insecure)
+}
+
+/// The trusted helper `name` (a consumer, `crystal-ime`, `crystal-capture`)
+/// next to `own_executable`, refused unless its path is absolute and,
+/// without `insecure`, it and every directory above it are root-owned and
+/// not group- or world-writable (H1). `NotFound` means it is not
+/// installed; `PermissionDenied` means it is installed somewhere any
+/// process of the user could replace it.
+pub fn helper_executable(
+    own_executable: &Path,
+    name: &str,
+    insecure: bool,
+) -> std::io::Result<PathBuf> {
     let mut executable = own_executable.to_path_buf();
-    executable.set_file_name(kind.executable());
+    executable.set_file_name(name);
     // Without our own path the bare name would be looked up in PATH.
     if !executable.is_absolute() {
         return Err(std::io::Error::new(
@@ -203,7 +217,14 @@ pub fn consumer_executable(
         ));
     }
     if insecure {
-        return Ok(executable);
+        return if executable.is_file() {
+            Ok(executable)
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} is not installed", executable.display()),
+            ))
+        };
     }
     match crystal_sys::fs::root_owned_file(&executable) {
         Ok(_) => Ok(executable),

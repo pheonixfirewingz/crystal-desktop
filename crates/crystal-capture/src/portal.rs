@@ -23,7 +23,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-const NAME: &str = "org.freedesktop.impl.portal.desktop.crystal.capture";
+pub(crate) const NAME: &str = "org.freedesktop.impl.portal.desktop.crystal.capture";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENSHOT: &str = "org.freedesktop.impl.portal.Screenshot";
 const SCREENCAST: &str = "org.freedesktop.impl.portal.ScreenCast";

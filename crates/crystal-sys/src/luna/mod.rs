@@ -834,8 +834,16 @@ pub mod drm {
 pub mod input {
     use crate::input::{AbsRange, InputConfig, KeyboardLeds, RawInputEvent, SeatEvent};
     use std::io;
-    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
     use std::path::Path;
+
+    pub fn open_seat_device(path: &Path) -> io::Result<OwnedFd> {
+        luna_gap!("opening a seat input device for a session broker")
+    }
+
+    pub fn revoke_device(fd: BorrowedFd<'_>) -> io::Result<()> {
+        luna_gap!("revoking a handed-out input device handle")
+    }
 
     pub struct InputSession {
         _private: (),
@@ -935,6 +943,26 @@ pub mod input {
 
 pub mod vt {
     use std::io;
+
+    pub struct ActiveVtWatch {
+        _private: (),
+    }
+
+    impl ActiveVtWatch {
+        pub fn open() -> io::Result<Self> {
+            luna_gap!("a pollable notification of the session on screen")
+        }
+
+        pub fn active(&mut self) -> io::Result<u16> {
+            luna_gap!("the session on screen")
+        }
+    }
+
+    impl std::os::fd::AsFd for ActiveVtWatch {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a pollable notification of the session on screen")
+        }
+    }
 
     pub struct Console {
         _private: (),
@@ -1522,6 +1550,7 @@ pub mod session {
         tty: &Path,
         env: &[(String, String)],
         argv: &[String],
+        inherit: Option<std::os::fd::BorrowedFd<'_>>,
     ) -> io::Result<Child> {
         luna_gap!("TASK_CREATE with credentials, a session, and a controlling terminal")
     }

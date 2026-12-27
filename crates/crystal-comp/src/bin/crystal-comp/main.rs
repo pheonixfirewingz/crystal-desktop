@@ -109,6 +109,13 @@ fn to_phys_rect(x: i32, y: i32, w: u32, h: u32, scale_120: u32) -> crystal_rende
 }
 
 fn main() -> std::process::ExitCode {
+    // Under crystal-greeter, input devices come from its root worker, which
+    // revokes them when another VT comes up; first, before any thread.
+    match crystal_sys::input::take_inherited_device_broker() {
+        Ok(true) => eprintln!("crystal-comp: input devices through the greeter's broker"),
+        Ok(false) => {}
+        Err(error) => eprintln!("crystal-comp: no input device broker: {error}"),
+    }
     // Surface buffers are large; give them back to the system when freed.
     let _ = crystal_sys::process::return_large_allocations();
     // Run the compositor (and its worker threads) on efficiency cores when
@@ -565,7 +572,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         inner.set_visual_bell(
             config.preference("visual_bell", "off") == "on" && !config.quick.do_not_disturb,
         );
-        inner.set_right_alt_super(config.preference("right_alt_super", "on") == "on");
+        inner.set_right_alt_super(crystal_comp::inner::RightAlt::from_preference(
+            config.preference("right_alt_super", "auto"),
+        ));
         inner.set_wm_config(
             config.window_rules.clone(),
             config.hot_corners,
@@ -755,6 +764,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     }
     // Composed input and the emoji picker (`crystal-ime`).
     let mut ime = crystal_comp::ime::ImeSupervisor::new(options.insecure_dev_consumers);
+    let mut captures = crystal_comp::capture::Captures::new(options.insecure_dev_consumers);
     let ime_engine = |config: &crystal_config::Config| {
         if options.deterministic {
             crystal_comp::ime::Engine::None
@@ -937,16 +947,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 Err(error) => eprintln!("failed to launch terminal for Super+T: {error}"),
             }
         }
-        if inner.take_capture_launch() {
-            // The compositor gives it pixels only if it is the root-owned
-            // install beside this one.
-            let mut command = Command::new(sibling_executable("crystal-capture"));
-            command.envs(client_env(&inner));
-            match crystal_sys::process::spawn(&mut command) {
-                Ok(child) => launched.push(with_exit_notifier(child)),
-                Err(error) => eprintln!("failed to launch crystal-capture for Print: {error}"),
-            }
-        }
+        // Print, or a launcher: start the root-owned install with the
+        // compositor's own connection, the only one offered pixels.
+        captures.reap();
+        captures.launch_requested(&inner);
         if inner.take_files_request() {
             let mut command = Command::new(sibling_executable("crystal-lattice"));
             command.envs(client_env(&inner));
@@ -1076,14 +1080,26 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 continue;
             }
             match event {
+                // Only a host window keeps F11 and F12; elsewhere apps get
+                // them.
                 InputEvent::Key {
                     key: KEY_F11,
-                    pressed: true,
-                } => backend.toggle_fullscreen()?,
+                    pressed,
+                } if backend.owns_window_keys() => {
+                    if pressed {
+                        backend.toggle_fullscreen()?;
+                    }
+                    continue;
+                }
                 InputEvent::Key {
                     key: KEY_F12,
-                    pressed: true,
-                } => {}
+                    pressed,
+                } if backend.owns_window_keys() => {
+                    if pressed {
+                        desktop.toggle_debug_overlay();
+                    }
+                    continue;
+                }
                 InputEvent::PointerMotion { x, y } if active_scale_120 != 120 => {
                     let inv = 120.0 / f64::from(active_scale_120);
                     inner.forward_input(InputEvent::PointerMotion {
@@ -1657,6 +1673,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 .filter_map(|(_, exited)| exited.as_ref())
                 .map(|exited| PollFd::readable(exited.as_fd())),
         );
+        fds.extend(captures.exit_fds().map(PollFd::readable));
         crystal_sys::poll::wait(&mut fds, timeout)?;
     }
     Ok(())

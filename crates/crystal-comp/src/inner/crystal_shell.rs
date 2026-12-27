@@ -328,7 +328,9 @@ pub(super) fn dispatch(
                 input
                     .portal_shortcuts
                     .retain(|&(id, _, _)| id != shortcut_id);
-                if input.portal_shortcuts.len() < 128 {
+                // Ctrl, Alt, or Super must be held (Shift 1, Ctrl 2, Alt 4,
+                // Super 8): a plain key would take typing from every window.
+                if mods & (2 | 4 | 8) != 0 && input.portal_shortcuts.len() < 128 {
                     input.portal_shortcuts.push((shortcut_id, mods, key));
                 }
                 return Ok(());

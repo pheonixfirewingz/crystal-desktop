@@ -22,10 +22,11 @@ reports; disk password changes; GPU names; file types.
 
 ## systemd
 
-The compositor, shell, and apps run without systemd. They open DRM and
-input through logind's seat ACLs for the active session
-(`71-crystal-input.rules` adds input devices to them) or the `video` and
-`input` groups, switch VTs with their own
+The compositor, shell, and apps run without systemd. They open DRM
+through logind's seat ACL for the active session or the `video` group.
+Under crystal-greeter, input devices come from the session's root worker
+(below); under another display manager, `71-crystal-input.rules` adds them
+to the seat ACL. They switch VTs with their own
 ioctls, and suspend by writing `/sys/power/state` (then `zzz`, then
 `systemctl suspend`), with `reboot` and `poweroff` before `systemctl`.
 Everything else Crystal takes from systemd is below.
@@ -171,12 +172,24 @@ Do not enable `NetworkManager-wait-online.service`.
 - `/usr/share/xdg-desktop-portal/{portals/crystal.portal,portals/crystal-capture.portal,crystal-portals.conf}`
   and `/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.crystal.capture.service`
 - `/usr/lib/crystal/crystal-capture` must stay root-owned: the compositor
-  offers `crystal_capture_v1` (screen pixels) to no other executable
+  starts only that binary, with its own connection, for screen pixels
+  (`crystal_capture_v1`); the D-Bus service runs it only to ask the
+  compositor
 - `/var/lib/crystal-greeter/setup-done`: written once first-run setup has
   made the first account (the greeter offers setup only while no person's
   account exists and this file is missing)
-- `/etc/udev/rules.d/71-crystal-input.rules`: adds input devices to the
-  seat ACL, so only the foreground session reads them
+- No `71-crystal-input.rules`: under crystal-greeter the session's root
+  worker opens `/dev/input/event*` for its compositor while the session's
+  VT is on screen (descriptor 3, `CRYSTAL_INPUT_FD`), and revokes every
+  descriptor it gave out (`EVIOCREVOKE`) when another VT comes up. The
+  device nodes stay `root:input` 0660, so no other process of the user can
+  read the keyboard, and nothing opened survives a switch. Only the
+  `crystal` session and the login screen get the broker. `--system`
+  without the greeter (greetd and other display managers) installs the rule
+  instead, which lets any process of the active user read every key; an
+  install that turns the greeter on removes it (an ACL already given stays
+  until the next reboot). The seat-ACL paragraph below applies only
+  then.
 - `/etc/udev/rules.d/90-crystal-power.rules`: lets the `video` group write
   backlight, charge limit, suspend, and the power mode (the ACPI
   `platform_profile` and each CPU's `energy_performance_preference`), which
@@ -192,8 +205,12 @@ Accounts get the `video` group (backlight, power modes, sleep through
 `90-crystal-power.rules`): `crystal-admin add-user` adds it, and on Crystal
 Linux `crystal-linux-accounts.service` adds it to older accounts at boot.
 They do not get `input`: keyboards and mice come from the seat ACL, which
-only the foreground session holds, so background sessions cannot read
-keystrokes.
+only the foreground session holds, so a background session cannot open
+them. The ACL governs opening only: a descriptor opened while the session
+was in front keeps reading after a VT switch, since logind revokes only
+descriptors it handed out itself. crystal-comp closes its devices when its
+VT goes to the background; other processes of the same user are not
+covered.
 
 ## Installing from the source tree
 
@@ -226,8 +243,10 @@ session/debug_install.sh              # debug build with session logging, same f
   warning. `--system` and `--greeter` always put `crystal-admin` in
   `/usr/lib/crystal`; without it Refract's administrator controls say so.
 - Back to greetd: `sudo systemctl disable crystal-greeter.service && sudo
-  systemctl enable greetd.service`. Under greetd, add the
-  `pam_gnome_keyring.so` lines to `/etc/pam.d/greetd`.
+  systemctl enable greetd.service`, then `session/install.sh --system` for
+  `71-crystal-input.rules` (input through the seat ACL, readable by any
+  process of the active user). Under greetd, add the `pam_gnome_keyring.so`
+  lines to `/etc/pam.d/greetd`.
 
 ## crystal-greeter
 

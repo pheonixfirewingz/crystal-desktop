@@ -34,6 +34,43 @@ struct VtMode {
     frsig: i16,
 }
 
+/// Which VT is on screen, watched without polling: the kernel notifies
+/// `/sys/class/tty/tty0/active` on every switch. Wait for it with
+/// [`crate::poll::PollFd::attribute_changed`], then call [`Self::active`],
+/// which also re-arms the notification.
+pub struct ActiveVtWatch {
+    file: File,
+}
+
+impl ActiveVtWatch {
+    pub fn open() -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(ffi::O_CLOEXEC)
+            .open("/sys/class/tty/tty0/active")?;
+        Ok(Self { file })
+    }
+
+    /// The VT on screen now (`ttyN`), read again from the start.
+    pub fn active(&mut self) -> io::Result<u16> {
+        use std::io::{Read, Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut text = [0u8; 16];
+        let read = self.file.read(&mut text)?;
+        std::str::from_utf8(&text[..read])
+            .ok()
+            .and_then(|text| text.trim().strip_prefix("tty"))
+            .and_then(|number| number.parse().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unreadable active VT"))
+    }
+}
+
+impl std::os::fd::AsFd for ActiveVtWatch {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
 /// The controlling virtual terminal. While in graphics mode the kernel stops
 /// drawing the text console, keyboard input stops reaching the TTY, and VT
 /// switches are negotiated through `SIGUSR1` (release) and `SIGUSR2`

@@ -1074,6 +1074,8 @@ pub mod poll {
         pub(crate) fd: BorrowedFd<'a>,
         pub(crate) readable: bool,
         pub(crate) writable: bool,
+        /// Urgent data or a changed kernel attribute (`POLLPRI` on Linux).
+        pub(crate) priority: bool,
         pub(crate) ready: bool,
     }
 
@@ -1083,7 +1085,19 @@ pub mod poll {
                 fd,
                 readable: true,
                 writable: false,
+                priority: false,
                 ready: false,
+            }
+        }
+
+        /// Ready only when the kernel attribute behind `fd` changed (a
+        /// sysfs file such as [`crate::vt::ActiveVtWatch`]), which is
+        /// always readable; reading it again re-arms the notification.
+        pub fn attribute_changed(fd: BorrowedFd<'a>) -> Self {
+            Self {
+                readable: false,
+                priority: true,
+                ..Self::readable(fd)
             }
         }
 
@@ -1519,7 +1533,230 @@ pub mod gpu {
 
 /// Input sessions (`libinput` on Linux) and raw kernel evdev devices.
 pub mod input {
-    pub use crate::platform::input::{InputDevice, InputSession};
+    pub use crate::platform::input::{InputDevice, InputSession, open_seat_device, revoke_device};
+    pub use broker::{
+        BrokerRequest, read_broker_request, reply_broker_open, take_inherited_device_broker,
+        use_device_broker,
+    };
+
+    /// Evdev devices from a root-owned broker instead of the device nodes.
+    ///
+    /// Crystal's per-session greeter worker (root) opens `/dev/input/event*`
+    /// for the compositor of its session while that session's VT is on
+    /// screen, and revokes (`EVIOCREVOKE`) every descriptor it handed out
+    /// when another VT comes up. So the session's user needs no access to
+    /// the device nodes (no `uaccess`, no `input` group), and a descriptor
+    /// stops working on a switch. A process that has a broker connection
+    /// ([`use_device_broker`]) opens every evdev device through it:
+    /// [`InputSession`] and [`InputDevice::open`] alike.
+    ///
+    /// Wire format, one message each way per request: the request is an op
+    /// byte (`o` open, `c` closed), a length byte, and the path; the reply
+    /// to `o` is a status byte (0 ok, with the descriptor attached; 1 error)
+    /// and the errno as a little-endian `i32`. `c` has no reply.
+    pub(crate) mod broker {
+        use crate::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+        use crate::net::UnixStream;
+        use std::io;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Mutex, PoisonError};
+        use std::time::Duration;
+
+        const OPEN: u8 = b'o';
+        const CLOSED: u8 = b'c';
+        /// How long an open may wait for the broker (a real deadline: a
+        /// stuck broker must not hang the compositor).
+        const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+        /// Longest device path in a request.
+        const MAX_PATH: usize = 128;
+
+        struct Broker {
+            stream: UnixStream,
+            /// Descriptors it gave out and their paths, for `c`.
+            open: Vec<(RawFd, PathBuf)>,
+        }
+
+        static BROKER: Mutex<Option<Broker>> = Mutex::new(None);
+
+        /// The variable that names the inherited broker descriptor.
+        const ENV: &str = "CRYSTAL_INPUT_FD";
+
+        /// Takes the broker connection this process inherited from
+        /// Crystal's greeter worker (`CRYSTAL_INPUT_FD=3`) and removes the
+        /// variable, so that programs this process starts neither inherit
+        /// the descriptor nor look for it. `false` when there is none (any
+        /// other display manager: the device nodes are opened directly).
+        /// Call it first in `main`, before any other thread starts.
+        pub fn take_inherited_device_broker() -> io::Result<bool> {
+            if std::env::var_os(ENV).is_none() {
+                return Ok(false);
+            }
+            let inherited = std::env::var(ENV).as_deref() == Ok("3");
+            // SAFETY: called at the start of `main`, before other threads
+            // exist, as documented above.
+            unsafe { std::env::remove_var(ENV) };
+            if !inherited {
+                return Ok(false);
+            }
+            use_device_broker(crate::net::take_inherited_stream(3)?);
+            Ok(true)
+        }
+
+        /// From now on this process opens evdev devices only through
+        /// `stream`, a connection to the broker.
+        pub fn use_device_broker(stream: UnixStream) {
+            *BROKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Broker {
+                stream,
+                open: Vec::new(),
+            });
+        }
+
+        fn request(op: u8, path: &Path) -> io::Result<Vec<u8>> {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            if bytes.len() > MAX_PATH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "device path too long",
+                ));
+            }
+            let mut message = Vec::with_capacity(2 + bytes.len());
+            message.extend([op, bytes.len() as u8]);
+            message.extend_from_slice(bytes);
+            Ok(message)
+        }
+
+        /// Opens `path` through the broker; `None` when this process has
+        /// none (it then opens the node itself).
+        pub(crate) fn open(path: &Path) -> Option<io::Result<OwnedFd>> {
+            let mut guard = BROKER.lock().unwrap_or_else(PoisonError::into_inner);
+            let broker = guard.as_mut()?;
+            Some((|| {
+                crate::net::send(&broker.stream, &request(OPEN, path)?)?;
+                let mut fds = [crate::poll::PollFd::readable(broker.stream.as_fd())];
+                if crate::poll::wait(&mut fds, Some(ANSWER_TIMEOUT))? == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the input device broker did not answer",
+                    ));
+                }
+                let mut reply = [0u8; 5];
+                let mut received = Vec::new();
+                let read = crate::net::recv_with_fds(&broker.stream, &mut reply, &mut received)?;
+                if read.bytes == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "the input device broker went away",
+                    ));
+                }
+                let errno = i32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]]);
+                match (reply[0], received.pop()) {
+                    (0, Some(fd)) if read.bytes == reply.len() => {
+                        broker.open.push((fd.as_raw_fd(), path.to_path_buf()));
+                        Ok(fd)
+                    }
+                    _ => Err(io::Error::from_raw_os_error(errno.max(1))),
+                }
+            })())
+        }
+
+        /// The descriptor `fd` from the broker is being closed.
+        pub(crate) fn closed(fd: RawFd) {
+            let mut guard = BROKER.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(broker) = guard.as_mut() else {
+                return;
+            };
+            if let Some(index) = broker.open.iter().position(|(open, _)| *open == fd) {
+                let (_, path) = broker.open.swap_remove(index);
+                if let Ok(message) = request(CLOSED, &path) {
+                    let _ = crate::net::send(&broker.stream, &message);
+                }
+            }
+        }
+
+        /// What a broker client asked.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum BrokerRequest {
+            /// Open this device and send its descriptor.
+            Open(PathBuf),
+            /// The client closed its descriptor of this device.
+            Closed(PathBuf),
+        }
+
+        /// Reads one request on the broker side; `None` once the client
+        /// closed its end. A malformed request is an error.
+        pub fn read_broker_request(stream: &UnixStream) -> io::Result<Option<BrokerRequest>> {
+            let mut buffer = [0u8; 2 + MAX_PATH];
+            let mut fds = Vec::new();
+            let read = crate::net::recv_with_fds(stream, &mut buffer, &mut fds)?.bytes;
+            if read == 0 {
+                return Ok(None);
+            }
+            let length = usize::from(*buffer.get(1).unwrap_or(&0));
+            if read != 2 + length || length == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bad broker request",
+                ));
+            }
+            let path = crate::platform::fs::path_from_bytes(buffer[2..read].to_vec());
+            match buffer[0] {
+                OPEN => Ok(Some(BrokerRequest::Open(path))),
+                CLOSED => Ok(Some(BrokerRequest::Closed(path))),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bad broker request",
+                )),
+            }
+        }
+
+        /// Answers an `Open`: the descriptor, or why not.
+        pub fn reply_broker_open(
+            stream: &UnixStream,
+            result: Result<BorrowedFd<'_>, &io::Error>,
+        ) -> io::Result<()> {
+            match result {
+                Ok(fd) => crate::net::send_with_fd(stream, &[0, 0, 0, 0, 0], fd).map(|_| ()),
+                Err(error) => {
+                    // EACCES when the error carries no errno.
+                    let errno = error.raw_os_error().unwrap_or(13);
+                    let mut reply = [1u8; 5];
+                    reply[1..].copy_from_slice(&errno.to_le_bytes());
+                    crate::net::send(stream, &reply).map(|_| ())
+                }
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn requests_round_trip_and_errors_carry_errno() {
+                let (client, server) = UnixStream::pair().unwrap();
+                let path = Path::new("/dev/input/event3");
+                crate::net::send(&client, &request(OPEN, path).unwrap()).unwrap();
+                assert_eq!(
+                    read_broker_request(&server).unwrap(),
+                    Some(BrokerRequest::Open(path.into()))
+                );
+                crate::net::send(&client, &request(CLOSED, path).unwrap()).unwrap();
+                assert_eq!(
+                    read_broker_request(&server).unwrap(),
+                    Some(BrokerRequest::Closed(path.into()))
+                );
+                crate::net::send(&client, &[b'x', 1, b'a']).unwrap();
+                assert!(read_broker_request(&server).is_err());
+                let denied = io::Error::from_raw_os_error(13);
+                reply_broker_open(&server, Err(&denied)).unwrap();
+                let mut reply = [0u8; 5];
+                let mut fds = Vec::new();
+                crate::net::recv_with_fds(&client, &mut reply, &mut fds).unwrap();
+                assert_eq!(reply, [1, 13, 0, 0, 0]);
+                drop(client);
+                assert_eq!(read_broker_request(&server).unwrap(), None);
+            }
+        }
+    }
 
     /// High-level pointer and touchpad preferences applied to seat devices.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1856,7 +2093,7 @@ pub mod input {
 
 /// Virtual-terminal session control for the direct backend.
 pub mod vt {
-    pub use crate::platform::vt::Console;
+    pub use crate::platform::vt::{ActiveVtWatch, Console};
 }
 
 /// Pseudoterminal-backed child sessions.
@@ -3439,8 +3676,13 @@ mod parity {
             let _: fn(&mut b::session::Pam, &str, &str) -> io::Result<()> =
                 b::session::Pam::set_env;
             let _: fn(&b::session::Pam) -> Vec<(String, String)> = b::session::Pam::env;
-            let _: fn(&crate::session::User, &Path, &[(String, String)], &[String]) -> io::Result<Child> =
-                b::session::spawn;
+            let _: fn(
+                &crate::session::User,
+                &Path,
+                &[(String, String)],
+                &[String],
+                Option<BorrowedFd<'_>>,
+            ) -> io::Result<Child> = b::session::spawn;
             let _: fn(&Path) -> io::Result<()> = b::session::release_tty;
             let _: fn() -> io::Result<u16> = b::session::free_vt;
             let _: fn(u16) -> io::Result<()> = b::session::activate_vt;
@@ -3638,6 +3880,10 @@ mod parity {
                 &mut Vec<crate::input::RawInputEvent>,
             ) -> io::Result<()> = b::input::InputDevice::read;
             let _: fn() -> io::Result<b::vt::Console> = b::vt::Console::open_controlling;
+            let _: fn() -> io::Result<b::vt::ActiveVtWatch> = b::vt::ActiveVtWatch::open;
+            let _: fn(&mut b::vt::ActiveVtWatch) -> io::Result<u16> = b::vt::ActiveVtWatch::active;
+            let _: fn(&Path) -> io::Result<OwnedFd> = b::input::open_seat_device;
+            let _: fn(BorrowedFd<'_>) -> io::Result<()> = b::input::revoke_device;
             let _: fn(&b::vt::Console) -> u16 = b::vt::Console::number;
             let _: fn(&mut b::vt::Console) -> io::Result<()> = b::vt::Console::enter_graphics;
             let _: fn(&b::vt::Console) -> io::Result<()> = b::vt::Console::acknowledge_release;

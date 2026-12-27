@@ -167,14 +167,17 @@ const GLOBAL_BACKGROUND_EFFECT: u32 = 53;
 const GLOBAL_COLOR_REPRESENTATION: u32 = 54;
 const GLOBAL_POINTER_GESTURES: u32 = 55;
 const GLOBAL_TABLET_MANAGER: u32 = 56;
+const GLOBAL_CAPTURE_LAUNCHER: u32 = 57;
 
 /// `crystal_capture_v1`: the only way pixels leave the compositor, offered
-/// only to the root-owned `crystal-capture` next to the compositor.
+/// only on connections the compositor made for the `crystal-capture` it
+/// started (and the ones those passed in with `connect`).
 pub mod capture_wire {
     pub const VERSION: u32 = 1;
     pub const REQ_DESTROY: u16 = 0;
     pub const REQ_CAPTURE: u16 = 1;
     pub const REQ_LIST_WINDOWS: u16 = 2;
+    pub const REQ_CONNECT: u16 = 3;
     pub const EVT_DONE: u16 = 0;
     pub const EVT_WINDOW: u16 = 1;
     pub const EVT_WINDOWS_DONE: u16 = 2;
@@ -186,14 +189,95 @@ pub mod capture_wire {
         (REQ_DESTROY, "destroy"),
         (REQ_CAPTURE, "capture"),
         (REQ_LIST_WINDOWS, "list_windows"),
+        (REQ_CONNECT, "connect"),
     ];
     pub const EVENTS: &[(u16, &str)] = &[
         (EVT_DONE, "done"),
         (EVT_WINDOW, "window"),
         (EVT_WINDOWS_DONE, "windows_done"),
     ];
-    /// The executable the compositor trusts with pixels.
+    /// The executable the compositor starts and trusts with pixels.
     pub const EXECUTABLE: &str = "crystal-capture";
+    /// Capture connections served at once, across every `crystal-capture`
+    /// (one per screen share, recording, or grab); `connect` past it is
+    /// closed at once.
+    pub const MAX_CONNECTIONS: usize = 8;
+
+    /// `crystal_capture_launcher_v1`.
+    pub const LAUNCHER_VERSION: u32 = 1;
+    pub const LAUNCHER_REQ_DESTROY: u16 = 0;
+    pub const LAUNCHER_REQ_LAUNCH: u16 = 1;
+    pub const LAUNCHER_REQUESTS: &[(u16, &str)] = &[
+        (LAUNCHER_REQ_DESTROY, "destroy"),
+        (LAUNCHER_REQ_LAUNCH, "launch"),
+    ];
+    pub const LAUNCHER_EVENTS: &[(u16, &str)] = &[];
+}
+
+/// The `right_alt_super` preference: whether Right Alt acts as Super for
+/// Crystal's shortcuts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightAlt {
+    /// Only when no configured layout uses Right Alt as AltGr.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl RightAlt {
+    /// The preference value (`auto`, `on`, `off`); anything else is `Auto`.
+    pub fn from_preference(value: &str) -> Self {
+        match value {
+            "on" => Self::On,
+            "off" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+fn apply_right_alt(hub: &mut InputHub) {
+    hub.right_alt_plain = match hub.right_alt {
+        RightAlt::On => false,
+        RightAlt::Off => true,
+        RightAlt::Auto => hub.right_alt_altgr,
+    };
+}
+
+/// What the compositor starts `crystal-capture` for: the Print key, or a
+/// `crystal_capture_launcher_v1.launch` from `crystal-capture` run without
+/// the compositor's connection (a D-Bus activation, a menu, a terminal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureLaunch {
+    Screenshot,
+    Record,
+    Portal,
+}
+
+impl CaptureLaunch {
+    pub const ALL: [Self; 3] = [Self::Screenshot, Self::Record, Self::Portal];
+
+    /// The `launch` mode on the wire.
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::Screenshot => 0,
+            Self::Record => 1,
+            Self::Portal => 2,
+        }
+    }
+
+    pub fn from_wire(mode: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|launch| launch.wire() == mode)
+    }
+
+    /// The argument `crystal-capture` is started with.
+    pub const fn arg(self) -> Option<&'static str> {
+        match self {
+            Self::Screenshot => None,
+            Self::Record => Some("--record"),
+            Self::Portal => Some("--portal"),
+        }
+    }
 }
 
 /// A frame `crystal-capture` asked for: written to `fd` from offset 0 as
@@ -587,9 +671,13 @@ struct InputHub {
     last_titlebar_click: Option<(u64, u32, Instant, f64, f64)>,
     active_workspace: u8,
     super_down: bool,
-    /// Right Alt (evdev 100) stays Alt instead of acting as Super
-    /// (Refract › Keyboard).
+    /// Right Alt (evdev 100) stays Alt (or AltGr) instead of acting as
+    /// Super ([`RightAlt`], Refract › Keyboard).
     right_alt_plain: bool,
+    /// The `right_alt_super` preference.
+    right_alt: RightAlt,
+    /// Right Alt is AltGr in the configured layouts.
+    right_alt_altgr: bool,
     shift_down: bool,
     ctrl_down: bool,
     alt_down: bool,
@@ -612,8 +700,9 @@ struct InputHub {
     terminal_requested: bool,
     files_requested: bool,
     browser_requested: bool,
-    /// Print was pressed: start `crystal-capture`.
-    capture_requested: bool,
+    /// `crystal-capture` launches asked for (Print, or the launcher
+    /// global), by [`CaptureLaunch::wire`].
+    capture_launches: [bool; 3],
     active_panel: Option<u32>,
     panel_requests: VecDeque<u32>,
     /// Volume, microphone, and backlight key presses for the shell.
@@ -1239,6 +1328,13 @@ impl InnerServer {
                 eprintln!("crystal-inner: input method failure: {error}");
             }
         });
+    }
+
+    /// Attaches the connection the compositor made for a `crystal-capture`
+    /// it started, the only kind offered `crystal_capture_v1`. Refused (the
+    /// stream is dropped) while [`capture_wire::MAX_CONNECTIONS`] are served.
+    pub fn attach_capture(&self, stream: UnixStream) {
+        crystal_capture::serve(stream, self.client_shared());
     }
 
     /// `Super+.` was pressed since the last call: show the emoji picker.
@@ -1922,8 +2018,16 @@ impl InnerServer {
         let mut hub = self.input.locked();
         let names = [layout, variant, options, model].map(str::to_owned);
         if hub.xkb_names != names {
+            hub.right_alt_altgr =
+                crate::drm::keymap::right_alt_is_altgr(&crate::drm::keymap::KeymapSpec {
+                    layout,
+                    variant,
+                    options,
+                    model,
+                });
             hub.xkb_names = names;
             hub.search_xkb = None;
+            apply_right_alt(&mut hub);
         }
     }
     /// Whether the output is currently in phone layout (`width < 640`).
@@ -2217,9 +2321,14 @@ impl InnerServer {
         self.bell.ring_clients();
     }
 
-    /// Whether Right Alt works as Super for Crystal's shortcuts.
-    pub fn set_right_alt_super(&self, on: bool) {
-        self.input.locked().right_alt_plain = !on;
+    /// Whether Right Alt works as Super for Crystal's shortcuts: always,
+    /// never, or (`Auto`, the default) only when the configured layouts do
+    /// not use it as AltGr, so non-US typists keep `€`, `ł`, `ą` and the
+    /// rest (see [`Self::set_search_layout`]).
+    pub fn set_right_alt_super(&self, mode: RightAlt) {
+        let mut hub = self.input.locked();
+        hub.right_alt = mode;
+        apply_right_alt(&mut hub);
     }
 
     /// Configures the number of active XKB layout groups and whether layout
@@ -2358,8 +2467,9 @@ impl InnerServer {
     pub fn take_terminal_request(&self) -> bool {
         std::mem::take(&mut self.input.locked().terminal_requested)
     }
-    pub fn take_capture_launch(&self) -> bool {
-        std::mem::take(&mut self.input.locked().capture_requested)
+    /// The `crystal-capture` launches asked for since the last call.
+    pub fn take_capture_launches(&self) -> [bool; 3] {
+        std::mem::take(&mut self.input.locked().capture_launches)
     }
     pub fn take_files_request(&self) -> bool {
         std::mem::take(&mut self.input.locked().files_requested)
@@ -3612,7 +3722,8 @@ impl InnerServer {
                             }
                             ShortcutAction::Screenshot => {
                                 close_panel(&mut hub);
-                                hub.capture_requested = true;
+                                hub.capture_launches[CaptureLaunch::Screenshot.wire() as usize] =
+                                    true;
                             }
                             ShortcutAction::CloseWindow => {
                                 if let Some((client, surface)) = hub.keyboard_focus {
@@ -4133,8 +4244,11 @@ enum Object {
         last_layout: Option<bool>,
     },
     CrystalGlass,
-    /// `crystal_capture_v1`, bound only by the verified `crystal-capture`.
+    /// `crystal_capture_v1`, bound only on a compositor-made capture
+    /// connection.
     CrystalCapture,
+    /// `crystal_capture_launcher_v1`.
+    CaptureLauncher,
     LinuxDmabuf {
         version: u32,
     },
@@ -4440,6 +4554,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::CrystalTheme { .. } => "crystal_theme_v1",
         Object::CrystalGlass => "crystal_glass_v1",
         Object::CrystalCapture => "crystal_capture_v1",
+        Object::CaptureLauncher => "crystal_capture_launcher_v1",
         Object::LinuxDmabuf { .. } => "zwp_linux_dmabuf_v1",
         Object::DmabufParams { .. } => "zwp_linux_buffer_params_v1",
         Object::DmabufFeedback { .. } => "zwp_linux_dmabuf_feedback_v1",
@@ -4808,8 +4923,9 @@ struct ClientContext<'a> {
     theme: &'a Mutex<ThemeHub>,
     next_server_id: u32,
     trusted_shell: bool,
-    /// The peer runs the root-owned `crystal-capture` next to the
-    /// compositor: it may bind `crystal_capture_v1`.
+    /// The compositor made this connection for the `crystal-capture` it
+    /// started (or one passed in with `connect`): it may bind
+    /// `crystal_capture_v1`.
     capture_client: bool,
     /// Positions the trusted shell assigned to its surfaces.
     shell_positions: HashMap<u32, (i32, i32)>,
@@ -4928,7 +5044,10 @@ fn serve_client_with_security(
     // the kernel has SO_PEERPIDFD) and /proc, never from its app_id. See the
     // spec for the limits.
     let mut a11y_conn = A11yConn::new(Arc::clone(&a11y_hub));
-    let capture_client;
+    // Pixels go only to connections the compositor made itself (I1): the
+    // peer's executable proves nothing about the code running in it
+    // (`LD_PRELOAD`).
+    let capture_client = !trusted_shell && crystal_capture::is_capture_client(client_id);
     {
         let (crystal_dir, insecure) = a11y_hub.locked().install_trust();
         let executable = (!trusted_shell && crystal_dir.is_some())
@@ -4936,11 +5055,6 @@ fn serve_client_with_security(
             .flatten();
         let sibling =
             a11y::is_crystal_executable(crystal_dir.as_deref(), insecure, executable.as_deref());
-        capture_client = sibling
-            && executable
-                .as_deref()
-                .and_then(|path| Path::new(path).file_name())
-                .is_some_and(|name| name == capture_wire::EXECUTABLE);
         let crystal_app = trusted_shell || sibling;
         let agent_sensitive = sibling && a11y::agent_sensitive(executable.as_deref());
         let mut hub = a11y_hub.locked();

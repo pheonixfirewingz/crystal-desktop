@@ -1,6 +1,6 @@
 use crate::sync::Locked;
 /// Globals every client sees (the shell and dma-buf add one each).
-const PUBLIC_GLOBALS: usize = 49;
+const PUBLIC_GLOBALS: usize = 50;
 use super::clipboard::{CLIP_FILES, CLIP_IMAGE, descends_from, files_entry, image_entry};
 use super::input::surface_stack_key;
 use super::*;
@@ -4223,6 +4223,127 @@ fn ordinary_clients_never_see_or_bind_the_capture_global() {
     assert!(thread.join().unwrap().is_err());
 }
 
+fn capture_test_shared(input: Arc<Mutex<InputHub>>) -> ClientShared {
+    ClientShared {
+        bell: Arc::default(),
+        surfaces: Arc::default(),
+        presentation: Arc::new(AtomicU64::new(0)),
+        keymap: Arc::new(Mutex::new(None)),
+        output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+        physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+        output_scale_120: Arc::new(AtomicU32::new(120)),
+        input,
+        clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
+        theme: Arc::default(),
+        gpu: GpuShared::default(),
+        a11y: Arc::default(),
+    }
+}
+
+/// Lists the globals on `client` (registry 2, sync 3) and binds `bind`
+/// as object 4 if it is offered; returns whether it was.
+fn bind_listed_global(client: &mut Connection, bind: &str, version: u32) -> bool {
+    client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+    client.send(1, 0, Arguments::new().new_id(3)).unwrap();
+    let mut found = false;
+    loop {
+        let message = client.receive().unwrap();
+        if message.sender_id == 3 {
+            return found;
+        }
+        let mut reader = Reader::new(&message.body);
+        let name = reader.uint().unwrap();
+        if reader.string().unwrap() == bind {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(name)
+                        .string(bind)
+                        .uint(version)
+                        .new_id(4),
+                )
+                .unwrap();
+            found = true;
+        }
+    }
+}
+
+#[test]
+fn any_client_may_only_ask_for_a_capture_launch() {
+    let input = Arc::new(Mutex::new(InputHub::default()));
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let shared = capture_test_shared(Arc::clone(&input));
+    let thread = std::thread::spawn(move || serve_client(server_stream, 9, false, shared));
+    let mut client = Connection::from_stream(client_stream).unwrap();
+    assert!(bind_listed_global(
+        &mut client,
+        "crystal_capture_launcher_v1",
+        capture_wire::LAUNCHER_VERSION
+    ));
+    client
+        .send(
+            4,
+            capture_wire::LAUNCHER_REQ_LAUNCH,
+            Arguments::new().uint(CaptureLaunch::Portal.wire()),
+        )
+        .unwrap();
+    client.send(1, 0, Arguments::new().new_id(5)).unwrap();
+    while client.receive().unwrap().sender_id != 5 {}
+    assert_eq!(
+        std::mem::take(&mut input.lock().unwrap().capture_launches),
+        [false, false, true]
+    );
+    // An unknown mode ends the connection.
+    client
+        .send(
+            4,
+            capture_wire::LAUNCHER_REQ_LAUNCH,
+            Arguments::new().uint(7),
+        )
+        .unwrap();
+    assert!(thread.join().unwrap().is_err());
+}
+
+#[test]
+fn compositor_made_capture_connections_pass_in_more() {
+    let input = Arc::new(Mutex::new(InputHub::default()));
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let shared = capture_test_shared(input);
+    let thread = std::thread::spawn(move || {
+        serve_client(
+            server_stream,
+            super::crystal_capture::CAPTURE_ID_BASE + 1_000_000,
+            false,
+            shared,
+        )
+    });
+    let mut root = Connection::from_stream(client_stream).unwrap();
+    assert!(bind_listed_global(
+        &mut root,
+        "crystal_capture_v1",
+        capture_wire::VERSION
+    ));
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    root.send_fd(
+        4,
+        capture_wire::REQ_CONNECT,
+        Arguments::new(),
+        theirs.as_fd(),
+    )
+    .unwrap();
+    drop(theirs);
+    let mut passed = Connection::from_stream(ours).unwrap();
+    assert!(
+        bind_listed_global(&mut passed, "crystal_capture_v1", capture_wire::VERSION),
+        "a passed-in connection is a capture connection too"
+    );
+    drop(passed);
+    drop(root);
+    let _ = thread.join();
+}
+
 #[test]
 fn protocol_xml_matches_server_opcode_tables() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
@@ -4247,6 +4368,13 @@ fn protocol_xml_matches_server_opcode_tables() {
             capture_wire::VERSION,
             capture_wire::REQUESTS,
             capture_wire::EVENTS,
+        ),
+        (
+            "crystal_capture_v1.xml",
+            "crystal_capture_launcher_v1",
+            capture_wire::LAUNCHER_VERSION,
+            capture_wire::LAUNCHER_REQUESTS,
+            capture_wire::LAUNCHER_EVENTS,
         ),
     ] {
         let xml = std::fs::read_to_string(root.join(file)).unwrap();
