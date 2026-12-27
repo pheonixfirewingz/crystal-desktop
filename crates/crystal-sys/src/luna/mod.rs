@@ -473,6 +473,11 @@ pub mod watch {
         pub fn changed(&mut self) -> io::Result<bool> {
             luna_gap!("draining directory change notifications without blocking")
         }
+
+        pub fn changed_named(&mut self, name: &std::ffi::OsStr) -> io::Result<bool> {
+            let _ = name;
+            luna_gap!("draining directory change notifications for one file name")
+        }
     }
 }
 

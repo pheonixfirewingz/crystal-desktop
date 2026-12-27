@@ -3789,6 +3789,8 @@ mod parity {
                 b::watch::DirectoryWatcher::new;
             let _: fn(&mut b::watch::DirectoryWatcher) -> io::Result<bool> =
                 b::watch::DirectoryWatcher::changed;
+            let _: fn(&mut b::watch::DirectoryWatcher, &std::ffi::OsStr) -> io::Result<bool> =
+                b::watch::DirectoryWatcher::changed_named;
             let _: fn() -> io::Result<Vec<crate::route::Link>> = b::route::links;
             let _: fn() -> io::Result<String> = b::route::hostname;
             let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::open;
