@@ -551,8 +551,10 @@ pub mod net {
     /// (`SO_PEERPIDFD`, Linux 6.5), the answer is checked against that
     /// descriptor after the path is read, so a peer that exited and whose
     /// pid was reused never lends another process's executable. Older
-    /// kernels fall back to the `SO_PEERCRED` pid. A peer that `exec`s
-    /// after connecting reports its new executable either way.
+    /// kernels give only the `SO_PEERCRED` pid, which can name a reused
+    /// process, so there the answer is always `None` (no peer counts as a
+    /// Crystal app). A peer that `exec`s after connecting reports its new
+    /// executable.
     pub fn peer_executable(stream: &UnixStream) -> Option<String> {
         crate::platform::net::peer_executable(stream)
     }
