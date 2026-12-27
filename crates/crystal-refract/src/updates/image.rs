@@ -286,6 +286,8 @@ pub fn pending_from_listing(packages: &[ImagePackage], listing: &str) -> Vec<Pen
                 current: pkg.version.clone(),
                 available: newer.to_owned(),
                 source: PackageSource::System,
+                id: String::new(),
+                scope: None,
             })
         })
         .collect()
@@ -418,6 +420,8 @@ pub fn ostree_pending() -> Result<Vec<PendingUpdate>, String> {
                 current,
                 available,
                 source: PackageSource::System,
+                id: String::new(),
+                scope: None,
             }])
         }
         Ok((_, _, err)) => Err(first_line(&err, "rpm-ostree could not check for updates.")),

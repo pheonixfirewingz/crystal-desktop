@@ -376,6 +376,19 @@ and where it matters, how the setting saves energy.
 ### Software Update
 - Hero: update glyph, "Crystal 0.7.1 is ready", size. **Restart now** and
   **Last checked**.
+- **Updates:** count, **Update now** (everything: system packages through
+  the root helper, AUR in Onyx, Flatpaks through `flatpak`, which asks Polkit
+  itself for system-wide apps), **Terminal**, and the pending list, each row
+  "current → new" and its source. A Flatpak row also has **Update**: a
+  Flatpak is updated on its own like any package, while native packages
+  only update as a whole system.
+- **Installed packages**, with a search field (name or package/Flatpak ID;
+  Escape clears it, a second Escape leaves it) and a filter by source:
+  explicitly installed native packages and Flatpak apps, each with
+  **Uninstall**. A Flatpak row names its
+  installation (user or system). Uninstalling a Flatpak also removes the
+  runtimes only it used (as `pacman -Rs` does); its data in `~/.var/app`
+  stays. Bazaar is needed only to find and install apps.
 - **Firmware** (only when fwupd has updatable devices): each device with a
   newer release, "current → new", and **Update** (fwupdmgr downloads it;
   fwupd asks Polkit). Check now also refreshes fwupd's metadata.
@@ -545,3 +558,7 @@ host package manager (`pacman`/`checkupdates`/`paru`/`yay`, `apt`, `dnf`, plus
 packages/apps (filterable by source), streams live progress lines while
 updating via `pkexec` (falling back to `crystal-onyx` when interactive
 authorization or AUR updates are needed), and rescans once finished.
+Flatpak updates are checked per installation and per enabled remote
+(`flatpak remote-ls --updates --user|--system REMOTE`), so an unreachable
+remote costs only its own updates and is named in the page's note; masked
+refs (`flatpak mask`), which `flatpak update` never installs, are left out.

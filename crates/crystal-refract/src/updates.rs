@@ -112,6 +112,42 @@ impl PackageSource {
     }
 }
 
+/// Which Flatpak installation a ref lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlatpakScope {
+    /// `~/.local/share/flatpak`: only this account.
+    User,
+    /// `/var/lib/flatpak`: every account (Flatpak asks Polkit itself).
+    System,
+}
+
+impl FlatpakScope {
+    pub const ALL: [Self; 2] = [Self::User, Self::System];
+
+    /// The `flatpak` option selecting this installation.
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::User => "--user",
+            Self::System => "--system",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "user" => Some(Self::User),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
 /// One available package update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingUpdate {
@@ -119,6 +155,11 @@ pub struct PendingUpdate {
     pub current: String,
     pub available: String,
     pub source: PackageSource,
+    /// Full Flatpak ref (`app/ID/ARCH/BRANCH`); empty for native packages,
+    /// which update only as a whole system.
+    pub id: String,
+    /// Installation of a Flatpak ref; `None` for native packages.
+    pub scope: Option<FlatpakScope>,
 }
 
 /// One installed package or app shown in the Installed list.
@@ -126,11 +167,13 @@ pub struct PendingUpdate {
 pub struct InstalledPackage {
     pub name: String,
     /// Package identifier passed to the package manager when different from
-    /// `name` (e.g. Flatpak application ID); empty for native packages where
-    /// the identifier equals `name` to avoid duplicating up to 5,000 strings.
+    /// `name` (the full Flatpak ref); empty for native packages where the
+    /// identifier equals `name` to avoid duplicating up to 5,000 strings.
     pub id: String,
     pub version: String,
     pub source: PackageSource,
+    /// Installation of a Flatpak app; `None` for native packages.
+    pub scope: Option<FlatpakScope>,
 }
 
 impl InstalledPackage {
@@ -139,6 +182,15 @@ impl InstalledPackage {
             &self.name
         } else {
             &self.id
+        }
+    }
+
+    /// Where the package comes from, naming a Flatpak's installation.
+    pub fn source_label(&self) -> &'static str {
+        match self.scope {
+            Some(FlatpakScope::User) => "Flatpak · user",
+            Some(FlatpakScope::System) => "Flatpak · system",
+            None => self.source.label(),
         }
     }
 }
@@ -298,16 +350,29 @@ impl Updates {
     /// Uninstalls one installed package (through Crystal's root helper) or
     /// Flatpak app (`flatpak`, which asks Polkit itself for system apps), and
     /// rescans once finished.
-    pub fn uninstall_package(&mut self, name: String, id: String, source: PackageSource) {
+    pub fn uninstall_package(
+        &mut self,
+        name: String,
+        id: String,
+        source: PackageSource,
+        scope: Option<FlatpakScope>,
+    ) {
         self.start_job(
             Job::Uninstall {
                 manager: self.snapshot.manager,
                 name,
                 id,
                 source,
+                scope,
             },
             Activity::Uninstalling,
         );
+    }
+
+    /// Updates one Flatpak ref on its own, like any other package, and
+    /// rescans once finished. Native packages only update as a whole system.
+    pub fn update_flatpak(&mut self, name: String, id: String, scope: FlatpakScope) {
+        self.start_job(Job::UpdateFlatpak { name, id, scope }, Activity::Updating);
     }
 
     fn start_job(&mut self, job: Job, activity: Activity) {
@@ -406,9 +471,25 @@ impl Updates {
                         name,
                         id,
                         source,
+                        scope,
                     } => {
-                        let status =
-                            execute_uninstall(manager, &name, &id, source, &progress, &waker);
+                        let status = execute_uninstall(
+                            manager, &name, &id, source, scope, &progress, &waker,
+                        );
+                        let snapshot = collect_snapshot(&cancel);
+                        if !cancel.load(Ordering::Relaxed)
+                            && let Some(path) = updates_cache_path()
+                        {
+                            let _ = save_updates_cache(&path, &snapshot);
+                        }
+                        WorkerOutput {
+                            snapshot: Some(snapshot),
+                            installed_only: None,
+                            status: Some(status),
+                        }
+                    }
+                    Job::UpdateFlatpak { name, id, scope } => {
+                        let status = execute_flatpak_update(&name, &id, scope, &progress, &waker);
                         let snapshot = collect_snapshot(&cancel);
                         if !cancel.load(Ordering::Relaxed)
                             && let Some(path) = updates_cache_path()
@@ -505,6 +586,12 @@ enum Job {
         name: String,
         id: String,
         source: PackageSource,
+        scope: Option<FlatpakScope>,
+    },
+    UpdateFlatpak {
+        name: String,
+        id: String,
+        scope: FlatpakScope,
     },
 }
 
@@ -601,11 +688,13 @@ pub fn save_updates_cache(path: &std::path::Path, snapshot: &UpdateSnapshot) -> 
     for item in &snapshot.pending {
         let _ = writeln!(
             body,
-            "u={}\t{}\t{}\t{}",
+            "u={}\t{}\t{}\t{}\t{}\t{}",
             item.source.label(),
             sanitize_field(&item.name),
             sanitize_field(&item.current),
             sanitize_field(&item.available),
+            sanitize_field(&item.id),
+            item.scope.map_or("", FlatpakScope::label),
         );
     }
     let tmp = path.with_extension("cache.tmp");
@@ -620,7 +709,7 @@ pub fn load_updates_cache(path: &std::path::Path) -> Option<UpdateSnapshot> {
     let mut version_ok = false;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("u=") {
-            let mut parts = rest.splitn(4, '\t');
+            let mut parts = rest.splitn(6, '\t');
             let (Some(src), Some(name), Some(current), Some(available)) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
             else {
@@ -629,11 +718,16 @@ pub fn load_updates_cache(path: &std::path::Path) -> Option<UpdateSnapshot> {
             let Some(source) = PackageSource::from_label(src) else {
                 continue;
             };
+            // Ref and installation were added later; older caches lack them.
+            let id = parts.next().unwrap_or("");
+            let scope = parts.next().and_then(FlatpakScope::from_label);
             snap.pending.push(PendingUpdate {
                 name: name.to_owned(),
                 current: current.to_owned(),
                 available: available.to_owned(),
                 source,
+                id: id.to_owned(),
+                scope,
             });
             continue;
         }
@@ -665,7 +759,9 @@ pub fn check_pending_snapshot() -> UpdateSnapshot {
     };
     let has_flatpak = command_exists("flatpak");
     let cancel = AtomicBool::new(false);
-    let (pending, error) = collect_pending(&cancel, manager, aur_helper.as_deref(), has_flatpak);
+    let flatpaks = has_flatpak.then(flatpak_installed_refs);
+    let (pending, error) =
+        collect_pending(&cancel, manager, aur_helper.as_deref(), flatpaks.as_deref());
     UpdateSnapshot {
         manager,
         aur_helper,
@@ -693,12 +789,13 @@ fn collect_staged(manager: Option<PackageManager>) -> Option<String> {
 }
 
 /// Available updates from the system's package manager or image, the AUR
-/// helper, and Flatpak, sorted by name, with the system check's error.
+/// helper, and Flatpak (given its installed refs, or `None` without
+/// Flatpak), sorted by name, with the first check's error.
 fn collect_pending(
     cancel: &AtomicBool,
     manager: Option<PackageManager>,
     aur_helper: Option<&str>,
-    has_flatpak: bool,
+    flatpaks: Option<&[FlatpakInstalled]>,
 ) -> (Vec<PendingUpdate>, Option<String>) {
     let mut pending = Vec::new();
     let mut error = None;
@@ -750,14 +847,10 @@ fn collect_pending(
         },
         None => {}
     }
-    if has_flatpak
+    if let Some(flatpaks) = flatpaks
         && !cancel.load(Ordering::Relaxed)
-        && let Ok((0, out, _)) = run_capture(
-            "flatpak",
-            &["remote-ls", "--updates", "--columns=name,version"],
-        )
     {
-        pending.extend(parse_flatpak_updates(&out));
+        pending.extend(flatpak_pending(flatpaks, &mut error));
     }
     pending.sort_by(|a, b| {
         a.name
@@ -823,6 +916,21 @@ fn collect_installed(
     manager: Option<PackageManager>,
     has_flatpak: bool,
 ) -> (Vec<InstalledPackage>, usize) {
+    let flatpaks = if has_flatpak && !cancel.load(Ordering::Relaxed) {
+        flatpak_installed_refs()
+    } else {
+        Vec::new()
+    };
+    collect_installed_from(cancel, manager, &flatpaks)
+}
+
+/// The installed list from native packages and the given Flatpak refs (of
+/// which only apps are listed: runtimes are dependencies).
+fn collect_installed_from(
+    cancel: &AtomicBool,
+    manager: Option<PackageManager>,
+    flatpaks: &[FlatpakInstalled],
+) -> (Vec<InstalledPackage>, usize) {
     let mut installed = Vec::new();
     let mut total_installed = 0;
     if cancel.load(Ordering::Relaxed) {
@@ -870,6 +978,7 @@ fn collect_installed(
                             id: String::new(),
                             version: pkg.version,
                             source: PackageSource::System,
+                            scope: None,
                         })
                         .take(MAX_OUTPUT_PACKAGES),
                 );
@@ -888,17 +997,14 @@ fn collect_installed(
         }
         None => {}
     }
-    if has_flatpak
-        && !cancel.load(Ordering::Relaxed)
-        && let Ok((0, out, _)) = run_capture(
-            "flatpak",
-            &["list", "--app", "--columns=name,version,application"],
-        )
-    {
-        let flatpaks = parse_flatpak_installed(&out);
-        total_installed = total_installed.saturating_add(flatpaks.len());
-        installed.extend(flatpaks);
-    }
+    let before = installed.len();
+    installed.extend(
+        flatpaks
+            .iter()
+            .filter(|r| r.is_app())
+            .map(FlatpakInstalled::to_package),
+    );
+    total_installed = total_installed.saturating_add(installed.len() - before);
     installed.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
@@ -928,14 +1034,24 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
         return snapshot;
     }
 
-    let (installed, total_installed) = collect_installed(cancel, manager, has_flatpak);
+    let flatpaks = if has_flatpak {
+        flatpak_installed_refs()
+    } else {
+        Vec::new()
+    };
+    let (installed, total_installed) = collect_installed_from(cancel, manager, &flatpaks);
     snapshot.installed = installed;
     snapshot.total_installed = total_installed;
     snapshot.system_unlisted =
         manager == Some(PackageManager::CrystalLinux) && !image::crystal_has_package_list();
 
     if !cancel.load(Ordering::Relaxed) {
-        let (pending, error) = collect_pending(cancel, manager, aur_helper.as_deref(), has_flatpak);
+        let (pending, error) = collect_pending(
+            cancel,
+            manager,
+            aur_helper.as_deref(),
+            has_flatpak.then_some(flatpaks.as_slice()),
+        );
         snapshot.pending = pending;
         snapshot.error = error;
         snapshot.staged = collect_staged(manager);
@@ -1323,38 +1439,121 @@ fn launch_terminal_uninstall(
     }
 }
 
+/// Whether `flatpak` failed because the Polkit dialog was dismissed.
+fn flatpak_cancelled(result: &io::Result<(i32, String)>) -> bool {
+    result.as_ref().is_ok_and(|(code, stderr)| {
+        let lower = stderr.to_lowercase();
+        *code != 0 && (lower.contains("dismissed") || lower.contains("cancelled"))
+    })
+}
+
+fn set_progress(progress: &Arc<Mutex<Option<String>>>, waker: &Arc<Waker>, line: String) {
+    if let Ok(mut slot) = progress.lock() {
+        *slot = Some(line);
+    }
+    waker.wake();
+}
+
+/// Updates one Flatpak ref (and its related locale and extension refs) in
+/// its own installation.
+fn execute_flatpak_update(
+    name: &str,
+    id: &str,
+    scope: FlatpakScope,
+    progress: &Arc<Mutex<Option<String>>>,
+    waker: &Arc<Waker>,
+) -> String {
+    if !is_valid_flatpak_ref(id) {
+        return format!("Invalid Flatpak ref: {id}");
+    }
+    set_progress(progress, waker, format!("Updating {name}…"));
+    let result = run_streaming(
+        "flatpak",
+        &["update", scope.flag(), "-y", "--noninteractive", "--", id],
+        progress,
+        waker,
+    );
+    if flatpak_cancelled(&result) {
+        return "Update cancelled.".into();
+    }
+    flatpak_message(
+        result,
+        &format!("Updated {name}."),
+        &format!("Failed to update {name}"),
+    )
+}
+
+/// Uninstalls one Flatpak app, then the runtimes and extensions no other
+/// app needs any more (as `pacman -Rs` removes unused dependencies). Pinned
+/// runtimes stay; the app's data in `~/.var/app` is kept.
+fn execute_flatpak_uninstall(
+    name: &str,
+    id: &str,
+    scope: FlatpakScope,
+    progress: &Arc<Mutex<Option<String>>>,
+    waker: &Arc<Waker>,
+) -> String {
+    let result = run_streaming(
+        "flatpak",
+        &[
+            "uninstall",
+            scope.flag(),
+            "-y",
+            "--noninteractive",
+            "--",
+            id,
+        ],
+        progress,
+        waker,
+    );
+    if flatpak_cancelled(&result) {
+        return "Uninstall cancelled.".into();
+    }
+    let done = format!("Uninstalled {name}.");
+    if !matches!(result, Ok((0, _))) {
+        return flatpak_message(result, &done, &format!("Failed to uninstall {name}"));
+    }
+    set_progress(progress, waker, "Removing unused runtimes…".into());
+    match run_streaming(
+        "flatpak",
+        &[
+            "uninstall",
+            scope.flag(),
+            "--unused",
+            "-y",
+            "--noninteractive",
+        ],
+        progress,
+        waker,
+    ) {
+        Ok((0, _)) => format!("Uninstalled {name} and the runtimes only it used."),
+        // The app is gone; leftover runtimes go with the next uninstall.
+        _ => format!("{done} Unused runtimes were kept."),
+    }
+}
+
 fn execute_uninstall(
     manager: Option<PackageManager>,
     name: &str,
     id: &str,
     source: PackageSource,
+    scope: Option<FlatpakScope>,
     progress: &Arc<Mutex<Option<String>>>,
     waker: &Arc<Waker>,
 ) -> String {
+    if source == PackageSource::Flatpak {
+        let Some(scope) = scope.filter(|_| is_valid_flatpak_ref(id)) else {
+            return format!("Invalid Flatpak ref: {id}");
+        };
+        set_progress(progress, waker, format!("Uninstalling {name}…"));
+        return execute_flatpak_uninstall(name, id, scope, progress, waker);
+    }
     if !crystal_sys::packages::valid_name(id) {
         return format!("Invalid package identifier: {id}");
     }
-    if let Ok(mut slot) = progress.lock() {
-        *slot = Some(format!("Uninstalling {name}…"));
-    }
-    waker.wake();
+    set_progress(progress, waker, format!("Uninstalling {name}…"));
     let done = format!("Uninstalled {name}.");
     let failed = format!("Failed to uninstall {name}");
-    if source == PackageSource::Flatpak {
-        let result = run_streaming(
-            "flatpak",
-            &["uninstall", "-y", "--noninteractive", "--", id],
-            progress,
-            waker,
-        );
-        if let Ok((_, stderr)) = &result {
-            let lower = stderr.to_lowercase();
-            if lower.contains("dismissed") || lower.contains("cancelled") {
-                return "Uninstall cancelled.".into();
-            }
-        }
-        return flatpak_message(result, &done, &failed);
-    }
     if manager.is_none() {
         return "No supported package manager found.".into();
     }
@@ -1392,6 +1591,7 @@ pub fn parse_pacman_installed(output: &str, foreign: &HashSet<&str>) -> Vec<Inst
                 } else {
                     PackageSource::System
                 },
+                scope: None,
             })
         })
         .take(MAX_OUTPUT_PACKAGES)
@@ -1416,6 +1616,8 @@ pub fn parse_pacman_updates(output: &str, source: PackageSource) -> Vec<PendingU
                 current: current.to_owned(),
                 available: available.to_owned(),
                 source,
+                id: String::new(),
+                scope: None,
             })
         })
         .collect()
@@ -1440,35 +1642,249 @@ fn parse_tab_installed_filtered<'a>(
             id: String::new(),
             version: version.to_owned(),
             source,
+            scope: None,
         })
     })
 }
 
-/// Parses `flatpak list --app --columns=name,version,application` lines.
-pub fn parse_flatpak_installed(output: &str) -> Vec<InstalledPackage> {
+/// One installed Flatpak ref, app or runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatpakInstalled {
+    /// Full ref, `app/ID/ARCH/BRANCH` or `runtime/ID/ARCH/BRANCH`.
+    pub ref_: String,
+    pub name: String,
+    pub version: String,
+    pub scope: FlatpakScope,
+}
+
+impl FlatpakInstalled {
+    pub fn is_app(&self) -> bool {
+        self.ref_.starts_with("app/")
+    }
+
+    fn to_package(&self) -> InstalledPackage {
+        InstalledPackage {
+            name: self.name.clone(),
+            id: self.ref_.clone(),
+            version: self.version.clone(),
+            source: PackageSource::Flatpak,
+            scope: Some(self.scope),
+        }
+    }
+}
+
+/// Every installed Flatpak ref in the user and system installations.
+fn flatpak_installed_refs() -> Vec<FlatpakInstalled> {
+    match run_capture(
+        "flatpak",
+        &["list", "--columns=ref,name,version,installation,options"],
+    ) {
+        Ok((0, out, _)) => parse_flatpak_list(&out),
+        _ => Vec::new(),
+    }
+}
+
+/// Parses `flatpak list --columns=ref,name,version,installation,options`.
+/// The listed ref has no kind; `options` names runtimes. Refs in custom
+/// installations (neither user nor system) are skipped.
+pub fn parse_flatpak_list(output: &str) -> Vec<FlatpakInstalled> {
     output
         .lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let name = parts.next()?.trim();
+            let mut parts = line.split('\t');
+            let ref_ = parts.next()?.trim();
+            let name = parts.next().unwrap_or("").trim();
             let version = parts.next().unwrap_or("").trim();
-            let app_id = parts.next().unwrap_or("").trim();
-            if name.is_empty() {
+            let scope = FlatpakScope::from_label(parts.next().unwrap_or("").trim())?;
+            let runtime = parts
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .any(|o| o.trim() == "runtime");
+            let kind = if runtime { "runtime" } else { "app" };
+            let ref_ = format!("{kind}/{ref_}");
+            if !is_valid_flatpak_ref(&ref_) {
                 return None;
             }
-            let id = if app_id.is_empty() || app_id == name {
-                String::new()
+            let name = if name.is_empty() {
+                flatpak_ref_id(&ref_).to_owned()
             } else {
-                app_id.to_owned()
+                name.to_owned()
             };
-            Some(InstalledPackage {
-                name: name.to_owned(),
-                id,
+            Some(FlatpakInstalled {
+                ref_,
+                name,
                 version: version.to_owned(),
-                source: PackageSource::Flatpak,
+                scope,
             })
         })
+        .take(MAX_OUTPUT_PACKAGES)
         .collect()
+}
+
+/// Pending Flatpak updates across both installations. Each remote is asked
+/// on its own, so an unreachable or broken remote costs only its own
+/// updates (noted in `error`) instead of hiding every update. Disabled
+/// remotes are skipped and masked refs (`flatpak mask`), which `flatpak
+/// update` never touches, are left out.
+fn flatpak_pending(
+    installed: &[FlatpakInstalled],
+    error: &mut Option<String>,
+) -> Vec<PendingUpdate> {
+    let mut pending = Vec::new();
+    for scope in FlatpakScope::ALL {
+        let Ok((0, remotes, _)) = run_capture(
+            "flatpak",
+            &["remotes", scope.flag(), "--columns=name,options"],
+        ) else {
+            continue;
+        };
+        let masks = match run_capture("flatpak", &["mask", scope.flag()]) {
+            Ok((0, out, _)) => out,
+            _ => String::new(),
+        };
+        let masks: Vec<&str> = masks
+            .lines()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .collect();
+        for remote in parse_flatpak_remotes(&remotes) {
+            match run_capture(
+                "flatpak",
+                &[
+                    "remote-ls",
+                    "--updates",
+                    scope.flag(),
+                    "--columns=ref,name,version",
+                    "--",
+                    remote,
+                ],
+            ) {
+                Ok((0, out, _)) => pending.extend(
+                    parse_flatpak_updates(&out, scope, installed)
+                        .into_iter()
+                        .filter(|u| !masks.iter().any(|m| flatpak_mask_matches(m, &u.id))),
+                ),
+                Ok((_, _, stderr)) => {
+                    let detail = stderr
+                        .lines()
+                        .rev()
+                        .map(|l| l.trim().trim_start_matches("error:").trim())
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("no answer");
+                    error.get_or_insert_with(|| {
+                        format!("Could not check Flatpak remote “{remote}”: {detail}")
+                    });
+                }
+                Err(e) => {
+                    error.get_or_insert_with(|| {
+                        format!("Could not check Flatpak remote “{remote}”: {e}")
+                    });
+                }
+            }
+        }
+    }
+    pending
+}
+
+/// Enabled remote names from `flatpak remotes --columns=name,options`
+/// (disabled remotes are already hidden without `--show-disabled`).
+pub fn parse_flatpak_remotes(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let name = parts.next()?.trim();
+            let disabled = parts
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .any(|o| o.trim() == "disabled");
+            (!name.is_empty() && !disabled && !name.starts_with('-')).then_some(name)
+        })
+        .collect()
+}
+
+/// Whether a `flatpak mask` pattern covers `ref_` (`KIND/ID/ARCH/BRANCH`).
+/// A pattern is `[app/|runtime/]ID[/ARCH[/BRANCH]]`; missing or empty parts
+/// match anything and `*` matches any run of characters.
+pub fn flatpak_mask_matches(pattern: &str, ref_: &str) -> bool {
+    let mut parts = ref_.splitn(4, '/');
+    let (Some(kind), Some(id), Some(arch), Some(branch)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (kind_pattern, rest) = if let Some(rest) = pattern.strip_prefix("app/") {
+        (Some("app"), rest)
+    } else if let Some(rest) = pattern.strip_prefix("runtime/") {
+        (Some("runtime"), rest)
+    } else {
+        (None, pattern)
+    };
+    if kind_pattern.is_some_and(|k| k != kind) {
+        return false;
+    }
+    let mut pats = rest.splitn(3, '/');
+    let any =
+        |p: Option<&str>, value: &str| p.is_none_or(|p| p.is_empty() || glob_matches(p, value));
+    let id_pattern = pats.next().unwrap_or("");
+    !id_pattern.is_empty()
+        && glob_matches(id_pattern, id)
+        && any(pats.next(), arch)
+        && any(pats.next(), branch)
+}
+
+/// `*`-only glob match.
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    let mut pieces = pattern.split('*');
+    let first = pieces.next().unwrap_or("");
+    let Some(mut rest) = value.strip_prefix(first) else {
+        return false;
+    };
+    let pieces: Vec<&str> = pieces.collect();
+    let Some((last, middle)) = pieces.split_last() else {
+        return rest.is_empty();
+    };
+    for piece in middle {
+        match rest.find(piece) {
+            Some(at) => rest = &rest[at + piece.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// The ID part of a `KIND/ID/ARCH/BRANCH` ref.
+fn flatpak_ref_id(ref_: &str) -> &str {
+    ref_.split('/').nth(1).unwrap_or(ref_)
+}
+
+/// Returns `true` for a well-formed `app/` or `runtime/` ref
+/// (`KIND/ID/ARCH/BRANCH`), safe to pass to `flatpak`.
+pub fn is_valid_flatpak_ref(ref_: &str) -> bool {
+    let mut parts = ref_.split('/');
+    let (Some(kind), Some(id), Some(arch), Some(branch), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 255
+            && !p.starts_with(['-', '.'])
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    matches!(kind, "app" | "runtime")
+        && part_ok(id)
+        && id.contains('.')
+        && part_ok(arch)
+        && part_ok(branch)
 }
 
 /// Parses `apt list --upgradable` lines:
@@ -1491,6 +1907,8 @@ pub fn parse_apt_updates(output: &str) -> Vec<PendingUpdate> {
                 current: current.trim().to_owned(),
                 available: available.trim().to_owned(),
                 source: PackageSource::System,
+                id: String::new(),
+                scope: None,
             })
         })
         .collect()
@@ -1511,33 +1929,60 @@ pub fn parse_dnf_updates(output: &str) -> Vec<PendingUpdate> {
                 current: "installed".into(),
                 available: available.to_owned(),
                 source: PackageSource::System,
+                id: String::new(),
+                scope: None,
             })
         })
         .collect()
 }
 
-/// Parses `flatpak remote-ls --updates --columns=name,version` lines.
-pub fn parse_flatpak_updates(output: &str) -> Vec<PendingUpdate> {
+/// Parses `flatpak remote-ls --updates --columns=ref,name,version` for one
+/// installation, taking current versions from `installed`. Runtimes get
+/// their branch in the name, since several branches are often installed.
+pub fn parse_flatpak_updates(
+    output: &str,
+    scope: FlatpakScope,
+    installed: &[FlatpakInstalled],
+) -> Vec<PendingUpdate> {
     output
         .lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(2, '\t');
-            let name = parts.next()?.trim();
-            let available = parts.next().unwrap_or("").trim();
-            if name.is_empty() {
+            let mut parts = line.split('\t');
+            let ref_ = parts.next()?.trim();
+            if !is_valid_flatpak_ref(ref_) {
                 return None;
             }
+            let name = parts.next().unwrap_or("").trim();
+            let available = parts.next().unwrap_or("").trim();
+            let current = installed
+                .iter()
+                .find(|r| r.scope == scope && r.ref_ == ref_)
+                .map(|r| r.version.as_str())
+                .filter(|v| !v.is_empty());
+            let mut name = if name.is_empty() {
+                flatpak_ref_id(ref_).to_owned()
+            } else {
+                name.to_owned()
+            };
+            if ref_.starts_with("runtime/")
+                && let Some(branch) = ref_.rsplit('/').next()
+            {
+                name = format!("{name} {branch}");
+            }
             Some(PendingUpdate {
-                name: name.to_owned(),
-                current: "installed".into(),
-                available: if available.is_empty() {
-                    "update".into()
+                name,
+                current: current.unwrap_or("installed").to_owned(),
+                available: if available.is_empty() || Some(available) == current {
+                    "newer build".into()
                 } else {
                     available.to_owned()
                 },
                 source: PackageSource::Flatpak,
+                id: ref_.to_owned(),
+                scope: Some(scope),
             })
         })
+        .take(MAX_OUTPUT_PACKAGES)
         .collect()
 }
 
@@ -1578,6 +2023,8 @@ mod tests {
                 current: "6.11.5-1".into(),
                 available: "6.11.6-1".into(),
                 source: PackageSource::System,
+                id: String::new(),
+                scope: None,
             }]
         );
     }
@@ -1597,11 +2044,86 @@ mod tests {
         assert_eq!(dnf[0].name, "mesa-dri-drivers");
         assert_eq!(dnf[0].available, "24.2.5-1.fc41");
 
-        let fp = parse_flatpak_updates("Firefox\t160.0.2\n");
-        assert_eq!(fp.len(), 1);
-        assert_eq!(fp[0].name, "Firefox");
-        assert_eq!(fp[0].available, "160.0.2");
-        assert_eq!(fp[0].source, PackageSource::Flatpak);
+        let installed = parse_flatpak_list(
+            "org.mozilla.firefox/x86_64/stable\tFirefox\t159.0\tuser\tuser,current\n\
+             org.kde.Platform/x86_64/6.11\tKDE Application Platform\t\tsystem\tsystem,runtime\n",
+        );
+        let fp = parse_flatpak_updates(
+            "app/org.mozilla.firefox/x86_64/stable\tFirefox\t160.0.2\n\
+             runtime/org.kde.Platform/x86_64/6.11\tKDE Application Platform\t\n\
+             not a ref\tJunk\t1\n",
+            FlatpakScope::User,
+            &installed,
+        );
+        assert_eq!(
+            fp[0],
+            PendingUpdate {
+                name: "Firefox".into(),
+                current: "159.0".into(),
+                available: "160.0.2".into(),
+                source: PackageSource::Flatpak,
+                id: "app/org.mozilla.firefox/x86_64/stable".into(),
+                scope: Some(FlatpakScope::User),
+            }
+        );
+        // The runtime is installed system-wide, not for this user.
+        assert_eq!(fp[1].name, "KDE Application Platform 6.11");
+        assert_eq!(fp[1].current, "installed");
+        assert_eq!(fp[1].available, "newer build");
+        assert_eq!(fp.len(), 2);
+    }
+
+    #[test]
+    fn lists_flatpak_refs_remotes_and_masks() {
+        let refs = parse_flatpak_list(
+            "org.blender.Blender/x86_64/stable\tBlender\t5.3\tsystem\tsystem,current\n\
+             org.blender.Blender.Codecs/x86_64/stable\tCodecs\t\tsystem\tsystem,runtime\n\
+             org.example.Odd/x86_64/stable\tOdd\t1\tcustom\tcurrent\n\
+             org.flatpak.Builder/x86_64/stable\t\t1.4\tuser\tuser,current\n",
+        );
+        assert_eq!(refs.len(), 3);
+        assert!(refs[0].is_app());
+        assert_eq!(
+            refs[1].ref_,
+            "runtime/org.blender.Blender.Codecs/x86_64/stable"
+        );
+        assert!(!refs[1].is_app());
+        assert_eq!(refs[2].name, "org.flatpak.Builder");
+        assert_eq!(refs[2].scope, FlatpakScope::User);
+
+        assert_eq!(
+            parse_flatpak_remotes("flathub\t\npheonix\tdisabled\n--bad\t\nlan\tno-gpg-verify\n"),
+            vec!["flathub", "lan"]
+        );
+
+        let kde = "runtime/org.kde.Platform/x86_64/6.11";
+        assert!(flatpak_mask_matches(kde, kde));
+        assert!(flatpak_mask_matches("org.kde.Platform", kde));
+        assert!(flatpak_mask_matches("org.kde.*", kde));
+        assert!(flatpak_mask_matches("org.kde.Platform//6.11", kde));
+        assert!(flatpak_mask_matches("runtime/org.kde.Platform/x86_64", kde));
+        assert!(!flatpak_mask_matches("app/org.kde.Platform", kde));
+        assert!(!flatpak_mask_matches("org.kde.Platform//6.10", kde));
+        assert!(!flatpak_mask_matches("org.gnome.*", kde));
+        assert!(!flatpak_mask_matches("org.kde", kde));
+        assert!(!flatpak_mask_matches("", kde));
+    }
+
+    #[test]
+    fn validates_flatpak_refs() {
+        assert!(is_valid_flatpak_ref(
+            "app/org.mozilla.firefox/x86_64/stable"
+        ));
+        assert!(is_valid_flatpak_ref(
+            "runtime/org.kde.Platform/x86_64/5.15-25.08"
+        ));
+        assert!(!is_valid_flatpak_ref("org.mozilla.firefox/x86_64/stable"));
+        assert!(!is_valid_flatpak_ref("app/org.mozilla.firefox"));
+        assert!(!is_valid_flatpak_ref("app/firefox/x86_64/stable"));
+        assert!(!is_valid_flatpak_ref("app/--help.x/x86_64/stable"));
+        assert!(!is_valid_flatpak_ref("app/org.x/x86_64/stable/extra"));
+        assert!(!is_valid_flatpak_ref("app/org.x y/x86_64/stable"));
+        assert!(!is_valid_flatpak_ref("bundle/org.x/x86_64/stable"));
     }
 
     #[test]
@@ -1643,16 +2165,23 @@ mod tests {
 
     #[test]
     fn parses_flatpak_installed_and_builds_uninstall_commands() {
-        let fp = parse_flatpak_installed("Firefox\t160.0.2\torg.mozilla.firefox\n");
+        let fp: Vec<InstalledPackage> = parse_flatpak_list(
+            "org.mozilla.firefox/x86_64/stable\tFirefox\t160.0.2\tuser\tuser,current\n",
+        )
+        .iter()
+        .map(FlatpakInstalled::to_package)
+        .collect();
         assert_eq!(
             fp,
             vec![InstalledPackage {
                 name: "Firefox".into(),
-                id: "org.mozilla.firefox".into(),
+                id: "app/org.mozilla.firefox/x86_64/stable".into(),
                 version: "160.0.2".into(),
                 source: PackageSource::Flatpak,
+                scope: Some(FlatpakScope::User),
             }]
         );
+        assert_eq!(fp[0].source_label(), "Flatpak · user");
 
         assert_eq!(
             terminal_uninstall_command(
@@ -1726,6 +2255,8 @@ mod tests {
             current: "131.0".into(),
             available: "132.0".into(),
             source: PackageSource::System,
+            id: String::new(),
+            scope: None,
         }];
         let (summary, body) = format_update_notification(&one).unwrap();
         assert_eq!(summary, "1 update available");
@@ -1738,6 +2269,8 @@ mod tests {
                 current: "1".into(),
                 available: "2".into(),
                 source: PackageSource::System,
+                id: String::new(),
+                scope: None,
             })
             .collect();
         let (summary, body) = format_update_notification(&many).unwrap();
@@ -1763,12 +2296,16 @@ mod tests {
                     current: "6.11.5-1".into(),
                     available: "6.11.6-1".into(),
                     source: PackageSource::System,
+                    id: String::new(),
+                    scope: None,
                 },
                 PendingUpdate {
                     name: "Firefox".into(),
-                    current: "installed".into(),
+                    current: "159.0".into(),
                     available: "160.0.2".into(),
                     source: PackageSource::Flatpak,
+                    id: "app/org.mozilla.firefox/x86_64/stable".into(),
+                    scope: Some(FlatpakScope::User),
                 },
             ],
             installed: Vec::new(),
@@ -1789,6 +2326,16 @@ mod tests {
         };
         save_updates_cache(&path, &image).unwrap();
         assert_eq!(load_updates_cache(&path), Some(image));
+
+        // Caches written before refs were recorded still load.
+        crystal_sys::fs::write(
+            &path,
+            "v=1\nchecked_at=1700000000\nmanager=pacman\naur_helper=\nhas_flatpak=1\nu=Flatpak\tFirefox\tinstalled\t160.0.2\n",
+        )
+        .unwrap();
+        let old = load_updates_cache(&path).unwrap();
+        assert_eq!(old.pending[0].id, "");
+        assert_eq!(old.pending[0].scope, None);
         assert!(is_cache_fresh(1_700_000_000, 1_700_003_600));
         assert!(!is_cache_fresh(1_700_000_000, 1_700_007_200));
         assert!(!is_cache_fresh(1_700_000_500, 1_700_000_000));

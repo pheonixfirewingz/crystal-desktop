@@ -11,7 +11,8 @@ items are removed; history lives in git.
 > **Distro assumption:** the target distribution ships **Bazaar**
 > (GTK4/libadwaita Flatpak software center) for app installation. Crystal does
 > not build its own app store, but it must give Flatpak apps working portals,
-> Polkit, and a keyring.
+> Polkit, and a keyring. Updating and removing Flatpaks is Refract's job
+> (Software Update), as for any other package.
 
 ---
 

@@ -1484,6 +1484,21 @@ impl Refract {
                 .skip(page * PENDING_PER_PAGE)
                 .take(PENDING_PER_PAGE)
                 .map(|item| {
+                    let mut trailing = vec![value(item.source.label())];
+                    // A Flatpak updates on its own, like any package; native
+                    // packages only update as a whole system.
+                    if let Some(scope) = item.scope {
+                        trailing.push(
+                            Node::button(Button::new("Update").ghost().disabled(busy).on_click(
+                                Msg::UpdateFlatpak {
+                                    name: item.name.clone(),
+                                    id: item.id.clone(),
+                                    scope,
+                                },
+                            ))
+                            .height_px(28.0),
+                        );
+                    }
                     detail_row(
                         icon(
                             IconName::ArrowsRotate,
@@ -1498,7 +1513,7 @@ impl Refract {
                         ),
                         &item.name,
                         &format!("{} → {}", item.current, item.available),
-                        vec![value(item.source.label())],
+                        trailing,
                         None,
                     )
                 })
@@ -1553,34 +1568,60 @@ impl Refract {
                 }
             }
 
-            let filtered_len = match self.installed_filter {
-                Some(PackageSource::System) => sys_count,
-                Some(PackageSource::Aur) => aur_count,
-                Some(PackageSource::Flatpak) => fp_count,
-                None => snap.installed.len(),
+            let query = self.installed_query.trim();
+            let shown_pkg = |pkg: &&crate::updates::InstalledPackage| {
+                self.installed_filter
+                    .is_none_or(|filter| pkg.source == filter)
+                    && (crate::gui::contains_ignore_ascii_case(&pkg.name, query)
+                        || crate::gui::contains_ignore_ascii_case(pkg.package_id(), query))
+            };
+            let filtered_len = if query.is_empty() {
+                match self.installed_filter {
+                    Some(PackageSource::System) => sys_count,
+                    Some(PackageSource::Aur) => aur_count,
+                    Some(PackageSource::Flatpak) => fp_count,
+                    None => snap.installed.len(),
+                }
+            } else {
+                snap.installed.iter().filter(shown_pkg).count()
             };
             let pages = filtered_len.div_ceil(INSTALLED_PER_PAGE).max(1);
             let page = self.installed_page.min(pages.saturating_sub(1));
 
-            let mut rows = Vec::new();
+            let search = Node::search_field(
+                crystal_ui::widgets::SearchField::new(
+                    &self.installed_query,
+                    "Search installed packages",
+                )
+                .focused(self.installed_searching),
+            )
+            .height_px(30.0)
+            .fill_width()
+            .on_click(Msg::SearchInstalled);
+            let mut controls = vec![search];
             if filter_options.len() > 2 {
-                rows.push(stacked_row("Installed packages", segmented(filter_options)));
+                controls.push(segmented(filter_options));
+            }
+            let mut rows = vec![stacked_row(
+                "Installed packages",
+                Node::column(crystal_ui::layout::Column::new(controls).with_gap(8.0)),
+            )];
+            if filtered_len == 0 {
+                rows.push(shown(&format!("No packages match “{query}”"), ""));
             }
             for pkg in snap
                 .installed
                 .iter()
-                .filter(|pkg| {
-                    self.installed_filter
-                        .is_none_or(|filter| pkg.source == filter)
-                })
+                .filter(shown_pkg)
                 .skip(page * INSTALLED_PER_PAGE)
                 .take(INSTALLED_PER_PAGE)
             {
-                let meta = if self.installed_filter.is_none() {
+                // The Flatpak filter still names each app's installation.
+                let meta = if self.installed_filter.is_none() || pkg.scope.is_some() {
                     if pkg.version.is_empty() {
-                        pkg.source.label().to_owned()
+                        pkg.source_label().to_owned()
                     } else {
-                        format!("{} · {}", pkg.version, pkg.source.label())
+                        format!("{} · {}", pkg.version, pkg.source_label())
                     }
                 } else if pkg.version.is_empty() {
                     pkg.source.label().to_owned()
@@ -1597,6 +1638,7 @@ impl Refract {
                                 name: pkg.name.clone(),
                                 id: pkg.package_id().to_owned(),
                                 source: pkg.source,
+                                scope: pkg.scope,
                             },
                         ))
                         .height_px(28.0),
