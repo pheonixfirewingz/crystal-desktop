@@ -471,6 +471,8 @@ pub fn spawn(
             }
             ffi::setsid()?;
             let fd = ffi::openat(ffi::AT_FDCWD, tty_path.as_ptr(), ffi::O_RDWR, 0)?;
+            // SAFETY (inside the `pre_exec` block): `TIOCSCTTY` takes its
+            // argument (steal or not) by value.
             ffi::ioctl_int(fd, ffi::TIOCSCTTY, 1)?;
             for target in 0..=2 {
                 ffi::dup2(fd, target)?;
@@ -506,7 +508,8 @@ fn console() -> io::Result<std::fs::File> {
 /// The first virtual terminal no process holds open.
 pub fn free_vt() -> io::Result<u16> {
     let mut number: c_int = 0;
-    ffi::ioctl_ptr(console()?.as_raw_fd(), VT_OPENQRY, &mut number)?;
+    // SAFETY: `VT_OPENQRY` writes one `int`.
+    unsafe { ffi::ioctl_ptr(console()?.as_raw_fd(), VT_OPENQRY, &mut number) }?;
     u16::try_from(number)
         .ok()
         .filter(|n| *n > 0)
@@ -535,7 +538,8 @@ struct VtStat {
 /// The VT on screen.
 pub fn active_vt() -> io::Result<u16> {
     let mut state = VtStat::default();
-    ffi::ioctl_ptr(console()?.as_raw_fd(), VT_GETSTATE, &mut state)?;
+    // SAFETY: `VT_GETSTATE` writes one `struct vt_stat`, which holds no pointer.
+    unsafe { ffi::ioctl_ptr(console()?.as_raw_fd(), VT_GETSTATE, &mut state) }?;
     Ok(state.active)
 }
 

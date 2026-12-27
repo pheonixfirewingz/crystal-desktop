@@ -1538,7 +1538,9 @@ pub fn read_fence(dmabuf: std::os::fd::BorrowedFd<'_>) -> io::Result<Option<Owne
         flags: DMA_BUF_SYNC_READ,
         fd: -1,
     };
-    super::ffi::ioctl_ptr(dmabuf.as_raw_fd(), EXPORT_SYNC_FILE, &mut request)?;
+    // SAFETY: `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` reads and writes one `dma_buf_export_sync_file`,
+    // which holds no pointer.
+    unsafe { super::ffi::ioctl_ptr(dmabuf.as_raw_fd(), EXPORT_SYNC_FILE, &mut request) }?;
     // SAFETY: the kernel returned a fresh sync_file descriptor.
     Ok((request.fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(request.fd) }))
 }
@@ -1564,7 +1566,9 @@ pub fn write_fence(dmabuf: std::os::fd::BorrowedFd<'_>, sync_file: OwnedFd) -> i
         fd: sync_file.as_raw_fd(),
     };
     // The kernel takes its own reference; `sync_file` closes on return.
-    super::ffi::ioctl_ptr(dmabuf.as_raw_fd(), IMPORT_SYNC_FILE, &mut request)
+    // SAFETY: `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` reads one `dma_buf_import_sync_file`, which holds
+    // no pointer.
+    unsafe { super::ffi::ioctl_ptr(dmabuf.as_raw_fd(), IMPORT_SYNC_FILE, &mut request) }
 }
 
 /// A physical device that has everything Crystal needs.

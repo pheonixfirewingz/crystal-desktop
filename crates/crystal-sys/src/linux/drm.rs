@@ -553,7 +553,9 @@ impl Card {
     /// mode and a CRTC its encoder can drive.
     pub fn outputs(&self) -> io::Result<Vec<Output>> {
         let mut resources = CardResources::default();
-        ioctl_ptr(self.fd(), GET_RESOURCES, &mut resources)?;
+        // SAFETY: `GET_RESOURCES` reads and writes one `drm_mode_card_res`; with every count 0 the
+        // kernel only fills the counts and follows no pointer.
+        unsafe { ioctl_ptr(self.fd(), GET_RESOURCES, &mut resources) }?;
         let mut crtcs = vec![0u32; resources.count_crtcs as usize];
         let mut connectors = vec![0u32; resources.count_connectors as usize];
         let mut encoders = vec![0u32; resources.count_encoders as usize];
@@ -566,7 +568,9 @@ impl Card {
             count_encoders: resources.count_encoders,
             ..CardResources::default()
         };
-        ioctl_ptr(self.fd(), GET_RESOURCES, &mut listed)?;
+        // SAFETY: `listed` is a `drm_mode_card_res` whose id pointers address vectors holding
+        // exactly the counts given, so the kernel writes at most that many ids into live memory.
+        unsafe { ioctl_ptr(self.fd(), GET_RESOURCES, &mut listed) }?;
         crtcs.truncate(listed.count_crtcs.min(resources.count_crtcs) as usize);
         connectors.truncate(listed.count_connectors.min(resources.count_connectors) as usize);
         let mut outputs = Vec::new();
@@ -584,7 +588,9 @@ impl Card {
             connector_id,
             ..GetConnector::default()
         };
-        ioctl_ptr(self.fd(), GET_CONNECTOR, &mut probe)?;
+        // SAFETY: `GET_CONNECTOR` reads and writes one `drm_mode_get_connector`; with every count
+        // 0 the kernel follows no pointer.
+        unsafe { ioctl_ptr(self.fd(), GET_CONNECTOR, &mut probe) }?;
         if probe.connection != CONNECTED || probe.count_modes == 0 {
             return Ok(None);
         }
@@ -598,7 +604,10 @@ impl Card {
             count_encoders: probe.count_encoders,
             ..GetConnector::default()
         };
-        ioctl_ptr(self.fd(), GET_CONNECTOR, &mut connector)?;
+        // SAFETY: `connector` is a `drm_mode_get_connector` whose `modes` and `encoders` point to
+        // vectors holding `count_modes` and `count_encoders` entries; the kernel writes at most
+        // that many.
+        unsafe { ioctl_ptr(self.fd(), GET_CONNECTOR, &mut connector) }?;
         // A hotplug between the two calls can change the counts; the kernel
         // then fills nothing, which the bounds below treat as absent.
         modes.truncate(connector.count_modes.min(probe.count_modes) as usize);
@@ -645,7 +654,9 @@ impl Card {
                 encoder_id: connector.encoder_id,
                 ..GetEncoder::default()
             };
-            ioctl_ptr(self.fd(), GET_ENCODER, &mut encoder)?;
+            // SAFETY: `GET_ENCODER` reads and writes one `drm_mode_get_encoder`, which holds no
+            // pointer.
+            unsafe { ioctl_ptr(self.fd(), GET_ENCODER, &mut encoder) }?;
             if encoder.crtc_id != 0 {
                 return Ok(Some(encoder.crtc_id));
             }
@@ -655,7 +666,9 @@ impl Card {
                 encoder_id,
                 ..GetEncoder::default()
             };
-            ioctl_ptr(self.fd(), GET_ENCODER, &mut encoder)?;
+            // SAFETY: `GET_ENCODER` reads and writes one `drm_mode_get_encoder`, which holds no
+            // pointer.
+            unsafe { ioctl_ptr(self.fd(), GET_ENCODER, &mut encoder) }?;
             if let Some(&crtc) = crtcs
                 .iter()
                 .enumerate()
@@ -675,10 +688,13 @@ impl Card {
             bpp: 32,
             ..CreateDumb::default()
         };
-        ioctl_ptr(self.fd(), CREATE_DUMB, &mut dumb)?;
+        // SAFETY: `CREATE_DUMB` reads and writes one `drm_mode_create_dumb`, which holds no
+        // pointer.
+        unsafe { ioctl_ptr(self.fd(), CREATE_DUMB, &mut dumb) }?;
         let release = |card: &Self| {
             let mut handle = dumb.handle;
-            let _ = ioctl_ptr(card.fd(), DESTROY_DUMB, &mut handle);
+            // SAFETY: `DESTROY_DUMB` reads one `drm_mode_destroy_dumb`, a single `u32` handle.
+            let _ = unsafe { ioctl_ptr(card.fd(), DESTROY_DUMB, &mut handle) };
         };
         let mut command = FbCommand {
             width,
@@ -689,7 +705,8 @@ impl Card {
             handle: dumb.handle,
             ..FbCommand::default()
         };
-        if let Err(error) = ioctl_ptr(self.fd(), ADD_FB, &mut command) {
+        // SAFETY: `ADD_FB` reads and writes one `drm_mode_fb_cmd`, which holds no pointer.
+        if let Err(error) = unsafe { ioctl_ptr(self.fd(), ADD_FB, &mut command) } {
             release(self);
             return Err(error);
         }
@@ -697,7 +714,9 @@ impl Card {
             handle: dumb.handle,
             ..MapDumb::default()
         };
-        let mapping = ioctl_ptr(self.fd(), MAP_DUMB, &mut map).and_then(|()| {
+        // SAFETY: `MAP_DUMB` reads and writes one `drm_mode_map_dumb`, which holds no pointer; it
+        // maps nothing itself.
+        let mapping = unsafe { ioctl_ptr(self.fd(), MAP_DUMB, &mut map) }.and_then(|()| {
             let length = usize::try_from(dumb.size)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "dumb buffer size"))?;
             Mapping::new(self.file.as_fd(), length, map.offset)
@@ -711,7 +730,8 @@ impl Card {
             }),
             Err(error) => {
                 let mut fb_id = command.fb_id;
-                let _ = ioctl_ptr(self.fd(), REMOVE_FB, &mut fb_id);
+                // SAFETY: `REMOVE_FB` reads one `u32` framebuffer id.
+                let _ = unsafe { ioctl_ptr(self.fd(), REMOVE_FB, &mut fb_id) };
                 release(self);
                 Err(error)
             }
@@ -728,13 +748,16 @@ impl Card {
         let dumb = mapping.is_some();
         drop(mapping);
         let mut fb_id = fb_id;
-        let _ = ioctl_ptr(self.fd(), REMOVE_FB, &mut fb_id);
+        // SAFETY: `REMOVE_FB` reads one `u32` framebuffer id.
+        let _ = unsafe { ioctl_ptr(self.fd(), REMOVE_FB, &mut fb_id) };
         if dumb {
             let mut handle = handle;
-            let _ = ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle);
+            // SAFETY: `DESTROY_DUMB` reads one `drm_mode_destroy_dumb`, a single `u32` handle.
+            let _ = unsafe { ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle) };
         } else {
             let mut close = GemClose { handle, pad: 0 };
-            let _ = ioctl_ptr(self.fd(), GEM_CLOSE, &mut close);
+            // SAFETY: `GEM_CLOSE` reads one `drm_gem_close`, which holds no pointer.
+            let _ = unsafe { ioctl_ptr(self.fd(), GEM_CLOSE, &mut close) };
         }
     }
 
@@ -754,7 +777,9 @@ impl Card {
             fd: fd.as_raw_fd(),
             ..PrimeHandle::default()
         };
-        ioctl_ptr(self.fd(), PRIME_FD_TO_HANDLE, &mut prime)?;
+        // SAFETY: `PRIME_FD_TO_HANDLE` reads and writes one `drm_prime_handle`, which holds no
+        // pointer.
+        unsafe { ioctl_ptr(self.fd(), PRIME_FD_TO_HANDLE, &mut prime) }?;
         let mut command = FbCommand2 {
             width: dmabuf.width,
             height: dmabuf.height,
@@ -766,12 +791,14 @@ impl Card {
         command.pitches[0] = stride;
         command.offsets[0] = offset;
         command.modifier[0] = dmabuf.modifier;
-        if let Err(error) = ioctl_ptr(self.fd(), ADD_FB2, &mut command) {
+        // SAFETY: `ADD_FB2` reads and writes one `drm_mode_fb_cmd2`, which holds no pointer.
+        if let Err(error) = unsafe { ioctl_ptr(self.fd(), ADD_FB2, &mut command) } {
             let mut close = GemClose {
                 handle: prime.handle,
                 pad: 0,
             };
-            let _ = ioctl_ptr(self.fd(), GEM_CLOSE, &mut close);
+            // SAFETY: `GEM_CLOSE` reads one `drm_gem_close`, which holds no pointer.
+            let _ = unsafe { ioctl_ptr(self.fd(), GEM_CLOSE, &mut close) };
             return Err(error);
         }
         Ok(Framebuffer {
@@ -789,7 +816,9 @@ impl Card {
             crtc_id: output.crtc,
             ..ModeCrtc::default()
         };
-        ioctl_ptr(self.fd(), GET_CRTC, &mut crtc)?;
+        // SAFETY: `GET_CRTC` reads and writes one `drm_mode_crtc`; `set_connectors` is null and
+        // `count_connectors` 0, so the kernel follows no pointer.
+        unsafe { ioctl_ptr(self.fd(), GET_CRTC, &mut crtc) }?;
         Ok(crtc.gamma_size.min(MAX_GAMMA_SIZE))
     }
 
@@ -809,7 +838,9 @@ impl Card {
             green: green.as_mut_ptr() as u64,
             blue: blue.as_mut_ptr() as u64,
         };
-        ioctl_ptr(self.fd(), GET_GAMMA, &mut lut)?;
+        // SAFETY: `lut` is a `drm_mode_crtc_lut` whose three channel pointers address vectors of
+        // `gamma_size` entries each, which the kernel fills.
+        unsafe { ioctl_ptr(self.fd(), GET_GAMMA, &mut lut) }?;
         Ok(channels)
     }
 
@@ -838,7 +869,9 @@ impl Card {
             green: green.as_ptr() as u64,
             blue: blue.as_ptr() as u64,
         };
-        ioctl_ptr(self.fd(), SET_GAMMA, &mut lut)
+        // SAFETY: `lut` is a `drm_mode_crtc_lut` whose three channel pointers address slices of
+        // `gamma_size` entries each (checked above); the kernel only reads them.
+        unsafe { ioctl_ptr(self.fd(), SET_GAMMA, &mut lut) }
     }
 
     fn object_properties(&self, obj_id: u32, obj_type: u32) -> io::Result<Vec<(u32, u64)>> {
@@ -847,7 +880,9 @@ impl Card {
             obj_type,
             ..ObjGetProperties::default()
         };
-        ioctl_ptr(self.fd(), OBJ_GET_PROPERTIES, &mut probe)?;
+        // SAFETY: `OBJ_GET_PROPERTIES` reads and writes one `drm_mode_obj_get_properties`; with
+        // `count_props` 0 the kernel follows no pointer.
+        unsafe { ioctl_ptr(self.fd(), OBJ_GET_PROPERTIES, &mut probe) }?;
         let count = probe.count_props.min(256) as usize;
         let mut ids = vec![0u32; count];
         let mut values = vec![0u64; count];
@@ -858,7 +893,9 @@ impl Card {
             obj_id,
             obj_type,
         };
-        ioctl_ptr(self.fd(), OBJ_GET_PROPERTIES, &mut listed)?;
+        // SAFETY: `listed` is a `drm_mode_obj_get_properties` whose `props` and `prop_values`
+        // point to vectors of `count_props` entries; the kernel writes at most that many.
+        unsafe { ioctl_ptr(self.fd(), OBJ_GET_PROPERTIES, &mut listed) }?;
         let filled = (listed.count_props as usize).min(count);
         Ok(ids.into_iter().zip(values).take(filled).collect())
     }
@@ -879,7 +916,9 @@ impl Card {
                 prop_id: id,
                 ..GetProperty::default()
             };
-            ioctl_ptr(self.fd(), GET_PROPERTY, &mut probe)?;
+            // SAFETY: `GET_PROPERTY` reads and writes one `drm_mode_get_property`; with both
+            // counts 0 the kernel follows no pointer.
+            unsafe { ioctl_ptr(self.fd(), GET_PROPERTY, &mut probe) }?;
             let length = probe.name.iter().position(|&byte| byte == 0).unwrap_or(32);
             if &probe.name[..length] != name.as_bytes() {
                 continue;
@@ -904,7 +943,10 @@ impl Card {
                     count_enum_blobs: count as u32,
                     ..GetProperty::default()
                 };
-                ioctl_ptr(self.fd(), GET_PROPERTY, &mut listed)?;
+                // SAFETY: `listed` is a `drm_mode_get_property` whose `values` and `enum_blobs`
+                // point to vectors of `count_values` and `count_enum_blobs` entries; the kernel
+                // writes at most that many.
+                unsafe { ioctl_ptr(self.fd(), GET_PROPERTY, &mut listed) }?;
                 let filled = (listed.count_enum_blobs as usize).min(count);
                 enums = entries[..filled]
                     .iter()
@@ -924,7 +966,9 @@ impl Card {
                     count_values: 2,
                     ..GetProperty::default()
                 };
-                ioctl_ptr(self.fd(), GET_PROPERTY, &mut listed)?;
+                // SAFETY: `listed` is a `drm_mode_get_property` whose `values` points to an array
+                // of `count_values` (2) entries and whose enum count is 0.
+                unsafe { ioctl_ptr(self.fd(), GET_PROPERTY, &mut listed) }?;
                 range = Some((values[0], values[1]));
             }
             return Ok(Some(Property {
@@ -944,7 +988,9 @@ impl Card {
             obj_id: output.connector,
             obj_type: OBJECT_CONNECTOR,
         };
-        ioctl_ptr(self.fd(), OBJ_SET_PROPERTY, &mut request)
+        // SAFETY: `OBJ_SET_PROPERTY` reads one `drm_mode_obj_set_property`, which holds no
+        // pointer.
+        unsafe { ioctl_ptr(self.fd(), OBJ_SET_PROPERTY, &mut request) }
     }
 
     /// The CRTC can apply a colour matrix ([`Self::set_color_matrix`]).
@@ -976,7 +1022,9 @@ impl Card {
                 obj_id: output.crtc,
                 obj_type: OBJECT_CRTC,
             };
-            ioctl_ptr(self.fd(), OBJ_SET_PROPERTY, &mut request)
+            // SAFETY: `OBJ_SET_PROPERTY` reads one `drm_mode_obj_set_property`, which holds no
+            // pointer.
+            unsafe { ioctl_ptr(self.fd(), OBJ_SET_PROPERTY, &mut request) }
         };
         let Some(matrix) = matrix else {
             return set(0);
@@ -992,10 +1040,13 @@ impl Card {
             length: std::mem::size_of_val(&blob) as u32,
             blob_id: 0,
         };
-        ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create)?;
+        // SAFETY: `create` is a `drm_mode_create_blob` whose `data` points to `blob`, live for
+        // this call and `length` bytes long; the kernel copies it.
+        unsafe { ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create) }?;
         let result = set(u64::from(create.blob_id));
         // The CRTC state keeps its own reference.
-        let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id);
+        // SAFETY: `DESTROY_PROP_BLOB` reads one `drm_mode_destroy_blob`, a single `u32` blob id.
+        let _ = unsafe { ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id) };
         result
     }
 
@@ -1016,7 +1067,9 @@ impl Card {
             blob_id,
             ..GetBlob::default()
         };
-        ioctl_ptr(self.fd(), GET_PROP_BLOB, &mut probe)?;
+        // SAFETY: `GET_PROP_BLOB` reads and writes one `drm_mode_get_blob`; with `length` 0 the
+        // kernel follows no pointer.
+        unsafe { ioctl_ptr(self.fd(), GET_PROP_BLOB, &mut probe) }?;
         let length = probe.length.min(limit);
         let mut data = vec![0u8; length as usize];
         let mut read = GetBlob {
@@ -1024,7 +1077,9 @@ impl Card {
             length,
             data: data.as_mut_ptr() as u64,
         };
-        ioctl_ptr(self.fd(), GET_PROP_BLOB, &mut read)?;
+        // SAFETY: `read` is a `drm_mode_get_blob` whose `data` points to a vector of `length`
+        // bytes; the kernel writes at most that many.
+        unsafe { ioctl_ptr(self.fd(), GET_PROP_BLOB, &mut read) }?;
         data.truncate(read.length.min(length) as usize);
         Ok(Some(data))
     }
@@ -1076,7 +1131,9 @@ impl Card {
         let Some(metadata) = metadata else {
             if hdr.value != 0 {
                 self.set_connector_property(output, hdr.id, 0)?;
-                let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut (hdr.value as u32));
+                // SAFETY: `DESTROY_PROP_BLOB` reads one `drm_mode_destroy_blob`, a single `u32`
+                // blob id.
+                let _ = unsafe { ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut (hdr.value as u32)) };
             }
             if let Some(default) = enum_value("Default") {
                 self.set_connector_property(output, colorspace.id, default)?;
@@ -1110,7 +1167,9 @@ impl Card {
             length: std::mem::size_of::<HdrOutputMetadata>() as u32,
             blob_id: 0,
         };
-        ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create)?;
+        // SAFETY: `create` is a `drm_mode_create_blob` whose `data` points to `blob`, live for
+        // this call and `length` bytes long; the kernel copies it.
+        unsafe { ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create) }?;
         let result = (|| {
             self.set_connector_property(output, hdr.id, u64::from(create.blob_id))?;
             self.set_connector_property(output, colorspace.id, bt2020)?;
@@ -1131,11 +1190,15 @@ impl Card {
             Ok(())
         })();
         if hdr.value != 0 && hdr.value != u64::from(create.blob_id) {
-            let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut (hdr.value as u32));
+            // SAFETY: `DESTROY_PROP_BLOB` reads one `drm_mode_destroy_blob`, a single `u32` blob
+            // id.
+            let _ = unsafe { ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut (hdr.value as u32)) };
         }
         if result.is_err() {
             let _ = self.set_connector_property(output, hdr.id, 0);
-            let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id);
+            // SAFETY: `DESTROY_PROP_BLOB` reads one `drm_mode_destroy_blob`, a single `u32` blob
+            // id.
+            let _ = unsafe { ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id) };
         }
         result
     }
@@ -1151,7 +1214,8 @@ impl Card {
             capability,
             value: 0,
         };
-        ioctl_ptr(self.fd(), GET_CAP, &mut request).ok()?;
+        // SAFETY: `GET_CAP` reads and writes one `drm_get_cap`, which holds no pointer.
+        unsafe { ioctl_ptr(self.fd(), GET_CAP, &mut request) }.ok()?;
         Some(request.value)
     }
 
@@ -1171,12 +1235,16 @@ impl Card {
             bpp: 32,
             ..CreateDumb::default()
         };
-        ioctl_ptr(self.fd(), CREATE_DUMB, &mut dumb)?;
+        // SAFETY: `CREATE_DUMB` reads and writes one `drm_mode_create_dumb`, which holds no
+        // pointer.
+        unsafe { ioctl_ptr(self.fd(), CREATE_DUMB, &mut dumb) }?;
         let mut map = MapDumb {
             handle: dumb.handle,
             ..MapDumb::default()
         };
-        let mapping = ioctl_ptr(self.fd(), MAP_DUMB, &mut map).and_then(|()| {
+        // SAFETY: `MAP_DUMB` reads and writes one `drm_mode_map_dumb`, which holds no pointer; it
+        // maps nothing itself.
+        let mapping = unsafe { ioctl_ptr(self.fd(), MAP_DUMB, &mut map) }.and_then(|()| {
             let length = usize::try_from(dumb.size)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "dumb buffer size"))?;
             Mapping::new(self.file.as_fd(), length, map.offset)
@@ -1194,7 +1262,8 @@ impl Card {
             }
             Err(error) => {
                 let mut handle = dumb.handle;
-                let _ = ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle);
+                // SAFETY: `DESTROY_DUMB` reads one `drm_mode_destroy_dumb`, a single `u32` handle.
+                let _ = unsafe { ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle) };
                 Err(error)
             }
         }
@@ -1206,7 +1275,8 @@ impl Card {
         } = cursor;
         drop(mapping);
         let mut handle = handle;
-        let _ = ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle);
+        // SAFETY: `DESTROY_DUMB` reads one `drm_mode_destroy_dumb`, a single `u32` handle.
+        let _ = unsafe { ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle) };
     }
 
     /// Shows `cursor` on the cursor plane of `output`, or hides the plane.
@@ -1222,7 +1292,8 @@ impl Card {
             request.height = cursor.height;
             request.handle = cursor.handle;
         }
-        ioctl_ptr(self.fd(), MODE_CURSOR, &mut request)
+        // SAFETY: `MODE_CURSOR` reads one `drm_mode_cursor`, which holds no pointer.
+        unsafe { ioctl_ptr(self.fd(), MODE_CURSOR, &mut request) }
     }
 
     /// Moves the cursor plane's top-left corner to `(x, y)` on `output`.
@@ -1235,7 +1306,8 @@ impl Card {
             y,
             ..ModeCursor::default()
         };
-        ioctl_ptr(self.fd(), MODE_CURSOR, &mut request)
+        // SAFETY: `MODE_CURSOR` reads one `drm_mode_cursor`, which holds no pointer.
+        unsafe { ioctl_ptr(self.fd(), MODE_CURSOR, &mut request) }
     }
 
     /// Scans out `framebuffer` on `output`, or disables the CRTC (powering
@@ -1257,7 +1329,9 @@ impl Card {
                 ..ModeCrtc::default()
             },
         };
-        ioctl_ptr(self.fd(), SET_CRTC, &mut request)
+        // SAFETY: `request` is a `drm_mode_crtc` whose `set_connectors` is null with count 0, or
+        // points to `connector`, one live `u32`, with count 1.
+        unsafe { ioctl_ptr(self.fd(), SET_CRTC, &mut request) }
     }
 
     /// Queues `framebuffer` for the next vblank. Completion arrives as a
@@ -1285,7 +1359,9 @@ impl Card {
             flags,
             ..PageFlip::default()
         };
-        ioctl_ptr(self.fd(), PAGE_FLIP, &mut request)
+        // SAFETY: `PAGE_FLIP` reads one `drm_mode_crtc_page_flip`; `user_data` is a number the
+        // kernel only echoes back, never dereferenced.
+        unsafe { ioctl_ptr(self.fd(), PAGE_FLIP, &mut request) }
     }
 
     /// Runs `body` with a client capability on. The rest of the driver
@@ -1297,7 +1373,9 @@ impl Card {
     ) -> io::Result<T> {
         let set = |value| {
             let mut request = GetCap { capability, value };
-            ioctl_ptr(self.fd(), SET_CLIENT_CAP, &mut request)
+            // SAFETY: `SET_CLIENT_CAP` reads one `drm_set_client_cap`, which holds no pointer
+            // (`GetCap` has the same layout).
+            unsafe { ioctl_ptr(self.fd(), SET_CLIENT_CAP, &mut request) }
         };
         set(1)?;
         let result = body();
@@ -1310,27 +1388,35 @@ impl Card {
     pub fn scanout_formats(&self, output: &Output) -> io::Result<Vec<(u32, u64)>> {
         self.with_client_cap(CLIENT_CAP_UNIVERSAL_PLANES, || {
             let mut resources = CardResources::default();
-            ioctl_ptr(self.fd(), GET_RESOURCES, &mut resources)?;
+            // SAFETY: `GET_RESOURCES` reads and writes one `drm_mode_card_res`; with every count 0
+            // the kernel only fills the counts and follows no pointer.
+            unsafe { ioctl_ptr(self.fd(), GET_RESOURCES, &mut resources) }?;
             let mut crtcs = vec![0u32; resources.count_crtcs as usize];
             let mut listed = CardResources {
                 crtc_ids: crtcs.as_mut_ptr() as u64,
                 count_crtcs: resources.count_crtcs,
                 ..CardResources::default()
             };
-            ioctl_ptr(self.fd(), GET_RESOURCES, &mut listed)?;
+            // SAFETY: `listed` is a `drm_mode_card_res` whose `crtc_ids` points to a vector of
+            // `count_crtcs` entries; every other count is 0.
+            unsafe { ioctl_ptr(self.fd(), GET_RESOURCES, &mut listed) }?;
             let crtc_bit = crtcs
                 .iter()
                 .position(|&crtc| crtc == output.crtc)
                 .filter(|&index| index < 32)
                 .map_or(0, |index| 1u32 << index);
             let mut probe = PlaneResources::default();
-            ioctl_ptr(self.fd(), GET_PLANE_RESOURCES, &mut probe)?;
+            // SAFETY: `GET_PLANE_RESOURCES` reads and writes one `drm_mode_get_plane_res`; with
+            // `count_planes` 0 the kernel follows no pointer.
+            unsafe { ioctl_ptr(self.fd(), GET_PLANE_RESOURCES, &mut probe) }?;
             let mut planes = vec![0u32; probe.count_planes as usize];
             let mut listed = PlaneResources {
                 plane_ids: planes.as_mut_ptr() as u64,
                 count_planes: probe.count_planes,
             };
-            ioctl_ptr(self.fd(), GET_PLANE_RESOURCES, &mut listed)?;
+            // SAFETY: `listed` is a `drm_mode_get_plane_res` whose `plane_ids` points to a vector
+            // of `count_planes` entries; the kernel writes at most that many.
+            unsafe { ioctl_ptr(self.fd(), GET_PLANE_RESOURCES, &mut listed) }?;
             planes.truncate(listed.count_planes.min(probe.count_planes) as usize);
             let mut primary = None;
             for plane_id in planes {
@@ -1338,7 +1424,9 @@ impl Card {
                     plane_id,
                     ..GetPlane::default()
                 };
-                ioctl_ptr(self.fd(), GET_PLANE, &mut plane)?;
+                // SAFETY: `GET_PLANE` reads and writes one `drm_mode_get_plane`; with
+                // `count_format_types` 0 the kernel follows no pointer.
+                unsafe { ioctl_ptr(self.fd(), GET_PLANE, &mut plane) }?;
                 let kind = self.object_property(plane_id, OBJECT_PLANE, "type")?;
                 if kind.is_none_or(|kind| kind.value != PLANE_TYPE_PRIMARY) {
                     continue;
@@ -1385,7 +1473,9 @@ impl Card {
                 length: std::mem::size_of::<ModeInfo>() as u32,
                 blob_id: 0,
             };
-            ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create)?;
+            // SAFETY: `create` is a `drm_mode_create_blob` whose `data` points to `mode`, live for
+            // this call and `length` bytes long; the kernel copies it.
+            unsafe { ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create) }?;
             let (object, count) = (output.crtc, 1u32);
             let value = u64::from(create.blob_id);
             // Without `ALLOW_MODESET` the kernel refuses a change that
@@ -1398,9 +1488,13 @@ impl Card {
                 prop_values: (&raw const value) as u64,
                 ..Atomic::default()
             };
-            let result = ioctl_ptr(self.fd(), ATOMIC, &mut request);
+            // SAFETY: `request` is a `drm_mode_atomic` with one object and one property: each
+            // array pointer addresses one live local of the matching type.
+            let result = unsafe { ioctl_ptr(self.fd(), ATOMIC, &mut request) };
             // The CRTC state keeps its own reference.
-            let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id);
+            // SAFETY: `DESTROY_PROP_BLOB` reads one `drm_mode_destroy_blob`, a single `u32` blob
+            // id.
+            let _ = unsafe { ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id) };
             result
         })?;
         output.mode = mode;
@@ -1459,7 +1553,8 @@ impl Card {
     /// Acquires or drops DRM master. Dropping lets another session (or the
     /// text console) drive the display while Crystal's VT is inactive.
     pub fn set_master(&self, master: bool) -> io::Result<()> {
-        ffi::ioctl_int(self.fd(), if master { SET_MASTER } else { DROP_MASTER }, 0)
+        // SAFETY: `SET_MASTER` and `DROP_MASTER` take no argument; the kernel ignores the 0.
+        unsafe { ffi::ioctl_int(self.fd(), if master { SET_MASTER } else { DROP_MASTER }, 0) }
     }
 
     pub fn save_crtc(&self, output: &Output) -> io::Result<CrtcState> {
@@ -1467,7 +1562,9 @@ impl Card {
             crtc_id: output.crtc,
             ..ModeCrtc::default()
         };
-        ioctl_ptr(self.fd(), GET_CRTC, &mut crtc)?;
+        // SAFETY: `GET_CRTC` reads and writes one `drm_mode_crtc`; `set_connectors` is null and
+        // `count_connectors` 0, so the kernel follows no pointer.
+        unsafe { ioctl_ptr(self.fd(), GET_CRTC, &mut crtc) }?;
         Ok(CrtcState {
             crtc,
             connector: output.connector,
@@ -1487,7 +1584,9 @@ impl Card {
             mode: state.crtc.mode,
             ..ModeCrtc::default()
         };
-        ioctl_ptr(self.fd(), SET_CRTC, &mut request)
+        // SAFETY: `request` is a `drm_mode_crtc` whose `set_connectors` points to `connector`, one
+        // live `u32`, and `count_connectors` is at most 1.
+        unsafe { ioctl_ptr(self.fd(), SET_CRTC, &mut request) }
     }
 }
 
@@ -1590,7 +1689,8 @@ impl SyncobjDevice {
             capability: CAP_SYNCOBJ_TIMELINE,
             value: 0,
         };
-        ioctl_ptr(file.as_raw_fd(), GET_CAP, &mut cap)?;
+        // SAFETY: `GET_CAP` reads and writes one `drm_get_cap`, which holds no pointer.
+        unsafe { ioctl_ptr(file.as_raw_fd(), GET_CAP, &mut cap) }?;
         if cap.value == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1611,7 +1711,9 @@ impl SyncobjDevice {
             pad: 0,
             point: 0,
         };
-        ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_FD_TO_HANDLE, &mut req)?;
+        // SAFETY: `SYNCOBJ_FD_TO_HANDLE` reads and writes one `drm_syncobj_handle`, which holds no
+        // pointer.
+        unsafe { ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_FD_TO_HANDLE, &mut req) }?;
         Ok(SyncobjTimeline {
             device: Arc::clone(&self.file),
             handle: req.handle,
@@ -1625,7 +1727,9 @@ impl SyncobjDevice {
             handle: 0,
             flags: 0,
         };
-        ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_CREATE, &mut create)?;
+        // SAFETY: `SYNCOBJ_CREATE` reads and writes one `drm_syncobj_create`, which holds no
+        // pointer.
+        unsafe { ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_CREATE, &mut create) }?;
         let timeline = SyncobjTimeline {
             device: Arc::clone(&self.file),
             handle: create.handle,
@@ -1637,7 +1741,9 @@ impl SyncobjDevice {
             pad: 0,
             point: 0,
         };
-        ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_HANDLE_TO_FD, &mut export)?;
+        // SAFETY: `SYNCOBJ_HANDLE_TO_FD` reads and writes one `drm_syncobj_handle`, which holds no
+        // pointer.
+        unsafe { ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_HANDLE_TO_FD, &mut export) }?;
         // SAFETY: the kernel returned a fresh syncobj file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(export.fd) };
         Ok((timeline, fd))
@@ -1654,7 +1760,9 @@ impl SyncobjTimeline {
             handle: 0,
             flags: 0,
         };
-        ioctl_ptr(fd, SYNCOBJ_CREATE, &mut create)?;
+        // SAFETY: `SYNCOBJ_CREATE` reads and writes one `drm_syncobj_create`, which holds no
+        // pointer.
+        unsafe { ioctl_ptr(fd, SYNCOBJ_CREATE, &mut create) }?;
         let tmp = SyncobjTimeline {
             device: Arc::clone(&self.device),
             handle: create.handle,
@@ -1668,7 +1776,8 @@ impl SyncobjTimeline {
                 flags: 0,
                 pad: 0,
             };
-            ioctl_ptr(fd, SYNCOBJ_TRANSFER, &mut xfer)
+            // SAFETY: `SYNCOBJ_TRANSFER` reads one `drm_syncobj_transfer`, which holds no pointer.
+            unsafe { ioctl_ptr(fd, SYNCOBJ_TRANSFER, &mut xfer) }
         };
         if let Err(err) = transfer_once() {
             // If the client has not materialized the timeline point yet, wait
@@ -1694,7 +1803,9 @@ impl SyncobjTimeline {
             pad: 0,
             point: 0,
         };
-        match ioctl_ptr(fd, SYNCOBJ_HANDLE_TO_FD, &mut export) {
+        // SAFETY: `SYNCOBJ_HANDLE_TO_FD` reads and writes one `drm_syncobj_handle`, which holds no
+        // pointer.
+        match unsafe { ioctl_ptr(fd, SYNCOBJ_HANDLE_TO_FD, &mut export) } {
             Ok(()) if export.fd >= 0 => {
                 // SAFETY: the kernel returned a fresh sync_file descriptor.
                 Ok(Some(unsafe { OwnedFd::from_raw_fd(export.fd) }))
@@ -1715,7 +1826,9 @@ impl SyncobjTimeline {
             count_handles: 1,
             flags: 0,
         };
-        ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_TIMELINE_SIGNAL, &mut req)
+        // SAFETY: `req` is a `drm_syncobj_timeline_array` whose `handles` and `points` each point
+        // to one live local, matching `count_handles` 1.
+        unsafe { ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_TIMELINE_SIGNAL, &mut req) }
     }
 
     /// Waits up to `timeout_ns` (relative) for `point` on this timeline.
@@ -1748,7 +1861,9 @@ impl SyncobjTimeline {
             pad: 0,
             deadline_nsec: 0,
         };
-        ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_TIMELINE_WAIT, &mut req)
+        // SAFETY: `req` is a `drm_syncobj_timeline_wait` whose `handles` and `points` each point
+        // to one live local, matching `count_handles` 1.
+        unsafe { ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_TIMELINE_WAIT, &mut req) }
     }
 }
 
@@ -1758,7 +1873,8 @@ impl Drop for SyncobjTimeline {
             handle: self.handle,
             pad: 0,
         };
-        let _ = ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_DESTROY, &mut req);
+        // SAFETY: `SYNCOBJ_DESTROY` reads one `drm_syncobj_destroy`, which holds no pointer.
+        let _ = unsafe { ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_DESTROY, &mut req) };
     }
 }
 

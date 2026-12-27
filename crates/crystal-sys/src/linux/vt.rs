@@ -93,7 +93,8 @@ impl Console {
         // fstat on a `/dev/tty` descriptor reports `/dev/tty` itself (5:0),
         // so ask the kernel for the terminal it stands for.
         let mut device = 0u32;
-        ffi::ioctl_ptr(file.as_raw_fd(), TIOCGDEV, &mut device)?;
+        // SAFETY: `TIOCGDEV` writes one `unsigned int`.
+        unsafe { ffi::ioctl_ptr(file.as_raw_fd(), TIOCGDEV, &mut device) }?;
         let (major, minor) = split_device(device);
         if major != TTY_MAJOR || !(1..=63).contains(&minor) {
             return Err(io::Error::new(
@@ -117,30 +118,37 @@ impl Console {
         let fd = self.file.as_raw_fd();
         if self.saved_keyboard_mode.is_none() {
             let mut mode = 0i32;
-            ffi::ioctl_ptr(fd, KDGKBMODE, &mut mode)?;
+            // SAFETY: `KDGKBMODE` writes one `int`.
+            unsafe { ffi::ioctl_ptr(fd, KDGKBMODE, &mut mode) }?;
             self.saved_keyboard_mode = Some(mode);
         }
-        ffi::ioctl_int(fd, KDSKBMODE, K_OFF)?;
-        ffi::ioctl_int(fd, KDSETMODE, KD_GRAPHICS)?;
+        // SAFETY: `KDSKBMODE` takes the mode by value.
+        unsafe { ffi::ioctl_int(fd, KDSKBMODE, K_OFF) }?;
+        // SAFETY: `KDSETMODE` takes the mode by value.
+        unsafe { ffi::ioctl_int(fd, KDSETMODE, KD_GRAPHICS) }?;
         let mut mode = VtMode {
             mode: VT_PROCESS,
             relsig: SIGUSR1,
             acqsig: SIGUSR2,
             ..VtMode::default()
         };
-        ffi::ioctl_ptr(fd, VT_SETMODE, &mut mode)
+        // SAFETY: `VT_SETMODE` reads one `struct vt_mode`, which holds no pointer.
+        unsafe { ffi::ioctl_ptr(fd, VT_SETMODE, &mut mode) }
     }
 
     pub fn acknowledge_release(&self) -> io::Result<()> {
-        ffi::ioctl_int(self.file.as_raw_fd(), VT_RELDISP, 1)
+        // SAFETY: `VT_RELDISP` takes its argument by value.
+        unsafe { ffi::ioctl_int(self.file.as_raw_fd(), VT_RELDISP, 1) }
     }
 
     pub fn acknowledge_acquire(&self) -> io::Result<()> {
-        ffi::ioctl_int(self.file.as_raw_fd(), VT_RELDISP, VT_ACKACQ)
+        // SAFETY: `VT_RELDISP` takes its argument by value.
+        unsafe { ffi::ioctl_int(self.file.as_raw_fd(), VT_RELDISP, VT_ACKACQ) }
     }
 
     pub fn switch_to(&self, number: u16) -> io::Result<()> {
-        ffi::ioctl_int(self.file.as_raw_fd(), VT_ACTIVATE, usize::from(number))
+        // SAFETY: `VT_ACTIVATE` takes the VT number by value.
+        unsafe { ffi::ioctl_int(self.file.as_raw_fd(), VT_ACTIVATE, usize::from(number)) }
     }
 
     /// Leaves the VT in `KD_GRAPHICS` when dropped (while still restoring
@@ -159,12 +167,15 @@ impl Console {
             mode: VT_AUTO,
             ..VtMode::default()
         };
-        let _ = ffi::ioctl_ptr(fd, VT_SETMODE, &mut mode);
+        // SAFETY: `VT_SETMODE` reads one `struct vt_mode`, which holds no pointer.
+        let _ = unsafe { ffi::ioctl_ptr(fd, VT_SETMODE, &mut mode) };
         if !self.keep_graphics {
-            let _ = ffi::ioctl_int(fd, KDSETMODE, KD_TEXT);
+            // SAFETY: `KDSETMODE` takes the mode by value.
+            let _ = unsafe { ffi::ioctl_int(fd, KDSETMODE, KD_TEXT) };
         }
         if let Some(saved) = self.saved_keyboard_mode.take() {
-            let _ = ffi::ioctl_int(fd, KDSKBMODE, saved as usize);
+            // SAFETY: `KDSKBMODE` takes the mode by value.
+            let _ = unsafe { ffi::ioctl_int(fd, KDSKBMODE, saved as usize) };
         }
     }
 }

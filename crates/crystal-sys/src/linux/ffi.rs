@@ -924,15 +924,27 @@ pub const IOC_WRITE: usize = 1;
 pub const IOC_READ: usize = 2;
 
 /// Issues one ioctl whose argument is a pointer to `value`.
-pub fn ioctl_ptr<T>(fd: i32, request: usize, value: &mut T) -> io::Result<()> {
-    // SAFETY: `value` is a live, exclusively borrowed object of the type the
-    // request encodes; the kernel reads or writes at most its size.
+///
+/// # Safety
+///
+/// `request` must be one whose argument is a `T`: the kernel reads or writes
+/// at most `size_of::<T>()` bytes through the pointer. Any pointer or length
+/// the kernel follows inside `value` must address live memory of that
+/// length, writable when the request writes through it.
+pub unsafe fn ioctl_ptr<T>(fd: i32, request: usize, value: &mut T) -> io::Result<()> {
+    // SAFETY: the caller guarantees that `request` takes a `T` and that every
+    // pointer inside it is valid; `value` is live and exclusively borrowed.
     unsafe { ioctl_raw(fd, request, std::ptr::from_mut(value) as usize) }.map(|_| ())
 }
 
 /// Issues one ioctl whose argument is a plain integer.
-pub fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()> {
-    // SAFETY: the request takes an integer argument by value.
+///
+/// # Safety
+///
+/// `request` must take its argument by value (or ignore it), never as an
+/// address the kernel reads or writes.
+pub unsafe fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()> {
+    // SAFETY: the caller guarantees the request takes an integer by value.
     unsafe { ioctl_raw(fd, request, value) }.map(|_| ())
 }
 

@@ -63,7 +63,8 @@ pub fn open_seat_device(path: &Path) -> io::Result<OwnedFd> {
 /// Revokes the evdev open file behind `fd` (`EVIOCREVOKE`): every
 /// descriptor of it, in any process, reads nothing more.
 pub fn revoke_device(fd: BorrowedFd<'_>) -> io::Result<()> {
-    ffi::ioctl_int(fd.as_raw_fd(), EVIOCREVOKE, 0)
+    // SAFETY: `EVIOCREVOKE` takes its argument (which must be 0) by value.
+    unsafe { ffi::ioctl_int(fd.as_raw_fd(), EVIOCREVOKE, 0) }
 }
 
 #[repr(C)]
@@ -150,7 +151,9 @@ impl InputDevice {
 
     pub fn abs_range(&self, axis: u16) -> Option<AbsRange> {
         let mut info = AbsInfo::default();
-        if axis > 0x3f || ffi::ioctl_ptr(self.file.as_raw_fd(), eviocgabs(axis), &mut info).is_err()
+        // SAFETY: `EVIOCGABS` writes one `input_absinfo`, which holds no pointer.
+        if axis > 0x3f
+            || unsafe { ffi::ioctl_ptr(self.file.as_raw_fd(), eviocgabs(axis), &mut info) }.is_err()
         {
             return None;
         }
@@ -164,7 +167,8 @@ impl InputDevice {
     /// Takes (or releases) exclusive delivery so the text console and other
     /// readers stop seeing this device's events.
     pub fn grab(&self, exclusive: bool) -> io::Result<()> {
-        ffi::ioctl_int(self.file.as_raw_fd(), EVIOCGRAB, usize::from(exclusive))
+        // SAFETY: `EVIOCGRAB` takes its argument (grab or release) by value.
+        unsafe { ffi::ioctl_int(self.file.as_raw_fd(), EVIOCGRAB, usize::from(exclusive)) }
     }
 
     /// Updates keyboard indicator LEDs (Caps Lock, Num Lock, Scroll Lock) on
