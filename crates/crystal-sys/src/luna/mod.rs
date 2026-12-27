@@ -114,6 +114,10 @@ pub mod fs {
         luna_gap!("change a file's owner")
     }
 
+    pub fn open_regular(path: &std::path::Path, max: u64) -> std::io::Result<std::fs::File> {
+        luna_gap!("opening a regular file without following a final symbolic link or blocking on a FIFO")
+    }
+
     pub fn fd_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
         let _ = fd;
         luna_gap!("resolving an open file handle to its filesystem path")

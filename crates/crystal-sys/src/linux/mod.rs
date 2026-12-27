@@ -496,6 +496,30 @@ pub mod fs {
         Ok(resolved)
     }
 
+    pub fn open_regular(path: &std::path::Path, max: u64) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: opening a FIFO or a device must not wait for a peer.
+        // O_NOFOLLOW: the last component may not be a symbolic link.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::ffi::O_NONBLOCK | super::ffi::O_NOFOLLOW | super::ffi::O_NOCTTY)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        if metadata.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "file too large",
+            ));
+        }
+        Ok(file)
+    }
+
     pub fn fd_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
         use std::os::fd::AsRawFd;
         std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))

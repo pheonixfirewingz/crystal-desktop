@@ -196,6 +196,14 @@ pub mod fs {
         }
     }
 
+    /// Opens `path` for reading only if it is a regular file of at most
+    /// `max` bytes, checked on the open file. The last component may not
+    /// be a symbolic link, and a FIFO or device fails at once instead of
+    /// blocking. For paths another process names (a notification image).
+    pub fn open_regular(path: &std::path::Path, max: u64) -> std::io::Result<File> {
+        crate::platform::fs::open_regular(path, max)
+    }
+
     /// Resolves an open file descriptor to its canonical filesystem path.
     pub fn fd_path(fd: crate::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
         crate::platform::fs::fd_path(fd)
@@ -3742,6 +3750,7 @@ mod parity {
             let _: for<'a> fn(&'a b::fs::StuckReads) -> Vec<BorrowedFd<'a>> = b::fs::StuckReads::fds;
             let _: fn(&mut b::fs::StuckReads) = b::fs::StuckReads::reap;
             let _: fn(&Path, &Path) -> io::Result<()> = b::fs::symlink;
+            let _: fn(&Path, u64) -> io::Result<File> = b::fs::open_regular;
             let _: fn(crate::fd::BorrowedFd<'_>) -> io::Result<std::path::PathBuf> = b::fs::fd_path;
             let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;
             let _: usize = b::net::MAX_RECV_FDS;

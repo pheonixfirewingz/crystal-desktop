@@ -197,28 +197,54 @@ pub fn spawn_notification_service(
     })
 }
 
-/// Who sent each notification, oldest first, so signals reach only it.
+/// Who sent each notification, oldest first, so signals reach only it and
+/// only it may replace or close it; and what files recent senders may name
+/// as images.
 #[derive(Default)]
-struct Senders(VecDeque<(u32, String)>);
+struct Senders {
+    ids: VecDeque<(u32, String)>,
+    access: VecDeque<(String, ImageAccess)>,
+}
+
+/// Senders whose [`ImageAccess`] is remembered.
+const MAX_ACCESS: usize = 32;
 
 impl Senders {
     fn remember(&mut self, id: u32, sender: &str) {
-        self.0.retain(|(other, _)| *other != id);
-        if self.0.len() == MAX_SENDERS {
-            self.0.pop_front();
+        self.ids.retain(|(other, _)| *other != id);
+        if self.ids.len() == MAX_SENDERS {
+            self.ids.pop_front();
         }
-        self.0.push_back((id, sender.to_owned()));
+        self.ids.push_back((id, sender.to_owned()));
     }
 
     fn get(&self, id: u32) -> Option<&str> {
-        self.0
+        self.ids
             .iter()
             .find(|(other, _)| *other == id)
             .map(|(_, sender)| sender.as_str())
     }
 
     fn forget(&mut self, id: u32) {
-        self.0.retain(|(other, _)| *other != id);
+        self.ids.retain(|(other, _)| *other != id);
+    }
+
+    /// Whether `sender` sent notification `id` (and it is still known).
+    fn owns(&self, id: u32, sender: &str) -> bool {
+        self.get(id) == Some(sender)
+    }
+
+    /// What `sender` may name as an image, asking the bus once per sender.
+    fn access(&mut self, bus: &mut Bus, sender: &str) -> ImageAccess {
+        if let Some((_, access)) = self.access.iter().find(|(name, _)| name == sender) {
+            return access.clone();
+        }
+        let access = ImageAccess::of_sender(bus, sender);
+        if self.access.len() == MAX_ACCESS {
+            self.access.pop_front();
+        }
+        self.access.push_back((sender.to_owned(), access.clone()));
+        access
     }
 }
 
@@ -331,15 +357,22 @@ fn handle_notification_call(
     };
     match message.member.as_str() {
         "Notify" => {
-            let Some(mut notification) = parse_notify(&message.body) else {
+            let Some((mut notification, image_path)) = parse_notify(&message.body) else {
                 invalid(bus, "Malformed Notify arguments")?;
                 return Ok(false);
             };
-            notification.id = if notification.id == 0 {
-                outbox.allocate_id()
-            } else {
-                notification.id
-            };
+            // Only the connection that sent a notification may replace
+            // it; any other `replaces_id` gets a new notification.
+            notification.id =
+                if notification.id != 0 && senders.owns(notification.id, &message.sender) {
+                    notification.id
+                } else {
+                    outbox.allocate_id()
+                };
+            if let Some(path) = image_path {
+                let access = senders.access(bus, &message.sender);
+                notification.image = image_from_path(&path, &access);
+            }
             let id = notification.id;
             let mut queued = false;
             if filter.allows(&notification.app)
@@ -358,8 +391,12 @@ fn handle_notification_call(
                 invalid(bus, "Malformed CloseNotification arguments")?;
                 return Ok(false);
             };
-            let _ = sender.send(NotificationEvent::Close { id });
             bus.reply(message, &[])?;
+            // Only the sender may close its notification.
+            if !senders.owns(id, &message.sender) {
+                return Ok(false);
+            }
+            let _ = sender.send(NotificationEvent::Close { id });
             let to = senders.get(id).map(str::to_owned);
             senders.forget(id);
             bus.signal_to(
@@ -413,8 +450,10 @@ fn bounded(text: &str, max: usize) -> String {
 /// Decodes `Notify(susssasa{sv}i)`; `id` holds `replaces_id`. `None` when
 /// the arguments are malformed. Hints are walked in place: only the ones
 /// Crystal shows are decoded, and image bytes are read straight from the
-/// body, never as one value per byte.
-fn parse_notify(body: &[u8]) -> Option<IncomingNotification> {
+/// body, never as one value per byte. The `image-path` hint is returned
+/// apart, unread: whether the sender may name that file is checked first
+/// ([`ImageAccess`]).
+fn parse_notify(body: &[u8]) -> Option<(IncomingNotification, Option<String>)> {
     let mut reader = BodyReader::new(body);
     let app = reader.string().ok()?.to_owned();
     let replaces = reader.uint().ok()?;
@@ -423,13 +462,14 @@ fn parse_notify(body: &[u8]) -> Option<IncomingNotification> {
     let text = reader.string().ok()?.to_owned();
     if reader.offset == body.len() {
         // Some minimal clients send no actions, hints, or timeout.
-        return Some(IncomingNotification {
+        let notification = IncomingNotification {
             id: replaces,
             app,
             summary,
             body: text,
             ..IncomingNotification::default()
-        });
+        };
+        return Some((notification, None));
     }
     let actions_end = array_end(&mut reader, 4)?;
     let mut actions = Vec::new();
@@ -448,6 +488,7 @@ fn parse_notify(body: &[u8]) -> Option<IncomingNotification> {
         actions,
         ..IncomingNotification::default()
     };
+    let mut image_path = None;
     let hints_end = array_end(&mut reader, 8)?;
     while reader.offset < hints_end {
         reader.offset = align_offset(reader.offset, 8);
@@ -491,8 +532,11 @@ fn parse_notify(body: &[u8]) -> Option<IncomingNotification> {
             {
                 notification.image = image_from_data(body, at);
             }
-            "image-path" | "image_path" if signature == "s" && notification.image.is_none() => {
-                notification.image = image_from_path(&text());
+            "image-path" | "image_path" if signature == "s" && image_path.is_none() => {
+                // Paths longer than this are not real image files.
+                image_path = decoded()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .filter(|path| path.len() <= 4096);
             }
             _ => {}
         }
@@ -500,7 +544,10 @@ fn parse_notify(body: &[u8]) -> Option<IncomingNotification> {
     if reader.offset != hints_end {
         return None;
     }
-    Some(notification)
+    if notification.image.is_some() {
+        image_path = None;
+    }
+    Some((notification, image_path))
 }
 
 /// Reads an array's length at the reader and returns where it ends, with
@@ -558,21 +605,137 @@ fn image_from_data(body: &[u8], at: usize) -> Option<Arc<crate::widgets::Thumbna
     )))
 }
 
-/// An `image-path` that names a PNG file of bounded size.
-fn image_from_path(path: &str) -> Option<Arc<crate::widgets::Thumbnail>> {
-    let path = path.strip_prefix("file://").unwrap_or(path);
-    let path = std::path::Path::new(path);
+/// Which files a notification sender may name in `image-path`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ImageAccess {
+    /// A host process of this user: it could read the file itself.
+    Any,
+    /// A sandboxed app: only files under the directories it shares with
+    /// the host (a Flatpak app's `~/.var/app/<id>` and
+    /// `$XDG_RUNTIME_DIR/app/<id>`).
+    Under(Vec<std::path::PathBuf>),
+    /// Unknown sender: no file at all.
+    Nothing,
+}
+
+impl ImageAccess {
+    /// What `sender` may name: its process's `/.flatpak-info` (read
+    /// through `/proc/<pid>/root`) marks a Flatpak app. A sender whose
+    /// process cannot be found or inspected gets [`ImageAccess::Nothing`].
+    fn of_sender(bus: &mut Bus, sender: &str) -> Self {
+        let pid = bus
+            .call_wait(
+                bus::DBUS,
+                "/org/freedesktop/DBus",
+                bus::DBUS,
+                "GetConnectionUnixProcessID",
+                &[Value::str(sender)],
+                Duration::from_secs(2),
+            )
+            .ok()
+            .and_then(|reply| reply.args.first().and_then(Value::as_u32));
+        let Some(pid) = pid else {
+            return Self::Nothing;
+        };
+        let info = format!("/proc/{pid}/root/.flatpak-info");
+        let info = crystal_sys::fs::open_regular(std::path::Path::new(&info), 64 * 1024)
+            .and_then(|file| {
+                let mut text = String::new();
+                (&file).take(64 * 1024).read_to_string(&mut text)?;
+                Ok(text)
+            });
+        match info {
+            Ok(info) => match flatpak_app_id(&info) {
+                Some(app) => Self::flatpak(&app),
+                None => Self::Nothing,
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::Any,
+            Err(_) => Self::Nothing,
+        }
+    }
+
+    fn flatpak(app: &str) -> Self {
+        let mut roots = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+            roots.push(std::path::Path::new(&home).join(".var/app").join(app));
+        }
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+            roots.push(std::path::Path::new(&runtime).join("app").join(app));
+        }
+        // Compared with the opened file's real path, so links in the
+        // roots themselves (`/home` to `/var/home`) are resolved too.
+        Self::Under(
+            roots
+                .into_iter()
+                .filter_map(|root| crystal_sys::fs::canonicalize(root).ok())
+                .collect(),
+        )
+    }
+
+    /// Whether the file now open at `resolved` (its real path, every link
+    /// followed) may be shown.
+    fn allows(&self, resolved: &std::path::Path) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Under(roots) => roots.iter().any(|root| resolved.starts_with(root)),
+            Self::Nothing => false,
+        }
+    }
+}
+
+/// The app id in a `.flatpak-info` file (`[Application]`, `name=`), if it
+/// is a plausible one (no path separators, not `.` or `..`).
+fn flatpak_app_id(info: &str) -> Option<String> {
+    let mut in_application = false;
+    for line in info.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_application = line == "[Application]";
+        } else if in_application && let Some(name) = line.strip_prefix("name=") {
+            let valid = !name.is_empty()
+                && name.len() <= 255
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                && !name.starts_with('.');
+            return valid.then(|| name.to_owned());
+        }
+    }
+    None
+}
+
+/// An `image-path` the sender may share ([`ImageAccess`]) that names a
+/// regular PNG file of bounded size. The file is opened without following
+/// a final link or blocking on a FIFO, and the check is made on the file
+/// actually opened, so swapping a directory for a link cannot escape.
+fn image_from_path(path: &str, access: &ImageAccess) -> Option<Arc<crate::widgets::Thumbnail>> {
+    if *access == ImageAccess::Nothing {
+        return None;
+    }
+    let path = match path.strip_prefix("file://") {
+        Some(uri) => crystal_sys::fs::path_from_bytes(crate::dnd::percent_decode(uri)?),
+        None => std::path::PathBuf::from(path),
+    };
     if !path.is_absolute()
         || !path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-        || std::fs::metadata(path)
-            .map(|meta| !meta.is_file() || meta.len() > MAX_IMAGE_FILE)
-            .unwrap_or(true)
     {
         return None;
     }
-    crate::widgets::Thumbnail::load_png(path, IMAGE_PIXELS, IMAGE_PIXELS).ok()
+    let file = crystal_sys::fs::open_regular(&path, MAX_IMAGE_FILE).ok()?;
+    let resolved = crystal_sys::fs::fd_path(file.as_fd()).ok()?;
+    if !access.allows(&resolved) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (&file).take(MAX_IMAGE_FILE).read_to_end(&mut bytes).ok()?;
+    let image = crystal_renderer::decode_png(io::Cursor::new(bytes)).ok()?;
+    Some(Arc::new(crate::widgets::Thumbnail::from_image(
+        &image,
+        IMAGE_PIXELS,
+        IMAGE_PIXELS,
+    )))
 }
 
 fn authenticate_with_fds(stream: &UnixStream, negotiate_fd: bool) -> io::Result<bool> {
@@ -828,6 +991,125 @@ mod tests {
         assert_eq!(ended.kind(), io::ErrorKind::UnexpectedEof);
     }
 
+    fn notify_body(replaces: u32, hints: Vec<(&str, Value)>) -> Vec<u8> {
+        value::encode_body(&[
+            Value::str("app"),
+            Value::U32(replaces),
+            Value::str(""),
+            Value::str("Summary"),
+            Value::str("Body"),
+            Value::Array {
+                item: "s".into(),
+                items: Vec::new(),
+            },
+            Value::properties(hints),
+            Value::I32(-1),
+        ])
+        .1
+    }
+
+    #[test]
+    fn only_the_sender_replaces_or_closes_its_notification() {
+        let (service, client) = UnixStream::pair().unwrap();
+        let mut service = Bus::for_test(service);
+        let mut client = Bus::for_test(client);
+        let mut replies = VecDeque::new();
+        let (sender, events) = std::sync::mpsc::channel();
+        let filter = NotificationFilter::default();
+        let outbox = NotificationOutbox::new().unwrap();
+        let mut senders = Senders::default();
+        let mut call = |from: &str, member: &str, body: Vec<u8>| {
+            let message = Message {
+                sender: from.into(),
+                member: member.into(),
+                ..notify_call(body)
+            };
+            handle_notification_call(
+                &mut service,
+                &message,
+                &sender,
+                &filter,
+                &outbox,
+                &mut senders,
+            )
+            .unwrap()
+        };
+        assert!(call(":1.1", "Notify", notify_body(0, Vec::new())));
+        assert_eq!(next(&mut client, &mut replies).args, [Value::U32(1)]);
+        // Another connection naming id 1 gets a new notification.
+        assert!(call(":1.2", "Notify", notify_body(1, Vec::new())));
+        assert_eq!(next(&mut client, &mut replies).args, [Value::U32(2)]);
+        // The owner replaces its own.
+        assert!(call(":1.1", "Notify", notify_body(1, Vec::new())));
+        assert_eq!(next(&mut client, &mut replies).args, [Value::U32(1)]);
+        let shown: Vec<u32> = events
+            .try_iter()
+            .map(|event| match event {
+                NotificationEvent::Show(n) => n.id,
+                NotificationEvent::Close { id } => panic!("closed {id}"),
+            })
+            .collect();
+        assert_eq!(shown, [1, 2, 1]);
+        // A stranger's close is answered but does nothing.
+        let (_, close) = value::encode_body(&[Value::U32(1)]);
+        assert!(!call(":1.2", "CloseNotification", close.clone()));
+        assert_eq!(next(&mut client, &mut replies).kind, Some(Kind::Return));
+        assert!(events.try_recv().is_err());
+        assert!(call(":1.1", "CloseNotification", close));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(NotificationEvent::Close { id: 1 })
+        ));
+    }
+
+    #[test]
+    fn flatpak_info_names_the_app() {
+        let info = "[Application]\nname=org.example.Chat\nruntime=x\n[Instance]\nname=bad\n";
+        assert_eq!(flatpak_app_id(info).as_deref(), Some("org.example.Chat"));
+        assert_eq!(flatpak_app_id("[Application]\nname=../../etc\n"), None);
+        assert_eq!(flatpak_app_id("[Instance]\nname=org.a.B\n"), None);
+    }
+
+    #[test]
+    fn image_paths_are_checked_on_the_opened_file() {
+        let dir = std::env::temp_dir().join(format!("crystal-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = dir.join("var/app/org.a.B");
+        std::fs::create_dir_all(&shared).unwrap();
+        let png = crystal_renderer::encode_png(2, 1, &[0xff00_00ff, 0xffff_0000]).unwrap();
+        let inside = shared.join("a.png");
+        std::fs::write(&inside, &png).unwrap();
+        let outside = dir.join("secret.png");
+        std::fs::write(&outside, &png).unwrap();
+        let sandboxed = ImageAccess::Under(vec![crystal_sys::fs::canonicalize(&shared).unwrap()]);
+        let path = |p: &std::path::Path| p.to_str().unwrap().to_owned();
+
+        assert!(image_from_path(&path(&inside), &sandboxed).is_some());
+        assert!(image_from_path(&format!("file://{}", path(&inside)), &sandboxed).is_some());
+        assert!(image_from_path(&path(&outside), &sandboxed).is_none());
+        assert!(image_from_path(&path(&outside), &ImageAccess::Any).is_some());
+        assert!(image_from_path(&path(&inside), &ImageAccess::Nothing).is_none());
+        // A link inside the shared directory to a file outside it.
+        let link = shared.join("link.png");
+        crystal_sys::fs::symlink(&outside, &link).unwrap();
+        assert!(image_from_path(&path(&link), &sandboxed).is_none());
+        assert!(image_from_path(&path(&link), &ImageAccess::Any).is_none());
+        // A directory link out of the shared directory.
+        crystal_sys::fs::symlink(&dir, &shared.join("up")).unwrap();
+        let escape = shared.join("up/secret.png");
+        assert!(image_from_path(&path(&escape), &sandboxed).is_none());
+        // A FIFO is refused at once instead of blocking the thread.
+        let fifo = dir.join("fifo.png");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            assert!(image_from_path(&path(&fifo), &ImageAccess::Any).is_none());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn filter_drops_blocked_apps_case_insensitively_and_is_bounded() {
         let filter = NotificationFilter::default();
@@ -887,7 +1169,7 @@ mod tests {
         ];
         let (signature, body) = value::encode_body(&args);
         assert_eq!(signature, "susssasa{sv}i");
-        let n = parse_notify(&body).unwrap();
+        let (n, _) = parse_notify(&body).unwrap();
         assert_eq!(n.summary, "Ada");
         assert_eq!(n.actions.len(), 3);
         assert!(n.has_action("inline-reply"));
