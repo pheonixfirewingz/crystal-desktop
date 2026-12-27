@@ -1395,7 +1395,8 @@ pub mod poll {
         for (slot, entry) in raw.iter_mut().zip(fds.iter()) {
             slot.fd = entry.fd.as_raw_fd();
             slot.events = if entry.readable { ffi::POLLIN } else { 0 }
-                | if entry.writable { ffi::POLLOUT } else { 0 };
+                | if entry.writable { ffi::POLLOUT } else { 0 }
+                | if entry.priority { ffi::POLLPRI } else { 0 };
         }
         // Round up so a sub-millisecond deadline sleeps instead of spinning.
         let milliseconds = timeout.map_or(-1, |timeout| {

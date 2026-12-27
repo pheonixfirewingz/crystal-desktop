@@ -1886,9 +1886,25 @@ impl Refract {
                         c.preference("caps_key", "Caps Lock"),
                         &["Caps Lock", "Escape", "Control"],
                     ),
-                    self.flag(c, "Right Alt acts as Super", "right_alt_super", true),
+                    {
+                        // Automatic keeps AltGr on layouts that type with
+                        // it (UK, German, Polish, ...).
+                        const RIGHT_ALT: [(&str, &str); 3] =
+                            [("auto", "Automatic"), ("on", "Always"), ("off", "Never")];
+                        let current = c.preference("right_alt_super", "auto");
+                        let label = RIGHT_ALT
+                            .iter()
+                            .find(|(id, _)| *id == current)
+                            .map_or("Automatic", |(_, label)| label);
+                        self.choices(
+                            "Right Alt acts as Super",
+                            "right_alt_super",
+                            label,
+                            RIGHT_ALT.iter().copied(),
+                        )
+                    },
                 ],
-                "Repeat applies to every app at once. Full XKB layouts, variants, dead keys, Compose, AltGr, and Super+Space switching apply when Crystal runs on its own VT; a nested session follows its host.",
+                "Repeat applies to every app at once. Full XKB layouts, variants, dead keys, Compose, AltGr, and Super+Space switching apply when Crystal runs on its own VT; a nested session follows its host. Right Alt acts as Super automatically only when the layout has no AltGr on it.",
             ),
             section(
                 input_method,

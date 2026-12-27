@@ -97,36 +97,7 @@ pub fn environment(
 /// `insecure`, it and every directory above it are root-owned and not
 /// group- or world-writable.
 pub fn executable(own_executable: &Path, insecure: bool) -> io::Result<PathBuf> {
-    let mut executable = own_executable.to_path_buf();
-    executable.set_file_name(EXECUTABLE);
-    if !executable.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "compositor executable path unknown",
-        ));
-    }
-    if insecure {
-        return if executable.is_file() {
-            Ok(executable)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{} is not installed", executable.display()),
-            ))
-        };
-    }
-    match crystal_sys::fs::root_owned_file(&executable) {
-        Ok(_) => Ok(executable),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(error),
-        Err(error) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is not a root-owned install ({error}); install Crystal under a root-owned \
-                 directory such as /usr/lib/crystal",
-                executable.display()
-            ),
-        )),
-    }
+    crate::a11y::helper_executable(own_executable, EXECUTABLE, insecure)
 }
 
 struct Running {

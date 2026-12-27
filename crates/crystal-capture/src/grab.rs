@@ -1,11 +1,14 @@
 //! The pixels: one frame of the screen, and where the windows are, from
-//! `crystal_capture_v1` on a connection of its own. The compositor offers
-//! that global only to this root-owned executable; every other process,
-//! the shell included, gets nothing.
+//! `crystal_capture_v1`. The compositor offers that global only on the
+//! connection it made when it started this process (descriptor 3,
+//! `CRYSTAL_CAPTURE_FD`) and on connections passed in over that one with
+//! `connect`; every other process, the shell included, gets nothing. Each
+//! grab, stream, or window list has a connection of its own made that way.
 
 use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection, Reader};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const DISPLAY: u32 = 1;
@@ -15,6 +18,7 @@ const SYNC: u32 = 4;
 const VERSION: u32 = 1;
 const REQ_CAPTURE: u16 = 1;
 const REQ_LIST_WINDOWS: u16 = 2;
+const REQ_CONNECT: u16 = 3;
 const EVT_DONE: u16 = 0;
 const EVT_WINDOW: u16 = 1;
 const EVT_WINDOWS_DONE: u16 = 2;
@@ -94,16 +98,48 @@ pub struct Window {
     pub title: String,
 }
 
+/// The connection the compositor made for this process, with
+/// `crystal_capture_v1` bound; it only passes in the others.
+static ROOT: Mutex<Option<Connection>> = Mutex::new(None);
+
+/// Takes the compositor's connection on descriptor 3 and binds the capture
+/// global on it. Runs first in `main`, before anything else is opened, so
+/// the descriptor is not passed on to programs this process starts.
+pub fn take_root() -> io::Result<()> {
+    let stream = crystal_sys::net::take_inherited_stream(3)?;
+    let session = Session::bind(Connection::from_stream(stream)?)?;
+    *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(session.connection);
+    Ok(())
+}
+
 struct Session {
     connection: Connection,
 }
 
 impl Session {
+    /// A new capture connection, passed in over the root one.
     fn open() -> io::Result<Self> {
-        let runtime = crystal_sys::dirs::runtime_dir()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is unset"))?;
-        let display = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
-        let mut connection = Connection::connect(&std::path::Path::new(&runtime).join(display))?;
+        let ours = {
+            let mut root = ROOT.lock().unwrap_or_else(PoisonError::into_inner);
+            let root = root.as_mut().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "no capture connection: crystal-capture captures only when the compositor \
+                     starts it",
+                )
+            })?;
+            // The root connection is only written to; drop what it was sent.
+            while root.try_receive()?.is_some() {}
+            let (ours, theirs) = crystal_sys::net::UnixStream::pair()?;
+            root.send_fd(CAPTURE, REQ_CONNECT, Arguments::new(), theirs.as_fd())?;
+            drop(theirs);
+            ours
+        };
+        Self::bind(Connection::from_stream(ours)?)
+    }
+
+    /// Binds `crystal_capture_v1` on `connection`.
+    fn bind(mut connection: Connection) -> io::Result<Self> {
         connection.send(DISPLAY, 1, Arguments::new().new_id(REGISTRY))?;
         connection.send(DISPLAY, 0, Arguments::new().new_id(SYNC))?;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -134,15 +170,19 @@ impl Session {
         if !bound {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "the compositor offers no capture to this program (not a root-owned \
-                 crystal-capture next to crystal-comp)",
+                "the compositor offers no capture on this connection (it was not made \
+                 for a root-owned crystal-capture the compositor started)",
             ));
         }
         Ok(Self { connection })
     }
 }
 
-fn receive(connection: &mut Connection, deadline: Instant) -> io::Result<crystal_wayland::Message> {
+/// The next message on `connection`, or `TimedOut` at `deadline`.
+pub(crate) fn receive(
+    connection: &mut Connection,
+    deadline: Instant,
+) -> io::Result<crystal_wayland::Message> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

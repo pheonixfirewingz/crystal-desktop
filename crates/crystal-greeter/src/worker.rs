@@ -9,11 +9,14 @@
 
 use crate::config;
 use crate::wire;
-use crystal_sys::fd::{AsFd, RawFd};
+use crystal_sys::fd::{AsFd, OwnedFd, RawFd};
+use crystal_sys::input::BrokerRequest;
 use crystal_sys::net::UnixStream;
 use crystal_sys::poll::PollFd;
 use crystal_sys::process::{ProcessSignal, signal_process};
 use crystal_sys::session::{self, Message, Pam, User};
+use crystal_sys::vt::ActiveVtWatch;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -26,6 +29,125 @@ const AUTOLOGIN_SERVICE: &str = "crystal-greeter-autologin";
 /// Fingerprint login (`pam_fprintd`), run beside the password service.
 pub const FINGERPRINT_SERVICE: &str = "crystal-fingerprint";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// The Crystal session (`crystal.desktop`), the only user session whose
+/// compositor gets the input broker.
+const CRYSTAL_SESSION: &str = "crystal";
+/// Input devices one session holds at once.
+const MAX_GRANTED: usize = 64;
+
+/// Opens the session's input devices for its compositor while the
+/// session's VT is on screen, and revokes every one it gave out
+/// (`EVIOCREVOKE`) as soon as another VT comes up, so the device nodes need
+/// no seat ACL (`uaccess`) and no descriptor outlives a switch. The
+/// compositor gets the other end as descriptor 3 (`CRYSTAL_INPUT_FD`;
+/// `crystal_sys::input::use_device_broker`).
+struct InputBroker {
+    stream: UnixStream,
+    vt: u16,
+    watch: Option<ActiveVtWatch>,
+    granted: Vec<(PathBuf, OwnedFd)>,
+}
+
+impl InputBroker {
+    /// The broker and the end the session inherits.
+    fn new(vt: u16) -> io::Result<(Self, UnixStream)> {
+        let (stream, session_end) = UnixStream::pair()?;
+        let mut watch = ActiveVtWatch::open().ok();
+        // Reading arms the notification.
+        if let Some(watch) = watch.as_mut() {
+            let _ = watch.active();
+        }
+        Ok((
+            Self {
+                stream,
+                vt,
+                watch,
+                granted: Vec::new(),
+            },
+            session_end,
+        ))
+    }
+
+    fn on_screen(&mut self) -> bool {
+        let active = match self.watch.as_mut() {
+            Some(watch) => watch.active(),
+            None => session::active_vt(),
+        };
+        active.is_ok_and(|active| active == self.vt)
+    }
+
+    /// Answers one request; `false` once the session closed its end.
+    fn serve(&mut self) -> bool {
+        match crystal_sys::input::read_broker_request(&self.stream) {
+            Ok(Some(BrokerRequest::Open(path))) => {
+                self.forget(&path);
+                let opened = if !self.on_screen() {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "the session is not on screen",
+                    ))
+                } else if self.granted.len() >= MAX_GRANTED {
+                    Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "too many devices",
+                    ))
+                } else {
+                    crystal_sys::input::open_seat_device(&path)
+                };
+                let sent = crystal_sys::input::reply_broker_open(
+                    &self.stream,
+                    opened.as_ref().map(AsFd::as_fd),
+                );
+                if let Ok(fd) = opened {
+                    if sent.is_ok() {
+                        self.granted.push((path, fd));
+                    } else {
+                        let _ = crystal_sys::input::revoke_device(fd.as_fd());
+                    }
+                }
+                true
+            }
+            Ok(Some(BrokerRequest::Closed(path))) => {
+                self.forget(&path);
+                true
+            }
+            Ok(None) | Err(_) => {
+                self.revoke_all();
+                false
+            }
+        }
+    }
+
+    /// Revokes the descriptor of `path` given out before, if any.
+    fn forget(&mut self, path: &Path) {
+        self.granted.retain(|(granted, fd)| {
+            let keep = granted != path;
+            if !keep {
+                let _ = crystal_sys::input::revoke_device(fd.as_fd());
+            }
+            keep
+        });
+    }
+
+    /// Another VT may have come up: then nothing it gave out works any more.
+    fn vt_changed(&mut self) {
+        if !self.on_screen() {
+            self.revoke_all();
+        }
+    }
+
+    fn revoke_all(&mut self) {
+        for (_, fd) in self.granted.drain(..) {
+            let _ = crystal_sys::input::revoke_device(fd.as_fd());
+        }
+    }
+}
+
+impl Drop for InputBroker {
+    fn drop(&mut self) {
+        self.revoke_all();
+    }
+}
 
 fn tty(vt: u16) -> PathBuf {
     PathBuf::from(format!("/dev/tty{vt}"))
@@ -144,10 +266,14 @@ fn run_greeter(
         "--ui".into(),
     ]
     .into();
+    let (mut broker, session_end) = InputBroker::new(vt).map_err(|e| e.to_string())?;
+    env.push(("CRYSTAL_INPUT_FD".into(), "3".into()));
     let _ = session::activate_vt(vt);
-    let mut child = session::spawn(&user, &tty, &env, &argv).map_err(|e| e.to_string())?;
+    let mut child = session::spawn(&user, &tty, &env, &argv, Some(session_end.as_fd()))
+        .map_err(|e| e.to_string())?;
+    drop(session_end);
     let _ = wire::send(stream, &["started"]);
-    wait_child(&mut child, stream, reader);
+    wait_child(&mut child, stream, reader, Some(&mut broker));
     drop(pam);
     Ok(())
 }
@@ -313,18 +439,44 @@ fn open_and_run_user_session(
         session_id.to_owned(),
     ];
     argv.extend(exec.iter().cloned());
+    // Only Crystal's own session takes its input devices from the broker;
+    // any other session would pass the descriptor on to whatever it runs.
+    let broker = (session_id == CRYSTAL_SESSION)
+        .then(|| InputBroker::new(vt))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let (mut broker, session_end) = match broker {
+        Some((broker, end)) => (Some(broker), Some(end)),
+        None => (None, None),
+    };
+    if session_end.is_some() {
+        env.push(("CRYSTAL_INPUT_FD".into(), "3".into()));
+    }
     let _ = session::activate_vt(vt);
-    let mut child = session::spawn(&user, &tty, &env, &argv).map_err(|e| e.to_string())?;
+    let mut child = session::spawn(
+        &user,
+        &tty,
+        &env,
+        &argv,
+        session_end.as_ref().map(AsFd::as_fd),
+    )
+    .map_err(|e| e.to_string())?;
+    drop(session_end);
     let _ = wire::send(stream, &["started"]);
-    wait_child(&mut child, stream, reader);
+    wait_child(&mut child, stream, reader, broker.as_mut());
     drop(pam);
     Ok(())
 }
 
 /// Waits for `child` to exit; if the daemon asks to stop (or closes the
 /// control socket), forwards `SIGTERM` and falls back to `SIGKILL` after
-/// `STOP_TIMEOUT` so VT handoff never hangs.
-fn wait_child(child: &mut Child, stream: &mut UnixStream, reader: &mut wire::Reader) {
+/// `STOP_TIMEOUT` so VT handoff never hangs. Meanwhile it serves `broker`.
+fn wait_child(
+    child: &mut Child,
+    stream: &mut UnixStream,
+    reader: &mut wire::Reader,
+    mut broker: Option<&mut InputBroker>,
+) {
     let Ok(exit) = crystal_sys::process::exit_notifier(child) else {
         let _ = child.wait();
         return;
@@ -337,20 +489,39 @@ fn wait_child(child: &mut Child, stream: &mut UnixStream, reader: &mut wire::Rea
         }
         let timeout =
             stopping_until.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let mut fds = if stopping_until.is_some() {
-            vec![PollFd::readable(exit.as_fd())]
-        } else {
-            vec![
-                PollFd::readable(exit.as_fd()),
-                PollFd::readable(stream.as_fd()),
-            ]
+        let (child_ready, stream_ready, broker_ready, vt_ready) = {
+            let mut fds = vec![PollFd::readable(exit.as_fd())];
+            if stopping_until.is_none() {
+                fds.push(PollFd::readable(stream.as_fd()));
+            }
+            let broker_at = fds.len();
+            if let Some(broker) = broker.as_deref() {
+                fds.push(PollFd::readable(broker.stream.as_fd()));
+                if let Some(watch) = broker.watch.as_ref() {
+                    fds.push(PollFd::attribute_changed(watch.as_fd()));
+                }
+            }
+            if crystal_sys::poll::wait(&mut fds, timeout).is_err() {
+                let _ = child.wait();
+                return;
+            }
+            (
+                fds[0].is_ready(),
+                stopping_until.is_none() && fds[1].is_ready(),
+                fds.get(broker_at).is_some_and(PollFd::is_ready),
+                fds.get(broker_at + 1).is_some_and(PollFd::is_ready),
+            )
         };
-        if crystal_sys::poll::wait(&mut fds, timeout).is_err() {
-            let _ = child.wait();
-            return;
+        if vt_ready && let Some(broker) = broker.as_deref_mut() {
+            broker.vt_changed();
         }
-        let child_ready = fds[0].is_ready();
-        let stream_ready = fds.get(1).is_some_and(PollFd::is_ready);
+        // The session closed its end: stop watching it.
+        if broker_ready
+            && let Some(serving) = broker.as_deref_mut()
+            && !serving.serve()
+        {
+            broker = None;
+        }
         if child_ready && !matches!(child.try_wait(), Ok(None)) {
             return;
         }
@@ -377,5 +548,32 @@ fn wait_child(child: &mut Child, stream: &mut UnixStream, reader: &mut wire::Rea
                 stopping_until = Some(Instant::now() + STOP_TIMEOUT);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_input_broker_refuses_and_stops_with_its_session() {
+        let (mut broker, session_end) = InputBroker::new(u16::MAX).unwrap();
+        crystal_sys::input::use_device_broker(session_end);
+        let serving = std::thread::spawn(move || {
+            let mut served = 0;
+            while broker.serve() {
+                served += 1;
+            }
+            (served, broker.granted.len())
+        });
+        // Not on screen (no VT 65535), and not an evdev node either way.
+        let refused = crystal_sys::input::InputDevice::open(Path::new("/dev/input/event0"));
+        assert!(refused.is_err());
+        let refused = crystal_sys::input::InputDevice::open(Path::new("/dev/null"));
+        assert!(refused.is_err());
+        // Dropping the client end ends the broker.
+        crystal_sys::input::use_device_broker(UnixStream::pair().unwrap().0);
+        let (served, granted) = serving.join().unwrap();
+        assert_eq!((served, granted), (2, 0));
     }
 }

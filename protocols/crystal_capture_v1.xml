@@ -5,10 +5,13 @@
   </copyright>
   <interface name="crystal_capture_v1" version="1">
     <description summary="the only way screen pixels leave the compositor">
-      Advertised and bindable only on connections whose peer runs the
-      root-owned crystal-capture installed next to crystal-comp (decided from
-      the peer's process). No other client, the shell included, sees it.
-      crystal-capture asks the user before every capture.
+      Advertised and bindable only on connections the compositor made itself
+      for a crystal-capture it started (descriptor 3, with an allowlisted
+      environment, from the root-owned install next to crystal-comp), and on
+      connections such a connection passed in with connect. No client that
+      connected to the socket sees it, the shell included, so no other
+      process (one that preloaded a library into crystal-capture, say) can
+      take pixels. crystal-capture asks the user before every capture.
     </description>
     <request name="destroy" type="destructor"/>
     <request name="capture">
@@ -51,5 +54,30 @@
       </description>
       <arg name="scale_120" type="uint"/>
     </event>
+    <request name="connect">
+      <description summary="serve another capture connection">
+        fd is one end of a stream socket pair. The compositor serves it as
+        another connection with this global, so that each stream of one
+        crystal-capture has a connection of its own. A few at most are
+        served at once; more are closed at once.
+      </description>
+      <arg name="fd" type="fd"/>
+    </request>
+  </interface>
+  <interface name="crystal_capture_launcher_v1" version="1">
+    <description summary="ask the compositor to start crystal-capture">
+      Offered to every client that did not connect through a security
+      context. The compositor starts its own crystal-capture for the mode,
+      which asks the user before it captures anything; the caller gets no
+      pixels and no connection. Only a few run at once, and one portal.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="launch">
+      <description summary="start crystal-capture">
+        mode: 0 screenshot (the Print key), 1 recording, 2 the portal
+        backend. Other values are a protocol error.
+      </description>
+      <arg name="mode" type="uint"/>
+    </request>
   </interface>
 </protocol>

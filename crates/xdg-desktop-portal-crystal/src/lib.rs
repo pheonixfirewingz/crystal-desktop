@@ -979,7 +979,18 @@ impl Portal {
 
 struct ShortcutSession {
     sender: String,
+    /// The app id the frontend passed to `CreateSession`, for the prompt.
+    app_id: String,
     shortcuts: Vec<(String, String, u32)>, // (shortcut_id, description, comp_id)
+}
+
+/// A shortcut `BindShortcuts` asked for, bound once the user allows it.
+struct RequestedShortcut {
+    id: String,
+    description: String,
+    trigger: String,
+    mods: u32,
+    key: u32,
 }
 
 struct InhibitorEntry {
@@ -999,7 +1010,15 @@ struct PendingAppChooser {
 
 enum AccessAction {
     Empty,
-    DynamicLauncher { name: String, token: String },
+    DynamicLauncher {
+        name: String,
+        token: String,
+    },
+    /// `BindShortcuts`: the session's bindings are replaced only if allowed.
+    BindShortcuts {
+        session: String,
+        shortcuts: Vec<RequestedShortcut>,
+    },
 }
 
 /// A Print portal request between its call and its reply.
@@ -1409,6 +1428,19 @@ fn handle_command(
                 }
                 let results = match pending.on_grant {
                     AccessAction::Empty => Value::properties([]),
+                    AccessAction::BindShortcuts { session, shortcuts } => {
+                        let Some(results) =
+                            bind_shortcuts(state, &session, shortcuts, event_tx, shell_waker)
+                        else {
+                            // The session closed while the prompt was open.
+                            let _ = bus.reply(
+                                &pending.call,
+                                &[Value::U32(RESPONSE_OTHER), Value::properties([])],
+                            );
+                            return;
+                        };
+                        results
+                    }
                     AccessAction::DynamicLauncher { name, token } => Value::properties([
                         ("name", Value::str(name)),
                         ("token", Value::str(token)),
@@ -1901,12 +1933,7 @@ fn handle_call(
 
         // ---- GlobalShortcuts ----
         (IFACE_GLOBAL_SHORTCUTS, "CreateSession") => {
-            let session_handle = call
-                .args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let session_handle = arg_str(call, 1);
             if !state.shortcut_sessions.contains_key(&session_handle) {
                 if state.shortcut_sessions.len() >= MAX_SHORTCUT_SESSIONS {
                     return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
@@ -1916,6 +1943,7 @@ fn handle_call(
                     session_handle,
                     ShortcutSession {
                         sender: call.sender.clone(),
+                        app_id: arg_str(call, 2),
                         shortcuts: Vec::new(),
                     },
                 );
@@ -1923,13 +1951,12 @@ fn handle_call(
             bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
         }
         (IFACE_GLOBAL_SHORTCUTS, "BindShortcuts") => {
-            let session_handle = call
-                .args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let shortcuts_arg = call.args.get(2);
+            // Nothing is bound until the user allows it: a global shortcut
+            // takes its key from every window. Triggers without Ctrl, Alt,
+            // or Super are refused (`parse_shortcut_trigger`), so no app can
+            // take plain typing.
+            let handle = arg_str(call, 0);
+            let session_handle = arg_str(call, 1);
             if !state.shortcut_sessions.contains_key(&session_handle) {
                 if state.shortcut_sessions.len() >= MAX_SHORTCUT_SESSIONS {
                     return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
@@ -1939,73 +1966,59 @@ fn handle_call(
                     session_handle.clone(),
                     ShortcutSession {
                         sender: call.sender.clone(),
+                        app_id: String::new(),
                         shortcuts: Vec::new(),
                     },
                 );
             }
-            let mut bound_entries = Vec::new();
-            let session = state
+            let requested = requested_shortcuts(call.args.get(2));
+            if requested.is_empty() {
+                let results =
+                    bind_shortcuts(state, &session_handle, requested, event_tx, shell_waker)
+                        .unwrap_or_else(|| Value::properties([]));
+                return bus.reply(call, &[Value::U32(RESPONSE_OK), results]);
+            }
+            let app = state
                 .shortcut_sessions
-                .get_mut(&session_handle)
-                .expect("shortcut session was just inserted");
-            // Unregister previous bindings for this session before re-binding.
-            for (_, _, old_id) in session.shortcuts.drain(..) {
-                state.shortcut_lookup.remove(&old_id);
-                let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: old_id });
-            }
-            if let Some(list) = shortcuts_arg {
-                for item in list.items().iter().take(MAX_SHORTCUTS_PER_SESSION) {
-                    let Value::Struct(fields) = item else {
-                        continue;
+                .get(&session_handle)
+                .map(|session| session.app_id.as_str())
+                .filter(|app| !app.is_empty())
+                .unwrap_or("An app")
+                .to_owned();
+            let body = requested
+                .iter()
+                .map(|shortcut| {
+                    let description = if shortcut.description.is_empty() {
+                        shortcut.id.as_str()
+                    } else {
+                        shortcut.description.as_str()
                     };
-                    let sid = fields
-                        .first()
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let props = fields.get(1);
-                    let description = props
-                        .and_then(|p| p.get("description"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let trigger = props
-                        .and_then(|p| p.get("preferred_trigger"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if let Some((mods, key)) = parse_shortcut_trigger(trigger) {
-                        let comp_id = state.next_shortcut_id;
-                        state.next_shortcut_id = state.next_shortcut_id.wrapping_add(1).max(1);
-                        session
-                            .shortcuts
-                            .push((sid.clone(), description.clone(), comp_id));
-                        state
-                            .shortcut_lookup
-                            .insert(comp_id, (session_handle.clone(), sid.clone()));
-                        let _ = event_tx.send(PortalEvent::RegisterShortcut {
-                            id: comp_id,
-                            mods,
-                            key,
-                        });
-                        bound_entries.push(Value::Struct(vec![
-                            Value::str(sid),
-                            Value::properties([
-                                ("description", Value::str(description)),
-                                ("trigger_description", Value::str(trigger)),
-                            ]),
-                        ]));
-                    }
-                }
-            }
-            shell_waker.wake();
-            let results = Value::properties([(
-                "shortcuts",
-                Value::Array {
-                    item: "(sa{sv})".into(),
-                    items: bound_entries,
+                    format!("{}: {description}", shortcut.trigger)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            queue_access(
+                bus,
+                state,
+                call,
+                AccessRequest {
+                    handle,
+                    title: "Allow keyboard shortcuts?".into(),
+                    subtitle: format!(
+                        "{app} wants these keys in every window. It is told when you press them."
+                    ),
+                    body,
+                    grant_label: "Allow".into(),
+                    deny_label: "Don't allow".into(),
                 },
-            )]);
-            bus.reply(call, &[Value::U32(RESPONSE_OK), results])
+                AccessAction::BindShortcuts {
+                    session: session_handle,
+                    shortcuts: requested,
+                },
+                event_tx,
+                shell_waker,
+            );
+            Ok(())
         }
         (IFACE_GLOBAL_SHORTCUTS, "ListShortcuts") => {
             let session_handle = call.args.get(1).and_then(Value::as_str).unwrap_or("");
@@ -2406,6 +2419,91 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
         IFACE_SECRET => vec![("version", Value::U32(1))],
         _ => Vec::new(),
     }
+}
+
+/// The shortcuts of a `BindShortcuts` `a(sa{sv})` whose preferred trigger
+/// Crystal accepts, at most [`MAX_SHORTCUTS_PER_SESSION`].
+fn requested_shortcuts(list: Option<&Value>) -> Vec<RequestedShortcut> {
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    list.items()
+        .iter()
+        .take(MAX_SHORTCUTS_PER_SESSION)
+        .filter_map(|item| {
+            let Value::Struct(fields) = item else {
+                return None;
+            };
+            let props = fields.get(1);
+            let text = |name: &str| {
+                props
+                    .and_then(|p| p.get(name))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let trigger = text("preferred_trigger");
+            let (mods, key) = parse_shortcut_trigger(&trigger)?;
+            Some(RequestedShortcut {
+                id: fields
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                description: text("description"),
+                trigger,
+                mods,
+                key,
+            })
+        })
+        .collect()
+}
+
+/// Replaces the bindings of `session_handle` with `shortcuts` and returns
+/// `BindShortcuts`' results; `None` when the session is gone.
+fn bind_shortcuts(
+    state: &mut PortalState,
+    session_handle: &str,
+    shortcuts: Vec<RequestedShortcut>,
+    event_tx: &Sender<PortalEvent>,
+    shell_waker: &Waker,
+) -> Option<Value> {
+    let session = state.shortcut_sessions.get_mut(session_handle)?;
+    for (_, _, old_id) in session.shortcuts.drain(..) {
+        state.shortcut_lookup.remove(&old_id);
+        let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: old_id });
+    }
+    let mut bound_entries = Vec::new();
+    for shortcut in shortcuts {
+        let comp_id = state.next_shortcut_id;
+        state.next_shortcut_id = state.next_shortcut_id.wrapping_add(1).max(1);
+        session
+            .shortcuts
+            .push((shortcut.id.clone(), shortcut.description.clone(), comp_id));
+        state
+            .shortcut_lookup
+            .insert(comp_id, (session_handle.to_owned(), shortcut.id.clone()));
+        let _ = event_tx.send(PortalEvent::RegisterShortcut {
+            id: comp_id,
+            mods: shortcut.mods,
+            key: shortcut.key,
+        });
+        bound_entries.push(Value::Struct(vec![
+            Value::str(shortcut.id),
+            Value::properties([
+                ("description", Value::str(shortcut.description)),
+                ("trigger_description", Value::str(shortcut.trigger)),
+            ]),
+        ]));
+    }
+    shell_waker.wake();
+    Some(Value::properties([(
+        "shortcuts",
+        Value::Array {
+            item: "(sa{sv})".into(),
+            items: bound_entries,
+        },
+    )]))
 }
 
 fn queue_access(
@@ -2831,7 +2929,9 @@ fn spawn_detached(
 /// `LOGO+s`) into `(mods_mask, evdev_keycode)`.
 ///
 /// Modifier bits match `crystal_shell_v1.register_shortcut`:
-/// `1 = Shift`, `2 = Ctrl`, `4 = Alt`, `8 = Super/Logo`.
+/// `1 = Shift`, `2 = Ctrl`, `4 = Alt`, `8 = Super/Logo`. A trigger without
+/// Ctrl, Alt, or Super is refused: a plain or Shift-only key would take
+/// typing away from every window.
 pub fn parse_shortcut_trigger(trigger: &str) -> Option<(u32, u32)> {
     let trimmed = trigger.trim();
     if trimmed.is_empty() {
@@ -2868,8 +2968,11 @@ pub fn parse_shortcut_trigger(trigger: &str) -> Option<(u32, u32)> {
     }
 
     let key = evdev_key_from_name(key_token?)?;
-    Some((mods, key))
+    (mods & SHORTCUT_COMMAND_MODS != 0).then_some((mods, key))
 }
+
+/// Ctrl, Alt, or Super: one must be part of every global shortcut.
+pub const SHORTCUT_COMMAND_MODS: u32 = 2 | 4 | 8;
 
 fn parse_modifier_name(name: &str) -> Option<u32> {
     match name.to_ascii_lowercase().as_str() {
@@ -2962,6 +3065,10 @@ mod tests {
         );
         assert_eq!(parse_shortcut_trigger("LOGO+Space"), Some((8, 57)));
         assert_eq!(parse_shortcut_trigger(""), None);
+        // Plain and Shift-only keys would take typing from every window.
+        for plain in ["a", "SHIFT+a", "<Shift>1", "0", "Space"] {
+            assert_eq!(parse_shortcut_trigger(plain), None, "{plain}");
+        }
     }
 
     #[test]

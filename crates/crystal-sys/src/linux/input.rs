@@ -8,7 +8,7 @@ use crate::input::{
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -29,6 +29,42 @@ const fn eviocgabs(axis: u16) -> usize {
 const EVIOCGNAME: usize = ioc(IOC_READ, b'E', 0x06, 256);
 const EVIOCGPROP: usize = ioc(IOC_READ, b'E', 0x09, 8);
 const EVIOCGRAB: usize = ioc(IOC_WRITE, b'E', 0x90, std::mem::size_of::<i32>());
+const EVIOCREVOKE: usize = ioc(IOC_WRITE, b'E', 0x91, std::mem::size_of::<i32>());
+/// The input subsystem's character-device major.
+const INPUT_MAJOR: u64 = 13;
+
+/// Opens `path` for a device broker: only `/dev/input/eventN`, never
+/// through a symbolic link, and only an input character device, read and
+/// write, nonblocking, close-on-exec.
+pub fn open_seat_device(path: &Path) -> io::Result<OwnedFd> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "not an evdev device node");
+    let number = path
+        .to_str()
+        .and_then(|path| path.strip_prefix("/dev/input/event"))
+        .ok_or_else(refused)?;
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(refused());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(ffi::O_CLOEXEC | ffi::O_NONBLOCK | ffi::O_NOFOLLOW | ffi::O_NOCTTY)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let rdev = metadata.rdev();
+    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
+    if !metadata.file_type().is_char_device() || major != INPUT_MAJOR {
+        return Err(refused());
+    }
+    Ok(file.into())
+}
+
+/// Revokes the evdev open file behind `fd` (`EVIOCREVOKE`): every
+/// descriptor of it, in any process, reads nothing more.
+pub fn revoke_device(fd: BorrowedFd<'_>) -> io::Result<()> {
+    ffi::ioctl_int(fd.as_raw_fd(), EVIOCREVOKE, 0)
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -46,8 +82,19 @@ pub struct InputDevice {
     file: File,
 }
 
+impl Drop for InputDevice {
+    fn drop(&mut self) {
+        crate::input::broker::closed(self.file.as_raw_fd());
+    }
+}
+
 impl InputDevice {
     pub fn open(path: &Path) -> io::Result<Self> {
+        if let Some(fd) = crate::input::broker::open(path) {
+            return Ok(Self {
+                file: File::from(fd?),
+            });
+        }
         let open = |write| {
             OpenOptions::new()
                 .read(true)
@@ -186,8 +233,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_broker_opens_only_evdev_nodes() {
+        for path in [
+            "/dev/null",
+            "/dev/input/mice",
+            "/dev/input/event",
+            "/dev/input/event1/../../null",
+            "/dev/input/by-id/x",
+            "relative/event0",
+        ] {
+            let error = open_seat_device(Path::new(path)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{path}");
+        }
+        // A symbolic link named like an event node is not followed.
+        let dir = std::env::temp_dir().join(format!("crystal-evdev-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("event0");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        assert!(open_seat_device(&link).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn ioctl_requests_match_linux_headers() {
         assert_eq!(EVIOCGRAB, 0x4004_4590);
+        assert_eq!(EVIOCREVOKE, 0x4004_4591);
         assert_eq!(eviocgabs(0), 0x8018_4540);
         assert_eq!(eviocgbit(1, 96), 0x8060_4521);
         assert_eq!(EVIOCGPROP, 0x8008_4509);

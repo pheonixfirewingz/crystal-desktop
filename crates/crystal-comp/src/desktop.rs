@@ -806,6 +806,11 @@ impl DesktopState {
         self.frame_stats = enabled;
     }
 
+    /// F12 in a nested session.
+    pub fn toggle_debug_overlay(&mut self) {
+        self.set_debug_overlay(!self.debug_overlay);
+    }
+
     pub fn set_debug_overlay(&mut self, enabled: bool) {
         if self.debug_overlay != enabled {
             self.debug_overlay = enabled;
@@ -1396,10 +1401,6 @@ impl DesktopState {
                 self.pointer_y = y;
                 self.damage_cursor();
             }
-            InputEvent::Key {
-                key: 88,
-                pressed: true,
-            } => self.set_debug_overlay(!self.debug_overlay),
             InputEvent::Close => return false,
             _ => {}
         }
@@ -4213,6 +4214,13 @@ pub trait Backend {
     /// What the output can show and is showing.
     fn color_info(&self) -> OutputColorInfo {
         OutputColorInfo::default()
+    }
+    /// Whether the backend is a window on a host desktop, which then keeps
+    /// F11 (its fullscreen) and F12 (the debug overlay) for itself. On
+    /// every other backend both keys go to apps (browsers' fullscreen and
+    /// developer tools, Opal's fullscreen).
+    fn owns_window_keys(&self) -> bool {
+        false
     }
     fn toggle_fullscreen(&mut self) -> io::Result<()> {
         Ok(())

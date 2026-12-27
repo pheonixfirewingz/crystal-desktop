@@ -552,6 +552,9 @@ pub(super) fn dispatch(
         Object::CrystalCapture => {
             super::crystal_capture::dispatch(connection, objects, message, context)?;
         }
+        Object::CaptureLauncher => {
+            super::crystal_capture::dispatch_launcher(connection, objects, &message, context)?;
+        }
         Object::CrystalGlass => match message.opcode {
             protocol::GLASS_REQ_SET_REGIONS => {
                 let mut reader = Reader::new(&message.body);

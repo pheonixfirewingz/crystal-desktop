@@ -11,7 +11,7 @@ use crate::session::{Message, User};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::OpenOptions;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -429,13 +429,16 @@ impl Drop for Pam {
 /// Starts `argv` as `user` on the virtual terminal `tty` (`/dev/ttyN`):
 /// a new session with the VT as its controlling terminal and standard
 /// streams, the user's groups and IDs, `env` only, in their home folder.
-/// The VT is handed to the user while the session runs.
+/// The VT is handed to the user while the session runs. `inherit`, if
+/// any, becomes the session's descriptor 3.
 pub fn spawn(
     user: &User,
     tty: &Path,
     env: &[(String, String)],
     argv: &[String],
+    inherit: Option<BorrowedFd<'_>>,
 ) -> io::Result<Child> {
+    let inherit = inherit.map(|fd| fd.as_raw_fd());
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
@@ -456,6 +459,16 @@ pub fn spawn(
             super::process::reset_signal_mask();
             super::process::reset_cpu_affinity();
             super::process::reset_open_file_limit();
+            // Placed before the terminal is opened, so that never lands on 3.
+            match inherit {
+                Some(3) => {
+                    ffi::fcntl(3, ffi::F_SETFD, 0)?;
+                }
+                Some(source) => {
+                    ffi::dup2(source, 3)?;
+                }
+                None => {}
+            }
             ffi::setsid()?;
             let fd = ffi::openat(ffi::AT_FDCWD, tty_path.as_ptr(), ffi::O_RDWR, 0)?;
             ffi::ioctl_int(fd, ffi::TIOCSCTTY, 1)?;

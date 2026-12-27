@@ -125,15 +125,25 @@ crystal_install_unlock_pam() {
 }
 
 # Installs the Crystal portal backend (`xdg-desktop-portal-crystal` and
-# `crystal-capture`) and power/backlight udev rules.
+# `crystal-capture`) and power/backlight udev rules. With $1 = 0 (crystal-greeter
+# is the display manager), input devices get no seat ACL: the greeter's root
+# worker hands the compositor its devices and revokes them on a VT switch, so
+# no other process of the user can read the keyboard. With $1 = 1 (another
+# display manager starts Crystal), 71-crystal-input.rules adds them to the seat
+# ACL, which every process of the active user can then read.
 crystal_install_system_extras() {
+    input_acl="${1:-1}"
     sudo install -Dm 644 session/crystal.portal /usr/share/xdg-desktop-portal/portals/crystal.portal
     sudo install -Dm 644 session/crystal-portals.conf /usr/share/xdg-desktop-portal/crystal-portals.conf
     sudo install -Dm 644 session/crystal-capture.portal /usr/share/xdg-desktop-portal/portals/crystal-capture.portal
     sudo install -Dm 644 session/org.freedesktop.impl.portal.desktop.crystal.capture.service \
         /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.crystal.capture.service
     echo "installed the Crystal portal backend"
-    sudo install -Dm 644 session/71-crystal-input.rules /etc/udev/rules.d/71-crystal-input.rules
+    if [ "$input_acl" -eq 1 ]; then
+        sudo install -Dm 644 session/71-crystal-input.rules /etc/udev/rules.d/71-crystal-input.rules
+    else
+        sudo rm -f /etc/udev/rules.d/71-crystal-input.rules
+    fi
     sudo install -Dm 644 session/90-crystal-power.rules /etc/udev/rules.d/90-crystal-power.rules
     sudo udevadm control --reload-rules >/dev/null 2>&1 || true
     sudo udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
@@ -141,7 +151,13 @@ crystal_install_system_extras() {
     if [ -e /sys/power/state ]; then
         sudo chgrp video /sys/power/state && sudo chmod g+w /sys/power/state
     fi
-    echo "installed /etc/udev/rules.d/71-crystal-input.rules (input for the active session)"
+    if [ "$input_acl" -eq 1 ]; then
+        echo "installed /etc/udev/rules.d/71-crystal-input.rules (input for the active session;"
+        echo "    any process of that user can read the keyboard: crystal-greeter avoids this)"
+    else
+        echo "removed /etc/udev/rules.d/71-crystal-input.rules: crystal-greeter hands Crystal its input"
+        echo "    devices (an ACL already given stays until the next reboot)"
+    fi
     echo "installed /etc/udev/rules.d/90-crystal-power.rules (video group)"
     case " $(id -nG 2>/dev/null) " in
         *" video "*) ;;
@@ -199,7 +215,13 @@ crystal_install_greeter() {
     sudo install -Dm 644 session/org.crystal.admin.policy /usr/share/polkit-1/actions/org.crystal.admin.policy
     sudo install -Dm 644 session/50-crystal-timezone.rules /usr/share/polkit-1/rules.d/50-crystal-timezone.rules
     sudo install -Dm 644 session/90-crystal-geoclue.conf /etc/geoclue/conf.d/90-crystal.conf
-    crystal_install_system_extras
+    # Input devices need a seat ACL only while another display manager
+    # starts Crystal.
+    if [ "$enable_greeter" -eq 1 ] || systemctl is-enabled --quiet crystal-greeter.service 2>/dev/null; then
+        crystal_install_system_extras 0
+    else
+        crystal_install_system_extras 1
+    fi
     sudo systemctl daemon-reload
     echo "installed Crystal to /usr/lib/crystal with crystal-greeter.service"
 
@@ -215,6 +237,7 @@ crystal_install_greeter() {
         if [ -n "$prev_dm" ] && [ "$prev_dm" != "crystal-greeter.service" ]; then
             echo "go back:"
             echo "    sudo systemctl disable crystal-greeter.service && sudo systemctl enable $prev_dm && reboot"
+            echo "    (then session/install.sh --system restores 71-crystal-input.rules for $prev_dm)"
         fi
     elif systemctl is-enabled --quiet crystal-greeter.service 2>/dev/null; then
         echo "crystal-greeter.service is already enabled (updates apply on next reboot)"
