@@ -188,6 +188,9 @@ pub mod capture_wire {
     pub const EVT_WINDOW: u16 = 1;
     pub const EVT_WINDOWS_DONE: u16 = 2;
     pub const FLAG_CHANGED_ONLY: u32 = 1;
+    /// With [`FLAG_CHANGED_ONLY`]: hold an unchanged request until the
+    /// next frame instead of answering [`STATUS_UNCHANGED`].
+    pub const FLAG_NEXT_CHANGE: u32 = 2;
     pub const STATUS_OK: u32 = 0;
     pub const STATUS_FAILED: u32 = 1;
     pub const STATUS_UNCHANGED: u32 = 2;

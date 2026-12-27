@@ -553,22 +553,29 @@ protocol.
 - **Print** (`Screenshot` shortcut): the prompt offers Screen, Window, or
   Region and a delay (now, 3 s, 5 s). The frozen frame opens in an editor
   window: click a window or drag a region, then draw with Pen or Box (red),
-  Undo, and Copy (`image/png`) or Save (`~/Pictures/Screenshots`).
+  Undo, and Copy (`image/png`) or Save (`~/Pictures/Screenshots`, under a
+  name no other file has: a second shot in the same second gets "(2)";
+  an existing file is never replaced).
 - **Portal:** `crystal-capture --portal` is the D-Bus-activated backend
   for `Screenshot`, `PickColor`, and `ScreenCast`; it serves only the
   root-owned `xdg-desktop-portal` and shows the app id the frontend
   passes. `PickColor` returns only the colour the user clicked.
   `ScreenCast`, after its prompt, publishes the screen as a PipeWire
   `Video/Source` node (GStreamer `pipewiresink`) and hands its id to the
-  portal; the share ends when the portal closes the session.
+  portal; the share ends when the portal closes the session. Prompts run
+  one at a time off the D-Bus loop, so closing a session, or a share
+  ending, is handled while a prompt is open.
 - **Recording** (`crystal-capture --record`): after the prompt, the same
   frames go to a GStreamer encoder (VP8/WebM, else H.264/MP4, whichever is
   installed) in `~/Videos`; a tray icon in the taskbar stops it. Stopping
   waits for the encoder to finish the file, and gives up on it only after 30
   seconds without progress.
-- Shares and recordings take 15 frames a second, and only frames the
-  compositor redrew are copied (`capture` with the changed-only flag); an
-  unchanged screen costs no copy.
+- A share sends a frame only when the compositor draws one, at most 15 a
+  second: its request carries the next-change flag, and the compositor
+  holds it until a new frame, so a still screen wakes neither process.
+  A recording takes 15 frames a second for its timing, with the
+  changed-only flag. The compositor answers an unchanged request before
+  reading anything back, so a still screen costs no read-back or copy.
 
 ## Input methods and the emoji picker
 
