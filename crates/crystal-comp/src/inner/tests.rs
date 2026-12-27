@@ -20,7 +20,7 @@ fn trim_buffer(drawn: &[(usize, usize)]) -> Buffer {
     let mut file = memfd().unwrap();
     file.write_all(&bytes).unwrap();
     Buffer {
-        file,
+        file: Arc::new(file),
         offset: 2 * width * 4,
         width: width as u32,
         height: height as u32,
@@ -7526,4 +7526,36 @@ fn shell_request_queues_are_capped() {
     assert_eq!(hub.window_menu_requests.len(), MAX_WINDOW_MENU_REQUESTS);
     // The first requests are kept, as for the other queues.
     assert_eq!(hub.window_menu_requests.front(), Some(&(1, 2, 0, 0)));
+}
+
+/// The window menu's Activate restores a minimized window, as the shell's
+/// activate request does.
+#[test]
+fn window_menu_activate_restores_a_minimized_window() {
+    let window = |id: u32| SurfaceSnapshot {
+        client_id: 5,
+        argb: false,
+        ..shell_surface(
+            id,
+            SurfaceKind::Application,
+            Rect {
+                x: 100,
+                y: 100,
+                width: 40,
+                height: 40,
+            },
+            vec![0xff00_0000; 1600],
+        )
+    };
+    let server = test_server(vec![window(1), window(2)]);
+    server.set_animations_enabled(false);
+    assert!(server.window_action(5, 1, WindowAction::Minimize));
+    assert!(server.surfaces.locked().iter().any(|s| s.minimized));
+    assert!(server.window_action(5, 1, WindowAction::Activate));
+    let surfaces = server.surfaces.locked();
+    let restored = surfaces.iter().find(|s| s.surface_id == 1).unwrap();
+    assert!(!restored.minimized);
+    let hub = server.input.locked();
+    assert!(!hub.wm.window((5, 1)).unwrap().minimized);
+    assert_eq!(hub.keyboard_focus, Some((5, 1)));
 }

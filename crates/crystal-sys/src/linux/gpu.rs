@@ -149,6 +149,9 @@ struct Inner {
     recording: Cell<bool>,
     /// Frames in a row that uploaded no more than [`STAGING_KEEP`].
     small_frames: Cell<u32>,
+    /// Tests: the next `vkQueueSubmit` fails as if out of device memory.
+    #[cfg(test)]
+    fail_next_submit: Cell<bool>,
     garbage: RefCell<Vec<(u64, Garbage)>>,
     name: String,
     primary_node: Option<u64>,
@@ -634,6 +637,8 @@ impl Device {
             serial: Cell::new(1),
             recording: Cell::new(false),
             small_frames: Cell::new(0),
+            #[cfg(test)]
+            fail_next_submit: Cell::new(false),
             garbage: RefCell::new(Vec::new()),
             name: candidate.name,
             primary_node: candidate.primary_node,
@@ -1414,6 +1419,7 @@ impl Device {
             staging_used: 0,
             rendering: None,
             foreign: Vec::new(),
+            commands_open: true,
             submitted: false,
         })
     }
@@ -1872,6 +1878,8 @@ pub struct Frame {
     rendering: Option<Rendering>,
     /// Foreign images acquired this frame, released at submit.
     foreign: Vec<Rc<ImageState>>,
+    /// Whether `commands` is still recording (`submit` ends it).
+    commands_open: bool,
     submitted: bool,
 }
 
@@ -2205,9 +2213,11 @@ impl Frame {
             return Ok(false);
         }
         self.setup_open = false;
+        // `staged` stays until the submit succeeds, so a failed frame can
+        // restore the images' layouts when it drops.
         let barriers: Vec<vk::ImageMemoryBarrier> = self
             .staged
-            .drain(..)
+            .iter()
             .map(|(state, _)| vk::ImageMemoryBarrier {
                 sType: vk::ST_IMAGE_MEMORY_BARRIER,
                 pNext: ptr::null(),
@@ -2526,8 +2536,10 @@ impl Frame {
     pub fn submit(mut self) -> io::Result<Option<OwnedFd>> {
         self.end_rendering();
         let inner = Rc::clone(&self.device.inner);
-        // Hand foreign images back to the display or client.
-        for image in std::mem::take(&mut self.foreign) {
+        // Hand foreign images back to the display or client. They stay in
+        // `foreign` until the submit succeeds: a frame that fails drops,
+        // and the drop forgets that they were acquired.
+        for image in &self.foreign {
             self.barrier(
                 image.image,
                 image.layout.get(),
@@ -2537,8 +2549,9 @@ impl Frame {
             );
             image.layout.set(vk::LAYOUT_GENERAL);
         }
+        // Every error below leaves `submitted` false, so the drop resets
+        // `recording` and the image state, and the next `begin_frame` works.
         let setup = self.close_setup()?;
-        self.submitted = true;
         let (fence, done, waits) = {
             let slots = inner.slots.borrow();
             let slot = &slots[self.slot];
@@ -2552,10 +2565,10 @@ impl Frame {
         } else {
             &command_buffers[1..]
         };
-        inner.recording.set(false);
         // SAFETY: the command buffer is complete; the fence was reset only
         // here, right before the submit that signals it.
         let fd = unsafe {
+            self.commands_open = false;
             check(
                 (inner.fns.vkEndCommandBuffer)(self.commands),
                 "vkEndCommandBuffer",
@@ -2575,6 +2588,13 @@ impl Frame {
                 signalSemaphoreCount: 1,
                 pSignalSemaphores: &done,
             };
+            #[cfg(test)]
+            let submitted = if inner.fail_next_submit.replace(false) {
+                -2 // VK_ERROR_OUT_OF_DEVICE_MEMORY
+            } else {
+                (inner.fns.vkQueueSubmit)(inner.queue, 1, &submit, fence)
+            };
+            #[cfg(not(test))]
             let submitted = (inner.fns.vkQueueSubmit)(inner.queue, 1, &submit, fence);
             if submitted != vk::SUCCESS {
                 // `fence` was reset above and will never be signalled; replace
@@ -2597,6 +2617,11 @@ impl Frame {
                 }
                 check(submitted, "vkQueueSubmit")?;
             }
+            // The GPU owns the frame now.
+            self.submitted = true;
+            self.foreign.clear();
+            self.staged.clear();
+            inner.recording.set(false);
             {
                 let serial = inner.serial.get();
                 let mut slots = inner.slots.borrow_mut();
@@ -2676,9 +2701,9 @@ impl Drop for Frame {
         if self.submitted {
             return;
         }
-        // An abandoned frame: end the command buffer so the slot can be
-        // reset next time. Nothing was submitted, so the fence stays
-        // signalled. Foreign images were never handed back, so forget that
+        // An abandoned or failed frame: end the command buffer so the slot
+        // can be reset next time. Nothing was submitted, so the fence stays
+        // signalled (a failed submit replaced it with a signalled one). Foreign images were never handed back, so forget that
         // they were acquired.
         self.device.inner.recording.set(false);
         self.end_rendering();
@@ -2695,8 +2720,10 @@ impl Drop for Frame {
             // SAFETY: ending the open setup buffer.
             unsafe { (self.device.inner.fns.vkEndCommandBuffer)(self.setup) };
         }
-        // SAFETY: ending an open command buffer.
-        unsafe { (self.device.inner.fns.vkEndCommandBuffer)(self.commands) };
+        if self.commands_open {
+            // SAFETY: ending an open command buffer.
+            unsafe { (self.device.inner.fns.vkEndCommandBuffer)(self.commands) };
+        }
     }
 }
 
@@ -2920,6 +2947,29 @@ mod tests {
         assert_eq!(vulkan_driver_glob("unknown-gpu"), None);
         // Device 0:0 has no sysfs driver link.
         assert_eq!(kernel_driver(dev_t(0, 0)), None);
+    }
+
+    /// A failed submit leaves nothing stuck: the next frame records, and an
+    /// upload that never ran is uploaded again.
+    #[test]
+    fn a_failed_submit_does_not_wedge_the_renderer() {
+        let Some(device) = device() else {
+            return;
+        };
+        let image = device.create_image(8, 8, Format::Argb8888).unwrap();
+        let pixels = vec![0xff12_3456; 64];
+        let mut frame = device.begin_frame().unwrap();
+        frame.upload(&image, 0, 0, 8, 8, &pixels, 8).unwrap();
+        device.inner.fail_next_submit.set(true);
+        assert!(frame.submit().is_err());
+        assert!(!device.inner.recording.get());
+        assert_eq!(image.state.layout.get(), vk::LAYOUT_UNDEFINED);
+        for _ in 0..SLOTS + 1 {
+            let mut frame = device.begin_frame().unwrap();
+            frame.upload(&image, 0, 0, 8, 8, &pixels, 8).unwrap();
+            drop(frame.submit().unwrap());
+        }
+        assert_eq!(device.read_pixels(&image).unwrap(), pixels);
     }
 
     #[test]

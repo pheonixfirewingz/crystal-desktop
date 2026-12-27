@@ -612,7 +612,8 @@ pub(super) fn send_pending_output(
         let fractional_ids: Vec<u32> = objects
             .iter()
             .filter_map(|(id, object)| {
-                matches!(object, Object::FractionalScale { .. }).then_some(*id)
+                matches!(object, Object::FractionalScale { surface } if *surface != super::surface::NO_SURFACE)
+                    .then_some(*id)
             })
             .collect();
         for id in fractional_ids {

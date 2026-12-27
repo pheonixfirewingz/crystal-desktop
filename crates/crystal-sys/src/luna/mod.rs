@@ -349,6 +349,10 @@ pub mod process {
         luna_gap!("setting task CPU affinity to efficiency cores")
     }
 
+    pub fn raise_open_file_limit() -> io::Result<u64> {
+        luna_gap!("per-task descriptor limit query and raise")
+    }
+
     pub fn set_timer_slack(slack: std::time::Duration) -> io::Result<()> {
         luna_gap!("per-task timer slack for wakeup coalescing")
     }

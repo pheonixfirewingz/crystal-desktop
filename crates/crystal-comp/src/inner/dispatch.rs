@@ -8,10 +8,11 @@ use super::{
     ClientContext, ClipboardEvent, DmabufPlane, DmabufSupport, InputHub, MAX_DMABUF_EXTENT,
     MAX_TOPLEVEL_TAG, Object, PrimarySourceUse, RoutedInput, SecurityContext, SelectionDescriptor,
     SurfaceKind, SurfaceRole, SurfaceSnapshot, WindowIcon, color_management, content_rect,
-    dispatch_a11y_consumer, dispatch_a11y_provider, ensure_new_id, follow_anchors, frame_of,
-    input_method, popup_focus, presentation_hints, protocol, protocol_error, queue_input,
-    read_new_id, retire_dmabuf, run_security_context_listener, send_xdg_output, set_keyboard_focus,
-    sync_wm_to_surfaces_and_configure, unpack_size, with_a11y, xdg_role_surface,
+    dispatch_a11y_consumer, dispatch_a11y_provider, ensure_descriptor_room, ensure_new_id,
+    follow_anchors, frame_of, input_method, popup_focus, presentation_hints, protocol,
+    protocol_error, queue_input, read_new_id, retire_dmabuf, run_security_context_listener,
+    send_xdg_output, set_keyboard_focus, sync_wm_to_surfaces_and_configure, unpack_size, with_a11y,
+    xdg_role_surface,
 };
 use crate::desktop::ClientBuffer;
 use crate::sync::Locked;
@@ -205,15 +206,14 @@ pub(super) fn dispatch(
         // Only what was advertised is accepted, and every format Crystal
         // takes is RGB, so a commit can never mismatch: nothing to store.
         Object::ColorRepresentation { surface } => {
-            if message.opcode == 0 {
-                objects.remove(&message.sender_id);
-                return Ok(());
-            }
-            if surface.is_none() {
-                return Err(protocol_error("inert: the surface is gone"));
-            }
+            let inert = surface.is_none();
             let mut reader = Reader::new(&message.body);
             match message.opcode {
+                // The common tail below sends `delete_id`.
+                0 => {
+                    objects.remove(&message.sender_id);
+                }
+                _ if inert => return Err(protocol_error("inert: the surface is gone")),
                 1 if reader.uint()? == 0 => {}
                 1 => {
                     return Err(protocol_error(
@@ -1184,6 +1184,7 @@ fn dispatch_extension(
         (Some(Object::SecurityContextManager), 1) => {
             let new_id = reader.uint()?;
             ensure_new_id(objects, new_id)?;
+            ensure_descriptor_room(objects)?;
             if message.fds.len() < 2 {
                 return Err(protocol_error(
                     "wp_security_context_manager_v1.create_listener requires listen_fd and close_fd",
@@ -1502,6 +1503,7 @@ fn dispatch_extension(
         (Some(Object::LinuxDrmSyncobjManager), 2) => {
             let new_id = reader.uint()?;
             ensure_new_id(objects, new_id)?;
+            ensure_descriptor_room(objects)?;
             let fd = message
                 .fds
                 .pop()
@@ -1523,7 +1525,12 @@ fn dispatch_extension(
             objects.remove(&id);
             connection.unregister_interface(id);
         }
-        (Some(Object::SyncobjSurface { .. }), 1 | 2) => {
+        (Some(Object::SyncobjSurface { surface, .. }), 1 | 2) => {
+            if *surface == super::surface::NO_SURFACE {
+                return Err(protocol_error(
+                    "no_surface: the syncobj surface's surface is gone",
+                ));
+            }
             let is_acquire = message.opcode == 1;
             let timeline_id = reader.uint()?;
             let point_hi = reader.uint()?;
@@ -1564,6 +1571,11 @@ fn dispatch_dmabuf(
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
+    // `add` is where a dma-buf descriptor enters; the buffer made from the
+    // params takes it over.
+    if message.opcode == 1 && matches!(objects.get(&id), Some(Object::DmabufParams { .. })) {
+        ensure_descriptor_room(objects)?;
+    }
     match (objects.get_mut(&id), message.opcode) {
         (
             Some(

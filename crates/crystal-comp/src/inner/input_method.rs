@@ -217,6 +217,15 @@ pub(super) struct ImeHub {
 }
 
 impl ImeHub {
+    /// Forgets input popup `popup` (its object or its surface went).
+    pub(super) fn popup_gone(&mut self, popup: u32) {
+        self.popups.retain(|&(_, other)| other != popup);
+        if self.popups.is_empty() {
+            self.free_picker = false;
+        }
+        self.popup_rects.remove(&popup);
+    }
+
     fn queue_method(&mut self, event: MethodEvent) {
         if self.method.is_none() {
             return;
@@ -717,15 +726,10 @@ pub(super) fn dispatch(
         (Some(&Object::InputPopup { surface }), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
-            {
-                let mut hub = context.input.locked();
-                hub.ime.popups.retain(|&(_, popup)| popup != id);
-                if hub.ime.popups.is_empty() {
-                    hub.ime.free_picker = false;
-                }
-                hub.ime.popup_rects.remove(&id);
+            context.input.locked().ime.popup_gone(id);
+            if surface != super::surface::NO_SURFACE {
+                super::unmap_surface(context, surface);
             }
-            super::unmap_surface(context, surface);
         }
 
         // zwp_input_method_keyboard_grab_v2

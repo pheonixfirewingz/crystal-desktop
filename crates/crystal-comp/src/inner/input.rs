@@ -32,6 +32,63 @@ pub(super) fn toggle_floating_maximize(
     );
 }
 
+/// Restores, raises and focuses the window at `index`, switching to its
+/// workspace. The shell's activate request and the window menu share this,
+/// so both clear the manager's `minimized` flag and relayout.
+pub(super) fn activate_window(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    index: usize,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    let id = (surfaces[index].client_id, surfaces[index].surface_id);
+    hub.switcher = None;
+    let was_minimized = surfaces[index].minimized;
+    surfaces[index].minimized = false;
+    if let Some(w) = hub.wm.window_mut(id) {
+        w.minimized = false;
+    }
+    let ws = surfaces[index].workspace;
+    let switched = hub.wm.set_workspace(ws, output, reserved, now);
+    hub.active_workspace = hub.wm.active_workspace();
+    if was_minimized && !switched {
+        hub.wm.relayout_workspace(ws, output, reserved, now, true);
+    }
+    hub.wm.set_focused(Some(id));
+    let window = surfaces.remove(index);
+    surfaces.push(window);
+    set_keyboard_focus(hub, Some(id));
+    sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
+/// Minimizes the window at `index` and hands focus to the next window.
+pub(super) fn minimize_window(
+    hub: &mut InputHub,
+    surfaces: &mut [SurfaceSnapshot],
+    index: usize,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    let id = (surfaces[index].client_id, surfaces[index].surface_id);
+    surfaces[index].minimized = true;
+    if let Some(w) = hub.wm.window_mut(id) {
+        w.minimized = true;
+    }
+    let ws = surfaces[index].workspace;
+    let active_ws = hub.active_workspace;
+    hub.wm
+        .relayout_workspace(ws, output, reserved, now, ws == active_ws);
+    if hub.keyboard_focus == Some(id) {
+        let next = hub.wm.top_window(hub.active_workspace);
+        hub.wm.set_focused(next);
+        set_keyboard_focus(hub, next);
+    }
+    sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
 pub(super) fn sync_surfaces_into_wm(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
     for surface in surfaces {
         if surface.kind != SurfaceKind::Application {

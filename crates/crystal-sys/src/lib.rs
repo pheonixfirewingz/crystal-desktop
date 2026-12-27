@@ -1270,6 +1270,15 @@ pub mod process {
         crate::platform::process::prefer_efficiency_cores()
     }
 
+    /// Raises the soft limit on open descriptors to the hard limit, so a
+    /// server holding many clients' descriptors does not run out at the
+    /// conventional 1024. Children spawned through [`spawn`],
+    /// [`spawn_with_fd`], [`spawn_with_fds`], or [`crate::pty::Pty::spawn`]
+    /// get the limit from before. Returns the soft limit now in force.
+    pub fn raise_open_file_limit() -> io::Result<u64> {
+        crate::platform::process::raise_open_file_limit()
+    }
+
     /// Sets the calling thread's timer slack so the kernel can coalesce idle
     /// timer wakeups with nearby interrupts.
     pub fn set_timer_slack(slack: std::time::Duration) -> io::Result<()> {
@@ -3516,6 +3525,7 @@ mod parity {
             let _: fn() -> usize = b::process::efficiency_core_count;
             let _: fn() -> io::Result<bool> = b::process::prefer_efficiency_cores;
             let _: fn(std::time::Duration) -> io::Result<()> = b::process::set_timer_slack;
+            let _: fn() -> io::Result<u64> = b::process::raise_open_file_limit;
             let _: fn(&[crate::signal::Signal]) -> io::Result<b::signal::SignalStream> =
                 b::signal::SignalStream::new;
             let _: fn(&mut b::signal::SignalStream) -> io::Result<Option<crate::signal::Signal>> =
