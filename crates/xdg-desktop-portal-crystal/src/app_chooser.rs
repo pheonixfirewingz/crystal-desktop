@@ -528,6 +528,7 @@ mod tests {
             modifiers: Modifiers::default(),
             pressed: true,
             mapped: text,
+            shortcut: None,
         }
     }
 

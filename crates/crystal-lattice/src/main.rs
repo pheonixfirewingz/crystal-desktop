@@ -46,16 +46,8 @@ const THUMB_SOURCE: u32 = u32::MAX - 3;
 const DRAG_THRESHOLD: f32 = 6.0;
 const MAX_FILENAME_BYTES: usize = 255;
 
-// Linux evdev key codes (input-event-codes.h) not yet named in crystal_ui::event::Key.
-const KEY_1: u32 = 2;
-const KEY_9: u32 = 10;
-const KEY_W: u32 = 17;
-const KEY_T: u32 = 20;
-const KEY_H: u32 = 35;
-const KEY_X: u32 = 45;
-const KEY_C: u32 = 46;
-const KEY_V: u32 = 47;
-const KEY_N: u32 = 49;
+// Linux evdev key codes (input-event-codes.h) not yet named in
+// crystal_ui::event::Key. Letter and digit shortcuts use `KeyEvent::shortcut`.
 const KEY_F2: u32 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +93,8 @@ struct PendingDrag {
 struct PendingRun {
     path: PathBuf,
     runner: String,
+    /// What a launcher or Flatpak reference starts, shown in the question.
+    runs: Option<String>,
 }
 
 enum EditKey {
@@ -519,9 +513,9 @@ impl Lattice {
         }
         match runner::prepare(self.config.current(), &path)? {
             Some(Launch::Ready(command)) => return self.launch(command),
-            Some(Launch::Confirm(runner)) => {
+            Some(Launch::Confirm { runner, runs }) => {
                 self.menu = None;
-                self.confirm_run = Some(PendingRun { path, runner });
+                self.confirm_run = Some(PendingRun { path, runner, runs });
                 return Ok(());
             }
             None => {}
@@ -1401,33 +1395,40 @@ impl Lattice {
         {
             return Some(Msg::Tab(next));
         }
+        // Letters and digits match by the layout's character (Ctrl+Z is the
+        // key marked Z on QWERTZ too), other keys by their position.
+        let letter = key.shortcut.filter(char::is_ascii_alphanumeric);
+        if let Some(letter) = letter
+            && modifiers.ctrl
+            && !modifiers.alt
+        {
+            return match (letter, modifiers.shift) {
+                ('t', false) if self.desktop.is_none() => Some(Msg::NewTab(None)),
+                ('w', false) => Some(Msg::CloseTab(self.tabs.active())),
+                (digit @ '1'..='9', false) if self.desktop.is_none() && !self.tabs.is_empty() => {
+                    let target = if digit == '9' && self.tabs.len() >= 9 {
+                        self.tabs.len() - 1
+                    } else {
+                        usize::from(digit as u8 - b'1')
+                    };
+                    (target < self.tabs.len()).then_some(Msg::Tab(target))
+                }
+                ('h', false) => Some(Msg::ShowHidden),
+                ('n', true) => Some(Msg::New(NewItem::Folder)),
+                ('c', true) => Some(action(Action::CopyPath(
+                    selected.unwrap_or_else(|| self.path().into()),
+                ))),
+                ('c', false) => Some(action(Action::Copy(selected?))),
+                ('x', false) => Some(action(Action::Cut(selected?))),
+                ('v', false) => Some(action(Action::Paste)),
+                _ => None,
+            };
+        }
         match (key.key, modifiers.ctrl, modifiers.shift, modifiers.alt) {
             (Key::Escape, ..) => Some(Msg::Dismiss),
             (Key::Backspace, false, false, false) if self.desktop.is_none() => {
                 Some(Msg::Go(self.path().parent()?.into()))
             }
-            (Key::Raw(KEY_T), true, false, false) if self.desktop.is_none() => {
-                Some(Msg::NewTab(None))
-            }
-            (Key::Raw(KEY_W), true, false, false) => Some(Msg::CloseTab(self.tabs.active())),
-            (Key::Raw(code @ KEY_1..=KEY_9), true, false, false)
-                if self.desktop.is_none() && !self.tabs.is_empty() =>
-            {
-                let target = if code == KEY_9 && self.tabs.len() >= 9 {
-                    self.tabs.len() - 1
-                } else {
-                    (code - KEY_1) as usize
-                };
-                (target < self.tabs.len()).then_some(Msg::Tab(target))
-            }
-            (Key::Raw(KEY_H), true, false, false) => Some(Msg::ShowHidden),
-            (Key::Raw(KEY_N), true, true, false) => Some(Msg::New(NewItem::Folder)),
-            (Key::Raw(KEY_C), true, true, false) => Some(action(Action::CopyPath(
-                selected.unwrap_or_else(|| self.path().into()),
-            ))),
-            (Key::Raw(KEY_C), true, false, false) => Some(action(Action::Copy(selected?))),
-            (Key::Raw(KEY_X), true, false, false) => Some(action(Action::Cut(selected?))),
-            (Key::Raw(KEY_V), true, false, false) => Some(action(Action::Paste)),
             (Key::Enter, false, false, true) => Some(action(Action::Properties(
                 selected.unwrap_or_else(|| self.path().into()),
             ))),

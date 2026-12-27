@@ -283,7 +283,9 @@ pub fn month_grid<Msg: Clone>(
 }
 
 /// A slider row (`.slider-row`): a 16px `text 2` icon, then the slider.
-pub fn slider_row<Msg>(icon: IconName, slider: Slider<Msg>) -> Node<Msg> {
+/// The icon is not text, so `name` labels the slider for assistive
+/// technology.
+pub fn slider_row<Msg>(icon: IconName, name: &str, slider: Slider<Msg>) -> Node<Msg> {
     Node::row(
         Row::new(vec![
             Node::icon(
@@ -292,7 +294,7 @@ pub fn slider_row<Msg>(icon: IconName, slider: Slider<Msg>) -> Node<Msg> {
                     .with_box_size(16.0)
                     .with_color(ColorToken::Text2),
             ),
-            Node::slider(slider).grow(1.0),
+            Node::slider(slider).named(name).grow(1.0),
         ])
         .with_gap(10.0)
         .with_align(Align::Center),

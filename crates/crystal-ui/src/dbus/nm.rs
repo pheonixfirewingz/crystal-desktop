@@ -326,8 +326,13 @@ pub struct SignIn<'a> {
     pub identity: &'a str,
     pub password: &'a str,
     /// The authentication server's domain. Given, the server's certificate
-    /// must chain to a system CA and match it; empty, it is not checked.
+    /// must chain to a system CA and match it.
     pub domain: &'a str,
+    /// The user chose, visibly, not to check the server's certificate. With
+    /// no domain and without this choice no profile is made: an unchecked
+    /// tunnel hands the password exchange to any access point that copies
+    /// the network's name.
+    pub unchecked: bool,
 }
 
 type Sections = Vec<(&'static str, Value)>;
@@ -382,6 +387,11 @@ pub fn connection_settings(
             if !domain.is_empty() {
                 eap.push(("system-ca-certs", Value::Bool(true)));
                 eap.push(("domain-suffix-match", Value::str(domain)));
+            } else if !sign_in.unchecked {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Enter the server's domain so its certificate can be checked",
+                ));
             }
             sections.push((
                 "802-11-wireless-security",
@@ -2282,6 +2292,7 @@ mod tests {
             identity: "ada@example.org",
             password: "secret",
             domain: "radius.example.org",
+            unchecked: false,
         };
         let work = connection_settings(
             "Work",
@@ -2308,6 +2319,18 @@ mod tests {
         let unchecked = SignIn {
             domain: " ",
             ..sign_in
+        };
+        let refused = connection_settings(
+            "Work",
+            false,
+            Security::Enterprise,
+            &Secret::Enterprise(unchecked),
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        let unchecked = SignIn {
+            unchecked: true,
+            ..unchecked
         };
         let work = connection_settings(
             "Work",

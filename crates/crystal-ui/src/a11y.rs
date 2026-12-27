@@ -885,6 +885,33 @@ mod tests {
     }
 
     #[test]
+    fn settings_rows_name_their_switches_and_sliders() {
+        use crate::widgets::settings;
+        let tree = tree_of(Node::column(Column::new(vec![
+            settings::row("Bluetooth", settings::switch(true, Msg::Wifi)),
+            settings::stacked_row("Text size", Node::slider(Slider::new(0.4))),
+            settings::row(
+                "Theme",
+                settings::switch(false, Msg::Wifi)
+                    .semantics(Semantics::role(Role::Toggle).with_label("Dark theme")),
+            ),
+        ])));
+        let snapshot = snapshot(&tree);
+        let control = |role: Role, label: &str| {
+            snapshot
+                .nodes
+                .iter()
+                .find(|node| node.role == role && node.label == label)
+                .unwrap_or_else(|| panic!("no {role:?} {label:?} in {snapshot:#?}"))
+        };
+        let bluetooth = control(Role::Toggle, "Bluetooth");
+        assert!(bluetooth.states.contains(StateFlags::CHECKED));
+        let text_size = control(Role::Slider, "Text size");
+        assert_eq!(text_size.value.as_deref(), Some("40%"));
+        control(Role::Toggle, "Dark theme");
+    }
+
+    #[test]
     fn widgets_report_default_roles_labels_and_actions() {
         let snapshot = snapshot(&tree_of(controls()));
         let root = &snapshot.nodes[0];

@@ -2100,6 +2100,7 @@ fn notification_actions_replies_and_dismissals_reach_the_sender() {
             modifiers: Default::default(),
             text: Some(ch),
             mapped: Some(ch),
+            shortcut: None,
         };
         shell.on_key(CENTRE, &key, &mut cx);
     }

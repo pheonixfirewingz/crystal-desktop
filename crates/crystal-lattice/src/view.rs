@@ -774,20 +774,24 @@ impl Lattice {
 
     /// The first-run question for a program.
     pub(crate) fn run_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
-        let PendingRun { path, runner } = self.confirm_run.as_ref()?;
+        let PendingRun { path, runner, runs } = self.confirm_run.as_ref()?;
         let name = basename(path);
-        let with = match runner.as_str() {
-            "AppImage" => "This app".to_owned(),
-            runner => format!("This app runs with {runner}. It"),
+        let risk = "It can use your files and the network like any app you start. \
+                    Run it only if you trust where it came from.";
+        let message = match (runner.as_str(), runs) {
+            ("Application", Some(runs)) => {
+                format!("This launcher has not run before. It runs \u{201c}{runs}\u{201d}. {risk}")
+            }
+            ("Flatpak", Some(runs)) => format!(
+                "This Flatpak reference has not run before. It runs \u{201c}{runs}\u{201d}. {risk}"
+            ),
+            ("AppImage", _) => format!("This app has not run before. {risk}"),
+            (runner, _) => format!("This app runs with {runner}. It has not run before. {risk}"),
         };
         Some(
             Prompt {
                 title: format!("Run \u{201c}{name}\u{201d}?"),
-                message: Some(format!(
-                    "{with} has not run before. It can use your files and the \
-                     network like any app you start. Run it only if you trust \
-                     where it came from."
-                )),
+                message: Some(message),
                 icon: Some(I::ShieldHalved),
                 field: None,
                 confirm: Some(("Run".into(), Msg::Run)),

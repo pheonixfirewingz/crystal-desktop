@@ -3076,6 +3076,7 @@ mod tests {
             text,
             pressed: true,
             mapped: text,
+            shortcut: None,
             modifiers: Default::default(),
         };
         let picked = |save: &mut PortalDialog, cx: &mut UpdateCx| match save

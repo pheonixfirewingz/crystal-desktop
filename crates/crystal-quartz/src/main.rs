@@ -28,14 +28,8 @@ use std::time::{Duration, Instant};
 
 const APP_ID: &str = "crystal.quartz";
 
-/// Linux evdev keycodes for Quartz's keyboard shortcuts.
-const KEY_1: u32 = 2;
-const KEY_2: u32 = 3;
-const KEY_3: u32 = 4;
-const KEY_4: u32 = 5;
-const KEY_5: u32 = 6;
-const KEY_6: u32 = 7;
-const KEY_F: u32 = 33;
+/// Linux evdev keycode for F5. Letter and digit shortcuts use
+/// `KeyEvent::shortcut`, so they follow the keyboard layout.
 const KEY_F5: u32 = 63;
 
 pub(crate) const TEAL_ICON: ColorToken = ColorToken::IconData(0x0022_a8a0);
@@ -467,7 +461,7 @@ impl App for Quartz {
         }
 
         // Ctrl+F focuses search bar
-        if key.modifiers.ctrl && key.code == KEY_F {
+        if key.modifiers.ctrl && key.is_shortcut('f') {
             self.search_focused = true;
             self.search.set_focus(true);
             return Some(Redraw::View);
@@ -496,13 +490,13 @@ impl App for Quartz {
 
         // Number keys 1..=6 switch tabs when not typing in search
         if !key.modifiers.ctrl {
-            let page = match key.code {
-                KEY_1 => Some(Page::Processes),
-                KEY_2 => Some(Page::Performance),
-                KEY_3 => Some(Page::AppHistory),
-                KEY_4 => Some(Page::Startup),
-                KEY_5 => Some(Page::Details),
-                KEY_6 => Some(Page::Services),
+            let page = match key.shortcut {
+                Some('1') => Some(Page::Processes),
+                Some('2') => Some(Page::Performance),
+                Some('3') => Some(Page::AppHistory),
+                Some('4') => Some(Page::Startup),
+                Some('5') => Some(Page::Details),
+                Some('6') => Some(Page::Services),
                 _ => None,
             };
             if let Some(page) = page {

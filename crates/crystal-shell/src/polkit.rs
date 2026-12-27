@@ -846,6 +846,7 @@ mod tests {
             text,
             pressed: true,
             mapped: text,
+            shortcut: None,
             modifiers: Default::default(),
         };
         let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);

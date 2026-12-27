@@ -747,7 +747,14 @@ impl App for Opal {
             let event = chooser.key(key);
             return Some(self.handle_chooser(event, cx));
         }
-        let character = key.mapped.or(key.text).map(|c| c.to_ascii_lowercase());
+        // Zoom follows the character the layout types (`+` needs Shift on
+        // US, not on German); letters and digits follow the layout's base
+        // level, so Ctrl+O and `0` are the keys marked O and 0.
+        let typed = key.mapped.or(key.text);
+        let character = typed
+            .filter(|c| matches!(c, '+' | '=' | '-'))
+            .or(key.shortcut)
+            .or(typed.map(|c| c.to_ascii_lowercase()));
         if key.modifiers.ctrl {
             return match character {
                 Some('o') => Some(self.open_chooser()),
@@ -791,7 +798,7 @@ impl App for Opal {
             Key::Home => self.go_to(0),
             Key::End => self.go_to(self.entries.len().saturating_sub(1)),
             Key::Escape if self.fullscreen => self.set_fullscreen(false, cx),
-            // F11.
+            // F11: a function key, the same on every layout.
             Key::Raw(87) => self.set_fullscreen(!self.fullscreen, cx),
             _ => match character {
                 Some('+' | '=') => self.zoom(ZOOM_STEP, None),

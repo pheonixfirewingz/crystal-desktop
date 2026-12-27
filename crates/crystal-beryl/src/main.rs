@@ -104,18 +104,8 @@ fn new_scratch(
     tab
 }
 
-// Linux evdev key codes (input-event-codes.h) not yet named in crystal_ui::event::Key.
-const KEY_W: u32 = 17;
-const KEY_T: u32 = 20;
-const KEY_O: u32 = 24;
-const KEY_S: u32 = 31;
-const KEY_D: u32 = 32;
-const KEY_F: u32 = 33;
-const KEY_G: u32 = 34;
-const KEY_H: u32 = 35;
-const KEY_L: u32 = 38;
-const KEY_B: u32 = 48;
-const KEY_N: u32 = 49;
+// Linux evdev key codes (input-event-codes.h) not yet named in
+// crystal_ui::event::Key. Letter shortcuts use `KeyEvent::shortcut`.
 const KEY_F2: u32 = 60;
 const KEY_F3: u32 = 61;
 
@@ -1514,30 +1504,30 @@ impl App for Beryl {
             return Some(self.select_tab(next, cx));
         }
         if key.modifiers.ctrl {
-            match key.code {
-                KEY_N | KEY_T => return Some(self.new_scratch_tab(cx)), // Ctrl+N / Ctrl+T
-                KEY_O => return Some(self.update(Message::OpenChooser, cx)), // Ctrl+O
-                KEY_W => {
+            match key.shortcut.unwrap_or_default() {
+                'n' | 't' => return Some(self.new_scratch_tab(cx)), // Ctrl+N / Ctrl+T
+                'o' => return Some(self.update(Message::OpenChooser, cx)), // Ctrl+O
+                'w' => {
                     if self.find.is_some() {
                         return Some(self.close_find(cx));
                     }
                     let active = self.tabs.active();
                     return Some(self.close_tab(active, true, cx));
                 } // Ctrl+W
-                KEY_S if key.modifiers.shift => return Some(self.open_save_as_prompt(cx)), // Ctrl+Shift+S
-                KEY_S => return Some(self.update(Message::SaveExplicit, cx)),              // Ctrl+S
-                KEY_F => return Some(self.open_find(false, cx)),                           // Ctrl+F
-                KEY_H => return Some(self.open_find(true, cx)),                            // Ctrl+H
-                KEY_G => return Some(self.update(Message::StartGoToLine, cx)),             // Ctrl+G
-                KEY_B => return Some(self.update(Message::ToggleSidebar, cx)),             // Ctrl+B
-                KEY_L => return Some(self.update(Message::ToggleCheckbox, cx)),            // Ctrl+L
-                KEY_D if key.modifiers.shift => {
+                's' if key.modifiers.shift => return Some(self.open_save_as_prompt(cx)), // Ctrl+Shift+S
+                's' => return Some(self.update(Message::SaveExplicit, cx)),              // Ctrl+S
+                'f' => return Some(self.open_find(false, cx)),                           // Ctrl+F
+                'h' => return Some(self.open_find(true, cx)),                            // Ctrl+H
+                'g' => return Some(self.update(Message::StartGoToLine, cx)),             // Ctrl+G
+                'b' => return Some(self.update(Message::ToggleSidebar, cx)),             // Ctrl+B
+                'l' => return Some(self.update(Message::ToggleCheckbox, cx)),            // Ctrl+L
+                'd' if key.modifiers.shift => {
                     self.set_focus_target(FocusTarget::Editor, cx);
                     let stamp = format_date(now_unix_secs());
                     let res = self.current_tab().editor.insert_text(&stamp);
                     return Some(self.edited(res));
                 } // Ctrl+Shift+D
-                KEY_D => {
+                'd' => {
                     self.set_focus_target(FocusTarget::Editor, cx);
                     let res = self.current_tab().editor.duplicate_line_or_selection();
                     return Some(self.edited(res));

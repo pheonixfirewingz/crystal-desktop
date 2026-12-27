@@ -135,7 +135,7 @@ impl Dialog {
                 Node::row(
                     Row::new(vec![
                         text(label, 13.5, ColorToken::Text).grow(1.0),
-                        crate::widgets::settings::switch(on, toggle),
+                        crate::widgets::settings::switch(on, toggle).named(label),
                     ])
                     .with_align(Align::Center)
                     .with_gap(12.0)

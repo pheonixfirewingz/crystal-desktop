@@ -448,12 +448,14 @@ enum Dialog {
         hint: Option<Security>,
         error: Option<String>,
     },
-    /// A WPA-Enterprise sign-in: user name, password, and the optional
-    /// server domain that turns on certificate checks.
+    /// A WPA-Enterprise sign-in: user name, password, and the server
+    /// domain whose certificate is checked, unless `unchecked` (the
+    /// "Don't check the server" switch) is on.
     WifiSignIn {
         ssid: String,
         hidden: bool,
         method: EapMethod,
+        unchecked: bool,
         error: Option<String>,
     },
     /// The name and security of a network that does not broadcast it.
@@ -1177,13 +1179,14 @@ impl Refract {
                 ssid,
                 hidden,
                 method,
+                unchecked: false,
                 error,
             },
             vec![
                 ("User name", TextField::new(String::new())),
                 ("Password", TextField::password()),
                 (
-                    "Server domain (optional, checks the certificate)",
+                    "Server domain (checks the certificate)",
                     TextField::new(String::new()),
                 ),
             ],
@@ -1226,19 +1229,25 @@ impl Refract {
                 ssid,
                 hidden,
                 method,
+                unchecked,
                 ..
             } => {
                 let mut texts = self.take_form().into_iter();
                 let identity = texts.next().unwrap_or_default().trim().to_owned();
                 let password = SecretString::new(texts.next().unwrap_or_default());
                 let domain = texts.next().unwrap_or_default();
-                if identity.is_empty() || password.as_str().is_empty() {
-                    self.open_sign_in(
-                        ssid,
-                        hidden,
-                        method,
-                        Some("Enter your user name and password".into()),
-                    );
+                let missing = if identity.is_empty() || password.as_str().is_empty() {
+                    Some("Enter your user name and password")
+                } else if domain.trim().is_empty() && !unchecked {
+                    Some(
+                        "Enter the server domain your organisation gave you, \
+                         or turn on \u{201c}Don't check the server\u{201d}",
+                    )
+                } else {
+                    None
+                };
+                if let Some(missing) = missing {
+                    self.open_sign_in(ssid, hidden, method, Some(missing.into()));
                     return;
                 }
                 let sign_in = SignIn {
@@ -1246,6 +1255,7 @@ impl Refract {
                     identity: &identity,
                     password: password.as_str(),
                     domain: &domain,
+                    unchecked,
                 };
                 let hint = hidden.then_some(Security::Enterprise);
                 self.join(ssid, Secret::Enterprise(sign_in), hidden, hint);
@@ -1685,10 +1695,21 @@ impl Refract {
                     IconName::Lock,
                     Some("Join"),
                 ),
-                Dialog::WifiSignIn { ssid, error, .. } => (
+                Dialog::WifiSignIn {
+                    ssid,
+                    error,
+                    unchecked,
+                    ..
+                } => (
                     format!("Sign in to “{ssid}”"),
                     Some(error.clone().unwrap_or_else(|| {
-                        "This network asks for the account your organisation gave you.".into()
+                        if *unchecked {
+                            "The server is not checked: a nearby access point with this \
+                             name could pose as it and capture your sign-in."
+                                .into()
+                        } else {
+                            "This network asks for the account your organisation gave you.".into()
+                        }
                     })),
                     IconName::Lock,
                     Some("Join"),
@@ -2002,13 +2023,19 @@ impl Refract {
                     ));
                 }
             }
-            Dialog::WifiSignIn { method, .. } => {
+            Dialog::WifiSignIn {
+                method, unchecked, ..
+            } => {
                 extra.push(choice_row(
                     "Method",
                     EapMethod::ALL
                         .iter()
                         .enumerate()
                         .map(|(i, option)| (option.label(), option == method, i)),
+                ));
+                extra.push(row(
+                    "Don't check the server",
+                    self.switch("form_unchecked", *unchecked, Msg::FormSwitch),
                 ));
             }
             _ => {}
@@ -3147,6 +3174,11 @@ impl App for Refract {
                     *admin = !*admin;
                     let on = *admin;
                     self.animate_switch("form_admin", on);
+                }
+                if let Some(Dialog::WifiSignIn { unchecked, .. }) = &mut self.dialog {
+                    *unchecked = !*unchecked;
+                    let on = *unchecked;
+                    self.animate_switch("form_unchecked", on);
                 }
             }
             Msg::UpdatesPage(page) => self.updates_page = page,

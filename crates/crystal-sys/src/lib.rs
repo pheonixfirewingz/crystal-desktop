@@ -3671,6 +3671,8 @@ mod parity {
             let _: fn(&b::xkb::State, &str) -> bool = b::xkb::State::mod_active;
             let _: fn(&b::xkb::State, u32) -> u32 = b::xkb::State::key_sym;
             let _: fn(&b::xkb::State, u32) -> Option<String> = b::xkb::State::key_utf8;
+            let _: fn(&b::xkb::State, u32, u32, u32) -> Option<char> =
+                b::xkb::State::key_level_char;
             let _: fn(&mut b::xkb::ComposeState, u32) -> crate::xkb::ComposeStatus =
                 b::xkb::ComposeState::feed;
             let _: fn(&mut b::xkb::ComposeState) = b::xkb::ComposeState::reset;

@@ -2437,6 +2437,7 @@ fn apply_text_input<A: App>(
         modifiers: Modifiers::default(),
         text,
         mapped: text,
+        shortcut: None,
     };
     if delete != (0, 0)
         && let Some(field) = widgets::input_field()

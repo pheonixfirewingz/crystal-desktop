@@ -8,6 +8,7 @@ use crate::wire;
 use crystal_config::calendar;
 use crystal_sys::fd::AsFd;
 use crystal_sys::net::UnixStream;
+use crystal_sys::secret::SecretString;
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
@@ -153,8 +154,9 @@ pub struct Greeter {
     session: usize,
     step: Step,
     field: TextField,
-    /// The password typed before the daemon asked for it.
-    pending: Option<String>,
+    /// The password typed before the daemon asked for it, zeroed when
+    /// dropped.
+    pending: Option<SecretString>,
     message: Option<(String, bool)>,
     switching: bool,
     wallpaper: String,
@@ -372,7 +374,9 @@ impl Greeter {
     }
 
     fn submit(&mut self) {
-        let text = self.field.take_text();
+        // Every answer may be a password (or a one-time code): it stays in
+        // a zeroing secret, and `wire::send` zeroes its encoded copy.
+        let text = self.field.take_secret();
         match self.step.clone() {
             Step::Password => {
                 let Some(person) = self.people.get(self.selected) else {
@@ -391,7 +395,7 @@ impl Greeter {
             }
             Step::Prompt { .. } => {
                 self.step = Step::Checking;
-                self.send(&["answer", &text]);
+                self.send(&["answer", text.as_str()]);
             }
             Step::Checking | Step::Starting => {}
         }
@@ -479,7 +483,7 @@ impl Greeter {
                 let secret = *kind == "secret";
                 // The first password question gets what was typed already.
                 if secret && let Some(password) = self.pending.take() {
-                    self.send(&["answer", &password]);
+                    self.send(&["answer", password.as_str()]);
                     return;
                 }
                 self.step = Step::Prompt {

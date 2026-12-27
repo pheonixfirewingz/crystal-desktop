@@ -404,6 +404,26 @@ impl<Msg> Node<Msg> {
         self
     }
 
+    /// Gives a control that shows no text of its own (a switch, a slider,
+    /// a text field, any custom widget) `name` as its accessible label,
+    /// taken from the row or caption beside it, so a screen reader says
+    /// "Bluetooth, toggle, on" rather than "toggle, on". A control that
+    /// already has a label, or that has its own text (a button), keeps it.
+    pub fn named(mut self, name: &str) -> Self {
+        let textless = matches!(
+            self.kind,
+            NodeKind::Leaf(LeafWidget::Slider(_) | LeafWidget::Custom(_))
+        );
+        if !textless || name.is_empty() {
+            return self;
+        }
+        let semantics = self.semantics.get_or_insert_with(Default::default);
+        if semantics.label.is_none() {
+            semantics.label = Some(name.to_owned());
+        }
+        self
+    }
+
     pub fn key(mut self, id: impl Into<WidgetId>) -> Self {
         self.id = Some(id.into());
         self
