@@ -15,6 +15,7 @@ mod calendar;
 mod clipboard;
 mod crash;
 mod geo_agent;
+mod levels;
 mod location;
 mod media;
 mod menu;
@@ -554,6 +555,8 @@ pub struct Shell {
     pub status: Status,
     /// NetworkManager, BlueZ, and logind on the system bus.
     radios: Option<radios::Radios>,
+    /// Applies volume, mute and brightness off the UI thread.
+    levels: levels::Levels,
     /// GeoClue lookups for the automatic time zone and Night Light.
     locator: location::Locator,
     /// Third-party system tray apps (`org.kde.StatusNotifierWatcher`) on the session bus.
@@ -873,13 +876,7 @@ impl Shell {
     }
 
     fn set_brightness(&mut self, percent: u8) {
-        let result = match &mut self.radios {
-            Some(radios) => radios.set_brightness(percent),
-            None => status::set_brightness(percent),
-        };
-        if let Err(error) = result {
-            eprintln!("crystal-shell: cannot set brightness: {error}");
-        }
+        self.levels.send(levels::Change::Brightness(percent));
     }
 
     /// Applies volume and brightness that another program (Refract) wrote
@@ -890,9 +887,8 @@ impl Shell {
         let quick = *self.quick();
         if quick.volume != self.applied_quick.volume
             && let Some(sink) = self.status.sink.clone()
-            && let Err(error) = crystal_ui::pulse::set_volume(&sink, u32::from(quick.volume))
         {
-            eprintln!("crystal-shell: failed to change volume: {error}");
+            self.levels.send(levels::Change::Volume(sink, quick.volume));
         }
         if quick.brightness != self.applied_quick.brightness
             && self.status.brightness != Some(quick.brightness)
@@ -1566,15 +1562,12 @@ impl Shell {
             _ => (osd::step(current, false, 0), sink.muted),
         };
         if !self.deterministic {
-            if level != current
-                && let Err(error) = crystal_ui::pulse::set_volume(&sink, u32::from(level))
-            {
-                eprintln!("crystal-shell: failed to change volume: {error}");
+            if level != current {
+                self.levels
+                    .send(levels::Change::Volume(sink.clone(), level));
             }
-            if muted != sink.muted
-                && let Err(error) = crystal_ui::pulse::set_muted(&sink, muted)
-            {
-                eprintln!("crystal-shell: failed to change mute: {error}");
+            if muted != sink.muted {
+                self.levels.send(levels::Change::Muted(sink.clone(), muted));
             }
             if !muted && key != osd::KEY_MUTE {
                 self.play_volume_feedback();
@@ -4278,10 +4271,12 @@ impl App for Shell {
                 let percent = (min + fraction * (100.0 - min)).round() as u8;
                 if self.dragging_brightness != Some(percent) {
                     self.dragging_brightness = Some(percent);
-                    self.set_brightness(percent);
+                    self.levels
+                        .preview(levels::Change::Brightness(percent), Instant::now());
                 }
             }
             Msg::BrightnessDone => {
+                self.levels.release();
                 if let Some(percent) = self.dragging_brightness.take() {
                     self.status.refresh_backlight();
                     self.save_quick(|quick| quick.brightness = percent);
@@ -4291,14 +4286,14 @@ impl App for Shell {
                 let percent = (fraction * 100.0).round() as u8;
                 if self.dragging_volume != Some(percent) {
                     self.dragging_volume = Some(percent);
-                    if let Some(sink) = self.status.sink.clone()
-                        && let Err(error) = crystal_ui::pulse::set_volume(&sink, u32::from(percent))
-                    {
-                        eprintln!("crystal-shell: failed to change volume: {error}");
+                    if let Some(sink) = self.status.sink.clone() {
+                        self.levels
+                            .preview(levels::Change::Volume(sink, percent), Instant::now());
                     }
                 }
             }
             Msg::VolumeDone => {
+                self.levels.release();
                 if let Some(percent) = self.dragging_volume.take() {
                     if self.pulse.is_none() {
                         self.status.refresh_sink();
@@ -5283,6 +5278,7 @@ fn main() -> Result<()> {
         taskbar_slides: HashMap::new(),
         dragging_brightness: None,
         dragging_volume: None,
+        levels: levels::Levels::new(!deterministic),
         start_popover: Popover::new(START),
         quick_popover: Popover::new(QUICK),
         centre_popover: Popover::new(CENTRE),

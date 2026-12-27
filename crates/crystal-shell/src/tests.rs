@@ -127,6 +127,7 @@ fn test_shell(name: &str) -> Shell {
         taskbar_slides: HashMap::new(),
         dragging_brightness: None,
         dragging_volume: None,
+        levels: crate::levels::Levels::new(false),
         start_popover: Popover::new(START),
         quick_popover: Popover::new(QUICK),
         centre_popover: Popover::new(CENTRE),
