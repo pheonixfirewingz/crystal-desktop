@@ -49,6 +49,12 @@ Beryl is a Notepad++-style tabbed text and notes editor.
 
 - Edits save silently a second after the last keystroke (5 seconds in
   power saver).
+- Save As onto a file that exists asks first ("Replace “name”?", with
+  Cancel back to the name and Replace).
+- A file another program changed since Beryl read or wrote it (its size
+  or modification time differ) is never written over silently: autosave
+  stops with an error, and Save asks ("“name” changed on disk": Replace,
+  or Cancel and use Save As to keep both).
 - One Beryl process owns the session, through an exclusive lock on
   `beryl-session/lock`. A second window opened without a file keeps its
   drafts only in memory and says so.

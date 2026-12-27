@@ -152,6 +152,42 @@ impl Beryl {
                 inside: Message::Noop,
             }
             .view(viewport, breakpoint),
+            Overlay::Overwrite { target, .. } => Prompt {
+                title: format!(
+                    "Replace \u{201c}{}\u{201d}?",
+                    target.file_name().map_or_else(
+                        || target.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    )
+                ),
+                message: Some(format!(
+                    "A file of that name already exists in {}. Replacing it \
+                     overwrites its contents.",
+                    target
+                        .parent()
+                        .map_or_else(String::new, |p| p.display().to_string())
+                )),
+                icon: Some(IconName::CircleInfo),
+                field: None,
+                confirm: Some(("Replace".into(), Message::ConfirmOverlay)),
+                cancel: ("Cancel".into(), Message::DismissOverlay),
+                inside: Message::Noop,
+            }
+            .view(viewport, breakpoint),
+            Overlay::ChangedOnDisk => Prompt {
+                title: format!("\u{201c}{}\u{201d} changed on disk", tab.display_name()),
+                message: Some(
+                    "Another program changed this file since Beryl opened it. \
+                     Saving replaces its changes with yours. Use Save As to keep both."
+                        .into(),
+                ),
+                icon: Some(IconName::CircleInfo),
+                field: None,
+                confirm: Some(("Replace".into(), Message::ConfirmOverlay)),
+                cancel: ("Cancel".into(), Message::DismissOverlay),
+                inside: Message::Noop,
+            }
+            .view(viewport, breakpoint),
             Overlay::Info => self.info_dialog().view(
                 viewport,
                 breakpoint,

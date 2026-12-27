@@ -14,6 +14,13 @@ pub(crate) struct Entry {
     pub(crate) modified: SystemTime,
 }
 
+/// Called with the bytes written as a copy goes, from the file-operation
+/// worker; an error (`Interrupted` when cancelled) stops the copy.
+pub(crate) type Tick<'a> = &'a mut dyn FnMut(u64) -> io::Result<()>;
+
+/// Bytes copied between two [`Tick`]s: also how soon a cancel is seen.
+const COPY_CHUNK: u64 = 4 * 1024 * 1024;
+
 pub(crate) fn is_directory(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
@@ -48,7 +55,7 @@ pub(crate) fn validate_filename(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn move_path(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn move_path(source: &Path, destination: &Path, tick: Tick<'_>) -> io::Result<()> {
     let destination_parent = destination
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "move has no destination"))?;
@@ -63,7 +70,7 @@ pub(crate) fn move_path(source: &Path, destination: &Path) -> io::Result<()> {
     }
     match fs::rename_noreplace(source, destination) {
         Err(error) if error.raw_os_error() == Some(18) => {
-            move_by_copying(source, destination, destination_parent)
+            move_by_copying(source, destination, destination_parent, tick)
         }
         result => result,
     }
@@ -71,11 +78,16 @@ pub(crate) fn move_path(source: &Path, destination: &Path) -> io::Result<()> {
 
 /// Moves to another filesystem. The source goes only once the copy is on
 /// its disk.
-fn move_by_copying(source: &Path, destination: &Path, parent: &Path) -> io::Result<()> {
-    copy_tree(source, destination, 0, Keep::Everything)?;
+fn move_by_copying(
+    source: &Path,
+    destination: &Path,
+    parent: &Path,
+    tick: Tick<'_>,
+) -> io::Result<()> {
+    copy_tree(source, destination, 0, Keep::Everything, tick)?;
     let directory = fs::File::open(parent);
     let synced = if fs::symlink_metadata(destination)?.is_dir() {
-        // One flush, not one for every file: this runs on the UI thread.
+        // One flush, not one for every file.
         directory
             .or_else(|_| fs::File::open(destination))
             .and_then(|directory| fs::sync_filesystem(&directory))
@@ -89,7 +101,7 @@ fn move_by_copying(source: &Path, destination: &Path, parent: &Path) -> io::Resu
     }
     // Preserve the complete destination if deleting the source fails:
     // duplicate data is safer than destroying both copies.
-    remove_path(source)
+    remove_path(source, tick)
 }
 
 /// What a copy takes over from its source besides names and contents.
@@ -146,15 +158,26 @@ fn discard(path: &Path) {
         }
     }
     open_up(path);
-    let _ = remove_path(path);
+    let _ = remove_path(path, &mut |_| Ok(()));
 }
 
-pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
+/// Removes a file, link or folder. A folder goes one entry at a time, with a
+/// [`Tick`] after each, so a large one can be stopped; each entry goes with
+/// `remove_dir_all`, which never follows a link out of it.
+pub(crate) fn remove_path(path: &Path, tick: Tick<'_>) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return fs::remove_file(path);
     }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+        tick(0)?;
+    }
+    std::fs::remove_dir(path)
 }
 
 pub(crate) fn unique_destination(directory: &Path, name: &std::ffi::OsStr) -> PathBuf {
@@ -178,7 +201,13 @@ pub(crate) fn unique_destination(directory: &Path, name: &std::ffi::OsStr) -> Pa
     unreachable!()
 }
 
-fn copy_dir_entries(source: &Path, destination: &Path, depth: usize, keep: Keep) -> io::Result<()> {
+fn copy_dir_entries(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    keep: Keep,
+    tick: Tick<'_>,
+) -> io::Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         copy_tree(
@@ -186,12 +215,31 @@ fn copy_dir_entries(source: &Path, destination: &Path, depth: usize, keep: Keep)
             &destination.join(entry.file_name()),
             depth + 1,
             keep,
+            tick,
         )?;
     }
     Ok(())
 }
 
-fn copy_tree(source: &Path, destination: &Path, depth: usize, keep: Keep) -> io::Result<()> {
+/// Copies a file's contents in chunks, reporting each to `tick`. The chunks
+/// still go through `copy_file_range` (reflinks where the disk has them).
+fn copy_contents(source: &mut fs::File, output: &mut fs::File, tick: Tick<'_>) -> io::Result<()> {
+    loop {
+        let copied = io::copy(&mut io::Read::take(&mut *source, COPY_CHUNK), output)?;
+        if copied == 0 {
+            return Ok(());
+        }
+        tick(copied)?;
+    }
+}
+
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    keep: Keep,
+    tick: Tick<'_>,
+) -> io::Result<()> {
     if depth > 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -208,7 +256,7 @@ fn copy_tree(source: &Path, destination: &Path, depth: usize, keep: Keep) -> io:
     // private one is never open to others in between.
     if metadata.is_dir() {
         fs::create_private_dir(destination)?;
-        let result = copy_dir_entries(source, destination, depth, keep)
+        let result = copy_dir_entries(source, destination, depth, keep, tick)
             .and_then(|()| fs::File::open(destination))
             .and_then(|directory| keep.apply(&metadata, &directory));
         if result.is_err() {
@@ -218,8 +266,8 @@ fn copy_tree(source: &Path, destination: &Path, depth: usize, keep: Keep) -> io:
     } else if metadata.is_file() {
         let mut source = fs::File::open(source)?;
         let mut output = fs::create_private_file(destination)?;
-        let mut result =
-            io::copy(&mut source, &mut output).and_then(|_| keep.apply(&metadata, &output));
+        let mut result = copy_contents(&mut source, &mut output, tick)
+            .and_then(|()| keep.apply(&metadata, &output));
         if depth == 0 && keep == Keep::Everything {
             result = result.and_then(|()| output.sync_all());
         }
@@ -267,8 +315,165 @@ pub(crate) fn data_home() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG data directory"))
 }
 
-pub(crate) fn move_to_trash_at(path: &Path, data_home: &Path) -> io::Result<()> {
-    let trash = data_home.join("Trash");
+/// The Trash of the disk `path` is on, per the freedesktop.org Trash
+/// specification: the home Trash for the disk that holds it; elsewhere
+/// `$topdir/.Trash/$uid` when an administrator made a sticky `.Trash`, else
+/// `$topdir/.Trash-$uid`. Returns the Trash and the folder `Path=` lines
+/// are relative to (`None`: absolute). Never a copy to another disk.
+pub(crate) fn trash_for(path: &Path, data_home: &Path) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let home_trash = data_home.join("Trash");
+    let parent = fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?;
+    let device = fs::device_id(&fs::metadata(&parent)?);
+    fs::create_dir_all(&home_trash)?;
+    if fs::device_id(&fs::metadata(&home_trash)?) == device {
+        return Ok((home_trash, None));
+    }
+    // The top of the mount: the highest folder still on that disk.
+    let mut top = parent.as_path();
+    while let Some(up) = top.parent()
+        && fs::metadata(up).is_ok_and(|meta| fs::device_id(&meta) == device)
+    {
+        top = up;
+    }
+    let uid = crystal_sys::process::user_id();
+    let shared = top.join(".Trash");
+    let sticky = fs::symlink_metadata(&shared)
+        .is_ok_and(|meta| meta.is_dir() && fs::mode_bits(&meta) & 0o1000 != 0);
+    let mut candidates = Vec::new();
+    if sticky {
+        candidates.push(shared.join(uid.to_string()));
+    }
+    candidates.push(top.join(format!(".Trash-{uid}")));
+    let mut last = io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "This disk has no Trash. Use Delete forever instead.",
+    );
+    for trash in candidates {
+        match own_trash_dir(&trash, uid) {
+            Ok(()) => return Ok((trash, Some(top.to_path_buf()))),
+            Err(error) if error.kind() == io::ErrorKind::ReadOnlyFilesystem => last = error,
+            Err(_) => {}
+        }
+    }
+    Err(last)
+}
+
+/// Makes `trash` (and its `files` and `info`) if missing, and checks it is a
+/// real folder of `uid`'s, not a link someone else planted.
+fn own_trash_dir(trash: &Path, uid: u32) -> io::Result<()> {
+    match fs::create_private_dir(trash) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(trash)?;
+    if !meta.is_dir() || fs::owner_id(&meta) != uid {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    for part in ["files", "info"] {
+        match fs::create_private_dir(&trash.join(part)) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The `files` folders of the Trashes on other mounted disks, for the
+/// Trash view and Empty Trash. Only disks (`/dev/…` sources) are looked at,
+/// never network or FUSE mounts, which can hang.
+pub(crate) fn other_trashes(data_home: &Path) -> Vec<PathBuf> {
+    const MAX_TRASHES: usize = 32;
+    let home_device = fs::metadata(data_home)
+        .map(|meta| fs::device_id(&meta))
+        .ok();
+    let uid = crystal_sys::process::user_id();
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut found = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(point), Some(source)) = (before.split(' ').nth(4), after.split(' ').nth(1))
+        else {
+            continue;
+        };
+        if !source.starts_with("/dev/") {
+            continue;
+        }
+        let top = PathBuf::from(unescape_mount(point));
+        if fs::metadata(&top).is_ok_and(|meta| Some(fs::device_id(&meta)) == home_device) {
+            continue;
+        }
+        for trash in [
+            top.join(".Trash").join(uid.to_string()),
+            top.join(format!(".Trash-{uid}")),
+        ] {
+            let files = trash.join("files");
+            if fs::symlink_metadata(&trash)
+                .is_ok_and(|meta| meta.is_dir() && fs::owner_id(&meta) == uid)
+                && files.is_dir()
+                && !found.contains(&files)
+                && found.len() < MAX_TRASHES
+            {
+                found.push(files);
+            }
+        }
+    }
+    found
+}
+
+/// Undoes mountinfo's octal escapes (`\040` for a space).
+fn unescape_mount(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'\\'
+            && let Some(code) = field
+                .get(at + 1..at + 4)
+                .and_then(|digits| u8::from_str_radix(digits, 8).ok())
+        {
+            out.push(code);
+            at += 4;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `path` is an item in some Trash's `files` folder.
+pub(crate) fn is_trashed(path: &Path) -> bool {
+    trash_of(path).is_some()
+}
+
+/// The Trash folder holding the trashed item `path`, and the folder its
+/// relative `Path=` lines start from.
+fn trash_of(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let files = path.parent()?;
+    if files.file_name()? != "files" {
+        return None;
+    }
+    let trash = files.parent()?;
+    let name = trash.file_name()?.to_str()?;
+    let uid = crystal_sys::process::user_id().to_string();
+    if name == "Trash" {
+        Some((trash.to_path_buf(), None))
+    } else if name == format!(".Trash-{uid}") {
+        Some((trash.to_path_buf(), trash.parent().map(Path::to_path_buf)))
+    } else if name == uid && trash.parent()?.file_name()? == ".Trash" {
+        Some((
+            trash.to_path_buf(),
+            trash.parent()?.parent().map(Path::to_path_buf),
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn move_to_trash_at(path: &Path, data_home: &Path, tick: Tick<'_>) -> io::Result<()> {
+    let (trash, top) = trash_for(path, data_home)?;
     let files = trash.join("files");
     let info = trash.join("info");
     fs::create_dir_all(&files)?;
@@ -294,13 +499,19 @@ pub(crate) fn move_to_trash_at(path: &Path, data_home: &Path) -> io::Result<()> 
     };
     let absolute =
         fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?.join(path.file_name().unwrap());
+    // On another disk the path is relative to its top, so it still
+    // restores when the disk is mounted somewhere else.
+    let recorded = top
+        .as_deref()
+        .and_then(|top| absolute.strip_prefix(top).ok())
+        .unwrap_or(&absolute);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let contents = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        percent_encode_path(&absolute),
+        percent_encode_path(recorded),
         iso_utc(timestamp)
     );
     let temporary = info_path.with_extension("trashinfo.tmp");
@@ -314,12 +525,12 @@ pub(crate) fn move_to_trash_at(path: &Path, data_home: &Path) -> io::Result<()> 
         return Err(error);
     }
     drop(info_file);
-    if let Err(error) = move_path(path, &destination) {
+    if let Err(error) = move_path(path, &destination, tick) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
     if let Err(error) = fs::rename_noreplace(&temporary, &info_path) {
-        let _ = move_path(&destination, path);
+        let _ = move_path(&destination, path, &mut |_| Ok(()));
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
@@ -378,14 +589,18 @@ pub(crate) fn trash_info(path: &Path) -> io::Result<PathBuf> {
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let mut info = name.to_os_string();
     info.push(".trashinfo");
-    Ok(data_home()?.join("Trash/info").join(info))
+    let (trash, _) = trash_of(path).ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(trash.join("info").join(info))
 }
 
 pub(crate) fn original_path(path: &Path) -> io::Result<PathBuf> {
-    decode_origin(&fs::read_to_string(trash_info(path)?)?)
+    let (_, top) = trash_of(path).ok_or(io::ErrorKind::InvalidInput)?;
+    decode_origin(&fs::read_to_string(trash_info(path)?)?, top.as_deref())
 }
 
-fn decode_origin(info: &str) -> io::Result<PathBuf> {
+/// The `Path=` of a `.trashinfo`; a relative one is under `top` (the
+/// disk of a per-disk Trash), and may not climb out of it.
+fn decode_origin(info: &str, top: Option<&Path>) -> io::Result<PathBuf> {
     let encoded = info
         .lines()
         .find_map(|line| line.strip_prefix("Path="))
@@ -407,13 +622,22 @@ fn decode_origin(info: &str) -> io::Result<PathBuf> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let path = fs::path_from_bytes(bytes);
-    if !path.is_absolute() {
-        return Err(io::ErrorKind::InvalidData.into());
+    if path.is_absolute() {
+        return Ok(path);
     }
-    Ok(path)
+    match top {
+        Some(top)
+            if path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))) =>
+        {
+            Ok(top.join(path))
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
-pub fn restore(path: &Path) -> io::Result<()> {
+pub fn restore(path: &Path, tick: Tick<'_>) -> io::Result<()> {
     let original = original_path(path)?;
     let parent = original.parent().ok_or(io::ErrorKind::InvalidData)?;
     fs::create_dir_all(parent)?;
@@ -421,19 +645,22 @@ pub fn restore(path: &Path) -> io::Result<()> {
         parent,
         original.file_name().ok_or(io::ErrorKind::InvalidData)?,
     );
-    move_path(path, &target)?;
+    move_path(path, &target, tick)?;
     fs::remove_file(trash_info(path)?)
 }
 
-pub fn delete_forever(path: &Path) -> io::Result<()> {
-    remove_path(path)?;
-    match fs::remove_file(trash_info(path)?) {
+pub fn delete_forever(path: &Path, tick: Tick<'_>) -> io::Result<()> {
+    remove_path(path, tick)?;
+    let Ok(info) = trash_info(path) else {
+        return Ok(());
+    };
+    match fs::remove_file(info) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-pub fn copy_item(source: &Path, destination: &Path) -> io::Result<()> {
+pub fn copy_item(source: &Path, destination: &Path, tick: Tick<'_>) -> io::Result<()> {
     let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
     // A symbolic link is copied as a link, so only a real directory can
     // end up inside itself.
@@ -445,7 +672,7 @@ pub fn copy_item(source: &Path, destination: &Path) -> io::Result<()> {
             "Cannot copy a directory inside itself",
         ));
     }
-    copy_tree(source, destination, 0, Keep::Permissions)
+    copy_tree(source, destination, 0, Keep::Permissions, tick)
 }
 #[cfg(test)]
 mod tests {
@@ -487,7 +714,7 @@ mod tests {
         fs::create_dir_all(&source_dir).unwrap();
         let source = source_dir.join("hello world.txt");
         fs::write(&source, b"payload").unwrap();
-        move_to_trash_at(&source, &data).unwrap();
+        move_to_trash_at(&source, &data, &mut |_| Ok(())).unwrap();
         assert_eq!(
             fs::read(data.join("Trash/files/hello world.txt")).unwrap(),
             b"payload"
@@ -495,8 +722,60 @@ mod tests {
         let info = fs::read_to_string(data.join("Trash/info/hello world.txt.trashinfo")).unwrap();
         assert!(info.contains("hello%20world.txt"));
         assert!(info.contains("DeletionDate=20"));
-        assert_eq!(decode_origin(&info).unwrap(), source);
+        assert_eq!(decode_origin(&info, None).unwrap(), source);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn trash_on_another_disk_stays_on_that_disk() {
+        // Needs two filesystems: the data home on /dev/shm, the file in the
+        // temporary folder.
+        let data =
+            std::path::PathBuf::from(format!("/dev/shm/lattice-trash-{}", std::process::id()));
+        let source_dir =
+            std::env::temp_dir().join(format!("lattice-xdev-trash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&source_dir);
+        if fs::create_dir_all(&data).is_err() || fs::create_dir_all(&source_dir).is_err() {
+            return;
+        }
+        let device = |path: &Path| fs::device_id(&fs::metadata(path).unwrap());
+        if device(&data) == device(&source_dir) {
+            let _ = fs::remove_dir_all(&data);
+            let _ = fs::remove_dir_all(&source_dir);
+            return;
+        }
+        let (trash, top) = trash_for(&source_dir.join("x"), &data).unwrap();
+        let top = top.unwrap();
+        assert_eq!(device(&trash), device(&source_dir));
+        assert!(trash.starts_with(&top));
+        let source = source_dir.join("far away.txt");
+        fs::write(&source, b"payload").unwrap();
+        move_to_trash_at(&source, &data, &mut |_| Ok(())).unwrap();
+        let trashed = trash.join("files/far away.txt");
+        assert_eq!(fs::read(&trashed).unwrap(), b"payload");
+        assert!(is_trashed(&trashed));
+        // Recorded relative to the disk's top, and restored from there.
+        let info = fs::read_to_string(trash_info(&trashed).unwrap()).unwrap();
+        assert!(!info.contains(&format!("Path={}", top.display())), "{info}");
+        assert_eq!(original_path(&trashed).unwrap(), source);
+        restore(&trashed, &mut |_| Ok(())).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"payload");
+        // A relative path may not climb out of the disk.
+        assert!(decode_origin("Path=../etc/passwd\n", Some(&top)).is_err());
+        // Only what is empty goes: the Trash may have been there before.
+        for dir in [trash.join("files"), trash.join("info"), trash] {
+            let _ = std::fs::remove_dir(dir);
+        }
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&source_dir);
+    }
+
+    #[test]
+    fn reads_mountinfo_escapes() {
+        assert_eq!(
+            unescape_mount("/run/media/ada/MY\\040DISK"),
+            "/run/media/ada/MY DISK"
+        );
     }
 
     #[test]
@@ -515,9 +794,9 @@ mod tests {
         fs::create_dir_all(&destination).unwrap();
         fs::write(source.join("nested/file.txt"), b"copied").unwrap();
         let first = unique_destination(&destination, source.file_name().unwrap());
-        copy_item(&source, &first).unwrap();
+        copy_item(&source, &first, &mut |_| Ok(())).unwrap();
         let second = unique_destination(&destination, source.file_name().unwrap());
-        copy_item(&source, &second).unwrap();
+        copy_item(&source, &second, &mut |_| Ok(())).unwrap();
         assert_eq!(fs::read(first.join("nested/file.txt")).unwrap(), b"copied");
         assert_ne!(first, second);
         assert_eq!(second.file_name().unwrap(), "source (2)");
@@ -536,7 +815,7 @@ mod tests {
         fs::symlink(Path::new("/nonexistent/target"), &source.join("dangling")).unwrap();
         fs::symlink(Path::new(".."), &source.join("up")).unwrap();
         let copy = root.join("copy");
-        copy_item(&source, &copy).unwrap();
+        copy_item(&source, &copy, &mut |_| Ok(())).unwrap();
         assert_eq!(fs::read(copy.join("entry")).unwrap(), b"fn main() {}");
         assert_eq!(
             fs::read_link(copy.join("dangling")).unwrap(),
@@ -552,7 +831,7 @@ mod tests {
         // A link to a folder can be copied into that folder.
         let link = root.join("to-src");
         fs::symlink(&source.join("src"), &link).unwrap();
-        copy_item(&link, &source.join("src/to-src")).unwrap();
+        copy_item(&link, &source.join("src/to-src"), &mut |_| Ok(())).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -592,7 +871,7 @@ mod tests {
 
         // A plain copy keeps the permissions and gets its own times.
         let copy = root.join("copy");
-        copy_item(&source, &copy).unwrap();
+        copy_item(&source, &copy, &mut |_| Ok(())).unwrap();
         for (name, (mode, modified)) in paths.iter().zip(&before) {
             let copied = attributes(&copy.join(name));
             assert_eq!(&copied.0, mode, "{name}");
@@ -600,7 +879,7 @@ mod tests {
         }
 
         let moved = root.join("moved");
-        move_by_copying(&source, &moved, &root).unwrap();
+        move_by_copying(&source, &moved, &root, &mut |_| Ok(())).unwrap();
         assert!(fs::symlink_metadata(&source).is_err());
         assert_eq!(paths.map(|name| attributes(&moved.join(name))), before);
         assert_eq!(fs::read(moved.join("sealed/note")).unwrap(), b"note");
@@ -610,7 +889,7 @@ mod tests {
         );
         let file = root.join("file");
         let was = attributes(&moved.join("run.sh"));
-        move_by_copying(&moved.join("run.sh"), &file, &root).unwrap();
+        move_by_copying(&moved.join("run.sh"), &file, &root, &mut |_| Ok(())).unwrap();
         assert_eq!(attributes(&file), was);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -627,7 +906,7 @@ mod tests {
         // Sockets cannot be copied.
         let _socket = crystal_sys::net::UnixListener::bind(source.join("socket")).unwrap();
         let moved = root.join("moved");
-        assert!(move_by_copying(&source, &moved, &root).is_err());
+        assert!(move_by_copying(&source, &moved, &root, &mut |_| Ok(())).is_err());
         assert!(fs::symlink_metadata(&moved).is_err());
         assert_eq!(fs::read(source.join("a-read-only/file")).unwrap(), b"kept");
         fs::set_mode(&source.join("a-read-only"), 0o700).unwrap();
@@ -644,10 +923,10 @@ mod tests {
         fs::create_dir_all(&destination).unwrap();
         fs::write(source.join("payload"), b"moved").unwrap();
         let moved = destination.join("source");
-        move_path(&source, &moved).unwrap();
+        move_path(&source, &moved, &mut |_| Ok(())).unwrap();
         assert!(fs::symlink_metadata(&source).is_err());
         assert_eq!(fs::read(moved.join("payload")).unwrap(), b"moved");
-        assert!(move_path(&moved, &moved.join("inside/again")).is_err());
+        assert!(move_path(&moved, &moved.join("inside/again"), &mut |_| Ok(())).is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 }

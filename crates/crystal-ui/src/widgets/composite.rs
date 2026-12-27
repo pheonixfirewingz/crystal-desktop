@@ -48,6 +48,32 @@ pub fn dialog_card<Msg>(rows: Vec<Node<Msg>>, gap: f32, width: f32, viewport: Si
     .height_px(viewport.height)
 }
 
+/// A 6px progress bar `width` wide: an `accent` fill for `fraction`
+/// (`0.0..=1.0`) over a `press` track, as in a copy or archive card.
+pub fn progress_bar<Msg>(fraction: f32, width: f32) -> Node<Msg> {
+    let width = width.max(0.0);
+    let fill = (width * fraction.clamp(0.0, 1.0)).clamp(0.0, width);
+    Node::panel_box(
+        PanelBox::new(
+            Node::panel_box(
+                PanelBox::new(Node::column(Column::new(vec![])))
+                    .with_background(ColorToken::Accent)
+                    .with_radii(Radii::uniform(3.0)),
+            )
+            .width_px(fill)
+            .height_px(6.0),
+        )
+        .with_background(ColorToken::Press)
+        .with_radii(Radii::uniform(3.0)),
+    )
+    .fill_width()
+    .height_px(6.0)
+    .semantics(
+        Semantics::role(Role::ProgressBar)
+            .with_label(format!("{}%", (fraction.clamp(0.0, 1.0) * 100.0).round())),
+    )
+}
+
 /// A thin `edge` rule between menu rows.
 pub fn menu_separator<Msg>() -> Node<Msg> {
     Node::divider(crate::widgets::Divider::horizontal().with_inset(6.0))

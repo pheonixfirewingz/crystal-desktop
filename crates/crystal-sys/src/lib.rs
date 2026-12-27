@@ -90,6 +90,22 @@ pub mod fs {
         crate::platform::fs::is_executable(metadata)
     }
 
+    /// The filesystem a file is on (`st_dev`): two files share a disk, and
+    /// a rename between them can work, only when theirs are equal.
+    pub fn device_id(metadata: &std::fs::Metadata) -> u64 {
+        crate::platform::fs::device_id(metadata)
+    }
+
+    /// The user that owns the file.
+    pub fn owner_id(metadata: &std::fs::Metadata) -> u32 {
+        crate::platform::fs::owner_id(metadata)
+    }
+
+    /// Permission bits with setuid, setgid and sticky (`0o7777`).
+    pub fn mode_bits(metadata: &std::fs::Metadata) -> u32 {
+        crate::platform::fs::mode_bits(metadata)
+    }
+
     /// Reports whether root owns the file and neither its group nor others
     /// may write it: nobody but root can have replaced it.
     pub fn is_root_owned_and_protected(metadata: &std::fs::Metadata) -> bool {
@@ -1210,6 +1226,34 @@ pub mod process {
     pub fn spawn_with_fds(command: &mut Command, fds: &[BorrowedFd<'_>]) -> io::Result<Child> {
         apply_child_environment(command);
         crate::platform::process::spawn_with_fds(command, fds)
+    }
+
+    /// Limits for a helper that parses untrusted input, started with
+    /// [`spawn_confined`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Confinement {
+        /// Address space (`RLIMIT_AS`), in bytes.
+        pub memory_bytes: u64,
+        /// CPU time (`RLIMIT_CPU`), in seconds; a second more kills it.
+        pub cpu_seconds: u64,
+        /// Largest file it may write (`RLIMIT_FSIZE`), in bytes.
+        pub file_bytes: u64,
+        /// Open descriptors (`RLIMIT_NOFILE`).
+        pub open_files: u64,
+        /// Also set `no_new_privs` and, where the kernel allows unprivileged
+        /// user namespaces, move the child into new user and network
+        /// namespaces (its own uid, no network). Leave it off for a child
+        /// that sets up its own sandbox, such as `bwrap`.
+        pub isolate: bool,
+    }
+
+    /// Spawns `command` like [`spawn`], confined for untrusted input: a
+    /// new session (no controlling terminal), no core dumps, and the
+    /// [`Confinement`] limits. Unlike [`spawn`] it adds none of
+    /// [`set_child_environment`]'s variables: clear the environment on
+    /// `command` and set only what the child needs.
+    pub fn spawn_confined(command: &mut Command, limits: Confinement) -> io::Result<Child> {
+        crate::platform::process::spawn_confined(command, limits)
     }
 
     /// Real user ID of the calling process.
@@ -3367,6 +3411,9 @@ mod parity {
             let _: fn(&FileType) -> bool = b::fs::is_socket;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_root_owned_and_protected;
+            let _: fn(&std::fs::Metadata) -> u64 = b::fs::device_id;
+            let _: fn(&std::fs::Metadata) -> u32 = b::fs::owner_id;
+            let _: fn(&std::fs::Metadata) -> u32 = b::fs::mode_bits;
             let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
             let _: fn(&Path, u32) -> io::Result<()> = b::fs::set_mode;
             let _: fn(&Path) -> io::Result<()> = b::fs::create_private_dir;
@@ -3409,6 +3456,8 @@ mod parity {
             let _: fn(&mut Command) -> io::Result<Child> = b::process::spawn;
             let _: fn(&mut Command, BorrowedFd<'_>, RawFd) -> io::Result<Child> =
                 b::process::spawn_with_fd;
+            let _: fn(&mut Command, crate::process::Confinement) -> io::Result<Child> =
+                b::process::spawn_confined;
             let _: fn() -> u32 = b::process::user_id;
             let _: fn(&CStr, &[&CStr], &[(&CStr, &CStr)]) -> io::Result<b::pty::Pty> =
                 b::pty::Pty::spawn;

@@ -1,6 +1,6 @@
 use super::{
-    ClipOp, CompressDialog, DropTarget, Entry, Lattice, Layout, Msg, NewItem, PendingRun,
-    ServerPrompt, Target, VolumeMsg, archive, files,
+    ClipOp, CompressDialog, ConfirmDelete, DropTarget, Entry, Lattice, Layout, Msg, NewItem,
+    PendingRun, ServerPrompt, Target, VolumeMsg, archive, files,
 };
 use crystal_sys::fs;
 pub(crate) use crystal_ui::format::basename;
@@ -15,7 +15,7 @@ use crystal_ui::{
     tree::Node,
     widgets::{
         Breadcrumb, Button, Dialog, GridView, Icon, IconButton, Label, ListView, Prompt, SubGroup,
-        TabItem, Tabs, empty_state, folder_icon,
+        TabItem, Tabs, empty_state, folder_icon, progress_bar,
     },
 };
 use std::{
@@ -767,6 +767,8 @@ impl Lattice {
         layers.extend(self.run_prompt(cx));
         layers.extend(self.server_prompt(cx));
         layers.extend(self.compress_prompt(cx));
+        layers.extend(self.ops_prompt(cx));
+        layers.extend(self.delete_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
@@ -795,6 +797,91 @@ impl Lattice {
                 inside: Msg::Inside,
             }
             .view(cx.viewport(), cx.breakpoint()),
+        )
+    }
+
+    /// "Delete forever" and "Empty Trash" ask first: neither can be undone.
+    pub(crate) fn delete_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let (title, confirm) = match self.confirm_delete.as_ref()? {
+            ConfirmDelete::Item(path) => (
+                format!("Delete \u{201c}{}\u{201d} forever?", basename(path)),
+                "Delete",
+            ),
+            ConfirmDelete::EmptyTrash => ("Empty Trash?".to_owned(), "Empty Trash"),
+        };
+        Some(
+            Prompt {
+                title,
+                message: Some("This cannot be undone.".into()),
+                icon: Some(I::TrashCan),
+                field: None,
+                confirm: Some((confirm.into(), Msg::ConfirmDelete)),
+                cancel: ("Cancel".into(), Msg::Dismiss),
+                inside: Msg::Inside,
+            }
+            .view(cx.viewport(), cx.breakpoint()),
+        )
+    }
+
+    /// Progress of a copy, move, trash or delete, with Stop. Hide (or a
+    /// click outside) leaves it running with its progress in the status
+    /// line.
+    pub(crate) fn ops_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let running = self.file_ops.as_ref().filter(|running| !running.hidden)?;
+        let snapshot = &running.snapshot;
+        let viewport = cx.viewport();
+        // The prompt card's width less its padding.
+        let card = (viewport.width - 16.0).max(0.0);
+        let inner = if cx.is_compact() {
+            card
+        } else {
+            card.min(360.0)
+        } - 32.0;
+        let fraction = snapshot.fraction();
+        let percent = (fraction * 100.0).round() as u32;
+        let detail = match (snapshot.current.is_empty(), snapshot.total_items) {
+            (true, _) => "Counting\u{2026}".to_owned(),
+            (false, 0 | 1) => snapshot.current.clone(),
+            (false, total) => format!(
+                "{} ({} of {total})",
+                snapshot.current,
+                (snapshot.done_items + 1).min(total)
+            ),
+        };
+        let metrics = if snapshot.total_bytes > 0 {
+            format!(
+                "{percent}% \u{00b7} {} / {}",
+                format_bytes(snapshot.done_bytes),
+                format_bytes(snapshot.total_bytes)
+            )
+        } else {
+            format!("{percent}%")
+        };
+        let extra = vec![
+            Node::label(
+                Label::new(detail)
+                    .secondary()
+                    .with_style(TextStyle::caption())
+                    .ellipsis(true),
+            ),
+            progress_bar(fraction, inner),
+            Node::label(
+                Label::new(metrics)
+                    .secondary()
+                    .with_style(TextStyle::caption().with_tabular(true)),
+            ),
+        ];
+        Some(
+            Prompt {
+                title: format!("{}\u{2026}", snapshot.verb),
+                message: None,
+                icon: None,
+                field: None,
+                confirm: Some(("Stop".into(), Msg::OpsStop)),
+                cancel: ("Hide".into(), Msg::OpsHide),
+                inside: Msg::Inside,
+            }
+            .view_with(viewport, cx.breakpoint(), 1.0, extra),
         )
     }
 
@@ -901,22 +988,7 @@ impl Lattice {
                 } else {
                     format!("{percent}%")
                 };
-                let fill_width = (inner_width * fraction).clamp(0.0, inner_width);
-                let progress_bar = Node::panel_box(
-                    PanelBox::new(
-                        Node::panel_box(
-                            PanelBox::new(Node::column(Column::new(vec![])))
-                                .with_background(C::Accent)
-                                .with_radii(Radii::uniform(3.0)),
-                        )
-                        .width_px(fill_width)
-                        .height_px(6.0),
-                    )
-                    .with_background(C::Press)
-                    .with_radii(Radii::uniform(3.0)),
-                )
-                .fill_width()
-                .height_px(6.0);
+                let progress_bar = progress_bar(fraction, inner_width);
                 let mut body = vec![
                     Node::label(
                         Label::new(dest_name)

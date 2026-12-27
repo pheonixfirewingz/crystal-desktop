@@ -211,6 +211,18 @@ pub mod fs {
         std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0
     }
 
+    pub fn device_id(metadata: &std::fs::Metadata) -> u64 {
+        std::os::unix::fs::MetadataExt::dev(metadata)
+    }
+
+    pub fn owner_id(metadata: &std::fs::Metadata) -> u32 {
+        std::os::unix::fs::MetadataExt::uid(metadata)
+    }
+
+    pub fn mode_bits(metadata: &std::fs::Metadata) -> u32 {
+        std::os::unix::fs::MetadataExt::mode(metadata) & 0o7777
+    }
+
     pub fn is_root_owned_and_protected(metadata: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         metadata.uid() == 0 && metadata.mode() & 0o022 == 0
@@ -1042,6 +1054,75 @@ pub mod process {
                     // private to the not-yet-executed child. dup2 leaves the
                     // new descriptor inheritable.
                     ffi::dup2(source, first + index as RawFd)?;
+                }
+                Ok(())
+            });
+        }
+        command.spawn()
+    }
+
+    /// Writes `bytes` to the NUL-terminated `path`, async-signal-safely.
+    ///
+    /// # Safety
+    ///
+    /// For a freshly forked child: only raw syscalls, no allocation.
+    unsafe fn write_proc_file(path: &[u8], bytes: &[u8]) -> io::Result<()> {
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        let fd = unsafe {
+            ffi::openat(
+                ffi::AT_FDCWD,
+                path.as_ptr().cast(),
+                ffi::O_WRONLY | ffi::O_CLOEXEC,
+                0,
+            )
+        }?;
+        // SAFETY: `fd` is open; `bytes` is a live slice.
+        let written = unsafe { ffi::write(fd, bytes.as_ptr(), bytes.len()) };
+        // SAFETY: `fd` was opened above and is closed once.
+        let _ = unsafe { ffi::close(fd) };
+        written.map(|_| ())
+    }
+
+    pub fn spawn_confined(
+        command: &mut Command,
+        limits: crate::process::Confinement,
+    ) -> io::Result<Child> {
+        // Formatted before the fork: the child may not allocate.
+        let uid_map = format!("{0} {0} 1\n", ffi::getuid()).into_bytes();
+        let gid_map = format!("{0} {0} 1\n", ffi::getgid()).into_bytes();
+        let rlimits = [
+            (ffi::RLIMIT_CORE, 0, 0),
+            (ffi::RLIMIT_AS, limits.memory_bytes, limits.memory_bytes),
+            (
+                ffi::RLIMIT_CPU,
+                limits.cpu_seconds,
+                limits.cpu_seconds.saturating_add(1),
+            ),
+            (ffi::RLIMIT_FSIZE, limits.file_bytes, limits.file_bytes),
+            (ffi::RLIMIT_NOFILE, limits.open_files, limits.open_files),
+        ];
+        // SAFETY: the closure only makes raw syscalls on memory captured
+        // before the fork, and never allocates.
+        unsafe {
+            command.pre_exec(move || {
+                reset_signal_mask();
+                reset_cpu_affinity();
+                // No controlling terminal, so the child cannot push input
+                // into one (TIOCSTI).
+                let _ = ffi::setsid();
+                for &(resource, current, max) in &rlimits {
+                    ffi::set_rlimit(resource, &ffi::Rlimit64 { current, max })?;
+                }
+                if limits.isolate {
+                    ffi::prctl(ffi::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
+                    // Best effort: kernels may refuse unprivileged user
+                    // namespaces. With one, the new network namespace has
+                    // only a downed loopback.
+                    if ffi::unshare(ffi::CLONE_NEWUSER | ffi::CLONE_NEWNET).is_ok() {
+                        let _ = write_proc_file(b"/proc/self/uid_map\0", &uid_map);
+                        let _ = write_proc_file(b"/proc/self/setgroups\0", b"deny");
+                        let _ = write_proc_file(b"/proc/self/gid_map\0", &gid_map);
+                    }
                 }
                 Ok(())
             });
@@ -2003,6 +2084,42 @@ mod tests {
             .wait()
             .unwrap();
         assert!(status.success(), "descriptors 3 and 4 were not passed");
+    }
+
+    #[test]
+    fn spawn_confined_applies_limits_and_keeps_the_uid() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .env_clear()
+            .arg("-c")
+            .arg(
+                "ulimit -c; ulimit -n; ulimit -f; grep NoNewPrivs /proc/self/status; id -u; \
+                 readlink /proc/self/ns/net; grep -c : /proc/net/dev",
+            )
+            .stdout(std::process::Stdio::piped());
+        let limits = crate::process::Confinement {
+            memory_bytes: 1 << 30,
+            cpu_seconds: 5,
+            file_bytes: 1024 * 512,
+            open_files: 32,
+            isolate: true,
+        };
+        let output = crate::process::spawn_confined(&mut command, limits)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[..3], ["0", "32", "1024"], "{text}");
+        assert!(lines[3].ends_with('1'), "{text}");
+        // Mapped to itself in the new user namespace, or left alone.
+        assert_eq!(lines[4], process::user_id().to_string());
+        // Where the kernel allows it, the child has only a loopback.
+        let own = std::fs::read_link("/proc/self/ns/net").unwrap();
+        if own.to_string_lossy() != lines[5] {
+            assert_eq!(lines[6], "1", "{text}");
+        }
     }
 
     #[test]
