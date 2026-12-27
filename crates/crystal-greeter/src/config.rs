@@ -109,6 +109,16 @@ pub fn set_value(text: &str, key: &str, value: Option<&str>) -> String {
     text
 }
 
+/// Whether `id` can be a session ID in the state file: one line of
+/// printable text that `values` reads back unchanged.
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace() && c != '#')
+}
+
 /// A session people can choose at the login screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -167,7 +177,7 @@ impl State {
                 state.last_user = Some(value.into());
             } else if let Some(user) = key.strip_prefix("session.")
                 && valid_user(user)
-                && !value.is_empty()
+                && valid_session_id(value)
                 && state.sessions.len() < 256
             {
                 state.sessions.push((user.into(), value.into()));
@@ -191,11 +201,14 @@ impl State {
 
     pub fn render(&self) -> String {
         let mut text = String::from("# Remembered by crystal-greeter.\n");
-        if let Some(user) = &self.last_user {
+        // Checked again here: nothing written can add a line of its own.
+        if let Some(user) = self.last_user.as_deref().filter(|user| valid_user(user)) {
             text.push_str(&format!("last_user = {user}\n"));
         }
         for (user, session) in &self.sessions {
-            text.push_str(&format!("session.{user} = {session}\n"));
+            if valid_user(user) && valid_session_id(session) {
+                text.push_str(&format!("session.{user} = {session}\n"));
+            }
         }
         text
     }
@@ -206,21 +219,22 @@ impl State {
             .unwrap_or_default()
     }
 
+    /// Replaces the state file atomically, so a crash or a full disk
+    /// leaves the old state rather than a cut one.
     pub fn save(&self) {
-        let path = Path::new(STATE);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, self.render());
+        let _ =
+            crystal_sys::fs::write_atomic(Path::new(STATE), self.render().as_bytes(), Some(0o600));
     }
 }
 
 /// Someone the login screen lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Pictures are not here: the daemon reads them as their owner and sends
+/// the login screen staged copies (`["avatar", user, path]`).
 pub struct Person {
     pub user: String,
     pub name: String,
-    pub avatar: Option<PathBuf>,
 }
 
 /// Most people the login screen lists.
@@ -236,16 +250,9 @@ fn people_from(users: Vec<crystal_sys::users::User>) -> Vec<Person> {
     let mut people: Vec<Person> = users
         .into_iter()
         .filter(|user| valid_user(&user.name))
-        .map(|user| {
-            let home = (!user.home.as_os_str().is_empty()).then_some(user.home.as_path());
-            Person {
-                name: user.display_name().to_owned(),
-                // Stat only: the root daemon must not open users' files here.
-                avatar: crystal_config::avatar_candidates(&user.name, home)
-                    .into_iter()
-                    .next(),
-                user: user.name,
-            }
+        .map(|user| Person {
+            name: user.display_name().to_owned(),
+            user: user.name,
         })
         .collect();
     people.sort_by_key(|person| person.name.to_lowercase());
@@ -296,6 +303,12 @@ mod tests {
         let again = State::parse(&state.render());
         assert_eq!(again, state);
         assert_eq!(again.last_user.as_deref(), Some("bob"));
+        // A session ID cannot add lines to the file.
+        state.remember("eve", "x\nlast_user = mallory");
+        let again = State::parse(&state.render());
+        assert_eq!(again.last_user.as_deref(), Some("eve"));
+        assert_eq!(again.session_of("eve"), None);
+        assert!(!valid_session_id("a b") && valid_session_id("crystal"));
     }
 
     #[test]

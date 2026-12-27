@@ -13,6 +13,8 @@
 //! from the UI, which NetworkManager allows for the active seat.
 
 use crate::ui::Msg;
+use crystal_sys::fd::AsFd;
+use crystal_sys::poll::PollFd;
 use crystal_ui::dbus::{Bus, BusKind, Value};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point, Radii};
@@ -25,9 +27,11 @@ use crystal_ui::widgets::{
     Avatar, Button, Icon, Label, TextField, Thumbnail, prompt_field, reveal_field,
 };
 use crystal_ui::{Redraw, UpdateCx};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Written by the daemon once the first account exists.
 pub const MARKER: &str = "/var/lib/crystal-greeter/setup-done";
@@ -38,6 +42,18 @@ const MAX_FACES: usize = 12;
 const MAX_FACE_BYTES: u64 = 4 * 1024 * 1024;
 /// Rows offered in a list step.
 const MAX_ROWS: usize = 600;
+/// A list row's height and the gap between rows, so the selected row can
+/// be scrolled into view.
+const ROW_HEIGHT: f32 = 34.0;
+const ROW_GAP: f32 = 2.0;
+/// Rows Page Up and Page Down move by.
+const PAGE_ROWS: usize = 7;
+/// How long a Wi-Fi scan and a connection may take before `nmcli` is
+/// stopped.
+const SCAN_DEADLINE: Duration = Duration::from_secs(30);
+const JOIN_DEADLINE: Duration = Duration::from_secs(60);
+/// Most output read from a helper.
+const MAX_OUTPUT: usize = 256 * 1024;
 const CARD_WIDTH: f32 = 460.0;
 
 /// Common languages offered when `localectl` lists none.
@@ -357,11 +373,13 @@ pub struct Network {
     pub secured: bool,
 }
 
-/// What the Wi-Fi worker found or did.
+/// What the background workers found or did.
 #[derive(Default)]
 struct WifiResults {
     networks: Option<Vec<Network>>,
     joined: Option<Result<String, String>>,
+    /// `localectl list-locales`, read off the UI thread.
+    locales: Option<Vec<String>>,
 }
 
 pub struct Setup {
@@ -375,6 +393,8 @@ pub struct Setup {
     networks: Vec<Network>,
     network: Option<usize>,
     wifi_status: Option<String>,
+    /// A scan or connection is running; only one runs at a time.
+    wifi_busy: bool,
     wifi: Arc<Mutex<WifiResults>>,
     waker: Arc<crystal_sys::poll::Waker>,
     fields: [TextField; 5],
@@ -406,16 +426,19 @@ fn press4(p: Point) -> Msg {
 }
 const PRESS: [fn(Point) -> Msg; 5] = [press0, press1, press2, press3, press4];
 
-fn locales() -> Vec<String> {
-    let listed = std::process::Command::new("localectl")
-        .arg("list-locales")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
+fn fallback_locales() -> Vec<String> {
+    FALLBACK_LOCALES.iter().map(|l| (*l).to_owned()).collect()
+}
+
+/// The installed UTF-8 locales (`localectl list-locales`); run on a worker
+/// thread, since it spawns a process.
+fn installed_locales() -> Vec<String> {
+    let mut command = Command::new("localectl");
+    command.arg("list-locales");
+    let listed = run_until(&mut command, None, SCAN_DEADLINE)
+        .filter(|(status, _)| status.success())
+        .map(|(_, stdout)| {
+            String::from_utf8_lossy(&stdout)
                 .lines()
                 .map(str::trim)
                 .filter(|l| valid_locale(l) && l.ends_with("UTF-8"))
@@ -425,9 +448,82 @@ fn locales() -> Vec<String> {
         })
         .unwrap_or_default();
     if listed.is_empty() {
-        FALLBACK_LOCALES.iter().map(|l| (*l).to_owned()).collect()
+        fallback_locales()
     } else {
         listed
+    }
+}
+
+/// Runs `command` with `input` on its standard input (zeroed after it is
+/// written, as it may be a password), and returns how it exited and what
+/// it printed (at most [`MAX_OUTPUT`]). A command still running at
+/// `deadline` is killed: `None`. Its child is always reaped.
+fn run_until(
+    command: &mut Command,
+    input: Option<&mut [u8]>,
+    deadline: Duration,
+) -> Option<(ExitStatus, Vec<u8>)> {
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let deadline = Instant::now() + deadline;
+    let mut child = crystal_sys::process::spawn(command).ok()?;
+    if let Some(input) = input {
+        // A few bytes: the pipe takes them without waiting on the reader.
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input);
+        }
+        crystal_sys::secret::zeroize(input);
+    }
+    let finished = (|| {
+        let exit = crystal_sys::process::exit_notifier(&child).ok()?;
+        let mut stdout = child.stdout.take()?;
+        let mut output = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut open = true;
+        loop {
+            if !open && !matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (out_ready, _) = {
+                let mut fds = vec![PollFd::readable(exit.as_fd())];
+                if open {
+                    fds.push(PollFd::readable(stdout.as_fd()));
+                }
+                crystal_sys::poll::wait(&mut fds, Some(remaining)).ok()?;
+                (fds.get(1).is_some_and(PollFd::is_ready), fds[0].is_ready())
+            };
+            if out_ready {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => open = false,
+                    Ok(n) => {
+                        if output.len() + n > MAX_OUTPUT {
+                            open = false;
+                        } else {
+                            output.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+        }
+        Some(output)
+    })();
+    match finished {
+        Some(output) => child.wait().ok().map(|status| (status, output)),
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
     }
 }
 
@@ -502,7 +598,8 @@ pub fn parse_networks(text: &str) -> Vec<Network> {
 
 impl Setup {
     pub fn new() -> std::io::Result<Self> {
-        let locales = locales();
+        // The installed list replaces this when its worker is done.
+        let locales = fallback_locales();
         let current_lang = std::env::var("LANG").unwrap_or_default();
         let locale = locales
             .iter()
@@ -525,6 +622,20 @@ impl Setup {
         let zone = crystal_config::timezone_name()
             .and_then(|current| zones.iter().position(|z| *z == current))
             .unwrap_or(0);
+        let wifi = Arc::new(Mutex::new(WifiResults::default()));
+        let waker = Arc::new(crystal_sys::poll::Waker::new()?);
+        {
+            let (wifi, waker) = (Arc::clone(&wifi), Arc::clone(&waker));
+            let _ = std::thread::Builder::new()
+                .name("setup-locales".into())
+                .spawn(move || {
+                    let listed = installed_locales();
+                    if let Ok(mut results) = wifi.lock() {
+                        results.locales = Some(listed);
+                    }
+                    waker.wake();
+                });
+        }
         Ok(Self {
             step: Step::Language,
             locales,
@@ -536,8 +647,9 @@ impl Setup {
             networks: Vec::new(),
             network: None,
             wifi_status: None,
-            wifi: Arc::new(Mutex::new(WifiResults::default())),
-            waker: Arc::new(crystal_sys::poll::Waker::new()?),
+            wifi_busy: false,
+            wifi,
+            waker,
             fields: [
                 TextField::new(String::new()),
                 TextField::new(String::new()),
@@ -565,9 +677,26 @@ impl Setup {
         let Ok(mut results) = self.wifi.lock() else {
             return Redraw::None;
         };
+        if let Some(locales) = results.locales.take() {
+            // The language picked meanwhile stays picked.
+            let chosen = self.locales.get(self.locale).cloned();
+            self.locales = locales;
+            self.locale = chosen
+                .and_then(|chosen| self.locales.iter().position(|l| *l == chosen))
+                .or_else(|| self.locales.iter().position(|l| l == "en_US.UTF-8"))
+                .unwrap_or(0);
+        }
         if let Some(networks) = results.networks.take() {
+            self.wifi_busy = false;
+            // The network chosen (maybe with its password half typed)
+            // stays chosen if the scan still sees it.
+            let chosen = self
+                .network
+                .and_then(|i| self.networks.get(i))
+                .map(|n| n.ssid.clone());
             self.networks = networks;
-            self.network = None;
+            self.network =
+                chosen.and_then(|ssid| self.networks.iter().position(|n| n.ssid == ssid));
             if self.wifi_status.as_deref() == Some("Looking for networks…") {
                 self.wifi_status = self
                     .networks
@@ -576,6 +705,7 @@ impl Setup {
             }
         }
         if let Some(joined) = results.joined.take() {
+            self.wifi_busy = false;
             self.wifi_status = Some(match joined {
                 Ok(ssid) => format!("Connected to {ssid}"),
                 Err(reason) => reason,
@@ -584,63 +714,80 @@ impl Setup {
         Redraw::View
     }
 
+    /// Whether a Wi-Fi worker may start now; says so when one runs.
+    fn wifi_free(&mut self) -> bool {
+        if self.wifi_busy {
+            return false;
+        }
+        self.wifi_busy = true;
+        true
+    }
+
     fn scan(&mut self) {
+        if !self.wifi_free() {
+            return;
+        }
         self.wifi_status = Some("Looking for networks…".into());
         let (wifi, waker) = (Arc::clone(&self.wifi), Arc::clone(&self.waker));
-        let _ = std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("setup-wifi".into())
             .spawn(move || {
-                let output = std::process::Command::new("nmcli")
-                    .args([
-                        "-t",
-                        "-f",
-                        "SSID,SIGNAL,SECURITY",
-                        "device",
-                        "wifi",
-                        "list",
-                        "--rescan",
-                        "yes",
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output();
-                let networks = output
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| parse_networks(&String::from_utf8_lossy(&o.stdout)))
+                let mut command = Command::new("nmcli");
+                command.args([
+                    "-t",
+                    "-f",
+                    "SSID,SIGNAL,SECURITY",
+                    "device",
+                    "wifi",
+                    "list",
+                    "--rescan",
+                    "yes",
+                ]);
+                let networks = run_until(&mut command, None, SCAN_DEADLINE)
+                    .filter(|(status, _)| status.success())
+                    .map(|(_, stdout)| parse_networks(&String::from_utf8_lossy(&stdout)))
                     .unwrap_or_default();
                 if let Ok(mut results) = wifi.lock() {
                     results.networks = Some(networks);
                 }
                 waker.wake();
             });
+        if started.is_err() {
+            self.wifi_busy = false;
+            self.wifi_status = None;
+        }
     }
 
     fn join(&mut self) {
         let Some(network) = self.network.and_then(|i| self.networks.get(i)).cloned() else {
             return;
         };
+        if !self.wifi_free() {
+            self.wifi_status = Some("Wait a moment, then try again.".into());
+            return;
+        }
         let password = self.fields[WIFI_PASSWORD].take_secret();
         self.wifi_status = Some(format!("Connecting to {}…", network.ssid));
+        let ssid = network.ssid.clone();
         let (wifi, waker) = (Arc::clone(&self.wifi), Arc::clone(&self.waker));
-        let _ = std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("setup-wifi".into())
             .spawn(move || {
-                let mut command = std::process::Command::new("nmcli");
-                command.args(["device", "wifi", "connect", &network.ssid]);
-                if network.secured {
-                    // `nmcli` reads the password from its arguments only;
-                    // they are visible to this user's processes for the
-                    // moment it runs, on a machine with no other account.
-                    command.args(["password", password.as_str()]);
-                }
-                let result = command
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                let mut command = Command::new("nmcli");
+                // `--ask` reads the password from standard input, so it is
+                // never in `nmcli`'s arguments (`/proc/<pid>/cmdline`).
+                command.args(["--ask", "--wait", "45", "device", "wifi", "connect"]);
+                command.arg(&network.ssid);
+                let mut input = network.secured.then(|| {
+                    let mut bytes = Vec::with_capacity(password.len() + 1);
+                    bytes.extend_from_slice(password.as_bytes());
+                    bytes.push(b'\n');
+                    bytes
+                });
+                drop(password);
+                let result = run_until(&mut command, input.as_deref_mut(), JOIN_DEADLINE);
                 let joined = match result {
-                    Ok(status) if status.success() => Ok(network.ssid),
+                    Some((status, _)) if status.success() => Ok(network.ssid),
                     _ => Err(format!("Could not connect to {}", network.ssid)),
                 };
                 if let Ok(mut results) = wifi.lock() {
@@ -648,6 +795,45 @@ impl Setup {
                 }
                 waker.wake();
             });
+        if started.is_err() {
+            self.wifi_busy = false;
+            self.wifi_status = Some(format!("Could not connect to {ssid}"));
+        }
+    }
+
+    /// Rows in the current step's list, and the selected one.
+    fn list_position(&self) -> Option<(usize, Option<usize>)> {
+        match self.step {
+            Step::Language => Some((self.locales.len(), Some(self.locale))),
+            Step::Keyboard => Some((self.layouts.len(), Some(self.layout))),
+            Step::TimeZone => Some((self.zones.len(), Some(self.zone))),
+            Step::Network => Some((self.networks.len(), self.network)),
+            _ => None,
+        }
+    }
+
+    /// Moves the list selection for Up, Down, Page Up, Page Down, Home, and
+    /// End; `None` for other keys or steps with no list.
+    fn list_key(&mut self, key: Key, send: &mut dyn FnMut(&[&str])) -> Option<Redraw> {
+        let (len, selected) = self.list_position()?;
+        if len == 0 {
+            return None;
+        }
+        let last = len - 1;
+        let next = match (key, selected) {
+            (Key::Up | Key::PageUp | Key::Down | Key::PageDown | Key::Home, None) => 0,
+            (Key::End, _) => last,
+            (Key::Home, _) => 0,
+            (Key::Up, Some(i)) => i.saturating_sub(1),
+            (Key::PageUp, Some(i)) => i.saturating_sub(PAGE_ROWS),
+            (Key::Down, Some(i)) => (i + 1).min(last),
+            (Key::PageDown, Some(i)) => (i + PAGE_ROWS).min(last),
+            _ => return None,
+        };
+        if selected == Some(next) {
+            return Some(Redraw::None);
+        }
+        Some(self.update(&Msg::SetupPick(next), send))
     }
 
     fn set_focus(&mut self, index: usize) {
@@ -804,6 +990,9 @@ impl Setup {
         cx: &mut UpdateCx,
         send: &mut dyn FnMut(&[&str]),
     ) -> Redraw {
+        if let Some(redraw) = self.list_key(key.key, send) {
+            return redraw;
+        }
         match key.key {
             Key::Enter if self.step == Step::Network && self.network.is_some() => {
                 self.join();
@@ -832,6 +1021,14 @@ impl Setup {
     }
 
     fn list(&self, rows: Vec<(String, bool)>) -> Node<Msg> {
+        // The selected row stays in view as the keyboard moves it.
+        let reveal = rows
+            .iter()
+            .position(|(_, selected)| *selected)
+            .map(|index| {
+                let top = index as f32 * (ROW_HEIGHT + ROW_GAP);
+                (top, top + ROW_HEIGHT)
+            });
         let items = rows
             .into_iter()
             .enumerate()
@@ -846,13 +1043,15 @@ impl Setup {
                     .with_padding(Insets::xy(10.0, 7.0)),
                 )
                 .fill_width()
+                .height_px(ROW_HEIGHT)
                 .key(format!("row-{index}"))
                 .on_click(Msg::SetupPick(index))
             })
             .collect();
-        let mut scroll = Node::scroll(Scroll::vertical(
-            Node::column(Column::new(items).with_gap(2.0)).fill_width(),
-        ))
+        let mut scroll = Node::scroll(
+            Scroll::vertical(Node::column(Column::new(items).with_gap(ROW_GAP)).fill_width())
+                .with_reveal(reveal),
+        )
         .fill_width();
         scroll.layout.max_height = Some(260.0);
         scroll
@@ -1120,5 +1319,80 @@ mod tests {
         assert!(!valid_zone("../etc/passwd"));
         assert!(valid_face("../../etc/shadow").is_none());
         assert!(apply(&["setup-locale", "a b"], Path::new("/nonexistent")).is_none());
+    }
+
+    #[test]
+    fn lists_move_with_the_keyboard() {
+        let mut setup = Setup::new().unwrap();
+        let mut sent: Vec<String> = Vec::new();
+        let mut send = |fields: &[&str]| sent.push(fields.join(" "));
+        setup.step = Step::TimeZone;
+        setup.zones = vec!["Europe/London".into(), "Europe/Paris".into(), "UTC".into()];
+        setup.zone = 0;
+        assert_eq!(setup.list_key(Key::Down, &mut send), Some(Redraw::View));
+        assert_eq!(setup.zone, 1);
+        setup.list_key(Key::End, &mut send);
+        assert_eq!(setup.zone, 2);
+        assert_eq!(setup.list_key(Key::Down, &mut send), Some(Redraw::None));
+        setup.list_key(Key::PageUp, &mut send);
+        assert_eq!(setup.zone, 0);
+        assert_eq!(setup.list_key(Key::Left, &mut send), None);
+        // The keyboard step types with the layout at once.
+        setup.step = Step::Keyboard;
+        setup.layouts = vec![
+            ("gb".into(), "English (UK)".into()),
+            ("us".into(), "English (US)".into()),
+        ];
+        setup.layout = 0;
+        setup.list_key(Key::Down, &mut send);
+        assert_eq!(setup.layout, 1);
+        // Wi-Fi starts with nothing chosen: Down picks the first.
+        setup.step = Step::Network;
+        setup.networks = parse_networks("Home:80:WPA2\nCafe:40:\n");
+        setup.network = None;
+        setup.list_key(Key::Down, &mut send);
+        assert_eq!(setup.network, Some(0));
+        assert_eq!(sent, ["layout us"]);
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_chosen_network() {
+        let mut setup = Setup::new().unwrap();
+        setup.networks = parse_networks("Home:80:WPA2\nCafe:40:\n");
+        setup.network = Some(1);
+        setup.wifi_busy = true;
+        setup.wifi.lock().unwrap().networks = Some(parse_networks("New:90:\nCafe:30:\n"));
+        setup.collect();
+        assert_eq!(setup.network, Some(1));
+        assert_eq!(setup.networks[1].ssid, "Cafe");
+        assert!(!setup.wifi_busy);
+        // A second scan waits for the first.
+        setup.wifi_busy = true;
+        setup.scan();
+        assert_eq!(setup.wifi_status, None);
+    }
+
+    #[test]
+    fn helpers_run_under_a_deadline() {
+        let mut input = b"secret\n".to_vec();
+        let (status, output) = run_until(
+            Command::new("cat").arg("-"),
+            Some(&mut input),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(output, b"secret\n");
+        assert!(input.iter().all(|&b| b == 0));
+        let started = Instant::now();
+        assert!(
+            run_until(
+                Command::new("sleep").arg("10"),
+                None,
+                Duration::from_millis(100)
+            )
+            .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

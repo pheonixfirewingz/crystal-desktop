@@ -20,8 +20,12 @@ use std::ptr;
 
 const PAM_SUCCESS: c_int = 0;
 const PAM_BUF_ERR: c_int = 5;
+const PAM_AUTH_ERR: c_int = 7;
+const PAM_CRED_INSUFFICIENT: c_int = 8;
+const PAM_USER_UNKNOWN: c_int = 10;
 const PAM_CONV_ERR: c_int = 19;
 const PAM_NEW_AUTHTOK_REQD: c_int = 12;
+const PAM_USER: c_int = 2;
 const PAM_TTY: c_int = 3;
 const PAM_ESTABLISH_CRED: c_int = 0x0002;
 const PAM_DELETE_CRED: c_int = 0x0004;
@@ -35,6 +39,7 @@ const VT_OPENQRY: usize = 0x5600;
 const VT_GETSTATE: usize = 0x5603;
 const VT_ACTIVATE: usize = 0x5606;
 const VT_WAITACTIVE: usize = 0x5607;
+const TIOCVHANGUP: usize = 0x5437;
 
 #[repr(C)]
 struct PamMessage {
@@ -79,6 +84,7 @@ struct Api {
     open_session: Fn1,
     close_session: Fn1,
     set_item: unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int,
+    get_item: unsafe extern "C" fn(*mut c_void, c_int, *mut *const c_void) -> c_int,
     putenv: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     getenvlist: unsafe extern "C" fn(*mut c_void) -> *mut *mut c_char,
     strerror: unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char,
@@ -120,6 +126,7 @@ fn load() -> io::Result<Api> {
                 open_session: sym(lib, c"pam_open_session")?,
                 close_session: sym(lib, c"pam_close_session")?,
                 set_item: sym(lib, c"pam_set_item")?,
+                get_item: sym(lib, c"pam_get_item")?,
                 putenv: sym(lib, c"pam_putenv")?,
                 getenvlist: sym(lib, c"pam_getenvlist")?,
                 strerror: sym(lib, c"pam_strerror")?,
@@ -339,6 +346,37 @@ impl Pam {
         }
     }
 
+    /// Whether the last call failed only because the credentials were
+    /// wrong (or the user unknown, which PAM reports the same way), rather
+    /// than because the account is locked, expired, or the service is
+    /// unavailable.
+    pub fn wrong_credentials(&self) -> bool {
+        matches!(
+            self.status,
+            PAM_AUTH_ERR | PAM_CRED_INSUFFICIENT | PAM_USER_UNKNOWN
+        )
+    }
+
+    /// The account PAM settled on (`PAM_USER`). A module may map the name
+    /// that was typed to another (LDAP, `pam_mapuser`), so a session is
+    /// started for this one, read after authentication.
+    pub fn user(&self) -> io::Result<String> {
+        let mut item: *const c_void = ptr::null();
+        // SAFETY: `handle` is live; libpam stores a pointer it owns in `item`.
+        let status = unsafe { (self.api.get_item)(self.handle, PAM_USER, &mut item) };
+        if status != PAM_SUCCESS {
+            return Err(io::Error::other(self.error(status)));
+        }
+        if item.is_null() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "PAM has no user"));
+        }
+        // SAFETY: `PAM_USER` is a NUL-terminated string owned by the live handle.
+        let name = unsafe { CStr::from_ptr(item.cast::<c_char>()) };
+        name.to_str()
+            .map(str::to_owned)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "PAM user is not UTF-8"))
+    }
+
     pub fn set_tty(&mut self, tty: &str) -> io::Result<()> {
         let tty = CString::new(tty).map_err(|_| io::ErrorKind::InvalidInput)?;
         // SAFETY: libpam copies the item.
@@ -429,8 +467,10 @@ impl Drop for Pam {
 /// Starts `argv` as `user` on the virtual terminal `tty` (`/dev/ttyN`):
 /// a new session with the VT as its controlling terminal and standard
 /// streams, the user's groups and IDs, `env` only, in their home folder.
-/// The VT is handed to the user while the session runs. `inherit`, if
-/// any, becomes the session's descriptor 3.
+/// The VT is handed to the user while the session runs, after anything
+/// still holding it from an earlier session is hung up; if the session
+/// cannot start, it is given back to root. `inherit`, if any, becomes the
+/// session's descriptor 3.
 pub fn spawn(
     user: &User,
     tty: &Path,
@@ -446,6 +486,9 @@ pub fn spawn(
         .map_err(|_| io::ErrorKind::InvalidInput)?;
     let home = CString::new(user.home.as_os_str().as_encoded_bytes())
         .map_err(|_| io::ErrorKind::InvalidInput)?;
+    // A process left from the VT's last session loses its descriptor
+    // before the terminal changes hands.
+    hang_up(tty)?;
     std::os::unix::fs::chown(tty, Some(user.uid), Some(user.gid))?;
     let (uid, gid, groups) = (user.uid, user.gid, user.groups.clone());
     let mut command = Command::new(program);
@@ -487,12 +530,29 @@ pub fn spawn(
             Ok(())
         });
     }
-    command.spawn()
+    command.spawn().inspect_err(|_| {
+        let _ = release_tty(tty);
+    })
 }
 
-/// Gives a VT back to root after its session ended.
+/// Gives a VT back to root after its session ended, and hangs it up
+/// (`vhangup`), so no process left from that session keeps a descriptor.
 pub fn release_tty(tty: &Path) -> io::Result<()> {
-    std::os::unix::fs::chown(tty, Some(0), Some(0))
+    std::os::unix::fs::chown(tty, Some(0), Some(0))?;
+    hang_up(tty)
+}
+
+/// `vhangup` for a terminal this process does not control: every open
+/// descriptor of it stops working.
+fn hang_up(tty: &Path) -> io::Result<()> {
+    let terminal = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(ffi::O_CLOEXEC | ffi::O_NOCTTY | ffi::O_NONBLOCK)
+        .open(tty)?;
+    // SAFETY: `TIOCVHANGUP` takes no argument and touches no memory.
+    unsafe { ffi::ioctl_raw(terminal.as_raw_fd(), TIOCVHANGUP, 0) }?;
+    Ok(())
 }
 
 fn console() -> io::Result<std::fs::File> {
@@ -548,5 +608,8 @@ mod tests {
         // `other` exists on every PAM system; nothing is authenticated.
         let pam = Pam::start("other", "root").unwrap();
         assert!(pam.env().iter().all(|(name, _)| !name.is_empty()));
+        // The account comes back as given while no module maps it.
+        assert_eq!(pam.user().unwrap(), "root");
+        assert!(!pam.wrong_credentials());
     }
 }

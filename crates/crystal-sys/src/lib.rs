@@ -3804,6 +3804,8 @@ mod parity {
             let _: fn(&mut b::session::Pam, &str, &str) -> io::Result<()> =
                 b::session::Pam::set_env;
             let _: fn(&b::session::Pam) -> Vec<(String, String)> = b::session::Pam::env;
+            let _: fn(&b::session::Pam) -> bool = b::session::Pam::wrong_credentials;
+            let _: fn(&b::session::Pam) -> io::Result<String> = b::session::Pam::user;
             let _: fn(
                 &crate::session::User,
                 &Path,
