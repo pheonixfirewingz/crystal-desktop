@@ -1555,6 +1555,14 @@ pub mod session {
             luna_gap!("login authority password change")
         }
 
+        pub fn wrong_credentials(&self) -> bool {
+            luna_gap!("login authority failure reasons")
+        }
+
+        pub fn user(&self) -> io::Result<String> {
+            luna_gap!("the account a login authority settled on")
+        }
+
         pub fn set_tty(&mut self, tty: &str) -> io::Result<()> {
             luna_gap!("login authority terminal item")
         }
