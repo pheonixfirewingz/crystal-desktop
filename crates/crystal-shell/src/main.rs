@@ -525,6 +525,8 @@ pub struct Shell {
     deterministic: bool,
     system_session: bool,
     pub apps: Vec<AppEntry>,
+    /// Installed apps left out of `apps` (past `apps::MAX_APPS`).
+    pub apps_omitted: usize,
     pub windows: Vec<Window>,
     /// `crystal_shell_v1.a11y_reading` kinds: bit 0 screen reader, bit 1
     /// agent. Nonzero while a consumer reads windows; the taskbar shows the
@@ -1212,7 +1214,9 @@ impl Shell {
             }
             if open && which == Panel::Start {
                 if !self.deterministic {
-                    self.apps = apps::discover_apps();
+                    let discovery = apps::discover();
+                    self.apps = discovery.apps;
+                    self.apps_omitted = discovery.omitted;
                 }
                 let mode = search::Mode::from_config(self.config.current());
                 if !self.deterministic {
@@ -3145,8 +3149,9 @@ impl Shell {
         if self.deterministic {
             return;
         }
-        let fresh = apps::discover_apps();
-        self.apply_apps(fresh, cx);
+        let fresh = apps::discover();
+        self.apps_omitted = fresh.omitted;
+        self.apply_apps(fresh.apps, cx);
     }
 
     /// Installs the app list `fresh` and reloads the logos that went stale: a
@@ -5177,7 +5182,8 @@ fn main() -> Result<()> {
     // shell must never inherit it (it is taken close-on-exec).
     let stream = crystal_sys::net::take_inherited_stream(fd)?;
     let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
-    let apps = apps::discover_apps();
+    let discovery = apps::discover();
+    let apps = discovery.apps;
     // The first sample gives memory at once; CPU needs a second one.
     let mut first_usage = usage::Usage::default();
     first_usage.sample(&apps, deterministic);
@@ -5255,6 +5261,7 @@ fn main() -> Result<()> {
         deterministic,
         system_session: std::env::var_os("CRYSTAL_SYSTEM_SESSION").is_some(),
         apps,
+        apps_omitted: discovery.omitted,
         windows: Vec::new(),
         a11y_reading: 0,
         logos: HashMap::new(),

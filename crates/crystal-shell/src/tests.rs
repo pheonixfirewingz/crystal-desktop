@@ -57,6 +57,7 @@ fn test_shell(name: &str) -> Shell {
         deterministic: true,
         system_session: false,
         a11y_reading: 0,
+        apps_omitted: 0,
         apps: vec![
             AppEntry {
                 id: "crystal.onyx".into(),
