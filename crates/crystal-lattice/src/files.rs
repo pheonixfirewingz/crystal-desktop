@@ -301,13 +301,18 @@ pub(crate) fn read_entries(path: &Path, show_hidden: bool) -> io::Result<Vec<Ent
             })
         })
         .collect::<Vec<_>>();
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+/// Folders first, each group in natural name order.
+pub(crate) fn sort_entries(entries: &mut [Entry]) {
     entries.sort_by(|left, right| {
         right
             .directory
             .cmp(&left.directory)
             .then_with(|| natural_cmp(&left.name, &right.name))
     });
-    Ok(entries)
 }
 
 pub(crate) fn data_home() -> io::Result<PathBuf> {

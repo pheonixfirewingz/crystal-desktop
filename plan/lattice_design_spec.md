@@ -90,6 +90,12 @@ here · Properties.
   removes an unfinished copy at once; a move keeps its source until the
   copy is on the other disk. Operations started meanwhile wait their turn
   (at most 16).
+- **Folders are read on a helper thread**, which also sets up the
+  folder's watch. The window waits 150 ms for it, then goes on and shows
+  "Waiting for the folder…" until it arrives, so a slow or hung network
+  mount never freezes it. A folder that fails at once leaves the window
+  where it was. At most four reads may be stuck at once; past that a
+  folder "is not responding".
 - **Trash** remembers where each item came from, so Restore puts it back.
   Each disk has its own Trash, as the freedesktop.org Trash specification
   says: the home Trash for the disk that holds it, and `.Trash/$uid` (when

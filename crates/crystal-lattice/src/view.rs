@@ -613,7 +613,9 @@ impl Lattice {
         }
         let mut files = if groups.is_empty() {
             // The same empty state as empty shell panels, centred in the view.
-            let (icon, text) = if self.in_trash() {
+            let (icon, text) = if self.listing.is_some() {
+                (I::Folder, "Waiting for the folder\u{2026}")
+            } else if self.in_trash() {
                 (I::TrashCan, "Trash is empty")
             } else {
                 (I::Folder, "This folder is empty")

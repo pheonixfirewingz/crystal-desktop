@@ -2,6 +2,7 @@ mod archive;
 mod desktop;
 mod files;
 mod flate;
+mod listing;
 mod menus;
 mod ops;
 mod thumbs;
@@ -45,6 +46,7 @@ const COMPRESS_SOURCE: u32 = u32::MAX - 1;
 const LOGO_CACHE_SOURCE: u32 = u32::MAX - 2;
 const THUMB_SOURCE: u32 = u32::MAX - 3;
 const OPS_SOURCE: u32 = u32::MAX - 4;
+const LIST_SOURCE: u32 = u32::MAX - 5;
 /// File-operation batches waiting behind the running one.
 const MAX_QUEUED_OPS: usize = 16;
 const DRAG_THRESHOLD: f32 = 6.0;
@@ -385,6 +387,9 @@ struct Lattice {
     file_ops: Option<FileOps>,
     queued_ops: std::collections::VecDeque<(Vec<ops::Op>, Option<Arrivals>)>,
     confirm_delete: Option<ConfirmDelete>,
+    /// The folder on screen while a helper still reads it (a slow or hung
+    /// mount).
+    listing: Option<listing::Listing>,
 }
 
 impl Lattice {
@@ -405,35 +410,83 @@ impl Lattice {
 
     fn restore_active_tab(&mut self) -> io::Result<()> {
         let tab = self.tabs.current().clone();
-        self.arm_watch();
         self.selected = tab.selected;
         self.reveal = None;
         self.scroll = tab.scroll;
         self.collapsed = tab.collapsed;
         self.entries.clear();
         self.drawer.set_open(false, self.now, self.motion);
-        self.reload()
+        self.list(true)
     }
 
     fn reload(&mut self) -> io::Result<()> {
+        self.list(false)
+    }
+
+    /// Reads the folder on a helper thread (with its watch when `watch`),
+    /// waiting [`listing::WAIT`] for it; a slower one arrives through
+    /// [`LIST_SOURCE`] while the window goes on.
+    fn list(&mut self, watch: bool) -> io::Result<()> {
         // User directories live in home: re-read them when it changes, so a
         // new ~/Music shows up in Places.
         if self.path() == self.home {
             self.user_dirs = userdirs::load(&self.home);
         }
-        self.entries = files::read_entries(self.path(), self.show_hidden || self.in_trash())?;
-        // Trash shows the Trashes of other disks too.
-        if self.in_trash() {
-            for files in self.other_trashes() {
-                self.entries
-                    .extend(files::read_entries(&files, true).unwrap_or_default());
+        // The desktop's folder is local, and watched another way.
+        let watch = watch && self.desktop.is_none();
+        if watch {
+            self.watch = None;
+        } else if self.desktop.is_some() && self.watch.is_none() {
+            self.arm_watch();
+        }
+        let trashes = self
+            .in_trash()
+            .then(|| data_home().ok())
+            .flatten()
+            .filter(|data| self.trash == data.join("Trash/files"));
+        let mut pending = listing::start(
+            self.path().to_path_buf(),
+            self.show_hidden || self.in_trash(),
+            trashes,
+            watch,
+        )?;
+        match pending.wait(listing::WAIT) {
+            Some(listed) => {
+                self.listing = None;
+                self.apply_listing(listed?);
             }
-            self.entries.sort_by(|left, right| {
-                right
-                    .directory
-                    .cmp(&left.directory)
-                    .then_with(|| crystal_ui::format::natural_cmp(&left.name, &right.name))
-            });
+            None => {
+                self.listing = Some(pending);
+                self.entries.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// A slow folder's listing arrived.
+    fn on_list_source(&mut self) -> Redraw {
+        let Some(pending) = &mut self.listing else {
+            return Redraw::None;
+        };
+        let Some(listed) = pending.take() else {
+            return Redraw::None;
+        };
+        let current = pending.path() == self.tabs.current().path;
+        self.listing = None;
+        if !current {
+            return Redraw::None;
+        }
+        match listed {
+            Ok(listed) => self.apply_listing(listed),
+            Err(error) => self.status = Some(error.to_string()),
+        }
+        Redraw::View
+    }
+
+    fn apply_listing(&mut self, listed: listing::Listed) {
+        self.entries = listed.entries;
+        if listed.watch.is_some() {
+            self.watch = listed.watch;
         }
         if self.sort_by == SortBy::Modified {
             self.entries
@@ -448,7 +501,6 @@ impl Lattice {
         }
         self.refresh_desktop_programs(false);
         self.queue_thumbnails();
-        Ok(())
     }
 
     /// Asks for thumbnails of this folder's files while the grid shows.
@@ -468,10 +520,11 @@ impl Lattice {
         }
     }
 
+    /// Opens `path` here or in a new tab. It is checked by reading it (on
+    /// the helper, which a hung mount cannot freeze the window through); a
+    /// folder that fails at once leaves the window where it was.
     fn navigate(&mut self, path: PathBuf, tab: bool) -> io::Result<()> {
-        if !fs::metadata(&path)?.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
+        let previous = self.tabs.current().clone();
         if tab {
             if self.tabs.is_full() {
                 return Ok(());
@@ -483,7 +536,17 @@ impl Lattice {
         } else {
             self.tabs.current_mut().path = path;
         }
-        self.enter_tab()
+        let entered = self.enter_tab();
+        if entered.is_err() {
+            if tab {
+                let index = self.tabs.active();
+                self.tabs.close(index);
+            } else {
+                *self.tabs.current_mut() = previous;
+            }
+            let _ = self.restore_active_tab();
+        }
+        entered
     }
 
     fn arm_watch(&mut self) {
@@ -498,13 +561,15 @@ impl Lattice {
     }
 
     fn enter_tab(&mut self) -> io::Result<()> {
-        self.arm_watch();
         self.selected = None;
         self.reveal = None;
         self.scroll = 0.0;
         self.entries.clear();
         self.drawer.set_open(false, self.now, self.motion);
-        self.reload()
+        if self.desktop.is_some() {
+            self.arm_watch();
+        }
+        self.list(true)
     }
 
     fn spawn_settings(&mut self, page: &str) -> io::Result<()> {
@@ -729,7 +794,11 @@ impl Lattice {
             let _ = self.navigate(home, false);
         }
         self.watch = None;
-        self.arm_watch();
+        if self.desktop.is_some() {
+            self.arm_watch();
+        } else {
+            let _ = self.list(true);
+        }
     }
 
     fn confirm_server(&mut self) {
@@ -866,11 +935,7 @@ impl Lattice {
 
     /// Runs `batch` on the file-operation worker, or queues it behind the
     /// one running. `arrivals` are desktop icons to place once they exist.
-    fn start_ops(
-        &mut self,
-        batch: Vec<ops::Op>,
-        arrivals: Option<Arrivals>,
-    ) -> io::Result<()> {
+    fn start_ops(&mut self, batch: Vec<ops::Op>, arrivals: Option<Arrivals>) -> io::Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
@@ -1777,6 +1842,9 @@ impl App for Lattice {
         if let Some(running) = &self.file_ops {
             sources.push(Source::new(OPS_SOURCE, running.job.as_fd()));
         }
+        if let Some(pending) = &self.listing {
+            sources.push(Source::new(LIST_SOURCE, pending.as_fd()));
+        }
         if let Some(watch) = self.desktop.as_ref().and_then(|d| d.logo_watch.as_ref()) {
             sources.push(Source::new(LOGO_CACHE_SOURCE, watch.as_fd()));
         }
@@ -1811,6 +1879,7 @@ impl App for Lattice {
             }
             COMPRESS_SOURCE => self.on_compress_source(),
             OPS_SOURCE => self.on_ops_source(),
+            LIST_SOURCE => self.on_list_source(),
             LOGO_CACHE_SOURCE => {
                 if let Some(watch) = self.desktop.as_mut().and_then(|d| d.logo_watch.as_mut())
                     && watch.changed().unwrap_or(false)
@@ -1987,6 +2056,7 @@ fn main() -> io::Result<()> {
         file_ops: None,
         queued_ops: std::collections::VecDeque::new(),
         confirm_delete: None,
+        listing: None,
     };
     if desktop {
         let dir = app.path().to_path_buf();
@@ -2118,6 +2188,7 @@ mod tests {
             file_ops: None,
             queued_ops: std::collections::VecDeque::new(),
             confirm_delete: None,
+            listing: None,
         };
         app.enter_tab().unwrap();
         app
@@ -2432,6 +2503,32 @@ mod tests {
         assert!(!item.exists());
         assert!(!trash.join("info/old.txt.trashinfo").exists());
         assert!(app.entries.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_slow_listing_arrives_through_the_poll_set() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-slow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = test_lattice(&root);
+        fs::write(app.home.join("late.txt"), b"").unwrap();
+        // As if the wait ran out: the listing is left pending.
+        app.entries.clear();
+        app.listing = Some(listing::start(app.home.clone(), false, None, true).unwrap());
+        let pending = app.listing.as_ref().unwrap();
+        let mut fds = [crystal_sys::poll::PollFd::readable(pending.as_fd())];
+        crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::from_secs(10))).unwrap();
+        assert_eq!(app.on_list_source(), Redraw::View);
+        assert!(app.listing.is_none());
+        assert_eq!(app.entries.len(), 1);
+        assert!(app.watch.is_some());
+        // A folder that cannot be read leaves the window where it was.
+        let before = app.path().to_path_buf();
+        assert!(app.navigate(root.join("missing"), false).is_err());
+        assert_eq!(app.path(), before);
+        assert!(app.navigate(root.join("missing"), true).is_err());
+        assert_eq!(app.tabs.len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 
