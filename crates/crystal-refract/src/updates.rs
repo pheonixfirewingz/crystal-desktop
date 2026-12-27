@@ -1,8 +1,11 @@
 //! Live installed-package browser and system updater for Refract's Software
 //! Update page.
 //!
+//! Image-based systems (Crystal Linux, rpm-ostree) are in [`image`].
+//!
 //! All package-manager subprocesses (`pacman`, `checkupdates`, `paru`/`yay`,
-//! `apt`, `dnf`, `flatpak`, `pkexec`, or `crystal-onyx`) run on a single
+//! `apt`, `dnf`, `rpm-ostree`, `curl`, `flatpak`, `pkexec`, or
+//! `crystal-onyx`) run on a single
 //! worker thread and wake the UI through `crystal_sys::poll::Waker`. Every
 //! child process is waited on and reaped.
 
@@ -18,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod image;
+
 /// Least time between progress wakes while a command streams output, so a
 /// chatty package manager cannot cause a repaint storm.
 const PROGRESS_WAKE_INTERVAL: Duration = Duration::from_millis(200);
@@ -28,12 +33,17 @@ const MAX_OUTPUT_PACKAGES: usize = 5_000;
 /// is reused before automatically checking again (2 hours).
 pub const UPDATES_CACHE_TTL_SECS: u64 = 2 * 60 * 60;
 
-/// Supported native system package managers.
+/// How the system's own software is installed and updated: a package
+/// manager, or a read-only image that updates whole (see [`image`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageManager {
     Pacman,
     Apt,
     Dnf,
+    /// Crystal Linux: `crystal-update` rebuilds the image.
+    CrystalLinux,
+    /// Fedora Atomic desktops and other rpm-ostree systems.
+    RpmOstree,
 }
 
 impl PackageManager {
@@ -42,6 +52,8 @@ impl PackageManager {
             Self::Pacman => "pacman",
             Self::Apt => "APT",
             Self::Dnf => "DNF",
+            Self::CrystalLinux => "Crystal Linux image",
+            Self::RpmOstree => "rpm-ostree",
         }
     }
 
@@ -50,6 +62,8 @@ impl PackageManager {
             Self::Pacman => "pacman",
             Self::Apt => "apt",
             Self::Dnf => "dnf",
+            Self::CrystalLinux => "crystal-linux",
+            Self::RpmOstree => "rpm-ostree",
         }
     }
 
@@ -58,8 +72,16 @@ impl PackageManager {
             "pacman" => Some(Self::Pacman),
             "apt" => Some(Self::Apt),
             "dnf" => Some(Self::Dnf),
+            "crystal-linux" => Some(Self::CrystalLinux),
+            "rpm-ostree" => Some(Self::RpmOstree),
             _ => None,
         }
+    }
+
+    /// A read-only system image: its packages cannot be removed one by one,
+    /// and an update starts at the next boot.
+    pub const fn is_image(self) -> bool {
+        matches!(self, Self::CrystalLinux | Self::RpmOstree)
     }
 }
 
@@ -132,9 +154,21 @@ pub struct UpdateSnapshot {
     pub total_installed: usize,
     pub checked_at: Option<u64>,
     pub error: Option<String>,
+    /// On an image-based system, an update is installed and starts at the
+    /// next boot: the new image's version, empty when unknown.
+    pub staged: Option<String>,
+    /// The system image's packages could not be listed (a Crystal Linux
+    /// image built before it carried a list), so updates cannot be counted;
+    /// updating stays possible.
+    pub system_unlisted: bool,
 }
 
 impl UpdateSnapshot {
+    /// Whether "Update now" has system work to do.
+    pub fn can_update_system(&self) -> bool {
+        self.has_system_updates() || self.system_unlisted
+    }
+
     pub fn has_system_updates(&self) -> bool {
         self.pending
             .iter()
@@ -240,7 +274,7 @@ impl Updates {
             Job::Install {
                 manager: self.snapshot.manager,
                 aur_helper: self.snapshot.aur_helper.clone(),
-                has_system: self.snapshot.has_system_updates(),
+                has_system: self.snapshot.can_update_system(),
                 has_aur: self.snapshot.has_aur_updates(),
                 has_flatpak: self.snapshot.has_flatpak_updates(),
             },
@@ -486,7 +520,12 @@ fn command_exists(program: &str) -> bool {
 }
 
 fn detect_manager() -> Option<PackageManager> {
-    if command_exists("pacman") {
+    if let Some(kind) = image::detect(command_exists) {
+        Some(match kind {
+            image::Kind::CrystalLinux => PackageManager::CrystalLinux,
+            image::Kind::RpmOstree => PackageManager::RpmOstree,
+        })
+    } else if command_exists("pacman") {
         Some(PackageManager::Pacman)
     } else if command_exists("apt-get") && command_exists("dpkg-query") {
         Some(PackageManager::Apt)
@@ -511,11 +550,16 @@ fn detect_aur_helper() -> Option<String> {
 /// and reaps the child process.
 fn run_capture(program: &str, args: &[&str]) -> io::Result<(i32, String, String)> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.args(args);
+    capture(&mut cmd)
+}
+
+/// Runs a prepared command with no input, captures its output, and reaps it.
+fn capture(cmd: &mut Command) -> io::Result<(i32, String, String)> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = crystal_sys::process::spawn(&mut cmd)?;
+    let child = crystal_sys::process::spawn(cmd)?;
     let output = child.wait_with_output()?;
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -548,6 +592,12 @@ pub fn save_updates_cache(path: &std::path::Path, snapshot: &UpdateSnapshot) -> 
         snapshot.aur_helper.as_deref().unwrap_or(""),
         u8::from(snapshot.has_flatpak),
     );
+    if let Some(staged) = &snapshot.staged {
+        let _ = writeln!(body, "staged={}", sanitize_field(staged));
+    }
+    if snapshot.system_unlisted {
+        body.push_str("unlisted=1\n");
+    }
     for item in &snapshot.pending {
         let _ = writeln!(
             body,
@@ -596,6 +646,8 @@ pub fn load_updates_cache(path: &std::path::Path) -> Option<UpdateSnapshot> {
             "manager" => snap.manager = PackageManager::from_id(v),
             "aur_helper" => snap.aur_helper = (!v.is_empty()).then(|| v.to_owned()),
             "has_flatpak" => snap.has_flatpak = v == "1",
+            "staged" => snap.staged = Some(v.to_owned()),
+            "unlisted" => snap.system_unlisted = v == "1",
             _ => {}
         }
     }
@@ -612,18 +664,67 @@ pub fn check_pending_snapshot() -> UpdateSnapshot {
         None
     };
     let has_flatpak = command_exists("flatpak");
+    let cancel = AtomicBool::new(false);
+    let (pending, error) = collect_pending(&cancel, manager, aur_helper.as_deref(), has_flatpak);
+    UpdateSnapshot {
+        manager,
+        aur_helper,
+        has_flatpak,
+        pending,
+        installed: Vec::new(),
+        total_installed: 0,
+        checked_at: Some(now_unix_secs()),
+        error,
+        staged: collect_staged(manager),
+        system_unlisted: manager == Some(PackageManager::CrystalLinux)
+            && !image::crystal_has_package_list(),
+    }
+}
+
+/// The new image an image-based system starts at the next boot, if any.
+fn collect_staged(manager: Option<PackageManager>) -> Option<String> {
+    match manager {
+        Some(PackageManager::CrystalLinux) => {
+            image::crystal_staged().map(|s| s.version.unwrap_or_default())
+        }
+        Some(PackageManager::RpmOstree) => image::ostree_staged().then(String::new),
+        _ => None,
+    }
+}
+
+/// Available updates from the system's package manager or image, the AUR
+/// helper, and Flatpak, sorted by name, with the system check's error.
+fn collect_pending(
+    cancel: &AtomicBool,
+    manager: Option<PackageManager>,
+    aur_helper: Option<&str>,
+    has_flatpak: bool,
+) -> (Vec<PendingUpdate>, Option<String>) {
     let mut pending = Vec::new();
+    let mut error = None;
     match manager {
         Some(PackageManager::Pacman) => {
-            let res = if command_exists("checkupdates") {
+            let updates_res = if command_exists("checkupdates") {
                 run_capture("checkupdates", &[])
             } else {
                 run_capture("pacman", &["-Qu"])
             };
-            if let Ok((0, out, _)) = res {
-                pending.extend(parse_pacman_updates(&out, PackageSource::System));
+            match updates_res {
+                Ok((0, out, _)) => {
+                    pending.extend(parse_pacman_updates(&out, PackageSource::System));
+                }
+                Ok((2, _, _)) => {} // checkupdates exit 2 means no updates
+                Ok((1, out, _)) if out.trim().is_empty() => {} // pacman -Qu exit 1 means no updates
+                Ok((_, _, err)) => {
+                    let msg = err.lines().next().unwrap_or("").trim();
+                    if !msg.is_empty() {
+                        error = Some(msg.to_owned());
+                    }
+                }
+                Err(e) => error = Some(e.to_string()),
             }
-            if let Some(helper) = &aur_helper
+            if let Some(helper) = aur_helper
+                && !cancel.load(Ordering::Relaxed)
                 && let Ok((0, out, _)) = run_capture(helper, &["-Qua"])
             {
                 pending.extend(parse_pacman_updates(&out, PackageSource::Aur));
@@ -639,9 +740,18 @@ pub fn check_pending_snapshot() -> UpdateSnapshot {
                 pending.extend(parse_dnf_updates(&out));
             }
         }
+        Some(PackageManager::CrystalLinux) => match image::crystal_pending(cancel) {
+            Ok(found) => pending.extend(found),
+            Err(message) => error = Some(message),
+        },
+        Some(PackageManager::RpmOstree) => match image::ostree_pending() {
+            Ok(found) => pending.extend(found),
+            Err(message) => error = Some(message),
+        },
         None => {}
     }
     if has_flatpak
+        && !cancel.load(Ordering::Relaxed)
         && let Ok((0, out, _)) = run_capture(
             "flatpak",
             &["remote-ls", "--updates", "--columns=name,version"],
@@ -649,17 +759,13 @@ pub fn check_pending_snapshot() -> UpdateSnapshot {
     {
         pending.extend(parse_flatpak_updates(&out));
     }
-    pending.sort_by_key(|a| a.name.to_lowercase());
-    UpdateSnapshot {
-        manager,
-        aur_helper,
-        has_flatpak,
-        pending,
-        installed: Vec::new(),
-        total_installed: 0,
-        checked_at: Some(now_unix_secs()),
-        error: None,
-    }
+    pending.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    pending.shrink_to_fit();
+    (pending, error)
 }
 
 /// Formats a notification `(summary, body)` for pending updates, or `None`
@@ -752,7 +858,24 @@ fn collect_installed(
                 );
             }
         }
-        Some(PackageManager::Dnf) => {
+        Some(PackageManager::CrystalLinux) => {
+            if let Some(list) = image::crystal_running_packages() {
+                total_installed = list.packages.len();
+                installed.extend(
+                    list.packages
+                        .into_iter()
+                        .filter(|pkg| pkg.explicit)
+                        .map(|pkg| InstalledPackage {
+                            name: pkg.name,
+                            id: String::new(),
+                            version: pkg.version,
+                            source: PackageSource::System,
+                        })
+                        .take(MAX_OUTPUT_PACKAGES),
+                );
+            }
+        }
+        Some(PackageManager::Dnf | PackageManager::RpmOstree) => {
             if let Ok((0, out, _)) =
                 run_capture("rpm", &["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"])
             {
@@ -808,70 +931,15 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
     let (installed, total_installed) = collect_installed(cancel, manager, has_flatpak);
     snapshot.installed = installed;
     snapshot.total_installed = total_installed;
+    snapshot.system_unlisted =
+        manager == Some(PackageManager::CrystalLinux) && !image::crystal_has_package_list();
 
     if !cancel.load(Ordering::Relaxed) {
-        match manager {
-            Some(PackageManager::Pacman) => {
-                let updates_res = if command_exists("checkupdates") {
-                    run_capture("checkupdates", &[])
-                } else {
-                    run_capture("pacman", &["-Qu"])
-                };
-                match updates_res {
-                    Ok((0, out, _)) => {
-                        snapshot
-                            .pending
-                            .extend(parse_pacman_updates(&out, PackageSource::System));
-                    }
-                    Ok((2, _, _)) => {} // checkupdates exit 2 means no updates
-                    Ok((1, out, _)) if out.trim().is_empty() => {} // pacman -Qu exit 1 means no updates
-                    Ok((_, _, err)) => {
-                        let msg = err.lines().next().unwrap_or("").trim();
-                        if !msg.is_empty() {
-                            snapshot.error = Some(msg.to_owned());
-                        }
-                    }
-                    Err(e) => snapshot.error = Some(e.to_string()),
-                }
-                if let Some(helper) = &aur_helper
-                    && !cancel.load(Ordering::Relaxed)
-                    && let Ok((0, out, _)) = run_capture(helper, &["-Qua"])
-                {
-                    snapshot
-                        .pending
-                        .extend(parse_pacman_updates(&out, PackageSource::Aur));
-                }
-            }
-            Some(PackageManager::Apt) => {
-                if let Ok((0, out, _)) = run_capture("apt", &["list", "--upgradable"]) {
-                    snapshot.pending.extend(parse_apt_updates(&out));
-                }
-            }
-            Some(PackageManager::Dnf) => {
-                if let Ok((100, out, _)) = run_capture("dnf", &["check-update", "-q"]) {
-                    snapshot.pending.extend(parse_dnf_updates(&out));
-                }
-            }
-            None => {}
-        }
+        let (pending, error) = collect_pending(cancel, manager, aur_helper.as_deref(), has_flatpak);
+        snapshot.pending = pending;
+        snapshot.error = error;
+        snapshot.staged = collect_staged(manager);
     }
-
-    if has_flatpak
-        && !cancel.load(Ordering::Relaxed)
-        && let Ok((0, out, _)) = run_capture(
-            "flatpak",
-            &["remote-ls", "--updates", "--columns=name,version"],
-        )
-    {
-        snapshot.pending.extend(parse_flatpak_updates(&out));
-    }
-
-    snapshot.pending.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-    });
-    snapshot.pending.shrink_to_fit();
     snapshot.checked_at = Some(now_unix_secs());
     snapshot
 }
@@ -1055,7 +1123,12 @@ fn execute_updates(
         return launch_terminal_update(manager, aur_helper, has_flatpak);
     }
     let mut messages = Vec::new();
-    if has_system && manager.is_some() {
+    if has_system && let Some(kind) = manager.filter(|m| m.is_image()) {
+        match update_image(kind, progress, waker) {
+            Some(message) => messages.push(message),
+            None => return "Update cancelled.".into(),
+        }
+    } else if has_system && manager.is_some() {
         if let Ok(mut slot) = progress.lock() {
             *slot = Some("Waiting for administrator authorization…".into());
         }
@@ -1091,6 +1164,60 @@ fn execute_updates(
     } else {
         messages.join(" ")
     }
+}
+
+/// Installs the next system image; it starts at the next boot. `None` when
+/// the authentication dialog was dismissed.
+fn update_image(
+    kind: PackageManager,
+    progress: &Arc<Mutex<Option<String>>>,
+    waker: &Arc<Waker>,
+) -> Option<String> {
+    let set_progress = |line: &str| {
+        if let Ok(mut slot) = progress.lock() {
+            *slot = Some(line.to_owned());
+        }
+        waker.wake();
+    };
+    if kind == PackageManager::RpmOstree {
+        // rpm-ostree asks Polkit itself.
+        set_progress("Downloading the new system image…");
+        return Some(
+            match run_streaming("rpm-ostree", &["upgrade"], progress, waker) {
+                Ok((0, _)) => "The update is installed. Restart to use it.".to_owned(),
+                Ok((_, stderr)) if is_dismissed(&stderr) => return None,
+                Ok((code, stderr)) => {
+                    format!("System update failed: {}", image_error(&stderr, code))
+                }
+                Err(error) => format!("System update failed: {error}"),
+            },
+        );
+    }
+    // crystal-admin starts crystal-update.service and waits for it.
+    set_progress("Building the next system image. This takes several minutes…");
+    let result = run_elevated_streaming("system-upgrade", &[], progress, waker);
+    // The staged version is known once the build has finished.
+    let done = image::crystal_staged()
+        .and_then(|staged| staged.version)
+        .map_or_else(
+            || "The update is installed. Restart to use it.".to_owned(),
+            |version| format!("Crystal Linux {version} is installed. Restart to use it."),
+        );
+    step_message(result, &done, "System update failed")
+}
+
+fn is_dismissed(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("dismissed") || lower.contains("not authorized")
+}
+
+fn image_error(stderr: &str, code: i32) -> String {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map_or_else(|| format!("exit {code}"), str::to_owned)
 }
 
 fn launch_terminal_update(
@@ -1141,6 +1268,9 @@ pub fn terminal_update_command(
         }
         Some(PackageManager::Apt) => parts.push("sudo apt update && sudo apt upgrade".into()),
         Some(PackageManager::Dnf) => parts.push("sudo dnf upgrade".into()),
+        // Crystal Linux has no sudo.
+        Some(PackageManager::CrystalLinux) => parts.push("run0 crystal-update".into()),
+        Some(PackageManager::RpmOstree) => parts.push("rpm-ostree upgrade".into()),
         None => {}
     }
     if has_flatpak {
@@ -1166,7 +1296,8 @@ pub fn terminal_uninstall_command(
         Some(PackageManager::Pacman) => Some(format!("sudo pacman -Rs {quoted}")),
         Some(PackageManager::Apt) => Some(format!("sudo apt remove {quoted}")),
         Some(PackageManager::Dnf) => Some(format!("sudo dnf remove {quoted}")),
-        None => None,
+        // Part of the read-only image.
+        Some(PackageManager::CrystalLinux | PackageManager::RpmOstree) | None => None,
     }
 }
 
@@ -1226,6 +1357,9 @@ fn execute_uninstall(
     }
     if manager.is_none() {
         return "No supported package manager found.".into();
+    }
+    if manager.is_some_and(PackageManager::is_image) {
+        return format!("{name} is part of the read-only system image.");
     }
     if !admin::can_elevate() {
         return launch_terminal_uninstall(manager, name, id, source);
@@ -1484,6 +1618,27 @@ mod tests {
             terminal_update_command(Some(PackageManager::Apt), None, false).as_deref(),
             Some("sudo apt update && sudo apt upgrade")
         );
+        assert_eq!(
+            terminal_update_command(Some(PackageManager::CrystalLinux), None, true).as_deref(),
+            Some("run0 crystal-update && flatpak update")
+        );
+        assert_eq!(
+            terminal_update_command(Some(PackageManager::RpmOstree), None, false).as_deref(),
+            Some("rpm-ostree upgrade")
+        );
+        for image in [PackageManager::CrystalLinux, PackageManager::RpmOstree] {
+            assert!(image.is_image());
+            assert_eq!(PackageManager::from_id(image.as_id()), Some(image));
+            assert_eq!(
+                terminal_uninstall_command(Some(image), "bash", PackageSource::System),
+                None
+            );
+            assert_eq!(
+                terminal_uninstall_command(Some(image), "org.app.Id", PackageSource::Flatpak)
+                    .as_deref(),
+                Some("flatpak uninstall org.app.Id")
+            );
+        }
     }
 
     #[test]
@@ -1620,9 +1775,20 @@ mod tests {
             total_installed: 0,
             checked_at: Some(1_700_000_000),
             error: None,
+            staged: None,
+            system_unlisted: false,
         };
         save_updates_cache(&path, &sample).unwrap();
         assert_eq!(load_updates_cache(&path), Some(sample));
+        let image = UpdateSnapshot {
+            manager: Some(PackageManager::CrystalLinux),
+            staged: Some("261227.1200".into()),
+            system_unlisted: true,
+            checked_at: Some(1_700_000_000),
+            ..UpdateSnapshot::default()
+        };
+        save_updates_cache(&path, &image).unwrap();
+        assert_eq!(load_updates_cache(&path), Some(image));
         assert!(is_cache_fresh(1_700_000_000, 1_700_003_600));
         assert!(!is_cache_fresh(1_700_000_000, 1_700_007_200));
         assert!(!is_cache_fresh(1_700_000_500, 1_700_000_000));

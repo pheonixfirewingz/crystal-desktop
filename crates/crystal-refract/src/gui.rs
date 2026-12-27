@@ -1,5 +1,5 @@
 use crate::admin::SecretString;
-use crate::updates::PackageSource;
+use crate::updates::{PackageManager, PackageSource};
 use crystal_config::{Config, ConfigError};
 use crystal_ui::anim::{MotionPolicy, POPOVER_DURATION, Tween};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
@@ -375,6 +375,8 @@ pub enum Msg {
     CheckUpdates,
     RunUpdates,
     RunUpdatesTerminal,
+    /// Restarts into the system image an update installed.
+    RestartForUpdate,
     /// Opens Fcitx5's or IBus's own settings (languages, engines).
     OpenEngineSettings(&'static str),
     UninstallPackage {
@@ -474,8 +476,11 @@ enum Dialog {
     EmptyTrash { items: usize, bytes: u64 },
     /// Confirm clearing cached temporary files.
     CleanTemp { bytes: u64 },
-    /// Confirm installing available system/app updates.
-    RunUpdates { count: usize },
+    /// Confirm installing available system/app updates. `image`: the system
+    /// is a read-only image, which updates whole at the next restart.
+    RunUpdates { count: usize, image: bool },
+    /// Confirm restarting into the installed system image.
+    RestartForUpdate,
     /// Confirm uninstalling an installed package or Flatpak app.
     UninstallPackage {
         name: String,
@@ -1372,6 +1377,17 @@ impl Refract {
                     updates.run_updates();
                 }
             }
+            Dialog::RestartForUpdate => {
+                match crystal_sys::power::perform(crystal_sys::power::SystemAction::Reboot) {
+                    // Reaped off the event loop (the restart usually ends
+                    // this process first).
+                    Ok(Some(mut child)) => {
+                        std::thread::spawn(move || child.wait());
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.status = Some(format!("Could not restart: {error}")),
+                }
+            }
             Dialog::UninstallPackage { name, id, source } => {
                 if let Some(updates) = &mut self.hardware.updates {
                     self.status = None;
@@ -1808,14 +1824,29 @@ impl Refract {
                     IconName::HardDrive,
                     Some("Clean"),
                 ),
-                Dialog::RunUpdates { count } => (
-                    format!(
-                        "Install {count} {}?",
-                        if *count == 1 { "update" } else { "updates" }
-                    ),
-                    Some("System updates ask for an administrator before they install.".into()),
+                Dialog::RunUpdates { count, image } => (
+                    if *count == 0 {
+                        "Update the system?".to_owned()
+                    } else {
+                        format!(
+                            "Install {count} {}?",
+                            if *count == 1 { "update" } else { "updates" }
+                        )
+                    },
+                    Some(if *image {
+                        "A new system image is built and installed; it starts at the next restart. An administrator approves it."
+                            .into()
+                    } else {
+                        "System updates ask for an administrator before they install.".into()
+                    }),
                     IconName::ArrowsRotate,
                     Some("Update"),
+                ),
+                Dialog::RestartForUpdate => (
+                    "Restart now?".to_owned(),
+                    Some("Save your work first: open apps close.".into()),
+                    IconName::ArrowsRotate,
+                    Some("Restart"),
                 ),
                 Dialog::UninstallPackage { name, source, .. } => (
                     format!("Uninstall “{name}”?"),
@@ -3031,14 +3062,26 @@ impl App for Refract {
                 }
             }
             Msg::RunUpdates => {
-                if let Some(count) = self
+                if let Some((count, image)) = self
                     .hardware
                     .updates
                     .as_ref()
-                    .filter(|u| !u.busy() && !u.snapshot.pending.is_empty())
-                    .map(|u| u.snapshot.pending.len())
+                    .filter(|u| {
+                        !u.busy() && (!u.snapshot.pending.is_empty() || u.snapshot.system_unlisted)
+                    })
+                    .map(|u| {
+                        (
+                            u.snapshot.pending.len(),
+                            u.snapshot.manager.is_some_and(PackageManager::is_image),
+                        )
+                    })
                 {
-                    self.open_dialog(Dialog::RunUpdates { count }, None);
+                    self.open_dialog(Dialog::RunUpdates { count, image }, None);
+                }
+            }
+            Msg::RestartForUpdate => {
+                if self.hardware.updates.as_ref().is_some_and(|u| !u.busy()) {
+                    self.open_dialog(Dialog::RestartForUpdate, None);
                 }
             }
             Msg::OpenEngineSettings(program) => {

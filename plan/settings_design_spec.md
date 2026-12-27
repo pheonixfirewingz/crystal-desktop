@@ -382,6 +382,17 @@ and where it matters, how the setting saves energy.
 - **Automatic updates** and **Download on metered connections**. Footnote:
   Crystal checks once a day, batched with other network work, so the radio
   wakes once.
+- **Image-based systems** (Crystal Linux; rpm-ostree systems such as Fedora
+  Atomic desktops): the system's packages are one read-only image. The
+  installed list shows the packages the image is built with, without
+  Uninstall. Crystal Linux finds updates by comparing the image's package
+  list (`/usr/lib/crystal-linux/packages`) with Arch's repository
+  databases, downloaded into `~/.cache/crystal/image-repos` and read with
+  `pacman -Sl` (no root); rpm-ostree with `rpm-ostree upgrade --check`.
+  **Update now** builds and installs the next image (`crystal-update`, or
+  `rpm-ostree upgrade`). Once one is installed, the hero says "Crystal Linux
+  261227.1200 is ready" with **Restart now**, and updates are counted
+  against that image (`/var/lib/crystal-linux/staged`).
 
 ### About
 - Hero: the Crystal logo, name, version, and operating system name.
