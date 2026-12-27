@@ -4,7 +4,7 @@
 
 use crate::terminal::{
     ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_INVERSE, ATTR_ITALIC, ATTR_STRIKE, ATTR_UNDERLINE,
-    CursorShape, SearchMatch, Terminal, VisibleRow, WIDE_SPACER,
+    CursorShape, SearchMatch, Terminal, VisibleRow, WIDE_SPACER, fold_case, fold_query,
 };
 use crystal_renderer::{Canvas, FontFace, Rect as RendererRect};
 use crystal_ui::event::Breakpoint;
@@ -97,12 +97,12 @@ impl CustomWidget for TerminalGrid {
             .search_query
             .as_deref()
             .filter(|q| !q.is_empty())
-            .map(str::to_ascii_lowercase);
+            .map(fold_query);
         let new_query_lc = other
             .search_query
             .as_deref()
             .filter(|q| !q.is_empty())
-            .map(str::to_ascii_lowercase);
+            .map(fold_query);
 
         let mut dirty_rows = vec![false; row_count];
         for (r, flag) in dirty_rows.iter_mut().enumerate() {
@@ -237,7 +237,7 @@ impl CustomWidget for TerminalGrid {
             .search_query
             .as_deref()
             .filter(|q| !q.is_empty())
-            .map(|q| q.to_ascii_lowercase().chars().collect());
+            .map(|q| q.chars().map(fold_case).collect());
 
         let sel_fill = with_alpha_factor(tokens.accent, 0.32);
         let active_match_fill = with_alpha_factor(tokens.accent, 0.45);
@@ -262,7 +262,7 @@ impl CustomWidget for TerminalGrid {
             if let Some(needle) = query_chars.as_deref() {
                 row_chars.clear();
                 for col in 0..self.columns {
-                    row_chars.push(vrow.cells.cell_at(col).character.to_ascii_lowercase());
+                    row_chars.push(fold_case(vrow.cells.cell_at(col).character));
                 }
                 if row_chars.len() >= needle.len() {
                     let mut col = 0usize;
@@ -529,7 +529,7 @@ fn row_has_query(row: &VisibleRow, columns: usize, query_lower: &str) -> bool {
     }
     let mut text = String::with_capacity(columns);
     for col in 0..columns {
-        text.push(row.cells.cell_at(col).character.to_ascii_lowercase());
+        text.push(fold_case(row.cells.cell_at(col).character));
     }
     text.contains(query_lower)
 }

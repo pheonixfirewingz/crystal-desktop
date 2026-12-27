@@ -70,6 +70,36 @@ enum Msg {
     ClipboardAllow,
     ClipboardDeny,
     ClipboardInside,
+    /// Opens the link the notice asks about.
+    NoticeConfirm,
+    NoticeDismiss,
+}
+
+/// A modal note over the terminal.
+enum Notice {
+    /// A paste larger than the input queue was cut short.
+    PasteCut { dropped: usize },
+    /// A link whose visible text is not its target, asked about before
+    /// it opens, so text naming one site cannot quietly open another.
+    OpenLink { text: String, uri: String },
+}
+
+/// Whether a link's visible `text` already shows where `uri` goes: the
+/// whole target, or the target without its scheme or a trailing slash.
+fn link_text_shows_target(text: &str, uri: &str) -> bool {
+    let bare = |s: &str| -> String {
+        let s = s.trim();
+        let s = ["https://", "http://", "mailto:", "file://"]
+            .iter()
+            .find_map(|scheme| {
+                s.get(..scheme.len())
+                    .filter(|head| head.eq_ignore_ascii_case(scheme))
+                    .map(|_| &s[scheme.len()..])
+            })
+            .unwrap_or(s);
+        s.trim_end_matches('/').to_owned()
+    };
+    !text.is_empty() && bare(text) == bare(uri)
 }
 
 /// A program's first request to set the clipboard (OSC 52), waiting for
@@ -189,6 +219,7 @@ struct OnyxApp {
     motion: MotionPolicy,
     openers: Vec<Opener>,
     clipboard_ask: Option<ClipboardAsk>,
+    notice: Option<Notice>,
 }
 
 impl OnyxApp {
@@ -232,11 +263,13 @@ impl OnyxApp {
             motion: crystal_ui::config::motion_policy(None),
             openers: Vec::new(),
             clipboard_ask: None,
+            notice: None,
         })
     }
 
-    fn write_active(&mut self, bytes: &[u8]) {
-        self.sessions.current_mut().write_bytes(bytes);
+    /// Writes to the active tab; returns how many bytes did not fit.
+    fn write_active(&mut self, bytes: &[u8]) -> usize {
+        self.sessions.current_mut().write_bytes(bytes)
     }
 
     fn grid_dimensions(&self) -> (usize, usize) {
@@ -431,6 +464,50 @@ impl OnyxApp {
         )
     }
 
+    fn answer_notice(&mut self, confirm: bool) -> Redraw {
+        match self.notice.take() {
+            Some(Notice::OpenLink { uri, .. }) if confirm => self.open_hyperlink(&uri),
+            Some(_) => {}
+            None => return Redraw::None,
+        }
+        Redraw::View
+    }
+
+    fn notice_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let prompt = match self.notice.as_ref()? {
+            Notice::PasteCut { dropped } => Prompt {
+                title: "Paste cut short".into(),
+                message: Some(format!(
+                    "The program was not reading its input fast enough, so the last \
+                     {} of the paste were left out (at most 1 MiB waits to be sent).",
+                    crystal_ui::format::format_bytes(*dropped as u64)
+                )),
+                icon: Some(IconName::Paste),
+                field: None,
+                confirm: None,
+                cancel: ("OK".into(), Msg::NoticeDismiss),
+                inside: Msg::ClipboardInside,
+            },
+            Notice::OpenLink { text, uri } => Prompt {
+                title: "Open this link?".into(),
+                message: Some(if text.is_empty() {
+                    format!("This link goes to {uri}")
+                } else {
+                    format!(
+                        "The text \u{201c}{}\u{201d} links to {uri}",
+                        clipboard_preview(text)
+                    )
+                }),
+                icon: Some(IconName::Link),
+                field: None,
+                confirm: Some(("Open".into(), Msg::NoticeConfirm)),
+                cancel: ("Cancel".into(), Msg::NoticeDismiss),
+                inside: Msg::ClipboardInside,
+            },
+        };
+        Some(prompt.view(cx.viewport(), cx.breakpoint()))
+    }
+
     fn select_tab(&mut self, index: usize) -> Redraw {
         if !self.sessions.select(index) {
             return Redraw::None;
@@ -504,7 +581,9 @@ impl OnyxApp {
             return;
         };
         let session = self.sessions.current_mut();
-        let matches = session.terminal.find_matches(&find.query_text());
+        let matches = session
+            .terminal
+            .search(&mut session.search, &find.query_text());
         let active = if jump_to_last {
             matches.len().checked_sub(1)
         } else {
@@ -698,7 +777,11 @@ impl App for OnyxApp {
         let terminal = &mut self.sessions.current_mut().terminal;
         let scrolled = terminal.scroll_to_bottom();
         let bytes = paste_bytes(&text, terminal.bracketed_paste);
-        self.write_active(&bytes);
+        let dropped = self.write_active(&bytes);
+        if dropped > 0 {
+            self.notice = Some(Notice::PasteCut { dropped });
+            return Redraw::View;
+        }
         if scrolled {
             self.scroll_activity = self.scroll_activity.wrapping_add(1);
             Redraw::View
@@ -836,6 +919,13 @@ impl App for OnyxApp {
             return Some(match key.key {
                 Key::Enter => self.answer_clipboard(true, cx),
                 Key::Escape => self.answer_clipboard(false, cx),
+                _ => Redraw::None,
+            });
+        }
+        if self.notice.is_some() {
+            return Some(match key.key {
+                Key::Enter => self.answer_notice(true),
+                Key::Escape => self.answer_notice(false),
                 _ => Redraw::None,
             });
         }
@@ -1032,6 +1122,7 @@ impl App for OnyxApp {
             layers.push(menu.view(cx.viewport(), Msg::Menu));
         }
         layers.extend(self.clipboard_prompt(cx));
+        layers.extend(self.notice_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
@@ -1087,10 +1178,20 @@ impl App for OnyxApp {
                         && !mods.shift
                         && let Some(uri) = term.hyperlink_at_abs(abs_line, col).map(str::to_owned)
                     {
-                        self.open_hyperlink(&uri);
+                        let text = term
+                            .hyperlink_text_at_abs(abs_line, col)
+                            .unwrap_or_default();
                         self.selecting = false;
                         self.mouse_button_down = false;
-                        return Redraw::None;
+                        if !is_safe_hyperlink(&uri) {
+                            return Redraw::None;
+                        }
+                        if link_text_shows_target(&text, &uri) {
+                            self.open_hyperlink(&uri);
+                            return Redraw::None;
+                        }
+                        self.notice = Some(Notice::OpenLink { text, uri });
+                        return Redraw::View;
                     }
                     if !mods.shift
                         && let Some(bytes) = term.encode_mouse(0, col, row, true)
@@ -1262,6 +1363,8 @@ impl App for OnyxApp {
             Msg::ClipboardAllow => self.answer_clipboard(true, cx),
             Msg::ClipboardDeny => self.answer_clipboard(false, cx),
             Msg::ClipboardInside => Redraw::None,
+            Msg::NoticeConfirm => self.answer_notice(true),
+            Msg::NoticeDismiss => self.answer_notice(false),
         }
     }
 }
@@ -1782,6 +1885,27 @@ mod tests {
             app.on_files(vec![std::path::PathBuf::from("/tmp/a b")], &mut cx),
             Redraw::View
         );
+    }
+
+    #[test]
+    fn link_text_shows_target_only_when_it_names_it() {
+        assert!(link_text_shows_target(
+            "https://a.example/",
+            "https://a.example"
+        ));
+        assert!(link_text_shows_target(
+            "a.example/docs",
+            "https://a.example/docs"
+        ));
+        assert!(link_text_shows_target(
+            "me@a.example",
+            "mailto:me@a.example"
+        ));
+        assert!(!link_text_shows_target(
+            "bank.example",
+            "https://evil.example"
+        ));
+        assert!(!link_text_shows_target("", "https://a.example"));
     }
 
     #[test]
