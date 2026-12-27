@@ -51,4 +51,16 @@ mkosi --directory "$cfg" \
 find "$updates" -mindepth 1 -delete
 mv "$work/out/CrystalLinux_$version.efi" "$work/out"/CrystalLinux_"$version".usr-x86-64*.raw "$updates/"
 /usr/lib/systemd/systemd-sysupdate update
+
+# What the next boot runs, for Refract: the staged version and its packages
+# (from mkosi's manifest), in the image's own package-list format.
+{
+    echo "version=$version"
+    awk -F'"' '/"packages": \[/ { listing = 1 }
+        listing && $2 == "name" { name = $4 }
+        listing && $2 == "version" && name != "" { print name, $4; name = "" }' \
+        "$work/out/CrystalLinux_$version.manifest"
+} >"$state/staged.new"
+chmod 0644 "$state/staged.new"
+mv -f "$state/staged.new" "$state/staged"
 echo "Crystal Linux $version is installed; it starts at the next reboot."

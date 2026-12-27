@@ -1277,7 +1277,7 @@ impl Refract {
     }
 
     pub(crate) fn updates_page(&self, c: &Config) -> Vec<Item> {
-        use crate::updates::Activity;
+        use crate::updates::{Activity, PackageManager};
         use crystal_ui::layout::{Align, Row};
 
         const PENDING_PER_PAGE: usize = 12;
@@ -1347,7 +1347,16 @@ impl Refract {
                 } else {
                     manager_label
                 };
-                let title = if snap.manager.is_none() && !snap.has_flatpak {
+                let title = if let Some(version) = &snap.staged {
+                    match (snap.manager, version.is_empty()) {
+                        (Some(PackageManager::CrystalLinux), false) => {
+                            format!("Crystal Linux {version} is ready")
+                        }
+                        _ => "An update is ready".to_owned(),
+                    }
+                } else if (snap.manager.is_none() && !snap.has_flatpak)
+                    || (snap.system_unlisted && pending_count == 0)
+                {
                     "Software Update".to_owned()
                 } else if pending_count == 0 {
                     "System is up to date".to_owned()
@@ -1361,14 +1370,22 @@ impl Refract {
                         }
                     )
                 };
+                let subtitle = if snap.staged.is_some() {
+                    "Restart to finish updating".to_owned()
+                } else {
+                    subtitle
+                };
                 (title, subtitle)
             }
         };
 
         let mut summary_rows = Vec::new();
-        let can_update = !busy && pending_count > 0;
+        let is_image = snap.manager.is_some_and(PackageManager::is_image);
+        let can_update = !busy && (pending_count > 0 || snap.system_unlisted);
         let can_terminal = !busy && (snap.manager.is_some() || snap.has_flatpak);
-        let update_label = if pending_count == 0 {
+        let update_label = if pending_count == 0 && snap.system_unlisted {
+            "Not counted".into()
+        } else if pending_count == 0 {
             "Up to date".into()
         } else {
             format!(
@@ -1394,6 +1411,17 @@ impl Refract {
                 Button::new("Terminal")
                     .disabled(!can_terminal)
                     .on_click(Msg::RunUpdatesTerminal),
+            ));
+        }
+        if snap.staged.is_some() {
+            summary_rows.push(row(
+                "Installed update",
+                Node::button(
+                    Button::new("Restart now")
+                        .primary()
+                        .disabled(busy)
+                        .on_click(Msg::RestartForUpdate),
+                ),
             ));
         }
         summary_rows.push(row(
@@ -1559,20 +1587,26 @@ impl Refract {
                 } else {
                     pkg.version.clone()
                 };
-                let uninstall =
-                    Node::button(Button::new("Uninstall").ghost().disabled(busy).on_click(
-                        Msg::UninstallPackage {
-                            name: pkg.name.clone(),
-                            id: pkg.package_id().to_owned(),
-                            source: pkg.source,
-                        },
-                    ))
-                    .height_px(28.0);
+                // An image's own packages leave only with an update.
+                let actions = if is_image && pkg.source == PackageSource::System {
+                    Vec::new()
+                } else {
+                    vec![
+                        Node::button(Button::new("Uninstall").ghost().disabled(busy).on_click(
+                            Msg::UninstallPackage {
+                                name: pkg.name.clone(),
+                                id: pkg.package_id().to_owned(),
+                                source: pkg.source,
+                            },
+                        ))
+                        .height_px(28.0),
+                    ]
+                };
                 rows.push(detail_row(
                     icon(IconName::TableCellsLarge, ColorToken::Text2),
                     &pkg.name,
                     &meta,
-                    vec![uninstall],
+                    actions,
                     None,
                 ));
             }
@@ -1588,13 +1622,18 @@ impl Refract {
                     Node::row(Row::new(vec![Node::button(back), Node::button(next)]).with_gap(6.0)),
                 ));
             }
-            content.push(section(
-                rows,
-                &format!(
+            let note = if is_image {
+                format!(
+                    "Showing the packages the system image is built with and Flatpak apps ({} total including dependencies). The image is read-only: its packages change only with updates.",
+                    snap.total_installed
+                )
+            } else {
+                format!(
                     "Showing explicitly installed packages and Flatpak apps ({} total installed including dependencies).",
                     snap.total_installed
-                ),
-            ));
+                )
+            };
+            content.push(section(rows, &note));
         }
 
         if let Some(section) = self.firmware_section() {
