@@ -23,6 +23,7 @@
 
 use crate::files::which;
 use crystal_sys::fd::{AsFd, BorrowedFd};
+use crystal_sys::secret::SecretString;
 use crystal_sys::uevent::UeventSocket;
 use crystal_ui::dbus::{Bus, BusKind, Message, Value};
 use crystal_ui::task::{Reply, Task};
@@ -555,16 +556,23 @@ fn quote_option(value: &str) -> String {
     }
 }
 
-/// A change to drives or shares.
-#[derive(Clone, Debug, PartialEq)]
+/// A change to drives or shares. A password stays in a [`SecretString`],
+/// zeroed when the job is done.
+#[derive(Debug)]
 pub enum Job {
     Mount(String),
-    Unlock { object: String, password: String },
+    Unlock {
+        object: String,
+        password: SecretString,
+    },
     Unmount(Drive),
     Eject(Drive),
     OpenPhone(Phone),
     ClosePhone(PathBuf),
-    Connect { address: String, password: String },
+    Connect {
+        address: String,
+        password: SecretString,
+    },
     Disconnect(Share),
 }
 
@@ -622,19 +630,19 @@ fn execute_job(job: &Job) -> Result<JobResult, String> {
         }
         Job::Unlock { object, password } => {
             let mut bus = system_bus()?;
-            let reply = match udisks_call(
-                &mut bus,
-                object,
-                ENCRYPTED,
-                "Unlock",
-                &[Value::str(password.as_str()), no_options()],
-            ) {
+            let mut args = [Value::str(password.as_str()), no_options()];
+            let reply = udisks_call(&mut bus, object, ENCRYPTED, "Unlock", &args);
+            // The copy in the message goes too.
+            if let Value::Str(copy) = &mut args[0] {
+                crystal_sys::secret::wipe_text(copy);
+            }
+            let reply = match reply {
                 Ok(reply) => reply,
                 Err(error) if error.to_lowercase().contains("passphrase") => {
                     return Ok(JobResult::NeedsPassword(
                         Job::Unlock {
                             object: object.clone(),
-                            password: String::new(),
+                            password: SecretString::default(),
                         },
                         Some("That password is not right".into()),
                     ));
@@ -718,7 +726,7 @@ fn execute_job(job: &Job) -> Result<JobResult, String> {
             let _ = std::fs::remove_dir(mount);
             Ok(JobResult::Done("The phone can be unplugged.".into()))
         }
-        Job::Connect { address, password } => connect(address, password),
+        Job::Connect { address, password } => connect(address, password.as_str()),
         Job::Disconnect(share) => {
             match &share.gio_uri {
                 Some(uri) => {
@@ -773,7 +781,7 @@ fn connect(address: &str, password: &str) -> Result<JobResult, String> {
         Ok(JobResult::NeedsPassword(
             Job::Connect {
                 address: address.to_owned(),
-                password: String::new(),
+                password: SecretString::default(),
             },
             error.map(str::to_owned),
         ))
@@ -936,7 +944,7 @@ fn rclone_reason(stderr: &str) -> Option<String> {
 
 /// Obscures `password` the way rclone reads it from configuration; the
 /// password goes in on standard input.
-fn rclone_obscure(rclone: &Path, password: &str) -> Result<String, String> {
+fn rclone_obscure(rclone: &Path, password: &str) -> Result<SecretString, String> {
     let mut command = std::process::Command::new(rclone);
     command
         .args(["obscure", "-"])
@@ -949,8 +957,9 @@ fn rclone_obscure(rclone: &Path, password: &str) -> Result<String, String> {
         // A failed write shows as a failed exit below.
         let _ = stdin.write_all(password.as_bytes());
     }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    let obscured = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let mut output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let obscured = SecretString::new(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    crystal_sys::secret::zeroize(&mut output.stdout);
     if output.status.success() && !obscured.is_empty() {
         Ok(obscured)
     } else {
@@ -1000,7 +1009,7 @@ fn rclone_mount(
         .stderr(std::process::Stdio::piped());
     if !password.is_empty() {
         let variable = format!("RCLONE_{}_PASS", backend.to_ascii_uppercase());
-        command.env(variable, rclone_obscure(rclone, password)?);
+        command.env(variable, rclone_obscure(rclone, password)?.as_str());
     }
     let output = crystal_sys::process::spawn(&mut command)
         .and_then(std::process::Child::wait_with_output)
@@ -1018,7 +1027,7 @@ fn rclone_mount(
         Some(reason) if rclone_wants_password(&reason) => Ok(JobResult::NeedsPassword(
             Job::Connect {
                 address: address.to_owned(),
-                password: String::new(),
+                password: SecretString::default(),
             },
             (!password.is_empty()).then(|| "That password is not right".to_owned()),
         )),

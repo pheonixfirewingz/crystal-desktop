@@ -2,7 +2,9 @@ mod archive;
 mod desktop;
 mod files;
 mod flate;
+mod listing;
 mod menus;
+mod ops;
 mod thumbs;
 mod view;
 mod volumes;
@@ -43,6 +45,10 @@ const FIRST_CHILD_SOURCE: u32 = 1;
 const COMPRESS_SOURCE: u32 = u32::MAX - 1;
 const LOGO_CACHE_SOURCE: u32 = u32::MAX - 2;
 const THUMB_SOURCE: u32 = u32::MAX - 3;
+const OPS_SOURCE: u32 = u32::MAX - 4;
+const LIST_SOURCE: u32 = u32::MAX - 5;
+/// File-operation batches waiting behind the running one.
+const MAX_QUEUED_OPS: usize = 16;
 const DRAG_THRESHOLD: f32 = 6.0;
 const MAX_FILENAME_BYTES: usize = 255;
 
@@ -187,6 +193,28 @@ enum DropTarget {
     Tab(usize),
 }
 
+/// Desktop icons dropped into the ordered grid, placed once the worker has
+/// made them: the paths and the slot.
+type Arrivals = (Vec<PathBuf>, usize);
+
+/// A file-operation batch running on its worker.
+struct FileOps {
+    job: ops::Job,
+    snapshot: ops::Snapshot,
+    /// Hidden from the window; progress shows in the status line.
+    hidden: bool,
+    /// Desktop icons dropped into the ordered grid, placed once they exist:
+    /// the paths and the slot.
+    arrivals: Option<Arrivals>,
+}
+
+/// What "Delete forever" is about to remove, waiting for confirmation.
+#[derive(Clone, Debug, PartialEq)]
+enum ConfirmDelete {
+    Item(PathBuf),
+    EmptyTrash,
+}
+
 /// A question about a drive or server: its address, or a password.
 enum ServerPrompt {
     Connect {
@@ -240,6 +268,12 @@ enum Msg {
     CompressStart,
     CompressCancel,
     CompressFormat(archive::Format),
+    /// Deletes what `confirm_delete` names.
+    ConfirmDelete,
+    /// Stops the running file operation.
+    OpsStop,
+    /// Hides the running file operation's progress card.
+    OpsHide,
     Select(Option<PathBuf>),
     NewTab(Option<PathBuf>),
     Tab(usize),
@@ -343,6 +377,13 @@ struct Lattice {
     notice: Option<String>,
     /// Grid thumbnails for the folder on screen (Files windows only).
     thumbs: Option<thumbs::Thumbs>,
+    /// The running copy, move, trash or delete, and those queued after it.
+    file_ops: Option<FileOps>,
+    queued_ops: std::collections::VecDeque<(Vec<ops::Op>, Option<Arrivals>)>,
+    confirm_delete: Option<ConfirmDelete>,
+    /// The folder on screen while a helper still reads it (a slow or hung
+    /// mount).
+    listing: Option<listing::Listing>,
 }
 
 impl Lattice {
@@ -363,23 +404,84 @@ impl Lattice {
 
     fn restore_active_tab(&mut self) -> io::Result<()> {
         let tab = self.tabs.current().clone();
-        self.arm_watch();
         self.selected = tab.selected;
         self.reveal = None;
         self.scroll = tab.scroll;
         self.collapsed = tab.collapsed;
         self.entries.clear();
         self.drawer.set_open(false, self.now, self.motion);
-        self.reload()
+        self.list(true)
     }
 
     fn reload(&mut self) -> io::Result<()> {
+        self.list(false)
+    }
+
+    /// Reads the folder on a helper thread (with its watch when `watch`),
+    /// waiting [`listing::WAIT`] for it; a slower one arrives through
+    /// [`LIST_SOURCE`] while the window goes on.
+    fn list(&mut self, watch: bool) -> io::Result<()> {
         // User directories live in home: re-read them when it changes, so a
         // new ~/Music shows up in Places.
         if self.path() == self.home {
             self.user_dirs = userdirs::load(&self.home);
         }
-        self.entries = files::read_entries(self.path(), self.show_hidden || self.in_trash())?;
+        // The desktop's folder is local, and watched another way.
+        let watch = watch && self.desktop.is_none();
+        if watch {
+            self.watch = None;
+        } else if self.desktop.is_some() && self.watch.is_none() {
+            self.arm_watch();
+        }
+        let trashes = self
+            .in_trash()
+            .then(|| data_home().ok())
+            .flatten()
+            .filter(|data| self.trash == data.join("Trash/files"));
+        let mut pending = listing::start(
+            self.path().to_path_buf(),
+            self.show_hidden || self.in_trash(),
+            trashes,
+            watch,
+        )?;
+        match pending.wait(listing::WAIT) {
+            Some(listed) => {
+                self.listing = None;
+                self.apply_listing(listed?);
+            }
+            None => {
+                self.listing = Some(pending);
+                self.entries.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// A slow folder's listing arrived.
+    fn on_list_source(&mut self) -> Redraw {
+        let Some(pending) = &mut self.listing else {
+            return Redraw::None;
+        };
+        let Some(listed) = pending.take() else {
+            return Redraw::None;
+        };
+        let current = pending.path() == self.tabs.current().path;
+        self.listing = None;
+        if !current {
+            return Redraw::None;
+        }
+        match listed {
+            Ok(listed) => self.apply_listing(listed),
+            Err(error) => self.status = Some(error.to_string()),
+        }
+        Redraw::View
+    }
+
+    fn apply_listing(&mut self, listed: listing::Listed) {
+        self.entries = listed.entries;
+        if listed.watch.is_some() {
+            self.watch = listed.watch;
+        }
         if self.sort_by == SortBy::Modified {
             self.entries
                 .sort_by_key(|entry| (!entry.directory, std::cmp::Reverse(entry.modified)));
@@ -393,7 +495,6 @@ impl Lattice {
         }
         self.refresh_desktop_programs(false);
         self.queue_thumbnails();
-        Ok(())
     }
 
     /// Asks for thumbnails of this folder's files while the grid shows.
@@ -413,10 +514,11 @@ impl Lattice {
         }
     }
 
+    /// Opens `path` here or in a new tab. It is checked by reading it (on
+    /// the helper, which a hung mount cannot freeze the window through); a
+    /// folder that fails at once leaves the window where it was.
     fn navigate(&mut self, path: PathBuf, tab: bool) -> io::Result<()> {
-        if !fs::metadata(&path)?.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
+        let previous = self.tabs.current().clone();
         if tab {
             if self.tabs.is_full() {
                 return Ok(());
@@ -428,7 +530,17 @@ impl Lattice {
         } else {
             self.tabs.current_mut().path = path;
         }
-        self.enter_tab()
+        let entered = self.enter_tab();
+        if entered.is_err() {
+            if tab {
+                let index = self.tabs.active();
+                self.tabs.close(index);
+            } else {
+                *self.tabs.current_mut() = previous;
+            }
+            let _ = self.restore_active_tab();
+        }
+        entered
     }
 
     fn arm_watch(&mut self) {
@@ -443,13 +555,15 @@ impl Lattice {
     }
 
     fn enter_tab(&mut self) -> io::Result<()> {
-        self.arm_watch();
         self.selected = None;
         self.reveal = None;
         self.scroll = 0.0;
         self.entries.clear();
         self.drawer.set_open(false, self.now, self.motion);
-        self.reload()
+        if self.desktop.is_some() {
+            self.arm_watch();
+        }
+        self.list(true)
     }
 
     fn spawn_settings(&mut self, page: &str) -> io::Result<()> {
@@ -618,7 +732,7 @@ impl Lattice {
                         title: format!("Unlock {}", drive.label),
                         job: volumes::Job::Unlock {
                             object: drive.object,
-                            password: String::new(),
+                            password: Default::default(),
                         },
                         field: focused(TextField::password()),
                         error: None,
@@ -674,16 +788,20 @@ impl Lattice {
             let _ = self.navigate(home, false);
         }
         self.watch = None;
-        self.arm_watch();
+        if self.desktop.is_some() {
+            self.arm_watch();
+        } else {
+            let _ = self.list(true);
+        }
     }
 
     fn confirm_server(&mut self) {
         let Some(prompt) = self.server.take() else {
             return;
         };
-        let text = prompt.field().take_text();
         let job = match prompt {
-            ServerPrompt::Connect { .. } => {
+            ServerPrompt::Connect { field, .. } => {
+                let text = field.take_text();
                 if let Err(error) = volumes::Server::parse(&text) {
                     self.server = Some(ServerPrompt::Connect {
                         field: focused(TextField::new(text)),
@@ -693,17 +811,18 @@ impl Lattice {
                 }
                 volumes::Job::Connect {
                     address: text,
-                    password: String::new(),
+                    password: Default::default(),
                 }
             }
-            ServerPrompt::Password { job, .. } => match job {
+            // Straight from the masked field into a zeroing string.
+            ServerPrompt::Password { job, field, .. } => match job {
                 volumes::Job::Unlock { object, .. } => volumes::Job::Unlock {
                     object,
-                    password: text,
+                    password: field.take_secret(),
                 },
                 volumes::Job::Connect { address, .. } => volumes::Job::Connect {
                     address,
-                    password: text,
+                    password: field.take_secret(),
                 },
                 other => other,
             },
@@ -762,41 +881,29 @@ impl Lattice {
                     return Ok(());
                 }
                 if let Some(clip) = self.clipboard.as_ref() {
-                    let name = clip.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-                    let destination = unique_destination(self.path(), name);
-                    match clip.op {
-                        ClipOp::Cut => {
-                            files::move_path(&clip.path, &destination)?;
-                            self.clipboard = None;
-                        }
-                        ClipOp::Copy => {
-                            files::copy_item(&clip.path, &destination)?;
-                        }
+                    let into = ops::Dest::Into(self.path().to_path_buf());
+                    let op = match clip.op {
+                        ClipOp::Cut => ops::Op::Move(clip.path.clone(), into),
+                        ClipOp::Copy => ops::Op::Copy(clip.path.clone(), into),
+                    };
+                    if clip.op == ClipOp::Cut {
+                        self.clipboard = None;
                     }
-                    self.reload()?;
-                    self.selected = Some(destination.clone());
-                    self.reveal = Some(destination);
+                    self.start_ops(vec![op], None)?;
                 }
                 Ok(())
             }
             Action::Rename(path) => self.begin_rename(path),
-            Action::Trash(path) => {
-                files::move_to_trash_at(&path, &data_home()?)?;
-                self.reload()
-            }
-            Action::Restore(path) => {
-                files::restore(&path)?;
-                self.reload()
-            }
+            Action::Trash(path) => self.start_ops(vec![ops::Op::Trash(path)], None),
+            Action::Restore(path) => self.start_ops(vec![ops::Op::Restore(path)], None),
+            // Both cannot be undone: ask first.
             Action::Delete(path) => {
-                files::delete_forever(&path)?;
-                self.reload()
+                self.confirm_delete = Some(ConfirmDelete::Item(path));
+                Ok(())
             }
             Action::EmptyTrash => {
-                for item in fs::read_dir(&self.trash)? {
-                    files::delete_forever(&item?.path())?;
-                }
-                self.reload()
+                self.confirm_delete = Some(ConfirmDelete::EmptyTrash);
+                Ok(())
             }
             Action::Zip(path) => self.begin_compress(path),
             Action::Extract(path) => self.begin_extract(path),
@@ -814,9 +921,119 @@ impl Lattice {
             }
             Action::PinTaskbar(path) => self.toggle_taskbar_pin(&path),
             Action::Properties(path) => {
-                self.dialog = Some(view::properties(&path, path.parent() == Some(&self.trash))?);
+                self.dialog = Some(view::properties(&path, files::is_trashed(&path))?);
                 Ok(())
             }
+        }
+    }
+
+    /// Runs `batch` on the file-operation worker, or queues it behind the
+    /// one running. `arrivals` are desktop icons to place once they exist.
+    fn start_ops(&mut self, batch: Vec<ops::Op>, arrivals: Option<Arrivals>) -> io::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if self.file_ops.is_some() {
+            if self.queued_ops.len() >= MAX_QUEUED_OPS {
+                return Err(io::Error::other(
+                    "Too many file operations are waiting. Try again once they finish.",
+                ));
+            }
+            self.queued_ops.push_back((batch, arrivals));
+            return Ok(());
+        }
+        let job = ops::Job::start(batch, data_home()?)?;
+        let snapshot = job.snapshot();
+        self.file_ops = Some(FileOps {
+            job,
+            snapshot,
+            hidden: false,
+            arrivals,
+        });
+        Ok(())
+    }
+
+    /// The Trashes of other disks, when this window's Trash is the user's.
+    fn other_trashes(&self) -> Vec<PathBuf> {
+        match data_home() {
+            Ok(data) if self.trash == data.join("Trash/files") => files::other_trashes(&data),
+            _ => Vec::new(),
+        }
+    }
+
+    fn confirm_delete(&mut self) -> io::Result<()> {
+        let batch = match self.confirm_delete.take() {
+            Some(ConfirmDelete::Item(path)) => vec![ops::Op::Delete(path)],
+            Some(ConfirmDelete::EmptyTrash) => {
+                let mut trashes = vec![self.trash.clone()];
+                trashes.extend(self.other_trashes());
+                vec![ops::Op::EmptyTrash(trashes)]
+            }
+            None => return Ok(()),
+        };
+        self.start_ops(batch, None)
+    }
+
+    /// Takes the worker's progress; once it is done, shows the result and
+    /// starts the next queued batch.
+    fn on_ops_source(&mut self) -> Redraw {
+        let Some(running) = &mut self.file_ops else {
+            return Redraw::None;
+        };
+        let snapshot = running.job.progress();
+        if snapshot.phase == ops::Phase::Running {
+            if running.hidden {
+                self.notice = Some(ops_summary(&snapshot));
+            }
+            running.snapshot = snapshot;
+            return Redraw::View;
+        }
+        let finished = self.file_ops.take();
+        if finished.as_ref().is_some_and(|ops| ops.hidden) {
+            self.notice = None;
+        }
+        match &snapshot.phase {
+            ops::Phase::Failed(error) => self.status = Some(error.clone()),
+            ops::Phase::Cancelled => self.notice = Some("Stopped".into()),
+            _ => {}
+        }
+        self.after_ops(finished.and_then(|ops| ops.arrivals), snapshot.created);
+        while let Some((batch, arrivals)) = self.queued_ops.pop_front() {
+            match self.start_ops(batch, arrivals) {
+                Ok(()) => break,
+                Err(error) => self.status = Some(error.to_string()),
+            }
+        }
+        Redraw::View
+    }
+
+    /// Shows what a finished batch changed.
+    fn after_ops(&mut self, arrivals: Option<Arrivals>, created: Option<PathBuf>) {
+        if self.desktop.is_none() || files::is_directory(self.path()) {
+            let _ = self.reload();
+        }
+        if let Some(created) = created
+            && created.parent() == Some(self.path())
+            && self.desktop.is_none()
+        {
+            self.selected = Some(created.clone());
+            self.reveal = Some(created);
+        }
+        if let Some((arrived, slot)) = arrivals
+            && let Some(desk) = self.desktop.as_mut()
+            && desk.move_to(&self.entries, &arrived, slot)
+        {
+            desk.save_layout();
+        }
+    }
+
+    /// Stops the running batch at once, and drops the queue. A worker
+    /// stuck on a hung mount finishes on its own.
+    fn stop_ops(&mut self) {
+        if self.file_ops.take().is_some() {
+            self.queued_ops.clear();
+            self.notice = Some("Stopped".into());
+            self.after_ops(None, None);
         }
     }
 
@@ -954,6 +1171,14 @@ impl Lattice {
             Msg::CompressStart => self.start_compress()?,
             Msg::CompressCancel => self.cancel_compress(),
             Msg::CompressFormat(format) => self.set_compress_format(format),
+            Msg::ConfirmDelete => self.confirm_delete()?,
+            Msg::OpsStop => self.stop_ops(),
+            Msg::OpsHide => {
+                if let Some(running) = &mut self.file_ops {
+                    running.hidden = true;
+                    self.notice = Some(ops_summary(&running.snapshot));
+                }
+            }
             Msg::Select(path) => self.selected = path.filter(|p| p.parent() == Some(self.path())),
             Msg::NewTab(path) => self.navigate(path.unwrap_or_else(|| self.path().into()), true)?,
             Msg::Tab(index) if index < self.tabs.len() && index != self.tabs.active() => {
@@ -1091,6 +1316,7 @@ impl Lattice {
                 self.menu = None;
                 self.dialog = None;
                 self.confirm_run = None;
+                self.confirm_delete = None;
                 if !matches!(self.compress, Some(CompressDialog::Running { .. })) {
                     self.compress = None;
                 }
@@ -1156,40 +1382,32 @@ impl Lattice {
             _ => self.path().to_path_buf(),
         };
         let is_copy = action == dnd::action::COPY;
-        let mut last_created = None;
+        let mut batch = Vec::new();
         for src in paths {
             // A folder cannot go into itself or into a folder inside it.
             if destination_dir.starts_with(src) {
                 continue;
             }
             if destination_dir == self.trash {
-                if src.parent() != Some(&self.trash) {
-                    files::move_to_trash_at(src, &data_home()?)?;
+                if !files::is_trashed(src) {
+                    batch.push(ops::Op::Trash(src.clone()));
                 }
                 continue;
             }
             if !is_copy && src.parent() == Some(destination_dir.as_path()) {
                 continue;
             }
-            let Some(name) = src.file_name() else {
+            if src.file_name().is_none() {
                 continue;
-            };
-            let dest = unique_destination(&destination_dir, name);
-            if is_copy {
-                files::copy_item(src, &dest)?;
-            } else {
-                files::move_path(src, &dest)?;
             }
-            last_created = Some(dest);
+            let into = ops::Dest::Into(destination_dir.clone());
+            batch.push(if is_copy {
+                ops::Op::Copy(src.clone(), into)
+            } else {
+                ops::Op::Move(src.clone(), into)
+            });
         }
-        self.reload()?;
-        if let Some(created) = last_created
-            && created.parent() == Some(self.path())
-        {
-            self.selected = Some(created.clone());
-            self.reveal = Some(created);
-        }
-        Ok(())
+        self.start_ops(batch, None)
     }
     fn on_compress_source(&mut self) -> Redraw {
         let Some(CompressDialog::Running { job, snapshot }) = &mut self.compress else {
@@ -1330,6 +1548,24 @@ impl Lattice {
                     }
                 }
             });
+        }
+        if self.confirm_delete.is_some() {
+            let msg = match key.key {
+                Key::Enter => Msg::ConfirmDelete,
+                Key::Escape => Msg::Dismiss,
+                _ => return Some(Redraw::None),
+            };
+            return Some(self.update(msg, cx));
+        }
+        if self
+            .file_ops
+            .as_ref()
+            .is_some_and(|running| !running.hidden)
+        {
+            return match key.key {
+                Key::Escape => Some(self.update(Msg::OpsHide, cx)),
+                _ => Some(Redraw::None),
+            };
         }
         if self.confirm_run.is_some() {
             let msg = match key.key {
@@ -1604,6 +1840,12 @@ impl App for Lattice {
         if let Some(CompressDialog::Running { job, .. }) = &self.compress {
             sources.push(Source::new(COMPRESS_SOURCE, job.as_fd()));
         }
+        if let Some(running) = &self.file_ops {
+            sources.push(Source::new(OPS_SOURCE, running.job.as_fd()));
+        }
+        if let Some(pending) = &self.listing {
+            sources.push(Source::new(LIST_SOURCE, pending.as_fd()));
+        }
         if let Some(watch) = self.desktop.as_ref().and_then(|d| d.logo_watch.as_ref()) {
             sources.push(Source::new(LOGO_CACHE_SOURCE, watch.as_fd()));
         }
@@ -1637,6 +1879,8 @@ impl App for Lattice {
                 if changed { Redraw::View } else { Redraw::None }
             }
             COMPRESS_SOURCE => self.on_compress_source(),
+            OPS_SOURCE => self.on_ops_source(),
+            LIST_SOURCE => self.on_list_source(),
             LOGO_CACHE_SOURCE => {
                 if let Some(watch) = self.desktop.as_mut().and_then(|d| d.logo_watch.as_mut())
                     && watch.changed().unwrap_or(false)
@@ -1810,6 +2054,10 @@ fn main() -> io::Result<()> {
         server: None,
         notice: None,
         thumbs: (!desktop).then(thumbs::Thumbs::default),
+        file_ops: None,
+        queued_ops: std::collections::VecDeque::new(),
+        confirm_delete: None,
+        listing: None,
     };
     if desktop {
         let dir = app.path().to_path_buf();
@@ -1841,6 +2089,12 @@ fn main() -> io::Result<()> {
 
 /// Converts a CLI path or `file://` URI (e.g. from `xdg-open %U` or Java's
 /// `Desktop.open`) into a local filesystem path.
+/// One line of a hidden file operation's progress.
+fn ops_summary(snapshot: &ops::Snapshot) -> String {
+    let percent = (snapshot.fraction() * 100.0).round() as u32;
+    format!("{}\u{2026} {percent}%", snapshot.verb)
+}
+
 fn parse_launch_path(arg: &std::ffi::OsStr) -> PathBuf {
     let Some(uri) = arg.to_str() else {
         return PathBuf::from(arg);
@@ -1875,6 +2129,15 @@ fn parse_launch_path(arg: &std::ffi::OsStr) -> PathBuf {
 mod tests {
     use super::*;
     use crystal_ui::event::Modifiers;
+
+    /// Waits for the file-operation worker and everything queued behind it.
+    fn finish_ops(app: &mut Lattice) {
+        while let Some(running) = &app.file_ops {
+            let mut fds = [crystal_sys::poll::PollFd::readable(running.job.as_fd())];
+            crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::from_secs(10))).unwrap();
+            app.on_ops_source();
+        }
+    }
 
     fn test_lattice(root: &Path) -> Lattice {
         let home = root.join("home");
@@ -1923,6 +2186,10 @@ mod tests {
             server: None,
             notice: None,
             thumbs: None,
+            file_ops: None,
+            queued_ops: std::collections::VecDeque::new(),
+            confirm_delete: None,
+            listing: None,
         };
         app.enter_tab().unwrap();
         app
@@ -1949,10 +2216,12 @@ mod tests {
         let at = centre(&app, "box");
         app.desktop_drop(at, dnd::action::MOVE, &[home.join("box")])
             .unwrap();
+        finish_ops(&mut app);
         assert!(home.join("box").is_dir());
         let at = centre(&app, "box");
         app.desktop_drop(at, dnd::action::MOVE, &[home.join("a")])
             .unwrap();
+        finish_ops(&mut app);
         assert!(!home.join("a").exists());
         assert!(home.join("box/a").is_file());
         let _ = fs::remove_dir_all(&root);
@@ -1981,6 +2250,7 @@ mod tests {
             &[home.join("a")],
         )
         .unwrap();
+        finish_ops(&mut app);
         assert_eq!(
             ["b", "c", "a", "d"].map(|name| slot(&app, name)),
             [0, 1, 2, 3]
@@ -1994,6 +2264,7 @@ mod tests {
             &[home.join("d")],
         )
         .unwrap();
+        finish_ops(&mut app);
         let desk = app.desktop.as_ref().unwrap();
         assert!(desk.placed(&home.join("d")));
         assert!(!desk.placed(&home.join("a")));
@@ -2033,6 +2304,7 @@ mod tests {
             &[home.join("d")],
         )
         .unwrap();
+        finish_ops(&mut app);
         assert!(!app.desktop.as_ref().unwrap().placed(&home.join("d")));
         assert_eq!(slot(&app, "d"), 0);
         let _ = fs::remove_dir_all(&root);
@@ -2142,6 +2414,7 @@ mod tests {
             vec![file.clone()],
             &mut cx,
         );
+        finish_ops(&mut app);
         assert!(file.exists());
         assert_eq!(fs::read(app.home.join("hello.txt")).unwrap(), b"hi");
 
@@ -2156,6 +2429,7 @@ mod tests {
             vec![folder.clone()],
             &mut cx,
         );
+        finish_ops(&mut app);
         assert!(!folder.exists());
         assert_eq!(
             fs::read(dst_dir.join("bundle/nested.txt")).unwrap(),
@@ -2181,6 +2455,7 @@ mod tests {
                 vec![bundle.clone()],
                 &mut cx,
             );
+            finish_ops(&mut app);
         }
         let mut names = fs::read_dir(&bundle)
             .unwrap()
@@ -2190,6 +2465,71 @@ mod tests {
         assert_eq!(names, ["inner", "nested.txt"]);
         assert_eq!(fs::read_dir(&inner).unwrap().count(), 0);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_forever_and_empty_trash_ask_first() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-delete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = test_lattice(&root);
+        let trash = root.join("data/Trash");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let item = trash.join("files/old.txt");
+        fs::write(&item, b"old").unwrap();
+        fs::write(
+            trash.join("info/old.txt.trashinfo"),
+            b"[Trash Info]\nPath=/x\n",
+        )
+        .unwrap();
+        app.trash = trash.join("files");
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.update(Msg::Go(app.trash.clone()), &mut cx);
+        // Asked, then cancelled: nothing goes.
+        app.update(Msg::Action(Action::Delete(item.clone())), &mut cx);
+        assert_eq!(app.confirm_delete, Some(ConfirmDelete::Item(item.clone())));
+        app.update(Msg::Dismiss, &mut cx);
+        assert!(app.confirm_delete.is_none() && app.file_ops.is_none());
+        assert!(item.exists());
+        app.update(Msg::Action(Action::EmptyTrash), &mut cx);
+        assert_eq!(app.confirm_delete, Some(ConfirmDelete::EmptyTrash));
+        app.update(Msg::Dismiss, &mut cx);
+        assert!(item.exists());
+        // Confirmed: the item and its record go, on the worker.
+        app.update(Msg::Action(Action::Delete(item.clone())), &mut cx);
+        app.update(Msg::ConfirmDelete, &mut cx);
+        finish_ops(&mut app);
+        assert!(!item.exists());
+        assert!(!trash.join("info/old.txt.trashinfo").exists());
+        assert!(app.entries.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_slow_listing_arrives_through_the_poll_set() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-slow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = test_lattice(&root);
+        fs::write(app.home.join("late.txt"), b"").unwrap();
+        // As if the wait ran out: the listing is left pending.
+        app.entries.clear();
+        app.listing = Some(listing::start(app.home.clone(), false, None, true).unwrap());
+        let pending = app.listing.as_ref().unwrap();
+        let mut fds = [crystal_sys::poll::PollFd::readable(pending.as_fd())];
+        crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::from_secs(10))).unwrap();
+        assert_eq!(app.on_list_source(), Redraw::View);
+        assert!(app.listing.is_none());
+        assert_eq!(app.entries.len(), 1);
+        assert!(app.watch.is_some());
+        // A folder that cannot be read leaves the window where it was.
+        let before = app.path().to_path_buf();
+        assert!(app.navigate(root.join("missing"), false).is_err());
+        assert_eq!(app.path(), before);
+        assert!(app.navigate(root.join("missing"), true).is_err());
+        assert_eq!(app.tabs.len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 

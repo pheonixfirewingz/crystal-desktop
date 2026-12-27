@@ -112,11 +112,21 @@ pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
 pub const NETLINK_ROUTE: i32 = 0;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const PR_SET_TIMERSLACK: i32 = 29;
+pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
+pub const O_WRONLY: i32 = 1;
+pub const CLONE_NEWUSER: usize = 0x1000_0000;
+pub const CLONE_NEWNET: usize = 0x4000_0000;
+pub const RLIMIT_CPU: u32 = 0;
+pub const RLIMIT_FSIZE: u32 = 1;
+pub const RLIMIT_CORE: u32 = 4;
+pub const RLIMIT_NOFILE: u32 = 7;
+pub const RLIMIT_AS: u32 = 9;
 pub const RTLD_NOW: i32 = 2;
 pub const CLOCK_REALTIME: i32 = 0;
 pub const CLOCK_MONOTONIC: i32 = 1;
 
 // Linux x86_64 syscall numbers (`asm/unistd_64.h`).
+const SYS_WRITE: usize = 1;
 const SYS_CLOSE: usize = 3;
 const SYS_POLL: usize = 7;
 const SYS_MMAP: usize = 9;
@@ -147,6 +157,8 @@ const SYS_SETGROUPS: usize = 116;
 const SYS_CHDIR: usize = 80;
 const SYS_STATFS: usize = 137;
 const SYS_PRCTL: usize = 157;
+const SYS_UNSHARE: usize = 272;
+const SYS_PRLIMIT64: usize = 302;
 const SYS_SCHED_SETAFFINITY: usize = 203;
 const SYS_SCHED_GETAFFINITY: usize = 204;
 const SYS_CLOCK_GETTIME: usize = 228;
@@ -701,6 +713,38 @@ pub unsafe fn uname(buf: *mut UtsName) -> io::Result<()> {
 pub unsafe fn fcntl(fd: i32, command: i32, arg: usize) -> io::Result<i32> {
     // SAFETY: forwarded to `SYS_fcntl`.
     cvt_i32(unsafe { syscall3(SYS_FCNTL, fd as usize, command as usize, arg) })
+}
+
+/// Kernel `struct rlimit64`.
+#[repr(C)]
+pub struct Rlimit64 {
+    pub current: u64,
+    pub max: u64,
+}
+
+pub unsafe fn write(fd: i32, bytes: *const u8, len: usize) -> io::Result<usize> {
+    // SAFETY: forwarded to `SYS_write`.
+    cvt_syscall(unsafe { syscall3(SYS_WRITE, fd as usize, bytes as usize, len) })
+}
+
+pub unsafe fn unshare(flags: usize) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_unshare`.
+    cvt_syscall(unsafe { syscall1(SYS_UNSHARE, flags) }).map(|_| ())
+}
+
+/// Sets a limit of the calling process (`prlimit64(0, …)`).
+pub unsafe fn set_rlimit(resource: u32, limit: &Rlimit64) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_prlimit64`; `limit` is a valid `struct rlimit64`.
+    cvt_syscall(unsafe {
+        syscall4(
+            SYS_PRLIMIT64,
+            0,
+            resource as usize,
+            limit as *const Rlimit64 as usize,
+            0,
+        )
+    })
+    .map(|_| ())
 }
 
 pub unsafe fn setsid() -> io::Result<i32> {

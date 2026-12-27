@@ -20,7 +20,7 @@ use crystal_ui::theme::WidgetGlass;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
     Divider, EditorPointer, FindBar, FindField, FindKey, FindMsgs, MenuAction, MenuAnchor,
-    MenuEvent, MenuItem, MenuResult, MenuSpec, MenuState, Scrollbar, TabItem, TabSet, Tabs,
+    MenuEvent, MenuItem, MenuResult, MenuSpec, MenuState, Prompt, Scrollbar, TabItem, TabSet, Tabs,
 };
 use crystal_ui::{
     App, Breakpoint, Redraw, Source, SourceSet, SurfaceId, SurfaceSpec, UpdateCx, ViewCx,
@@ -67,6 +67,31 @@ enum Msg {
     FindPrev,
     FindNext,
     FindClose,
+    ClipboardAllow,
+    ClipboardDeny,
+    ClipboardInside,
+}
+
+/// A program's first request to set the clipboard (OSC 52), waiting for
+/// the user. Anything printed can send one (`cat` of a download, `ssh`
+/// output), and the next paste would run it, so each tab asks once.
+struct ClipboardAsk {
+    session: u32,
+    text: String,
+}
+
+/// The start of `text` on one line, for the question.
+fn clipboard_preview(text: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let mut preview: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_CHARS)
+        .collect();
+    if text.chars().nth(MAX_CHARS).is_some() {
+        preview.push('\u{2026}');
+    }
+    preview
 }
 
 /// A spawned hyperlink opener watched on Onyx's single poll set until it exits.
@@ -163,6 +188,7 @@ struct OnyxApp {
     /// The runner's motion policy, for the compact action sheet.
     motion: MotionPolicy,
     openers: Vec<Opener>,
+    clipboard_ask: Option<ClipboardAsk>,
 }
 
 impl OnyxApp {
@@ -205,6 +231,7 @@ impl OnyxApp {
             // Until `on_config`: the session's `--no-animations` alone.
             motion: crystal_ui::config::motion_policy(None),
             openers: Vec::new(),
+            clipboard_ask: None,
         })
     }
 
@@ -344,6 +371,13 @@ impl OnyxApp {
             return Redraw::None;
         }
         let was_two = self.sessions.len() == 2;
+        if self
+            .clipboard_ask
+            .as_ref()
+            .is_some_and(|ask| ask.session == self.sessions[index].id)
+        {
+            self.clipboard_ask = None;
+        }
         self.sessions.close(index);
         self.selection = None;
         self.selecting = false;
@@ -353,6 +387,48 @@ impl OnyxApp {
             self.refresh_search(false);
         }
         Redraw::View
+    }
+
+    /// Answers the clipboard question: an allowed tab sets the clipboard
+    /// from now on, a refused one never does.
+    fn answer_clipboard(&mut self, allow: bool, cx: &mut UpdateCx) -> Redraw {
+        let Some(ask) = self.clipboard_ask.take() else {
+            return Redraw::None;
+        };
+        let Some(session) = self.sessions.iter_mut().find(|s| s.id == ask.session) else {
+            return Redraw::View;
+        };
+        session.clipboard_allowed = Some(allow);
+        if allow {
+            cx.set_clipboard(ask.text);
+        }
+        Redraw::View
+    }
+
+    fn clipboard_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let ask = self.clipboard_ask.as_ref()?;
+        let tab = self
+            .sessions
+            .iter()
+            .find(|s| s.id == ask.session)
+            .and_then(|s| s.terminal.title.clone())
+            .map_or_else(|| "this tab".to_owned(), |t| format!("\u{201c}{t}\u{201d}"));
+        let count = ask.text.chars().count();
+        Some(
+            Prompt {
+                title: "Let this tab set the clipboard?".into(),
+                message: Some(format!(
+                    "A program in {tab} wants to replace the clipboard with                      {count} characters: \u{201c}{}\u{201d}. Your next paste                      would be this text. Allow it only for a program you                      started yourself.",
+                    clipboard_preview(&ask.text)
+                )),
+                icon: Some(IconName::ShieldHalved),
+                field: None,
+                confirm: Some(("Allow for this tab".into(), Msg::ClipboardAllow)),
+                cancel: ("Don't allow".into(), Msg::ClipboardDeny),
+                inside: Msg::ClipboardInside,
+            }
+            .view(cx.viewport(), cx.breakpoint()),
+        )
     }
 
     fn select_tab(&mut self, index: usize) -> Redraw {
@@ -663,8 +739,25 @@ impl App for OnyxApp {
         let received = session.pump();
         let title_changed = session.terminal.title_changed;
         session.terminal.title_changed = false;
+        let mut asked = false;
         if let Some(text) = session.terminal.clipboard_request.take() {
-            cx.set_clipboard(text);
+            match session.clipboard_allowed {
+                Some(true) => cx.set_clipboard(text),
+                Some(false) => {}
+                // One question at a time; a later request from the same
+                // tab replaces the text.
+                None => match &mut self.clipboard_ask {
+                    Some(ask) if ask.session == session.id => ask.text = text,
+                    Some(_) => {}
+                    None => {
+                        self.clipboard_ask = Some(ClipboardAsk {
+                            session: session.id,
+                            text,
+                        });
+                        asked = true;
+                    }
+                },
+            }
         }
         let synchronized = session.terminal.synchronized;
         let tab_bar_visible = self.sessions.len() > 1;
@@ -684,7 +777,7 @@ impl App for OnyxApp {
                 self.refresh_search(false);
             }
             Redraw::View
-        } else if tab_bar_visible && title_changed {
+        } else if (tab_bar_visible && title_changed) || asked {
             Redraw::View
         } else {
             Redraw::None
@@ -736,6 +829,15 @@ impl App for OnyxApp {
         }
         if !key.pressed {
             return Some(Redraw::None);
+        }
+        // The clipboard question is modal: keys answer it, never reach the
+        // program that asked.
+        if self.clipboard_ask.is_some() {
+            return Some(match key.key {
+                Key::Enter => self.answer_clipboard(true, cx),
+                Key::Escape => self.answer_clipboard(false, cx),
+                _ => Redraw::None,
+            });
         }
         if let Some(menu) = &mut self.menu {
             match menu.key(key, Instant::now(), self.motion) {
@@ -929,6 +1031,7 @@ impl App for OnyxApp {
         if let Some(menu) = &self.menu {
             layers.push(menu.view(cx.viewport(), Msg::Menu));
         }
+        layers.extend(self.clipboard_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
@@ -1156,6 +1259,9 @@ impl App for OnyxApp {
                 self.close_find();
                 Redraw::View
             }
+            Msg::ClipboardAllow => self.answer_clipboard(true, cx),
+            Msg::ClipboardDeny => self.answer_clipboard(false, cx),
+            Msg::ClipboardInside => Redraw::None,
         }
     }
 }
@@ -1630,6 +1736,41 @@ mod tests {
             Some(Redraw::None)
         );
         assert_eq!(copy_cx.clipboard_sets(), vec!["hello"]);
+    }
+
+    #[test]
+    fn osc_52_asks_once_per_tab_before_setting_the_clipboard() {
+        let mut app = test_app(2, Some("sleep 5"));
+        let (first, second) = (app.sessions[0].id, app.sessions[1].id);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.sessions[0].terminal.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(app.on_source(first, &mut cx), Redraw::View);
+        assert!(cx.clipboard_sets().is_empty());
+        // Typing does not reach the program while the question shows.
+        let typed = KeyEvent::new(30, true, crystal_ui::event::Modifiers::default());
+        assert_eq!(
+            app.on_key(SurfaceId::PRIMARY, &typed, &mut cx),
+            Some(Redraw::None)
+        );
+        assert!(app.clipboard_ask.is_some());
+        app.update(Msg::ClipboardAllow, &mut cx);
+        assert_eq!(cx.clipboard_sets(), vec!["hello"]);
+        // Allowed: later requests from that tab go straight through.
+        let mut later = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.sessions[0].terminal.feed(b"\x1b]52;c;aGk=\x07");
+        app.on_source(first, &mut later);
+        assert_eq!(later.clipboard_sets(), vec!["hi"]);
+        assert!(app.clipboard_ask.is_none());
+        // Another tab asks for itself; refused, it never sets it.
+        let mut refused = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.sessions[1].terminal.feed(b"\x1b]52;c;aGk=\x07");
+        app.on_source(second, &mut refused);
+        app.update(Msg::ClipboardDeny, &mut refused);
+        app.sessions[1].terminal.feed(b"\x1b]52;c;aGk=\x07");
+        app.on_source(second, &mut refused);
+        assert!(refused.clipboard_sets().is_empty());
+        assert!(app.clipboard_ask.is_none());
+        assert_eq!(clipboard_preview("a\nb"), "a b");
     }
 
     #[test]

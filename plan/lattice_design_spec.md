@@ -49,7 +49,7 @@ File and folder representation mimics the taskbar logic for consistency.
 - **Grouping**: All files and folders share one bubble: a `window panel` card with a 14px radius, a 1px `edge` ring, and 6–8px padding. Inside it are two sub-groups, Folders first, then Files, each in natural name order (case ignored, `file2` before `file10`). Files are never split by extension: `.txt`, `.md`, images, and everything else share the Files group. A sub-group with no items is hidden.
 - **Sub-group header**: A 30px row with a 12px chevron, the group name in semibold, the count in `text 2` ("Folders (4)"), and a 1px `edge` rule filling the rest of the row. Clicking the header collapses or expands that sub-group. The chevron points down when the group is open and right when it is closed. Each window remembers its collapsed groups.
 - **Default (Rest)**: Items inside a group are flat: an icon with its label below, on no fill of their own, in a grid with a 4px gap.
-- **Thumbnails**: in the grid, images, videos, documents, and audio with cover art show a 48px thumbnail with 6px corners in place of the glyph. They come from the shared freedesktop.org cache (`~/.cache/thumbnails`); missing ones are made on one background thread, at most 256 per folder (PNGs scaled by Lattice, everything else by the installed thumbnailers, each given 10 seconds). Failures are remembered, and at most 128 decoded thumbnails stay in memory, only for the folder on screen.
+- **Thumbnails**: in the grid, images, videos, documents, and audio with cover art show a 48px thumbnail with 6px corners in place of the glyph. They come from the shared freedesktop.org cache (`~/.cache/thumbnails`); missing ones are made on one background thread, at most 256 per folder (PNGs scaled by Lattice, everything else by the installed thumbnailers, each given 10 seconds). Thumbnailers run under bubblewrap, as in GNOME: no network, no home, a read-only `/usr`, the one input file, and an empty `/tmp` for the output, with limits on memory, CPU time, and file size. Without a working bubblewrap they get only those limits, an empty environment, and no network where the kernel allows it, and files from Downloads, Trash, the cache, other disks, removable media, network mounts, and anywhere outside home get no thumbnailer. Failures are remembered, and at most 128 decoded thumbnails stay in memory, only for the folder on screen.
 - **Hover**: A `hover` fill with a 12px radius. There is no scale animation, so hovering costs one small repaint.
 - **Selected**: A faint `accent` fill with a 1px `accent` ring at 50% opacity.
 
@@ -82,7 +82,31 @@ here · Properties.
 - **Rename** happens in place. The label becomes a field with the name
   selected up to the extension. Enter or clicking away saves, Escape
   cancels. New folders and files start in rename.
+- **Copying, moving, trashing, restoring, and deleting** run on a
+  background thread, so a large folder, a full Trash, or a hung network
+  mount never stops the window. A card shows the item, a progress bar,
+  and the bytes done, with **Stop** and **Hide** (Escape, or a click
+  outside, hides it and the status line shows the percentage). Stop
+  removes an unfinished copy at once; a move keeps its source until the
+  copy is on the other disk. Operations started meanwhile wait their turn
+  (at most 16).
+- **Folders are read on a helper thread**, which also sets up the
+  folder's watch. The window waits 150 ms for it, then goes on and shows
+  "Waiting for the folder…" until it arrives, so a slow or hung network
+  mount never freezes it. A folder that fails at once leaves the window
+  where it was. At most four reads may be stuck at once; past that a
+  folder "is not responding".
 - **Trash** remembers where each item came from, so Restore puts it back.
+  Each disk has its own Trash, as the freedesktop.org Trash specification
+  says: the home Trash for the disk that holds it, and `.Trash/$uid` (when
+  an administrator made a sticky `.Trash`) or `.Trash-$uid` at the top of
+  any other disk, so trashing on a USB drive never copies to the home disk.
+  A disk with no Trash (read-only, or no permission) says so. The Trash
+  view and Empty Trash take in the Trashes of the mounted disks too
+  (never network mounts).
+- **Delete forever** and **Empty Trash** ask first ("Delete “name”
+  forever?", "Empty Trash?": This cannot be undone), with Cancel and
+  Delete (Enter deletes, Escape cancels).
 - **Add to Places** pins a folder to the sidebar with a star glyph.
 - **Compress…** asks for the archive name and its format: ZIP
   (DEFLATE-compressed, already-compressed files stored) or tar.gz, written

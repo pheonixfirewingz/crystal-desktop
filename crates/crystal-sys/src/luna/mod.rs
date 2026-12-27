@@ -70,6 +70,18 @@ pub mod fs {
         luna_gap!("POSIX execute permission bits reported through std::fs::Metadata")
     }
 
+    pub fn device_id(metadata: &std::fs::Metadata) -> u64 {
+        luna_gap!("the volume identifier reported through std::fs::Metadata (st_dev)")
+    }
+
+    pub fn owner_id(metadata: &std::fs::Metadata) -> u32 {
+        luna_gap!("object owner reported through std::fs::Metadata")
+    }
+
+    pub fn mode_bits(metadata: &std::fs::Metadata) -> u32 {
+        luna_gap!("POSIX permission, setuid and sticky bits reported through std::fs::Metadata")
+    }
+
     pub fn is_root_owned_and_protected(metadata: &std::fs::Metadata) -> bool {
         luna_gap!("object owner and POSIX write bits reported through std::fs::Metadata")
     }
@@ -321,6 +333,13 @@ pub mod process {
         target: RawFd,
     ) -> io::Result<Child> {
         luna_gap!("TASK_CREATE(SPAWN_PROCESS, INHERIT_HANDLES) with a DUPLICATE_TO descriptor map")
+    }
+
+    pub fn spawn_confined(
+        command: &mut Command,
+        limits: crate::process::Confinement,
+    ) -> io::Result<Child> {
+        luna_gap!("TASK_CREATE(SPAWN_PROCESS) with resource limits, no capabilities and no network")
     }
 
     pub fn user_id() -> u32 {

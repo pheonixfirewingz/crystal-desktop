@@ -183,7 +183,32 @@ pub(crate) enum Overlay {
     SaveAs(TextField),
     GoToLine(TextField),
     DeleteConfirm,
+    /// Save As named a file that exists; Cancel goes back to the name.
+    Overwrite {
+        target: PathBuf,
+        field: TextField,
+    },
+    /// Another program changed the file since Beryl read or wrote it.
+    ChangedOnDisk,
     Info,
+}
+
+/// What a file on disk looked like when Beryl last read or wrote it, to
+/// notice another program writing it in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl DiskStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
 }
 
 pub(crate) struct Tab {
@@ -199,6 +224,8 @@ pub(crate) struct Tab {
     pub(crate) cached_stats: (u64, TextStats),
     pub(crate) dirty: bool,
     save_at: Option<Instant>,
+    /// The file as last read or written; `None` before it exists.
+    disk: Option<DiskStamp>,
 }
 
 impl Tab {
@@ -211,6 +238,7 @@ impl Tab {
             id,
             title,
             path: Some(path),
+            disk: DiskStamp::of(&destination),
             destination: Some(destination),
             scratch_id: None,
             reserved: false,
@@ -236,6 +264,7 @@ impl Tab {
             cached_stats,
             dirty: false,
             save_at: None,
+            disk: None,
         }
     }
 
@@ -841,6 +870,13 @@ impl Beryl {
     }
 
     fn save_tab_contents(&mut self, index: usize, explicit: bool) -> bool {
+        self.write_tab(index, explicit, false)
+    }
+
+    /// Writes a file tab. A file another program changed since it was read
+    /// is never written over unless `overwrite`: autosave stops with an
+    /// error, and an explicit save asks first.
+    fn write_tab(&mut self, index: usize, explicit: bool, overwrite: bool) -> bool {
         let Some(tab) = self.tabs.get_mut(index) else {
             return true;
         };
@@ -849,6 +885,18 @@ impl Beryl {
             let name = tab.display_name();
             let mut did_save = false;
             if tab.dirty || explicit {
+                let now = DiskStamp::of(&dest);
+                if !overwrite && tab.disk.is_some() && now.is_some() && now != tab.disk {
+                    self.error = Some(format!(
+                        "{name} was changed by another program, so it is not saved. \
+                         Save to replace those changes, or Save As to keep both."
+                    ));
+                    if explicit && index == self.tabs.active() && self.overlay.is_none() {
+                        self.overlay = Some(Overlay::ChangedOnDisk);
+                    }
+                    return false;
+                }
+                let tab = &mut self.tabs[index];
                 let status = tab
                     .editor
                     .with_text(|text| write_atomic(&dest, text.as_bytes(), None));
@@ -856,6 +904,7 @@ impl Beryl {
                     self.error = Some(format!("Could not save {name}: {error}"));
                     return false;
                 }
+                tab.disk = DiskStamp::of(&dest);
                 tab.dirty = false;
                 self.error = None;
                 did_save = true;
@@ -1096,39 +1145,26 @@ impl Beryl {
                 } else {
                     self.notes_dir.join(candidate)
                 };
-                let status = self
+                // Another file of that name: ask before replacing it.
+                let own = self
                     .current_tab()
-                    .editor
-                    .with_text(|text| write_atomic(&target, text.as_bytes(), None));
-                match status {
-                    Ok(()) => {
-                        let resolved = fs::canonicalize(&target).unwrap_or(target.clone());
-                        let tab = self.current_tab_mut();
-                        let old_scratch = tab.scratch_id.take().filter(|_| tab.reserved);
-                        if let Some(old_id) = old_scratch {
-                            self.discard_scratch(old_id);
-                        }
-                        let tab = self.current_tab_mut();
-                        tab.title = filename(&target);
-                        tab.path = Some(target);
-                        tab.destination = Some(resolved.clone());
-                        tab.dirty = false;
-                        tab.save_at = None;
-                        self.error = None;
-                        self.state.record_recent(&resolved);
-                        self.persist_state();
-                        self.refresh_notes();
-                        self.persist_session();
-                        cx.set_title(self.window_title());
-                        self.set_focus_target(FocusTarget::Editor, cx);
-                        Redraw::View
-                    }
-                    Err(error) => {
-                        self.error = Some(format!("Could not save file: {error}"));
-                        self.overlay = Some(Overlay::SaveAs(field));
-                        Redraw::View
-                    }
+                    .destination
+                    .as_ref()
+                    .is_some_and(|dest| fs::canonicalize(&target).is_ok_and(|t| t == *dest));
+                if !own && fs::symlink_metadata(&target).is_ok() {
+                    self.overlay = Some(Overlay::Overwrite { target, field });
+                    return Redraw::View;
                 }
+                self.save_as(target, field, cx)
+            }
+            Overlay::Overwrite { target, field } => self.save_as(target, field, cx),
+            Overlay::ChangedOnDisk => {
+                let active = self.tabs.active();
+                if self.write_tab(active, true, true) {
+                    self.error = None;
+                }
+                self.set_focus_target(FocusTarget::Editor, cx);
+                Redraw::View
             }
             Overlay::GoToLine(field) => {
                 let raw = field.with_text(|s| s.trim().to_owned());
@@ -1165,9 +1201,53 @@ impl Beryl {
         }
     }
 
+    /// Writes the tab to `target` and makes it the tab's file.
+    fn save_as(&mut self, target: PathBuf, field: TextField, cx: &mut UpdateCx) -> Redraw {
+        let status = self
+            .current_tab()
+            .editor
+            .with_text(|text| write_atomic(&target, text.as_bytes(), None));
+        match status {
+            Ok(()) => {
+                let resolved = fs::canonicalize(&target).unwrap_or(target.clone());
+                let tab = self.current_tab_mut();
+                let old_scratch = tab.scratch_id.take().filter(|_| tab.reserved);
+                if let Some(old_id) = old_scratch {
+                    self.discard_scratch(old_id);
+                }
+                let tab = self.current_tab_mut();
+                tab.title = filename(&target);
+                tab.path = Some(target);
+                tab.disk = DiskStamp::of(&resolved);
+                tab.destination = Some(resolved.clone());
+                tab.dirty = false;
+                tab.save_at = None;
+                self.error = None;
+                self.state.record_recent(&resolved);
+                self.persist_state();
+                self.refresh_notes();
+                self.persist_session();
+                cx.set_title(self.window_title());
+                self.set_focus_target(FocusTarget::Editor, cx);
+                Redraw::View
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not save file: {error}"));
+                self.overlay = Some(Overlay::SaveAs(field));
+                Redraw::View
+            }
+        }
+    }
+
     fn dismiss_overlay(&mut self, cx: &mut UpdateCx) -> Redraw {
-        if self.overlay.take().is_none() {
-            return Redraw::None;
+        match self.overlay.take() {
+            None => return Redraw::None,
+            // Back to the name, to pick another.
+            Some(Overlay::Overwrite { field, .. }) => {
+                self.overlay = Some(Overlay::SaveAs(field));
+                return Redraw::View;
+            }
+            Some(_) => {}
         }
         self.set_focus_target(FocusTarget::Editor, cx);
         Redraw::View
@@ -1480,7 +1560,7 @@ impl App for Beryl {
                     }
                     return Some(Redraw::None);
                 }
-                Overlay::DeleteConfirm => {
+                Overlay::DeleteConfirm | Overlay::Overwrite { .. } | Overlay::ChangedOnDisk => {
                     return match key.key {
                         Key::Escape => Some(self.dismiss_overlay(cx)),
                         Key::Enter => Some(self.confirm_overlay(cx)),
@@ -1728,6 +1808,40 @@ mod tests {
             app.update(Message::ConfirmOverlay, &mut cx);
             let saved_path = app.current_tab().destination.clone().unwrap();
             assert_eq!(fs::read_to_string(&saved_path).unwrap(), "draft two");
+
+            // Save As onto another file asks first; Cancel goes back to the name.
+            let other = saved_path.with_file_name("other.txt");
+            fs::write(&other, "keep me").unwrap();
+            app.open_save_as_prompt(&mut cx);
+            if let Some(Overlay::SaveAs(ref mut field)) = app.overlay {
+                *field = TextField::new("other.txt".into());
+            }
+            app.update(Message::ConfirmOverlay, &mut cx);
+            assert!(matches!(app.overlay, Some(Overlay::Overwrite { .. })));
+            app.update(Message::DismissOverlay, &mut cx);
+            assert!(matches!(app.overlay, Some(Overlay::SaveAs(_))));
+            assert_eq!(fs::read_to_string(&other).unwrap(), "keep me");
+            app.update(Message::DismissOverlay, &mut cx);
+            assert_eq!(app.current_tab().destination.as_ref(), Some(&saved_path));
+
+            // Another program writes the file: autosave leaves it alone, and
+            // Save asks before replacing it.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(&saved_path, "written elsewhere").unwrap();
+            let edit = app.current_tab().editor.paste("!");
+            app.edited(edit);
+            let active = app.tabs.active();
+            assert!(!app.save_tab(active, false));
+            assert_eq!(
+                fs::read_to_string(&saved_path).unwrap(),
+                "written elsewhere"
+            );
+            app.update(Message::SaveExplicit, &mut cx);
+            assert!(matches!(app.overlay, Some(Overlay::ChangedOnDisk)));
+            app.update(Message::ConfirmOverlay, &mut cx);
+            assert_eq!(fs::read_to_string(&saved_path).unwrap(), "!draft two");
+            assert!(app.save_tab(active, true));
+            app.overlay = None;
 
             // Deleting the saved file removes it from disk and closes its tab.
             app.update(Message::StartDelete, &mut cx);
