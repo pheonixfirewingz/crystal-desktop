@@ -136,18 +136,43 @@ pub(crate) fn default_note_path() -> PathBuf {
     home_dir().join("notes.txt")
 }
 
-pub(crate) fn state_file_path() -> PathBuf {
-    config_dir().join("beryl.json")
-}
-
-pub(crate) fn session_dir_path() -> PathBuf {
-    config_dir().join("beryl-session")
-}
-
-fn config_dir() -> PathBuf {
-    crystal_sys::dirs::config_home()
-        .unwrap_or_else(|| PathBuf::from(".config"))
+/// Beryl's state lives in `$XDG_STATE_HOME/crystal/`, not beside
+/// `config.json`, so its frequent writes do not wake the processes that
+/// watch the configuration directory.
+fn state_dir() -> PathBuf {
+    crystal_sys::dirs::state_home()
+        .unwrap_or_else(|| PathBuf::from(".local/state"))
         .join("crystal")
+}
+
+/// Where versions before the move kept the state.
+fn old_state_dir() -> Option<PathBuf> {
+    Some(crystal_sys::dirs::config_home()?.join("crystal"))
+}
+
+/// The state file and session directory, after moving them once from
+/// `$XDG_CONFIG_HOME/crystal/` when only the old ones exist.
+pub(crate) fn state_paths() -> (PathBuf, PathBuf) {
+    let new = state_dir();
+    if let Some(old) = old_state_dir() {
+        migrate_state(&old, &new);
+    }
+    (new.join("beryl.json"), new.join("beryl-session"))
+}
+
+/// Moves `beryl.json` and `beryl-session` from `old` to `new`, each only
+/// when `new` lacks it. A failed move (another disk, say) leaves the old
+/// one in place; Beryl then starts with a fresh session.
+pub(crate) fn migrate_state(old: &Path, new: &Path) {
+    for name in ["beryl.json", "beryl-session"] {
+        let (from, to) = (old.join(name), new.join(name));
+        if fs::symlink_metadata(&from).is_err() || fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        if fs::create_dir_all(new).is_ok() {
+            let _ = crystal_sys::fs::rename_noreplace(&from, &to);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,13 +554,38 @@ pub(crate) fn scan_notes(
         }
     }
 
+    sort_notes(&mut entries);
+    entries
+}
+
+fn sort_notes(entries: &mut [NoteEntry]) {
     entries.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
             .then_with(|| b.modified.cmp(&a.modified))
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
-    entries
+}
+
+/// Refreshes the one entry for `path` after it was saved with `text`,
+/// adding it when the library lacks it, instead of rescanning every note.
+pub(crate) fn update_note(
+    entries: &mut Vec<NoteEntry>,
+    path: &Path,
+    text: &str,
+    state: &BerylState,
+) {
+    let existing = entries.iter().position(|entry| entry.path == path);
+    let pinned = existing.map_or_else(|| state.is_pinned(path), |at| entries[at].pinned);
+    let Some(entry) = entry_from_path(path.to_path_buf(), pinned, Some(text)) else {
+        return;
+    };
+    match existing {
+        Some(at) => entries[at] = entry,
+        None if entries.len() < MAX_NOTES => entries.push(entry),
+        None => return,
+    }
+    sort_notes(entries);
 }
 
 pub(crate) fn open_note(path: &Path) -> io::Result<(PathBuf, TextArea)> {
@@ -635,5 +685,53 @@ pub(crate) fn format_relative_time(modified_secs: u64, now_secs: u64) -> String 
         calendar::relative_time(delta)
     } else {
         format_date(modified_secs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_moves_once_from_the_configuration_directory() {
+        let base = std::env::temp_dir().join(format!("beryl-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (old, new) = (base.join("config/crystal"), base.join("state/crystal"));
+        fs::create_dir_all(old.join("beryl-session")).unwrap();
+        fs::write(old.join("beryl.json"), b"{}").unwrap();
+        fs::write(old.join("beryl-session/scratch-1.txt"), b"draft").unwrap();
+        migrate_state(&old, &new);
+        assert_eq!(fs::read(new.join("beryl.json")).unwrap(), b"{}");
+        assert_eq!(
+            fs::read(new.join("beryl-session/scratch-1.txt")).unwrap(),
+            b"draft"
+        );
+        assert!(!old.join("beryl.json").exists());
+        fs::write(old.join("beryl.json"), b"old").unwrap();
+        migrate_state(&old, &new);
+        assert_eq!(fs::read(new.join("beryl.json")).unwrap(), b"{}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn update_note_refreshes_only_the_saved_entry() {
+        let base = std::env::temp_dir().join(format!("beryl-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("a.md");
+        fs::write(&path, b"# First").unwrap();
+        let state = BerylState::default();
+        let mut notes = scan_notes(&base, &base.join("none.txt"), None, &state);
+        assert_eq!(notes[0].preview, "First");
+        fs::write(&path, b"Second line").unwrap();
+        update_note(&mut notes, &path, "Second line", &state);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].preview, "Second line");
+        assert_eq!(notes[0].size, 11);
+        let other = base.join("b.md");
+        fs::write(&other, b"b").unwrap();
+        update_note(&mut notes, &other, "b", &state);
+        assert_eq!(notes.len(), 2);
+        let _ = fs::remove_dir_all(&base);
     }
 }
