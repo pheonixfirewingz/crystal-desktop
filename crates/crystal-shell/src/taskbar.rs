@@ -733,7 +733,9 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     )
     .width_px(BUTTON)
     .on_click(Msg::StartButton)
-    .semantics(crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button).with_label("Start"));
+    .semantics(
+        crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button).with_label("Start"),
+    );
     let mut centre = Vec::with_capacity(items.len() + 1);
     let pinned = &shell.config.current().taskbar_pins;
     for item in &items {

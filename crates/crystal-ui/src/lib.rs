@@ -25,6 +25,7 @@ pub mod apps;
 pub mod autostart;
 pub mod client;
 pub mod config;
+mod data_send;
 pub mod dbus;
 pub mod dnd;
 pub mod event;
