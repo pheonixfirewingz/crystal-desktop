@@ -8,7 +8,8 @@ use crate::engine::{
     HINT_TITLECASE, HINT_UPPERCASE, PURPOSE_ALPHA, PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_DIGITS,
     PURPOSE_EMAIL, PURPOSE_NAME, PURPOSE_NUMBER, PURPOSE_PASSWORD, PURPOSE_PHONE, PURPOSE_PIN,
     PURPOSE_TERMINAL, PURPOSE_TIME, PURPOSE_URL, PageDirection, Preedit, Reply, changed_owner,
-    chars_before, context_path, engine_bus, not_running, owner_changed, trusted_owner,
+    chars_before, context_call, context_path, engine_bus, not_running, owner_changed, send_key,
+    trusted_owner,
 };
 use crystal_ui::dbus::{Bus, Kind, Message, Value};
 use std::io;
@@ -137,12 +138,27 @@ impl Fcitx {
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> io::Result<()> {
-        let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.as_deref()) else {
-            return Ok(());
-        };
-        self.bus
-            .call_no_reply(owner, path, CONTEXT_INTERFACE, member, args)
+        context_call(
+            &mut self.bus,
+            self.owner.as_deref(),
+            self.context.as_deref(),
+            CONTEXT_INTERFACE,
+            member,
+            args,
+        )
     }
+}
+
+/// `ProcessKeyEvent` arguments: Fcitx takes X keycodes (evdev + 8) and
+/// the release as its own flag.
+fn key_args(keysym: u32, keycode: u32, state: u32, release: bool) -> [Value; 5] {
+    [
+        Value::U32(keysym),
+        Value::U32(keycode.saturating_add(8)),
+        Value::U32(state),
+        Value::Bool(release),
+        Value::U32(0),
+    ]
 }
 
 fn create_args() -> Value {
@@ -271,22 +287,13 @@ impl Engine for Fcitx {
         state: u32,
         release: bool,
     ) -> io::Result<u32> {
-        let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.as_deref()) else {
-            return Err(not_running("Fcitx5"));
-        };
-        self.bus.call(
-            owner,
-            path,
+        send_key(
+            &mut self.bus,
+            self.owner.as_deref(),
+            self.context.as_deref(),
             CONTEXT_INTERFACE,
-            "ProcessKeyEvent",
-            &[
-                Value::U32(keysym),
-                // Fcitx takes X keycodes.
-                Value::U32(keycode.saturating_add(8)),
-                Value::U32(state),
-                Value::Bool(release),
-                Value::U32(0),
-            ],
+            "Fcitx5",
+            &key_args(keysym, keycode, state, release),
         )
     }
 
@@ -476,6 +483,20 @@ mod tests {
                 offset: -2,
                 length: 2
             })
+        );
+    }
+
+    #[test]
+    fn keys_carry_x_keycodes_and_a_release_flag() {
+        assert_eq!(
+            key_args(0x61, 30, 4, true),
+            [
+                Value::U32(0x61),
+                Value::U32(38),
+                Value::U32(4),
+                Value::Bool(true),
+                Value::U32(0),
+            ]
         );
     }
 

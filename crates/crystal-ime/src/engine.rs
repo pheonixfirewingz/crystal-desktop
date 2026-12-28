@@ -354,6 +354,38 @@ pub fn not_running(engine: &str) -> io::Error {
     )
 }
 
+/// Sends `member` to the input context at `path` of `owner` without
+/// waiting; does nothing while either is unknown.
+pub fn context_call(
+    bus: &mut Bus,
+    owner: Option<&str>,
+    path: Option<&str>,
+    interface: &str,
+    member: &str,
+    args: &[Value],
+) -> io::Result<()> {
+    let (Some(owner), Some(path)) = (owner, path) else {
+        return Ok(());
+    };
+    bus.call_no_reply(owner, path, interface, member, args)
+}
+
+/// Sends `ProcessKeyEvent` with the engine's own `args` encoding and
+/// returns the call's serial; fails while `engine` has no input context.
+pub fn send_key(
+    bus: &mut Bus,
+    owner: Option<&str>,
+    path: Option<&str>,
+    interface: &str,
+    engine: &str,
+    args: &[Value],
+) -> io::Result<u32> {
+    let (Some(owner), Some(path)) = (owner, path) else {
+        return Err(not_running(engine));
+    };
+    bus.call(owner, path, interface, "ProcessKeyEvent", args)
+}
+
 /// Whether `message` is the `NameOwnerChanged` for `name`.
 pub fn owner_changed(message: &Message, name: &str) -> bool {
     message.is_signal("org.freedesktop.DBus", "NameOwnerChanged")
