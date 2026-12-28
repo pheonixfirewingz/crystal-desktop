@@ -88,7 +88,9 @@ Crystal lays out in logical pixels and scales to the panel.
 - **Phone mode** applies whenever the logical width is below 640px. It
   changes the layout, not the visual language (see [Phone layout](#phone-layout)).
 - Scale factors are whole or quarter steps (100, 125, 150, 200, 300%) so
-  that glyph and icon caches stay small and reusable.
+  that glyph and icon caches stay small and reusable. Apps keep another
+  compositor's fractional scale exactly (in 120ths, such as 120%), so their
+  buffers are never resampled.
 
 ## Color tokens
 

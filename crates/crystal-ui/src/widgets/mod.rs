@@ -413,7 +413,11 @@ pub(crate) fn get_or_layout_text<'a>(
             i32::MAX
         }
     });
-    let key = (style.cache_key_bits(), scale.quarters(), max_w_key);
+    let key = (
+        style.cache_key_bits(),
+        scale.to_scale_120() as u16,
+        max_w_key,
+    );
     let matches = cached
         .as_ref()
         .is_some_and(|c| c.text == content && c.key == key);

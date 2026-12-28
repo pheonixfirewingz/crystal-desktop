@@ -1,12 +1,14 @@
 //! Logical and physical geometry primitives, whole/quarter DPI scaling, and
 //! bounded damage rectangle tracking.
 
-/// Logical-to-physical scale factor restricted to whole and quarter steps
-/// (`100%`, `125%`, `150%`, `175%`, `200%`, ..., `300%`), keeping glyph and
-/// icon caches compact and reusable (`plan/ui_design_spec.md`).
+/// Logical-to-physical scale factor in 120ths, as `wp_fractional_scale_v1`
+/// sends it. Crystal itself picks whole and quarter steps (`100%`, `125%`,
+/// `150%`, `175%`, `200%`, ..., `300%`) to keep glyph and icon caches
+/// compact (`plan/ui_design_spec.md`); a compositor's other steps (`1.2`)
+/// are kept exact, so the buffer is never resampled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Scale {
-    quarters: u16,
+    n120: u16,
 }
 
 impl Default for Scale {
@@ -16,26 +18,26 @@ impl Default for Scale {
 }
 
 impl Scale {
-    pub const ONE: Self = Self { quarters: 4 };
-    pub const ONE_25: Self = Self { quarters: 5 };
-    pub const ONE_5: Self = Self { quarters: 6 };
-    pub const ONE_75: Self = Self { quarters: 7 };
-    pub const TWO: Self = Self { quarters: 8 };
-    pub const THREE: Self = Self { quarters: 12 };
+    pub const ONE: Self = Self { n120: 120 };
+    pub const ONE_25: Self = Self { n120: 150 };
+    pub const ONE_5: Self = Self { n120: 180 };
+    pub const ONE_75: Self = Self { n120: 210 };
+    pub const TWO: Self = Self { n120: 240 };
+    pub const THREE: Self = Self { n120: 360 };
 
     /// Constructs a scale from a `wp_fractional_scale_v1` numerator
-    /// (`120` = 1.0×, `150` = 1.25×, `180` = 1.5×, `210` = 1.75×, `240` = 2.0×),
-    /// snapping to the nearest quarter step (`>= 1.0`).
+    /// (`120` = 1.0×, `144` = 1.2×, `150` = 1.25×), exactly (`>= 1.0`,
+    /// at most 16×).
     pub fn from_scale_120(scale_120: u32) -> Self {
-        Self::from_f32(scale_120 as f32 / 120.0)
+        Self {
+            n120: scale_120.clamp(120, 16 * 120) as u16,
+        }
     }
 
-    #[cfg(test)]
-    /// Encodes this quarter-step scale as a `wp_fractional_scale_v1` numerator
-    /// (`120` = 1.0×). Every quarter step maps to an exact multiple of 30.
+    /// This scale as a `wp_fractional_scale_v1` numerator (`120` = 1.0×).
     #[inline]
     pub const fn to_scale_120(self) -> u32 {
-        (self.quarters as u32) * 30
+        self.n120 as u32
     }
 
     /// Constructs an integer scale factor (`1` => `100%`, `2` => `200%`, etc.).
@@ -48,28 +50,34 @@ impl Scale {
             scale
         };
         Self {
-            quarters: (clamped * 4) as u16,
+            n120: (clamped * 120) as u16,
         }
     }
 
     /// Snaps an arbitrary floating-point scale to the nearest quarter step
-    /// (`>= 1.0`).
+    /// (`>= 1.0`): the steps Crystal itself chooses.
     pub fn from_f32(factor: f32) -> Self {
         if !factor.is_finite() || factor <= 1.0 {
             return Self::ONE;
         }
         let q = (factor * 4.0).round().clamp(4.0, 64.0) as u16;
-        Self { quarters: q }
+        Self { n120: q * 30 }
     }
 
+    /// Whether this is a whole scale (`wl_surface.set_buffer_scale` can
+    /// express it).
     #[inline]
-    pub const fn quarters(self) -> u16 {
-        self.quarters
+    pub const fn integer(self) -> Option<u32> {
+        if self.n120.is_multiple_of(120) {
+            Some(self.n120 as u32 / 120)
+        } else {
+            None
+        }
     }
 
     #[inline]
     pub fn factor(self) -> f32 {
-        f32::from(self.quarters) * 0.25
+        f32::from(self.n120) / 120.0
     }
 
     #[inline]
@@ -617,6 +625,13 @@ mod tests {
             assert_eq!(Scale::from_scale_120(scale_120), expected);
             assert_eq!(expected.to_scale_120(), scale_120);
         }
+        // Other compositor steps are kept exactly, not snapped to 1.25.
+        let odd = Scale::from_scale_120(144);
+        assert_eq!(odd.to_scale_120(), 144);
+        assert!((odd.factor() - 1.2).abs() < 1e-6);
+        assert_eq!(odd.integer(), None);
+        assert_eq!(Scale::TWO.integer(), Some(2));
+        assert_eq!(Scale::from_f32(1.2), Scale::ONE_25);
     }
 
     #[test]

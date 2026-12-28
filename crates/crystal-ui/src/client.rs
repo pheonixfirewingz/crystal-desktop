@@ -1026,8 +1026,8 @@ impl WaylandRuntime {
                     .send(vp_id, 2, Arguments::new().int(-1).int(-1))?;
                 surf.viewport_dest_sent = None;
             }
-        } else if surf.scale.quarters().is_multiple_of(4) {
-            let int_scale = u32::from(surf.scale.quarters() / 4).max(1);
+        } else if let Some(int_scale) = surf.scale.integer() {
+            let int_scale = int_scale.max(1);
             if surf.buffer_scale_sent != int_scale {
                 self.connection
                     .send(surf.wl_surface, 8, Arguments::new().int(int_scale as i32))?;
