@@ -246,7 +246,7 @@ impl Lattice {
             let color = if selected { C::OnAccent } else { C::Text };
             let point = Point::new(28.0, 42.0 + index as f32 * 32.0);
             let msg = Msg::Context(Target::Place(path.clone()), point);
-            let mut panel = PanelBox::new(Node::row(
+            let mut panel = PanelBox::new(
                 Row::new(vec![
                     Node::icon(Icon::sized(glyph, 16.0, color)),
                     Node::label(
@@ -256,8 +256,9 @@ impl Lattice {
                     ),
                 ])
                 .with_gap(10.0)
-                .with_align(Align::Center),
-            ))
+                .with_align(Align::Center)
+                .node(),
+            )
             .with_padding(Insets::xy(8.0, 0.0))
             .with_radii(Radii::uniform(8.0))
             .pressable(if selected {
@@ -280,9 +281,11 @@ impl Lattice {
             rows.push(row);
         }
         rows.extend(self.volume_rows(compact));
-        Node::scroll(Scroll::vertical(Node::column(
-            Column::new(rows).with_padding(Insets::new(12.0, 8.0, 8.0, 8.0)),
-        )))
+        Node::scroll(Scroll::vertical(
+            Column::new(rows)
+                .with_padding(Insets::new(12.0, 8.0, 8.0, 8.0))
+                .node(),
+        ))
         .fill_width()
         .fill_height()
     }
@@ -465,27 +468,25 @@ impl Lattice {
             |rename| rename.edit.view::<Msg>().on_click(Msg::Inside),
         );
         let content = if is_grid {
-            Node::column(
-                Column::new(vec![image, name])
-                    .with_align(Align::Center)
-                    .with_gap(6.0),
-            )
+            Column::new(vec![image, name])
+                .with_align(Align::Center)
+                .with_gap(6.0)
+                .node()
         } else {
-            Node::row(
-                Row::new(vec![
-                    image,
-                    name.grow(1.0),
-                    label(date(entry)).width_px(if compact { 92.0 } else { 116.0 }),
-                    label(if entry.directory {
-                        "File folder"
-                    } else {
-                        "File"
-                    })
-                    .width_px(64.0),
-                ])
-                .with_gap(8.0)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                image,
+                name.grow(1.0),
+                label(date(entry)).width_px(if compact { 92.0 } else { 116.0 }),
+                label(if entry.directory {
+                    "File folder"
+                } else {
+                    "File"
+                })
+                .width_px(64.0),
+            ])
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node()
         };
         let select = if compact {
             Msg::Open(entry.path.clone())
@@ -637,7 +638,10 @@ impl Lattice {
                     Msg::New(NewItem::Folder),
                 ));
             }
-            Node::row(Row::new(items).with_gap(PAGE_GAP).with_align(Align::Center))
+            Row::new(items)
+                .with_gap(PAGE_GAP)
+                .with_align(Align::Center)
+                .node()
                 .height_px(TOOLBAR_HEIGHT)
                 .fill_width()
         };
@@ -657,11 +661,11 @@ impl Lattice {
                     Layout::Grid => GridView::fixed(items, grid.columns),
                     Layout::List => ListView::build(items),
                 };
-                Node::column(Column::new(vec![
+                Node::column(vec![
                     empty_space(first as f32 * grid.row_height),
                     rows.height_px((last - first) as f32 * grid.row_height),
                     empty_space((row_count - last) as f32 * grid.row_height),
-                ]))
+                ])
                 .fill_width()
             });
             groups.push(
@@ -683,12 +687,11 @@ impl Lattice {
             } else {
                 (I::Folder, "This folder is empty")
             };
-            Node::column(
-                Column::new(vec![empty_state(icon, text)])
-                    .with_align(Align::Center)
-                    .with_justify(Justify::Center),
-            )
-            .key("files-empty")
+            Column::new(vec![empty_state(icon, text)])
+                .with_align(Align::Center)
+                .with_justify(Justify::Center)
+                .node()
+                .key("files-empty")
         } else {
             let items = Node::panel_box(
                 PanelBox::new(ListView::build(groups))
@@ -722,7 +725,7 @@ impl Lattice {
             page.push(Node::label(Label::new(notice).secondary().ellipsis(true)));
         }
         Node::panel_box(
-            PanelBox::new(Node::column(Column::new(page).with_gap(PAGE_GAP)))
+            PanelBox::new(Column::new(page).with_gap(PAGE_GAP).node())
                 .with_glass(WidgetGlass::Page)
                 .with_padding(Insets::new(
                     PAGE_PAD_TOP,
@@ -783,11 +786,9 @@ impl Lattice {
                     .fill_height(),
             );
             body.push(
-                Node::panel_box(
-                    PanelBox::new(Node::column(Column::new(vec![]))).with_background(C::Edge),
-                )
-                .width_px(SIDEBAR_DIVIDER)
-                .fill_height(),
+                Node::panel_box(PanelBox::new(Node::column(vec![])).with_background(C::Edge))
+                    .width_px(SIDEBAR_DIVIDER)
+                    .fill_height(),
             );
         }
         body.push(self.page(
@@ -796,15 +797,17 @@ impl Lattice {
             viewport.height - tab_height - 68.0 - if self.status.is_some() { 24.0 } else { 0.0 },
         ));
         rows.push(
-            Node::row(Row::new(body).with_align(Align::Stretch))
+            Row::new(body)
+                .with_align(Align::Stretch)
+                .node()
                 .grow(1.0)
                 .fill_width(),
         );
-        let base = Node::column(Column::new(rows)).fill_height().fill_width();
+        let base = Node::column(rows).fill_height().fill_width();
         let mut layers = vec![base];
         if compact {
             layers.push(
-                Node::column(Column::new(vec![]))
+                Node::column(vec![])
                     .width_px(12.0)
                     .fill_height()
                     .on_swipe(Msg::Swipe),
@@ -1009,7 +1012,7 @@ impl Lattice {
                             })
                         })
                         .collect();
-                    body.push(Node::row(Row::new(chips).with_gap(6.0)));
+                    body.push(Row::new(chips).with_gap(6.0).node());
                 }
                 if let Some(err) = error {
                     body.push(Node::label(
@@ -1164,23 +1167,22 @@ impl Lattice {
             }
         };
 
-        let header = Node::row(
-            Row::new(vec![
-                Node::icon(Icon::sized(I::FileZipper, 20.0, title_color)),
-                Node::label(
-                    Label::new(title)
-                        .with_style(
-                            TextStyle::body()
-                                .with_size(15.0)
-                                .with_weight(FontWeight::Semibold),
-                        )
-                        .ellipsis(true),
-                )
-                .grow(1.0),
-            ])
-            .with_gap(10.0)
-            .with_align(Align::Center),
-        )
+        let header = Row::new(vec![
+            Node::icon(Icon::sized(I::FileZipper, 20.0, title_color)),
+            Node::label(
+                Label::new(title)
+                    .with_style(
+                        TextStyle::body()
+                            .with_size(15.0)
+                            .with_weight(FontWeight::Semibold),
+                    )
+                    .ellipsis(true),
+            )
+            .grow(1.0),
+        ])
+        .with_gap(10.0)
+        .with_align(Align::Center)
+        .node()
         .height_px(32.0)
         .fill_width();
 
@@ -1188,11 +1190,15 @@ impl Lattice {
         children.push(header);
         children.append(&mut body);
         children.push(
-            Node::row(Row::new(buttons).with_gap(8.0).with_justify(Justify::End)).fill_width(),
+            Row::new(buttons)
+                .with_gap(8.0)
+                .with_justify(Justify::End)
+                .node()
+                .fill_width(),
         );
 
         let card = Node::panel_box(
-            PanelBox::new(Node::column(Column::new(children).with_gap(12.0)))
+            PanelBox::new(Column::new(children).with_gap(12.0).node())
                 .with_glass(WidgetGlass::Glass { floating: true })
                 .with_radii(Radii::uniform(18.0))
                 .with_padding(Insets::all(16.0)),
@@ -1200,12 +1206,11 @@ impl Lattice {
         .width_px(width)
         .on_click(Msg::Inside);
 
-        let scrim = Node::panel_box(
-            PanelBox::new(Node::column(Column::new(vec![]))).with_background(C::Scrim(97)),
-        )
-        .fill_width()
-        .fill_height()
-        .on_click(scrim_msg);
+        let scrim =
+            Node::panel_box(PanelBox::new(Node::column(vec![])).with_background(C::Scrim(97)))
+                .fill_width()
+                .fill_height()
+                .on_click(scrim_msg);
 
         Some(
             Node::stack(
@@ -1242,9 +1247,12 @@ fn device_row(
         );
     }
     Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(items).with_gap(10.0).with_align(Align::Center),
-        ))
+        PanelBox::new(
+            Row::new(items)
+                .with_gap(10.0)
+                .with_align(Align::Center)
+                .node(),
+        )
         .with_padding(Insets::xy(8.0, 0.0))
         .with_radii(Radii::uniform(8.0))
         .pressable(if selected {
@@ -1259,7 +1267,7 @@ fn device_row(
 }
 
 fn empty_space(height: f32) -> Node<Msg> {
-    Node::column(Column::new(vec![])).height_px(height)
+    Node::column(vec![]).height_px(height)
 }
 
 fn date(entry: &Entry) -> String {
