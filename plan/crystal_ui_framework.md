@@ -21,7 +21,11 @@ memory rules come from `CLAUDE.md` and override everything here.
 1. **Zero work when idle.** A UI that is not changing does not wake up.
    Redraws come only from input, a data change, or a running animation.
 2. **Draw only damage.** Widgets mark themselves dirty. The framework
-   repaints only dirty rectangles and commits only that damage.
+   repaints only dirty rectangles and commits only that damage. Damage
+   rectangles merge as in the compositor (`crystal_renderer::DamageList`):
+   only when they overlap or continue each other along a whole edge, so a
+   merge never adds a pixel nobody damaged. An app keeps at most 16 and
+   collapses to their bounding rectangle beyond that.
 3. **Bounded memory.** One retained widget tree per window, no per-frame
    allocation, bounded glyph and icon caches.
 4. **One look everywhere.** The adaptive look (tokens derived from the

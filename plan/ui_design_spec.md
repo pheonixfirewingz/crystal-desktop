@@ -1427,8 +1427,20 @@ it, with pointer motion reduced to the latest position. Only an app that
 falls further behind is disconnected. A protocol error is sent as
 `wl_display.error` before the connection closes: on the object, with the
 code from its interface's error enum, or on `wl_display` as
-`invalid_method`, naming the object, when no code fits. `wl_surface`
-refuses requests newer than the bound version.
+`invalid_method`, naming the object, when no code fits. An error a
+protocol assigns to a related interface is raised on that object:
+`xdg_toplevel_session_v1.rename` name errors on its `xdg_session_v1`, and
+a toplevel-drag source used as a selection as `invalid_source` on its
+`xdg_toplevel_drag_manager_v1`. Binding a global that does not exist at
+that version is `wl_display.invalid_object`. `invalid_method` covers what
+no protocol gives a code for: an unknown opcode or a request above the
+bound version, an argument of the wrong interface or a missing file
+descriptor (as libwayland reports both), Crystal's own limits (MIME types,
+icon buffers, text lengths, descriptor-holding objects), and checks on
+interfaces whose XML has no error enum, or none for that case (the
+Crystal protocols except `crystal_a11y_v1`, `zwp_input_method_v2`, pointer
+constraint regions and lifetimes, content types, and tearing hints).
+`wl_surface` refuses requests newer than the bound version.
 
 Some checks are lenient on purpose, because real clients break under the
 strict rule: `ack_configure` serials are not matched, a buffer may be

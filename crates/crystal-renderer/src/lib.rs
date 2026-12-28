@@ -15,6 +15,7 @@ mod grapheme;
 mod image;
 mod jpeg;
 pub use jpeg::{JpegImage, decode_jpeg_reduced, jpeg_size};
+mod damage;
 mod lru;
 pub mod motion;
 mod path;
@@ -35,6 +36,7 @@ pub use blur_cache::BlurCache;
 pub(crate) use blur_cache::HARD_BLUR_CACHE_ENTRIES;
 pub use canvas::{Canvas, RoundCorners};
 pub(crate) use coverage::{CornerMask, full_span, rounded_coverage};
+pub use damage::DamageList;
 pub use decoration::{DecorationControl, DecorationLayout, WindowState};
 pub use font::{
     FontBytes, FontFace, FontMeasure, FontMetrics, PositionedGlyph, SoftwareFont, TextRun,

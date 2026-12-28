@@ -1,7 +1,9 @@
 //! `xx_session_manager_v1` and `xdg_session_management_v1` requests.
 
 use super::dispatch::{activation_token, surface_mapped};
-use super::{ClientContext, Object, ensure_new_id, error, protocol_error, protocol_error_code};
+use super::{
+    ClientContext, Object, ensure_new_id, error, object_error, protocol_error, protocol_error_code,
+};
 use crate::sync::Locked;
 use crystal_wayland::{Arguments, Connection, Message, Reader};
 use std::collections::HashMap;
@@ -233,10 +235,28 @@ pub(super) fn dispatch(
             // xdg_toplevel_session_v1.rename(name)
             1 if *stable => {
                 let new_name = Reader::new(&message.body).string()?.to_owned();
-                if new_name.is_empty() {
-                    return Err(protocol_error("invalid_name: empty toplevel name"));
-                }
                 let (sid, old, window) = (session_id.clone(), name.clone(), *window);
+                // xdg_toplevel_session_v1 has no error enum: the name errors
+                // belong to its xdg_session_v1, raised there while it lives.
+                let session_error = |code: u32, text: &str| {
+                    let session = objects.iter().find_map(|(&id, object)| {
+                        matches!(
+                            object,
+                            Object::Session { stable: true, session_id } if *session_id == sid
+                        )
+                        .then_some(id)
+                    });
+                    match session {
+                        Some(session) => object_error(session, code, text),
+                        None => protocol_error(text),
+                    }
+                };
+                if new_name.is_empty() {
+                    return Err(session_error(
+                        error::SESSION_INVALID_NAME,
+                        "invalid_name: empty toplevel name",
+                    ));
+                }
                 let mut input = context.input.locked();
                 if new_name != old
                     && input
@@ -244,7 +264,10 @@ pub(super) fn dispatch(
                         .values()
                         .any(|(s, n)| *s == sid && *n == new_name)
                 {
-                    return Err(protocol_error("name_in_use: toplevel name is in use"));
+                    return Err(session_error(
+                        error::SESSION_NAME_IN_USE,
+                        "name_in_use: toplevel name is in use",
+                    ));
                 }
                 if let Some(saved) = input
                     .session_store

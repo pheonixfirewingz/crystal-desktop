@@ -2182,8 +2182,13 @@ fn an_xdg_session_has_an_unguessable_id_and_one_holder() {
     let args = Arguments::new().new_id(51).uint(2).string(&session);
     other.send(50, 1, args).unwrap();
     assert!(other_thread.join().unwrap().is_err());
-    drop(client);
-    let _ = thread.join().unwrap();
+
+    // xdg_toplevel_session_v1 has no error enum: a bad rename is raised
+    // on its xdg_session_v1.
+    client.send(58, 1, Arguments::new().string("")).unwrap();
+    let (object, code, _) = display_error(&mut client);
+    assert_eq!((object, code), (57, error::SESSION_INVALID_NAME));
+    assert!(thread.join().unwrap().is_err());
 }
 
 #[test]
@@ -2565,6 +2570,34 @@ fn protocol_errors_name_the_object_the_code_and_the_reason() {
         assert_eq!((object, code), (50, expected));
         assert!(thread.join().unwrap().is_err());
     }
+
+    // A global that does not exist at that version: invalid_object.
+    let (mut client, thread) = app(&server, APP + 5);
+    bind_more(&mut client, &[("wl_compositor", 99, 100)]);
+    let (object, code, message) = display_error(&mut client);
+    assert_eq!((object, code), (1, error::DISPLAY_INVALID_OBJECT));
+    assert!(message.starts_with("wl_registry@60: "), "{message}");
+    assert!(thread.join().unwrap().is_err());
+
+    // A toplevel drag's source used as a selection: invalid_source on the
+    // drag manager.
+    let (mut client, thread) = app(&server, APP + 6);
+    bind_more(&mut client, &[("xdg_toplevel_drag_manager_v1", 1, 100)]);
+    client
+        .send(DATA_MANAGER, 0, Arguments::new().new_id(101))
+        .unwrap();
+    client
+        .send(100, 1, Arguments::new().new_id(102).object(101))
+        .unwrap();
+    client
+        .send(DATA_DEVICE, 1, Arguments::new().object(101).uint(0))
+        .unwrap();
+    let (object, code, _) = display_error(&mut client);
+    assert_eq!(
+        (object, code),
+        (100, error::TOPLEVEL_DRAG_MANAGER_INVALID_SOURCE)
+    );
+    assert!(thread.join().unwrap().is_err());
 }
 
 /// Firefox binds a data device per seat object: releasing one keeps the

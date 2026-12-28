@@ -164,12 +164,6 @@ pub fn pq_to_nits(signal: f64) -> f64 {
     value * PQ_MAX_NITS
 }
 
-/// Luminance in cd/m² to a PQ signal value (0–1).
-pub fn nits_to_pq(nits: f64) -> f64 {
-    let y = (nits / PQ_MAX_NITS).clamp(0.0, 1.0).powf(PQ_M1);
-    ((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y)).powf(PQ_M2)
-}
-
 /// Night Light's coolest setting: the display's own white.
 pub const NEUTRAL_KELVIN: u32 = 6500;
 /// The warmest white Crystal produces.
@@ -866,6 +860,13 @@ mod tests {
         // Continuous at the neutral end.
         let nearly = white_balance(6400);
         assert!(nearly.iter().all(|&gain| gain > 0.95), "{nearly:?}");
+    }
+
+    /// Luminance in cd/m² to a PQ signal value (0–1): the inverse of
+    /// [`pq_to_nits`]. Production encodes PQ on the GPU (`encode.frag`).
+    fn nits_to_pq(nits: f64) -> f64 {
+        let y = (nits / PQ_MAX_NITS).clamp(0.0, 1.0).powf(PQ_M1);
+        ((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y)).powf(PQ_M2)
     }
 
     #[test]
