@@ -633,7 +633,10 @@ fn parse_gamma(data: &[u8]) -> Option<f64> {
             let count = be_u32(data, 8)? as usize;
             match count {
                 0 => return Some(1.0),
-                1 => return Some(f64::from(be_u16(data, 12)?) / 256.0),
+                1 => {
+                    return Some(f64::from(be_u16(data, 12)?) / 256.0)
+                        .filter(|gamma| (0.3..=5.0).contains(gamma));
+                }
                 _ => {
                     let mid = (count - 1) / 2;
                     let value = f64::from(be_u16(data, 12 + mid * 2)?) / 65535.0;
@@ -1030,6 +1033,203 @@ mod tests {
         let mut bad_tag = sample_icc();
         bad_tag[136..140].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(parse_icc(&bad_tag), Err(ParseIccError::TagOutOfRange));
+    }
+
+    /// Seeds for [`fuzz_icc`]: the profiles in `CRYSTAL_ICC_SEEDS` or
+    /// `/usr/share/color/icc` (at most 64, each within the size limit),
+    /// then the built sample and variants of it with each tag kind the
+    /// parser reads.
+    fn icc_seeds() -> Vec<Vec<u8>> {
+        let directory = std::env::var_os("CRYSTAL_ICC_SEEDS")
+            .map_or_else(|| "/usr/share/color/icc".into(), std::path::PathBuf::from);
+        let mut seeds: Vec<Vec<u8>> = std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| std::fs::read(entry.path()).ok())
+            .filter(|bytes| bytes.len() <= MAX_ICC_BYTES)
+            .take(64)
+            .collect();
+        let sample = sample_icc();
+        seeds.push(sample.clone());
+        // An mluc description, a chad matrix, para curves and a vcgt
+        // formula, swapped in for the sample's tags of the same size or
+        // appended at the end of the profile.
+        let mut extended = sample;
+        let mut extra: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        let mut mluc = b"mluc\0\0\0\0".to_vec();
+        for value in [1u32, 12] {
+            mluc.extend_from_slice(&value.to_be_bytes());
+        }
+        mluc.extend_from_slice(b"enUS");
+        mluc.extend_from_slice(&8u32.to_be_bytes());
+        mluc.extend_from_slice(&28u32.to_be_bytes());
+        mluc.extend_from_slice(&[0, b'L', 0, b'C', 0, b'D', 0, 0]);
+        extra.push((*b"desc", mluc));
+        let mut chad = b"sf32\0\0\0\0".to_vec();
+        for row in BRADFORD_D65_TO_D50 {
+            for value in row {
+                chad.extend_from_slice(&(((value * 65536.0).round()) as i32).to_be_bytes());
+            }
+        }
+        extra.push((*b"chad", chad));
+        let mut para = b"para\0\0\0\0".to_vec();
+        para.extend_from_slice(&3u16.to_be_bytes());
+        para.extend_from_slice(&[0, 0]);
+        for value in [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] {
+            para.extend_from_slice(&((value * 65536.0f64).round() as i32).to_be_bytes());
+        }
+        extra.push((*b"rTRC", para));
+        let mut formula = b"vcgt\0\0\0\0".to_vec();
+        formula.extend_from_slice(&1u32.to_be_bytes());
+        for _ in 0..3 {
+            for value in [1.0f64, 0.0, 1.0] {
+                formula.extend_from_slice(&(((value * 65536.0).round()) as i32).to_be_bytes());
+            }
+        }
+        extra.push((*b"vcgt", formula));
+        // Point existing table entries at the new data, appended.
+        let count = be_u32(&extended, 128).unwrap() as usize;
+        for (signature, body) in extra {
+            let offset = extended.len() as u32;
+            extended.extend_from_slice(&body);
+            if let Some(index) =
+                (0..count).find(|index| extended[132 + index * 12..136 + index * 12] == signature)
+            {
+                let at = 132 + index * 12;
+                extended[at + 4..at + 8].copy_from_slice(&offset.to_be_bytes());
+                extended[at + 8..at + 12].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            }
+        }
+        let size = extended.len() as u32;
+        extended[0..4].copy_from_slice(&size.to_be_bytes());
+        assert!(parse_icc(&extended).is_ok(), "the extended seed parses");
+        seeds.push(extended);
+        seeds
+    }
+
+    /// One mutation of `bytes`: a byte or a big-endian word set to an edge
+    /// value (word offsets favour the header and tag table), bytes
+    /// inserted, removed or the input cut.
+    fn mutate(bytes: &mut Vec<u8>, random: &mut impl FnMut() -> u64) {
+        const WORDS: [u32; 10] = [
+            0,
+            1,
+            2,
+            8,
+            12,
+            0x7f,
+            0xffff,
+            0x7fff_ffff,
+            0x8000_0000,
+            u32::MAX,
+        ];
+        if bytes.is_empty() {
+            bytes.push(0);
+        }
+        let len = bytes.len();
+        match random() % 8 {
+            0 | 1 => {
+                let at = random() as usize % len;
+                bytes[at] = random() as u8;
+            }
+            2 | 3 => {
+                // Header and tag table, or anywhere.
+                let span = if random().is_multiple_of(2) {
+                    len.min(132 + 12 * 16)
+                } else {
+                    len
+                };
+                let at = (random() as usize % span) & !3;
+                let word = match random() % 3 {
+                    0 => WORDS[random() as usize % WORDS.len()],
+                    1 => (len as u32).wrapping_sub((random() % 16) as u32),
+                    _ => random() as u32,
+                };
+                if let Some(target) = bytes.get_mut(at..at + 4) {
+                    target.copy_from_slice(&word.to_be_bytes());
+                }
+            }
+            4 => bytes.truncate(random() as usize % len),
+            5 => {
+                let at = random() as usize % len;
+                let count = 1 + random() as usize % 16;
+                bytes.splice(at..at, std::iter::repeat_n(random() as u8, count));
+            }
+            6 => {
+                let at = random() as usize % len;
+                let end = (at + 1 + random() as usize % 16).min(len);
+                bytes.drain(at..end);
+            }
+            _ => {
+                // Keep the declared size in step, so the tags are reached.
+                let size = len as u32;
+                if len >= 4 {
+                    bytes[0..4].copy_from_slice(&size.to_be_bytes());
+                }
+            }
+        }
+    }
+
+    /// Runs `iterations` mutated profiles through the parser and what the
+    /// compositor does with a profile: no panic, no slow input, and
+    /// finite results.
+    fn fuzz_icc(iterations: u64) {
+        let seeds = icc_seeds();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut slowest = std::time::Duration::ZERO;
+        for iteration in 0..iterations {
+            let mut bytes = seeds[(iteration % seeds.len() as u64) as usize].clone();
+            for _ in 0..1 + random() % 6 {
+                mutate(&mut bytes, &mut random);
+            }
+            let start = std::time::Instant::now();
+            let parsed = parse_icc(&bytes);
+            if let Ok(profile) = &parsed {
+                if let Some(primaries) = profile.primaries {
+                    for c in [
+                        primaries.red,
+                        primaries.green,
+                        primaries.blue,
+                        primaries.white,
+                    ] {
+                        assert!(c.x.is_finite() && c.y.is_finite(), "{iteration}: {c:?}");
+                    }
+                    let matrix = primaries.conversion_to(&Primaries::SRGB);
+                    assert!(matrix.iter().flatten().all(|v| !v.is_nan()), "{iteration}");
+                }
+                if let Some(gamma) = profile.gamma {
+                    assert!((0.3..=5.0).contains(&gamma), "{iteration}: gamma {gamma}");
+                }
+                let _ = GammaRamp::new(256, profile.vcgt.as_ref(), [1.0, 0.9, 0.7]);
+            }
+            slowest = slowest.max(start.elapsed());
+        }
+        assert!(
+            slowest < std::time::Duration::from_millis(250),
+            "slowest input took {slowest:?}"
+        );
+    }
+
+    #[test]
+    fn mutated_icc_profiles_parse_without_panics() {
+        fuzz_icc(20_000);
+    }
+
+    /// The long run: `cargo test --release -p crystal-renderer
+    /// mutated_icc_profiles_long -- --ignored`, with `CRYSTAL_ICC_SEEDS`
+    /// naming a directory of real profiles where `/usr/share/color/icc` has
+    /// none.
+    #[test]
+    #[ignore = "long fuzz run"]
+    fn mutated_icc_profiles_long() {
+        fuzz_icc(5_000_000);
     }
 
     pub(crate) fn sample_edid(hdr: bool) -> Vec<u8> {
