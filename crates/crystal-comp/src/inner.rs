@@ -992,6 +992,9 @@ pub struct SurfaceSnapshot {
     /// contents are already cropped to it (always zero); a dma-buf is
     /// sampled from here.
     pub source_offset: (u32, u32),
+    /// How a dma-buf is turned to show it (`set_buffer_transform`); SHM
+    /// contents are turned on commit (always normal).
+    pub buffer_transform: crate::desktop::BufferTransform,
     /// The part of the surface `pixels` holds, when it is trimmed to what
     /// the client drew (the desktop-icon layer); the rest is transparent.
     /// `None`: `pixels` is the whole surface.

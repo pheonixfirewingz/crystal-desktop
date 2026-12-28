@@ -667,6 +667,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -874,6 +875,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -933,6 +935,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -1071,6 +1074,7 @@ fn the_wm_sync_runs_only_after_a_change() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -1128,6 +1132,7 @@ fn resize_border_is_covered_by_windows_above() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -1367,6 +1372,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: crate::desktop::BufferTransform::NORMAL,
             pixel_bounds: None,
             client_decorated: false,
             icon: None,
@@ -1403,6 +1409,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: crate::desktop::BufferTransform::NORMAL,
             pixel_bounds: None,
             client_decorated: false,
             icon: None,
@@ -1911,6 +1918,7 @@ fn private_shell_global_streams_state_and_routes_actions() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -2348,6 +2356,7 @@ fn drag_window(client_id: u64, surface_id: u32, x: i32) -> SurfaceSnapshot {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: true,
         icon: None,
@@ -2991,6 +3000,7 @@ pub(super) fn shell_surface(
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -3524,7 +3534,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .unwrap();
     let failed = client.receive().unwrap();
     assert_eq!((failed.sender_id, failed.opcode), (10, 1));
-    // An interlaced buffer cannot be drawn: `create_immed` marks it failed
+    // A flag the protocol does not define fails: `create_immed` marks it failed
     // rather than ending the client, and the buffer stays destroyable.
     client.send(4, 1, Arguments::new().new_id(20)).unwrap();
     plane(&mut client, 20, 0);
@@ -3567,6 +3577,8 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     client
         .send(6, 1, Arguments::new().object(second).int(0).int(0))
         .unwrap();
+    // Turned by 90 degrees: the dma-buf keeps the transform for the GPU.
+    client.send(6, 7, Arguments::new().int(1)).unwrap();
     client.send(6, 6, Arguments::new()).unwrap();
     // Round trip: the commit was handled once the callback arrives,
     // and the first buffer was not released yet.
@@ -3574,6 +3586,10 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     let done = client.receive().unwrap();
     assert_eq!(done.sender_id, 11);
     assert_eq!(client.receive().unwrap().sender_id, 1);
+    assert_eq!(
+        server.surfaces.locked()[0].buffer_transform,
+        crate::desktop::BufferTransform::new(1)
+    );
     let generation = server.buffer_generation();
     assert_eq!(generation, 1);
     // The compositor finished every frame that read the first buffer.
@@ -4888,6 +4904,7 @@ fn alt_tab_and_the_overview_switch_windows() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -4979,6 +4996,7 @@ fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -5015,6 +5033,7 @@ fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -5245,6 +5264,7 @@ fn phone_layout_gestures_switcher_and_desktop_restore() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -5281,6 +5301,7 @@ fn phone_layout_gestures_switcher_and_desktop_restore() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,

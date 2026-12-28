@@ -2039,6 +2039,7 @@ mod tests {
             history: Default::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: crate::desktop::BufferTransform::NORMAL,
             pixel_bounds: None,
             client_decorated: false,
             icon: None,

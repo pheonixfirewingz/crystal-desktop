@@ -144,8 +144,12 @@ pub struct SurfaceLayer {
     /// (which is then empty). Only the GPU renderer can draw it.
     pub dmabuf: Option<Arc<ClientBuffer>>,
     /// Where the visible window starts in `dmabuf` (its window geometry:
-    /// client-drawn shadows outside it are not shown).
+    /// client-drawn shadows outside it are not shown), in the turned
+    /// buffer's coordinates.
     pub source_offset: (u32, u32),
+    /// How `dmabuf` is turned to show it (always normal for SHM, which is
+    /// turned on commit).
+    pub buffer_transform: BufferTransform,
     /// Native buffer pixel dimensions when they differ from the physical
     /// destination `(width, height)` (for example a 1× client on a HiDPI
     /// output, or a fractional-scale rounding difference).
@@ -460,13 +464,121 @@ impl SurfaceLayer {
     }
 }
 
+/// How a surface's buffer is turned to show it upright
+/// (`wl_surface.set_buffer_transform`, a `wl_output.transform`). SHM
+/// buffers are read the right way round on commit; a dma-buf keeps its
+/// transform and the GPU renderer samples it turned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BufferTransform(u8);
+
+impl BufferTransform {
+    pub const NORMAL: Self = Self(0);
+
+    /// The `wl_output.transform` value `value` (0–7; validated by the
+    /// caller).
+    pub fn new(value: u32) -> Self {
+        Self((value & 7) as u8)
+    }
+
+    pub fn is_normal(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Turned by 90 or 270 degrees: the surface's width is the buffer's
+    /// height.
+    pub fn swaps_axes(self) -> bool {
+        self.0 & 1 == 1
+    }
+
+    /// The buffer size `(width, height)` as the surface shows it.
+    pub fn shown_size(self, (width, height): (u32, u32)) -> (u32, u32) {
+        if self.swaps_axes() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// `rect` in the untransformed buffer `(width, height)` as the turned
+    /// buffer shows it (`wl_surface.damage_buffer` names untransformed
+    /// pixels).
+    pub fn buffer_rect_to_surface(self, rect: Rect, (width, height): (u32, u32)) -> Rect {
+        if self.is_normal() {
+            return rect;
+        }
+        let (shown_w, shown_h) = self.shown_size((width, height));
+        let (w, h) = (i64::from(shown_w), i64::from(shown_h));
+        // The surface pixel a buffer pixel shows at (the inverse of the
+        // mapping SHM buffers are read with).
+        let to_surface = |bx: i64, by: i64| match self.0 {
+            1 => (w - 1 - by, bx),
+            2 => (w - 1 - bx, h - 1 - by),
+            3 => (by, h - 1 - bx),
+            4 => (w - 1 - bx, by),
+            5 => (by, bx),
+            6 => (bx, h - 1 - by),
+            7 => (w - 1 - by, h - 1 - bx),
+            _ => (bx, by),
+        };
+        let (x0, y0) = (i64::from(rect.x), i64::from(rect.y));
+        let (x1, y1) = (
+            x0 + i64::from(rect.width) - 1,
+            y0 + i64::from(rect.height) - 1,
+        );
+        let (ax, ay) = to_surface(x0, y0);
+        let (bx, by) = to_surface(x1, y1);
+        let clamp = |value: i64| value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        Rect {
+            x: clamp(ax.min(bx)),
+            y: clamp(ay.min(by)),
+            width: (ax.abs_diff(bx) + 1).min(u64::from(u32::MAX)) as u32,
+            height: (ay.abs_diff(by) + 1).min(u64::from(u32::MAX)) as u32,
+        }
+    }
+
+    /// The untransformed buffer pixel surface pixel `(x, y)` shows, for a
+    /// surface `shown` big: the mapping SHM buffers are read with.
+    #[cfg(test)]
+    pub(crate) fn buffer_pixel(self, (x, y): (u32, u32), (w, h): (u32, u32)) -> (u32, u32) {
+        match self.0 {
+            1 => (y, w - 1 - x),
+            2 => (w - 1 - x, h - 1 - y),
+            3 => (h - 1 - y, x),
+            4 => (w - 1 - x, y),
+            5 => (y, x),
+            6 => (x, h - 1 - y),
+            7 => (h - 1 - y, w - 1 - x),
+            _ => (x, y),
+        }
+    }
+
+    /// Where a surface pixel comes from in the buffer, as three steps:
+    /// swap the axes, then mirror x, then mirror y (both across the
+    /// buffer). A y-inverted buffer (its first row the bottom one) mirrors
+    /// y once more. Returned as the texture shader's flag bits: 64 mirror
+    /// y, 128 mirror x, 256 swap.
+    pub fn sampling_flags(self, y_inverted: bool) -> u32 {
+        // (mirror x, mirror y) after the swap, per wl_output.transform.
+        let (mirror_x, mirror_y) = match self.0 {
+            1 | 6 => (false, true),
+            2 | 7 => (true, true),
+            3 | 4 => (true, false),
+            _ => (false, false),
+        };
+        u32::from(mirror_y != y_inverted) * 64
+            + u32::from(mirror_x) * 128
+            + u32::from(self.swaps_axes()) * 256
+    }
+}
+
 /// A dma-buf a client attached to a surface (`zwp_linux_dmabuf_v1`).
 /// Shared by pointer: the GPU renderer keys its imports on the `Arc`.
 #[derive(Debug)]
 pub struct ClientBuffer {
     pub dmabuf: crystal_sys::gpu::Dmabuf,
     /// `zwp_linux_buffer_params_v1.flags.y_invert`: the first row is the
-    /// bottom one. Drawn flipped; never scanned out.
+    /// bottom one. Drawn flipped; never scanned out. (The interlaced and
+    /// bottom-first flags change nothing: the frame is shown whole.)
     pub y_inverted: bool,
     /// Optional explicit-sync acquire fence (`wp_linux_drm_syncobj_surface_v1`)
     /// exported as a `sync_file` on commit for the GPU renderer to wait on.
@@ -1881,7 +1993,11 @@ impl DesktopState {
         {
             return None;
         }
-        let buffer = top.dmabuf.as_ref().filter(|buffer| !buffer.y_inverted)?;
+        // Scan-out shows a buffer as it is: a turned one is composed.
+        let buffer = top
+            .dmabuf
+            .as_ref()
+            .filter(|buffer| !buffer.y_inverted && top.buffer_transform.is_normal())?;
         (buffer.dmabuf.width == w && buffer.dmabuf.height == h).then(|| Arc::clone(buffer))
     }
 
@@ -4521,6 +4637,43 @@ fn fit_text_in_place(font: &mut SoftwareFont, text: &mut String, size: u16, widt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Buffer damage lands on the surface pixels that show it, for every
+    /// transform: the inverse of the mapping SHM buffers are read with.
+    #[test]
+    fn buffer_damage_follows_the_transform() {
+        let buffer = (5, 3);
+        for value in 0..8 {
+            let turn = BufferTransform::new(value);
+            let shown = turn.shown_size(buffer);
+            for y in 0..shown.1 {
+                for x in 0..shown.0 {
+                    let (bx, by) = turn.buffer_pixel((x, y), shown);
+                    let rect = Rect {
+                        x: bx as i32,
+                        y: by as i32,
+                        width: 1,
+                        height: 1,
+                    };
+                    let mapped = turn.buffer_rect_to_surface(rect, buffer);
+                    assert_eq!(
+                        (mapped.x, mapped.y, mapped.width, mapped.height),
+                        (x as i32, y as i32, 1, 1),
+                        "transform {value}"
+                    );
+                }
+            }
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                width: buffer.0,
+                height: buffer.1,
+            };
+            let mapped = turn.buffer_rect_to_surface(whole, buffer);
+            assert_eq!((mapped.x, mapped.y), (0, 0));
+            assert_eq!((mapped.width, mapped.height), shown);
+        }
+    }
     use crystal_renderer::GlassKind;
 
     #[test]
@@ -4573,6 +4726,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -4594,6 +4748,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -4686,6 +4841,7 @@ mod tests {
                     history: DamageHistory::default(),
                     dmabuf: None,
                     source_offset: (0, 0),
+                    buffer_transform: BufferTransform::NORMAL,
                     buffer_size: None,
                     scale_buffer: false,
                     color: None,
@@ -4921,6 +5077,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -4945,6 +5102,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -4966,6 +5124,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5015,6 +5174,7 @@ mod tests {
                     history,
                     dmabuf: None,
                     source_offset: (0, 0),
+                    buffer_transform: BufferTransform::NORMAL,
                     buffer_size: None,
                     scale_buffer: false,
                     color: None,
@@ -5041,6 +5201,7 @@ mod tests {
                     }),
                     dmabuf: None,
                     source_offset: (0, 0),
+                    buffer_transform: BufferTransform::NORMAL,
                     buffer_size: None,
                     scale_buffer: false,
                     color: None,
@@ -5191,6 +5352,7 @@ mod tests {
             history,
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -5258,6 +5420,7 @@ mod tests {
                     history: DamageHistory::default(),
                     dmabuf: None,
                     source_offset: (0, 0),
+                    buffer_transform: BufferTransform::NORMAL,
                     buffer_size: None,
                     scale_buffer: false,
                     color: None,
@@ -5291,6 +5454,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -5336,6 +5500,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -5375,6 +5540,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5398,6 +5564,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5435,6 +5602,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5503,6 +5671,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5524,6 +5693,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5558,6 +5728,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5579,6 +5750,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5600,6 +5772,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5629,6 +5802,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5650,6 +5824,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5671,6 +5846,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5709,6 +5885,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
@@ -5780,6 +5957,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -5855,6 +6033,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -5921,6 +6100,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -6035,6 +6215,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: Some(Arc::clone(&buffer)),
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -6194,6 +6375,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -6245,6 +6427,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -6278,6 +6461,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -6329,6 +6513,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
             buffer_size: Some((100, 80)),
             scale_buffer: true,
             color: None,

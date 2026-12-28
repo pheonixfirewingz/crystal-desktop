@@ -60,8 +60,6 @@ items are removed; history lives in git.
     (`zwp_virtual_keyboard_v1` / input-method).
   - `wp_drm_lease_device_v1` for VR headsets, once non-desktop outputs are
     driven.
-  - Transforms (`wl_surface.set_buffer_transform`) for dma-buf buffers;
-    SHM buffers already honour them.
 
 ---
 

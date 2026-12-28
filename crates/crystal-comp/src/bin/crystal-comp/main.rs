@@ -345,6 +345,7 @@ fn layer(surface: SurfaceSnapshot, scale_120: u32) -> SurfaceLayer {
         history: surface.history,
         dmabuf: surface.dmabuf,
         source_offset: surface.source_offset,
+        buffer_transform: surface.buffer_transform,
         buffer_size,
         scale_buffer,
         color: surface.color,

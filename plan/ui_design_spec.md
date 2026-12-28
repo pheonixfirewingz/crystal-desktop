@@ -1400,8 +1400,9 @@ Only the DRM backend does any of this.
 
 - **Direct scan-out.** An opaque XRGB8888 dma-buf that fills the screen (a
   window's, or a subsurface's) is flipped onto the display with no
-  composition, while nothing is drawn over it, its content is sRGB, and the
-  pointer is on the cursor plane. The flip waits for the client's
+  composition, while nothing is drawn over it, its content is sRGB, it is
+  neither y-inverted nor turned (`set_buffer_transform`), and the pointer
+  is on the cursor plane. The flip waits for the client's
   implicit or explicit fence. A fullscreen window's dma-buf feedback first
   lists the layouts the display scans out, so clients allocate those.
 - **Tearing.** A fullscreen window that sets `wp_tearing_control_v1` to
@@ -1443,7 +1444,7 @@ requests above the bound version.
 
 | Protocol | Version | Notes |
 |---|---|---|
-| `wl_compositor`, `wl_subcompositor` | 7, 1 | Synchronized subsurfaces keep their state until the parent commits. SHM buffers honour `set_buffer_transform`; dma-bufs do not yet. Buffer release events (`get_release`) say when a buffer is free. |
+| `wl_compositor`, `wl_subcompositor` | 7, 1 | Synchronized subsurfaces keep their state until the parent commits. All eight `set_buffer_transform` values are honoured: SHM buffers are read turned on commit, and dma-bufs are sampled turned by the GPU renderer (never scanned out directly). Buffer release events (`get_release`) say when a buffer is free. |
 | `wl_shm`, `wl_output`, `wl_fixes` | 3, 4, 2 | |
 | `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1` | 1 | |
 | `xdg_wm_base` | 7 | Suspended and constrained states, the window manager's capabilities, `show_window_menu`, and popup grabs, which a click outside or a focus change ends. |
