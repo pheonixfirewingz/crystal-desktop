@@ -126,11 +126,20 @@ pub fn converse<'a>(
             complaint.get_or_insert_with(|| format!("{name} did not answer"));
             break;
         }
-        let mut fds = vec![crystal_sys::poll::PollFd::readable(pty.master().as_fd())];
-        if let Some(exit) = &exit {
-            fds.push(crystal_sys::poll::PollFd::readable(exit.as_fd()));
-        }
-        if crystal_sys::poll::wait(&mut fds, Some(remaining))? == 0 {
+        let master = crystal_sys::poll::PollFd::readable(pty.master().as_fd());
+        let mut both;
+        let mut one;
+        let fds: &mut [crystal_sys::poll::PollFd<'_>] = match &exit {
+            Some(exit) => {
+                both = [master, crystal_sys::poll::PollFd::readable(exit.as_fd())];
+                &mut both
+            }
+            None => {
+                one = [master];
+                &mut one
+            }
+        };
+        if crystal_sys::poll::wait(fds, Some(remaining))? == 0 {
             continue;
         }
         let exited = fds.get(1).is_some_and(crystal_sys::poll::PollFd::is_ready);
@@ -173,11 +182,13 @@ pub fn converse<'a>(
                 break;
             }
         };
-        let mut line = secret.as_bytes().to_vec();
+        // Sized once, so no reallocation leaves a copy behind, and zeroed
+        // after the write.
+        let mut line = Vec::with_capacity(secret.len() + 1);
+        line.extend_from_slice(secret.as_bytes());
         line.push(b'\n');
         let written = pty.master().write_all(&line);
-        line.iter_mut().for_each(|byte| *byte = 0);
-        std::hint::black_box(&line);
+        crystal_sys::secret::zeroize(&mut line);
         written?;
     }
     transcript.clear();

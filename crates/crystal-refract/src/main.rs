@@ -136,7 +136,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--wallpaper" => {
                 config.wallpaper = args
                     .next()
-                    .ok_or("--wallpaper requires a preset name or PNG path")?;
+                    .ok_or("--wallpaper requires a preset name or picture path")?;
                 changed = true;
             }
             "--clear-wallpaper" => {
@@ -153,7 +153,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 let wallpaper = args
                     .next()
-                    .ok_or("--add-wallpaper-rule requires a preset name or PNG path")?;
+                    .ok_or("--add-wallpaper-rule requires a preset name or picture path")?;
                 let (custom_name, window_spec) = match spec.split_once('@') {
                     Some((name, rest)) if !name.trim().is_empty() => {
                         (Some(name.trim().to_owned()), rest)
@@ -202,7 +202,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 let discovered = discover_wallpapers_in_dir(&path);
                 if discovered.is_empty() {
                     return Err(format!(
-                        "no holiday or season PNG wallpapers found in {}",
+                        "no holiday or season wallpapers found in {}",
                         path.display()
                     )
                     .into());
@@ -289,7 +289,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--show" => {}
             "--help" | "-h" => {
                 println!(
-                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--wallpaper-schedule on|off] [--add-wallpaper-rule [NAME@]season:S|holiday:H[:day|week|month|month_until_day_after]|date:MM-DD..MM-DD|time:HH:MM..HH:MM WALLPAPER] [--remove-wallpaper-rule NAME|INDEX] [--clear-wallpaper-rules] [--import-wallpapers DIR] [--blur 0..=64] [--animations on|off] [--night-light on|off] [--night-light-warmth 0..=100] [--night-light-schedule sunset|custom|manual] [--night-light-from HH:MM] [--night-light-to HH:MM] [--hdr on|off] [--color-profile FILE.icc|none] [--keyboard-layout LAYOUTS] [--keyboard-variant VARIANTS] [--keyboard-options OPTIONS] [--keyboard-model MODEL] [--keyboard-per-window on|off] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
+                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|FILE.jpg|FILE.bmp|--clear-wallpaper] [--wallpaper-schedule on|off] [--add-wallpaper-rule [NAME@]season:S|holiday:H[:day|week|month|month_until_day_after]|date:MM-DD..MM-DD|time:HH:MM..HH:MM WALLPAPER] [--remove-wallpaper-rule NAME|INDEX] [--clear-wallpaper-rules] [--import-wallpapers DIR] [--blur 0..=64] [--animations on|off] [--night-light on|off] [--night-light-warmth 0..=100] [--night-light-schedule sunset|custom|manual] [--night-light-from HH:MM] [--night-light-to HH:MM] [--hdr on|off] [--color-profile FILE.icc|none] [--keyboard-layout LAYOUTS] [--keyboard-variant VARIANTS] [--keyboard-options OPTIONS] [--keyboard-model MODEL] [--keyboard-per-window on|off] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
                 );
                 return Ok(());
             }

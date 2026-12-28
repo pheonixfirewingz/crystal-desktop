@@ -531,6 +531,89 @@ impl Lattice {
         node
     }
 
+    /// The scroll offset the files panel shows at `height`, and for each
+    /// group the rows it builds (`first..last`, a row either side of what
+    /// is on screen); `None` for an empty or collapsed group.
+    fn shown_rows(&self, grid: &FileGrid, height: f32) -> (f32, [Option<(usize, usize)>; 2]) {
+        let mut cursor = PANEL_PAD;
+        let mut group_count = 0;
+        let mut offset = self.scroll;
+        let visible_height = height.max(0.0);
+        for (group, (start, end)) in grid.extents.into_iter().enumerate() {
+            if start == end {
+                continue;
+            }
+            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
+            group_count += 1;
+            if !self.collapsed[group] {
+                cursor += GROUP_GAP;
+                if let Some(path) = &self.reveal
+                    && let Some(index) = self.entries[start..end]
+                        .iter()
+                        .position(|entry| &entry.path == path)
+                {
+                    let top = cursor + (index / grid.columns) as f32 * grid.row_height;
+                    offset = offset.max(top + grid.row_height - visible_height).min(top);
+                }
+                cursor += (end - start).div_ceil(grid.columns) as f32 * grid.row_height;
+            }
+        }
+        offset = offset.clamp(0.0, (cursor + PANEL_PAD - visible_height).max(0.0));
+        cursor = PANEL_PAD;
+        group_count = 0;
+        let mut shown = [None; 2];
+        for (group, (start, end)) in grid.extents.into_iter().enumerate() {
+            if start == end {
+                continue;
+            }
+            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
+            group_count += 1;
+            if self.collapsed[group] {
+                continue;
+            }
+            cursor += GROUP_GAP;
+            let row_count = (end - start).div_ceil(grid.columns);
+            let row_at = |y: f32| ((y - cursor) / grid.row_height).floor().max(0.0) as usize;
+            let first = row_at(offset).saturating_sub(1).min(row_count);
+            let last = (row_at(offset + visible_height) + 2)
+                .min(row_count)
+                .max(first);
+            shown[group] = Some((first, last));
+            cursor += row_count as f32 * grid.row_height;
+        }
+        (offset, shown)
+    }
+
+    /// The width and height of the page beside the places sidebar.
+    fn page_size(&self) -> (f32, f32) {
+        let sidebar = if self.breakpoint.is_compact() {
+            0.0
+        } else {
+            SIDEBAR_WIDTH
+        };
+        let tab_height = Tabs::<Msg>::bar_height(self.breakpoint);
+        let status = if self.status.is_some() { 24.0 } else { 0.0 };
+        (
+            self.viewport.width - sidebar,
+            self.viewport.height - tab_height - 68.0 - status,
+        )
+    }
+
+    /// The files (indices into the files that follow the folders in
+    /// `entries`) the grid builds now, or `None` outside the grid view.
+    pub(crate) fn shown_files(&self) -> Option<std::ops::Range<usize>> {
+        if self.layout != Layout::Grid {
+            return None;
+        }
+        let (width, height) = self.page_size();
+        let grid = FileGrid::new(&self.entries, self.layout, width);
+        let (_, shown) = self.shown_rows(&grid, height);
+        let (start, end) = grid.extents[1];
+        Some(shown[1].map_or(0..0, |(first, last)| {
+            (first * grid.columns).min(end - start)..(last * grid.columns).min(end - start)
+        }))
+    }
+
     fn page(&self, compact: bool, width: f32, height: f32) -> Node<Msg> {
         let toolbar = {
             let mut items = Vec::new();
@@ -560,48 +643,16 @@ impl Lattice {
         };
         let grid = FileGrid::new(&self.entries, self.layout, width);
         let mut groups = Vec::new();
-        let mut cursor = PANEL_PAD;
-        let mut group_count = 0;
-        let mut offset = self.scroll;
-        let visible_height = height.max(0.0);
+        let (offset, shown) = self.shown_rows(&grid, height);
         for (group, (start, end)) in grid.extents.into_iter().enumerate() {
             if start == end {
                 continue;
             }
-            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
-            group_count += 1;
-            if !self.collapsed[group] {
-                cursor += GROUP_GAP;
-                if let Some(path) = &self.reveal
-                    && let Some(index) = self.entries[start..end]
-                        .iter()
-                        .position(|entry| &entry.path == path)
-                {
-                    let top = cursor + (index / grid.columns) as f32 * grid.row_height;
-                    offset = offset.max(top + grid.row_height - visible_height).min(top);
-                }
-                cursor += (end - start).div_ceil(grid.columns) as f32 * grid.row_height;
-            }
-        }
-        offset = offset.clamp(0.0, (cursor + PANEL_PAD - visible_height).max(0.0));
-        cursor = PANEL_PAD;
-        group_count = 0;
-        for (group, (start, end)) in grid.extents.into_iter().enumerate() {
-            if start == end {
-                continue;
-            }
-            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
-            group_count += 1;
-            let content = (!self.collapsed[group]).then(|| {
-                cursor += GROUP_GAP;
+            let content = shown[group].map(|(first, last)| {
                 let row_count = (end - start).div_ceil(grid.columns);
-                let row_at = |y: f32| ((y - cursor) / grid.row_height).floor().max(0.0) as usize;
-                let first = row_at(offset).saturating_sub(1).min(row_count);
-                let last = (row_at(offset + visible_height) + 2).min(row_count);
                 let items = (start + first * grid.columns..(start + last * grid.columns).min(end))
                     .map(|i| self.item(&self.entries[i], i, compact))
                     .collect();
-                cursor += row_count as f32 * grid.row_height;
                 let rows = match self.layout {
                     Layout::Grid => GridView::fixed(items, grid.columns),
                     Layout::List => ListView::build(items),

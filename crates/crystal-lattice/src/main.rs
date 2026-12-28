@@ -503,22 +503,26 @@ impl Lattice {
             self.selected = None;
         }
         self.refresh_desktop_programs(false);
-        self.queue_thumbnails();
+        self.queue_thumbnails(true);
     }
 
-    /// Asks for thumbnails of this folder's files while the grid shows.
-    fn queue_thumbnails(&mut self) {
-        if self.layout != Layout::Grid {
+    /// Asks for thumbnails of the files on screen and around them while
+    /// the grid shows. `changed`: the files were read or reordered.
+    fn queue_thumbnails(&mut self, changed: bool) {
+        if self.thumbs.is_none() {
             return;
         }
-        let folder = self.tabs.current().path.clone();
+        let Some(shown) = self.shown_files() else {
+            return;
+        };
+        let folders = self.entries.partition_point(|entry| entry.directory);
         if let Some(thumbs) = &mut self.thumbs {
             thumbs.show(
-                &folder,
-                self.entries
-                    .iter()
-                    .filter(|entry| !entry.directory)
-                    .map(|entry| entry.path.clone()),
+                &self.tabs.current().path,
+                &self.entries[folders..],
+                |entry| entry.path.as_path(),
+                shown,
+                changed,
             );
         }
     }
@@ -1299,7 +1303,7 @@ impl Lattice {
                 self.layout = layout;
                 self.scroll = 0.0;
                 self.reveal = None;
-                self.queue_thumbnails();
+                self.queue_thumbnails(true);
             }
             Msg::Sort(sort_by) => {
                 self.sort_by = sort_by;
@@ -1762,6 +1766,8 @@ impl App for Lattice {
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
         self.now = Instant::now();
         let result = self.handle(msg, cx);
+        // Scrolling, resizing, and collapsing move what is on screen.
+        self.queue_thumbnails(false);
         self.report(result)
     }
 
@@ -1777,6 +1783,7 @@ impl App for Lattice {
         if self.desktop.is_none() {
             self.breakpoint = Breakpoint::from_logical_width(size.width);
         }
+        self.queue_thumbnails(false);
         Redraw::View
     }
 

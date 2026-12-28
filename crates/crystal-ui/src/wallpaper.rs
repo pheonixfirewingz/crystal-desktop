@@ -110,6 +110,16 @@ pub fn load(width: u32, height: u32, configured: &str) -> (Vec<u32>, Option<Stri
 /// Reads the picture at `path` (a regular file under [`MAX_FILE`]) and
 /// shrinks it to cover `width`×`height`.
 fn open_picture(path: &Path, width: u32, height: u32) -> std::io::Result<ArgbImage> {
+    open_picture_sized(path, width, height).map(|(image, _)| image)
+}
+
+/// [`open_picture`], with the size the file declares (before any
+/// orientation is applied).
+pub(crate) fn open_picture_sized(
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> std::io::Result<(ArgbImage, (u32, u32))> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
@@ -127,7 +137,15 @@ fn open_picture(path: &Path, width: u32, height: u32) -> std::io::Result<ArgbIma
     }
     let mut data = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_FILE).read_to_end(&mut data)?;
-    crystal_renderer::decode_picture_to_cover(&data, width, height, MAX_PIXELS, MAX_SOURCE_PIXELS)
+    let image = crystal_renderer::decode_picture_to_cover(
+        &data,
+        width,
+        height,
+        MAX_PIXELS,
+        MAX_SOURCE_PIXELS,
+    )?;
+    let declared = crystal_renderer::picture_size(&data).unwrap_or((image.width, image.height));
+    Ok((image, declared))
 }
 
 /// `value` with a leading `~/` replaced by the home directory.

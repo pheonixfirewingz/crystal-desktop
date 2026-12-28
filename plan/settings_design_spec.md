@@ -187,8 +187,8 @@ and where it matters, how the setting saves energy.
 - **Scheduled wallpapers:** master switch, list of time-based rules (seasons, holidays, custom date ranges,
   and time-of-day windows) each with its own wallpaper picker, enable switch, and remove button — plus a
   duration selector on holiday rules (Day only, That week, That month, or Month until day after) — and
-  actions to add a holiday/season, custom date range, custom time of day, or auto-match PNGs from the
-  Pictures folder. Footnote: holidays and custom dates override seasons, time-of-day rules take priority
+  actions to add a holiday/season, custom date range, custom time of day, or auto-match pictures (PNG,
+  JPEG, BMP) from the Pictures folder. Footnote: holidays and custom dates override seasons, time-of-day rules take priority
   over dates, and evaluation runs on the shell's existing minute clock with no extra wakeups.
 
 ### Displays
@@ -532,7 +532,8 @@ which sends the compositor's layout request. Wallpaper › Wallpaper file ›
 Browse… opens the `crystal-ui` file chooser (`widgets::file_chooser`), a modal
 card over the window (full window when compact) like the GNOME and KDE open
 dialogs: Places (Home, the XDG user directories, Computer), a breadcrumb with a
-parent button, folders then PNG files, and on the desktop a preview of the
+parent button, folders then PNG, JPEG, and BMP files (the formats wallpapers
+decode; a profile picture stays PNG), and on the desktop a preview of the
 selected image with its size. It starts in the current custom wallpaper's
 folder, else Pictures, else Home. A click opens a folder or selects a file;
 a double-click, Enter, or Set Wallpaper applies it. The accept button is enabled while a file is
@@ -540,7 +541,7 @@ selected; the shell's FileChooser portal enables it for a save once the name
 is not empty (a browser download names the file) and always for a folder. Keys: arrows, Page Up/Down,
 Home/End, type-ahead (letters typed within a second match a name prefix; one
 letter repeated steps through the names starting with it), Backspace or Alt+Up for the parent, Ctrl+H for hidden
-files, Escape to cancel. A PNG that does not decode cannot be chosen. Folders
+files, Escape to cancel. A picture that does not decode cannot be chosen. Folders
 are read once on entry and not watched, so an open chooser makes no wakeups;
 the chooser holds one preview of at most 440×280 pixels. The Wallpaper page's
 hero shows a thumbnail of a custom wallpaper, held only while that page is

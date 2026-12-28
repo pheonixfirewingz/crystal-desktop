@@ -241,7 +241,14 @@ pub fn decode_picture_to_cover(
     {
         return Ok(image);
     }
-    let mut picture = decode_picture(data, max_source_pixels)?;
+    let mut picture = match jpeg_reduction(data, cover_width, cover_height) {
+        // DCT scaling: a JPEG comes out of the decoder already shrunk.
+        Some(reduce) => {
+            let jpeg = crate::jpeg::decode_jpeg_reduced(data, max_source_pixels, reduce)?;
+            Picture::still(jpeg.image, Orientation::from_exif(jpeg.orientation))
+        }
+        None => decode_picture(data, max_source_pixels)?,
+    };
     let image = if picture.orientation == Orientation::UPRIGHT {
         // The first frame, moved out rather than copied.
         picture.frames.swap_remove(0).image
@@ -274,6 +281,49 @@ pub fn decode_picture_to_cover(
         height,
         pixels,
     })
+}
+
+/// For a JPEG in `data`, the DCT scaling (1, 2, 4, or 8) that keeps it
+/// covering `cover_width`×`cover_height` whichever way its orientation
+/// turns it. `None` for other formats.
+fn jpeg_reduction(data: &[u8], cover_width: u32, cover_height: u32) -> Option<u32> {
+    if PictureFormat::sniff(&data[..data.len().min(512)], None) != Some(PictureFormat::Jpeg) {
+        return None;
+    }
+    let (width, height) = crate::jpeg::jpeg_size(data)?;
+    let factor = (width / cover_width)
+        .min(height / cover_height)
+        .min(width / cover_height)
+        .min(height / cover_width);
+    Some(match factor {
+        8.. => 8,
+        4..=7 => 4,
+        2 | 3 => 2,
+        _ => 1,
+    })
+}
+
+/// The width and height a PNG, JPEG, or BMP file in `data` declares,
+/// before any orientation, without decoding it.
+pub fn picture_size(data: &[u8]) -> Option<(u32, u32)> {
+    let be = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let le = |at: usize| Some(i32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let size = match PictureFormat::sniff(&data[..data.len().min(512)], None)? {
+        PictureFormat::Png if data.get(12..16) == Some(b"IHDR") => (be(16)?, be(20)?),
+        PictureFormat::Jpeg => crate::jpeg::jpeg_size(data)?,
+        // A 12-byte OS/2 core header has 16-bit sizes; the rest 32-bit.
+        PictureFormat::Bmp if le(14)? == 12 => {
+            let half = |at: usize| {
+                Some(u32::from(u16::from_le_bytes(
+                    data.get(at..at + 2)?.try_into().ok()?,
+                )))
+            };
+            (half(18)?, half(20)?)
+        }
+        PictureFormat::Bmp => (le(18)?.unsigned_abs(), le(22)?.unsigned_abs()),
+        _ => return None,
+    };
+    (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
 /// The whole factor that shrinks `width`×`height` as far as it can while
@@ -731,5 +781,33 @@ mod cover_tests {
         // A small picture is kept as it is.
         let image = decode_picture_to_cover(&png, 1920, 1080, 1 << 20, 1 << 20).unwrap();
         assert_eq!((image.width, image.height), (1000, 600));
+    }
+
+    #[test]
+    fn reads_sizes_without_decoding() {
+        let png = crate::encode_png(5, 3, &[0; 15]).unwrap();
+        assert_eq!(picture_size(&png), Some((5, 3)));
+        let jpeg = include_bytes!("../testdata/gradient-progressive.jpg");
+        assert_eq!(picture_size(jpeg), Some((37, 21)));
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&[0; 12]);
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&7i32.to_le_bytes());
+        bmp.extend_from_slice(&(-4i32).to_le_bytes());
+        assert_eq!(picture_size(&bmp), Some((7, 4)));
+        assert_eq!(picture_size(b"not a picture"), None);
+    }
+
+    #[test]
+    fn a_jpeg_cover_is_shrunk_while_decoding() {
+        let jpeg = include_bytes!("../testdata/gradient-progressive.jpg");
+        assert_eq!(jpeg_reduction(jpeg, 9, 5), Some(2));
+        assert_eq!(jpeg_reduction(jpeg, 4, 2), Some(4));
+        assert_eq!(jpeg_reduction(jpeg, 37, 21), Some(1));
+        let full = decode_picture_to_cover(jpeg, 37, 21, 1 << 20, 1 << 20).unwrap();
+        assert_eq!((full.width, full.height), (37, 21));
+        // Halved (rounded up) to 19×11 while decoding, then box-shrunk.
+        let small = decode_picture_to_cover(jpeg, 9, 5, 1 << 20, 1 << 20).unwrap();
+        assert_eq!((small.width, small.height), (9, 5));
     }
 }

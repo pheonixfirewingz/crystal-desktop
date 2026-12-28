@@ -196,14 +196,32 @@ impl Bus {
         fields: Vec<(u8, Value)>,
         args: &[Value],
     ) -> io::Result<u32> {
+        self.send_wiped(kind, flags, fields, args, false)
+    }
+
+    /// [`Self::send`]; with `secret`, the encoded body and message are
+    /// zeroed once written, so a password in `args` is not left in them.
+    fn send_wiped(
+        &mut self,
+        kind: Kind,
+        flags: u8,
+        fields: Vec<(u8, Value)>,
+        args: &[Value],
+        secret: bool,
+    ) -> io::Result<u32> {
         let serial = self.next_serial();
-        let (signature, body) = value::encode_body(args);
+        let (signature, mut body) = value::encode_body(args);
         let mut fields = fields;
         if !signature.is_empty() {
             fields.push((8, Value::Signature(signature)));
         }
-        let message = encode_message(kind, flags, serial, fields, &body);
-        (&self.stream).write_all(&message)?;
+        let mut message = encode_message(kind, flags, serial, fields, &body);
+        let written = (&self.stream).write_all(&message);
+        if secret {
+            crystal_sys::secret::zeroize(&mut body);
+            crystal_sys::secret::zeroize(&mut message);
+        }
+        written?;
         Ok(serial)
     }
 
@@ -500,6 +518,33 @@ impl Bus {
         timeout: Duration,
     ) -> io::Result<Message> {
         let serial = self.call_interactive(destination, path, interface, member, args)?;
+        self.wait_reply(serial, member, timeout)
+    }
+
+    /// [`Self::call_wait`] for arguments that hold a secret (a password):
+    /// the encoded message is zeroed once written. The caller still wipes
+    /// its own copies in `args`.
+    pub fn call_wait_secret(
+        &mut self,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        args: &[Value],
+        timeout: Duration,
+    ) -> io::Result<Message> {
+        let serial = self.send_wiped(
+            Kind::Call,
+            ALLOW_INTERACTIVE_AUTHORIZATION,
+            call_fields(destination, path, interface, member),
+            args,
+            true,
+        )?;
+        self.wait_reply(serial, member, timeout)
+    }
+
+    /// Blocks until the reply to call `serial` (to `member`) arrives.
+    fn wait_reply(&mut self, serial: u32, member: &str, timeout: Duration) -> io::Result<Message> {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -821,6 +866,24 @@ fn decode_message(bytes: &[u8], raw_calls: bool) -> io::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_call_sends_the_same_message() {
+        use std::io::Read;
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut plain = Bus::for_test(a.try_clone().unwrap());
+        let mut secret = Bus::for_test(a);
+        let args = [Value::str("hunter2")];
+        let quick = Duration::from_millis(1);
+        let _ = plain.call_wait("org.x", "/x", "org.x.I", "Unlock", &args, quick);
+        let _ = secret.call_wait_secret("org.x", "/x", "org.x.I", "Unlock", &args, quick);
+        b.set_nonblocking(true).unwrap();
+        let mut sent = Vec::new();
+        let _ = b.read_to_end(&mut sent);
+        let half = sent.len() / 2;
+        assert_eq!(sent[..half], sent[half..]);
+        assert!(sent.windows(7).any(|w| w == b"hunter2"));
+    }
 
     #[test]
     fn messages_round_trip_through_the_wire_format() {

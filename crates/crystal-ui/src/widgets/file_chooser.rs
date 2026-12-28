@@ -74,6 +74,12 @@ impl FileFilter {
         extensions: &["png"],
     };
 
+    /// The pictures a wallpaper can be: PNG, JPEG, and BMP.
+    pub const WALLPAPER: Self = Self {
+        name: "Images",
+        extensions: crystal_config::WALLPAPER_EXTENSIONS,
+    };
+
     pub fn matches(&self, path: &Path) -> bool {
         self.extensions.is_empty()
             || path
@@ -82,12 +88,15 @@ impl FileFilter {
                 .is_some_and(|ext| self.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
     }
 
+    /// Every extension is a picture the chooser previews (and refuses
+    /// to pick when it does not decode).
     fn is_image(&self) -> bool {
         !self.extensions.is_empty()
-            && self
-                .extensions
-                .iter()
-                .all(|e| e.eq_ignore_ascii_case("png"))
+            && self.extensions.iter().all(|e| {
+                crystal_config::WALLPAPER_EXTENSIONS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(e))
+            })
     }
 }
 
@@ -485,7 +494,7 @@ impl FileChooser {
         self.error = None;
         if let Some(path) = self.selection().filter(|_| self.filter.is_image()) {
             let work = move || {
-                Thumbnail::load_png(
+                Thumbnail::load_picture(
                     &path,
                     (PREVIEW_WIDTH * 2.0) as u32,
                     (PREVIEW_HEIGHT * 2.0) as u32,
@@ -525,7 +534,7 @@ impl FileChooser {
         match self.selected {
             Some(index) if self.entries[index].directory => self.activate(index),
             Some(_) => match self.selection() {
-                // A PNG that cannot be decoded would not work as a wallpaper.
+                // A picture that cannot be decoded would not work as a wallpaper.
                 Some(_) if self.filter.is_image() && self.preview.is_none() => {
                     FileChooserEvent::Unchanged
                 }
@@ -1108,6 +1117,23 @@ impl Thumbnail {
         Ok(Arc::new(Self::from_image(&image, max_width, max_height)))
     }
 
+    /// Decodes the PNG, JPEG, or BMP at `path`, shrunk while decoding where
+    /// the format allows, and fits it in `max_width`×`max_height`, keeping
+    /// its shape and orientation.
+    pub fn load_picture(path: &Path, max_width: u32, max_height: u32) -> io::Result<Arc<Self>> {
+        let (image, (width, height)) =
+            crate::wallpaper::open_picture_sized(path, max_width, max_height)?;
+        let mut thumbnail = Self::from_image(&image, max_width, max_height);
+        // The size shown is the file's, turned as the picture is.
+        let turned = (image.width > image.height) != (width > height);
+        (thumbnail.source_width, thumbnail.source_height) = if turned {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        Ok(Arc::new(thumbnail))
+    }
+
     /// Decodes the PNG at `path` and center-crops it to a `size`×`size` square
     /// (cover scaling), suited for circular avatars.
     pub fn load_square_png(path: &Path, size: u32) -> io::Result<Arc<Self>> {
@@ -1315,6 +1341,28 @@ mod tests {
         assert_eq!(chooser.typeahead('c', at(2100)), Some(0));
         // No match keeps the selection.
         assert_eq!(chooser.typeahead('z', at(5000)), None);
+    }
+
+    #[test]
+    fn the_wallpaper_filter_previews_jpeg_and_bmp() {
+        let dir = temp("wallpaper-formats");
+        std::fs::write(
+            dir.join("photo.JPG"),
+            include_bytes!("../../../crystal-renderer/testdata/gradient-baseline.jpg"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("anim.webp"), "x").unwrap();
+        let mut chooser = FileChooser::new("Choose", "Set", FileFilter::WALLPAPER, Some(&dir));
+        let names: Vec<_> = chooser.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["photo.JPG"]);
+        chooser.update(FileChooserMsg::Click(0));
+        let preview = chooser.preview().unwrap();
+        assert_eq!((preview.source_width, preview.source_height), (37, 21));
+        assert_eq!(
+            chooser.update(FileChooserMsg::Confirm),
+            FileChooserEvent::Picked(dir.join("photo.JPG"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

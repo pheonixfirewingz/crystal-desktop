@@ -40,8 +40,11 @@ cabochon framing a landscape, with a glint), in `#a855f7`; its app ID is `crysta
   zooming in until reduced pixels would be enlarged decodes it at full
   size (a window grown past the reduced size decodes it less reduced).
   Copy copies the pixels shown. Baseline files then use 1/4 to 1/64 of
-  the memory; progressive ones still hold full-size coefficients while
-  decoding.
+  the memory. Progressive ones keep only the coefficients the reduced
+  size shows (and a bit per other one, which refinement scans need), so
+  an 8000×6000 4:2:0 file decoded at 1/8 peaks at 24 MB instead of
+  152 MB; the result is the reduced picture of those frequencies, within
+  a level or two of the exact average.
 
 ## Animation
 - Animated PNG, WebP, and JPEG XL play with their own frame delays and
