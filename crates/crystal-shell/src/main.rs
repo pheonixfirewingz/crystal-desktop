@@ -127,8 +127,9 @@ const USAGE_REFRESH: Duration = Duration::from_secs(2);
 /// a full minute.
 const UEVENT_COOLDOWN: Duration = Duration::from_secs(2);
 /// A power uevent this soon after the previous one marks a chatty battery
-/// driver (some report every few seconds): uevents then stay disarmed until
-/// the minute, so it costs at most one extra wakeup a minute.
+/// driver (some report every half second): uevents then stay disarmed until
+/// the minute, and stay so while reports keep queueing, so it costs no
+/// wakeup beyond the minute's.
 const UEVENT_CHATTY: Duration = Duration::from_secs(90);
 
 /// Below this charge, discharging, the battery warning shows once.
@@ -3818,6 +3819,38 @@ impl Shell {
     }
 
     /// Reads every pending uevent; reports power-supply and backlight ones.
+    /// When to re-arm kernel uevents after `power` and `backlight` events
+    /// handled at `now` (`changed`: the shown status changed); `None`
+    /// re-arms at once. A burst waits out [`UEVENT_COOLDOWN`]. A power
+    /// event that changed nothing shown, or one within [`UEVENT_CHATTY`] of
+    /// the last, is a chatty battery driver (some report every half
+    /// second): uevents then stay disarmed until the minute, which reads
+    /// the battery anyway.
+    fn uevent_rearm_at(
+        &mut self,
+        power: bool,
+        backlight: bool,
+        changed: bool,
+        now: Instant,
+    ) -> Option<Instant> {
+        if !power && !backlight {
+            return None;
+        }
+        let chatty = power
+            && (!changed && !backlight
+                || self
+                    .last_power_uevent
+                    .is_some_and(|last| now.duration_since(last) < UEVENT_CHATTY));
+        if power {
+            self.last_power_uevent = Some(now);
+        }
+        Some(if chatty {
+            self.next_minute
+        } else {
+            now + UEVENT_COOLDOWN
+        })
+    }
+
     fn drain_uevents(&mut self) -> (bool, bool) {
         let mut power = false;
         let mut backlight = false;
@@ -5009,22 +5042,12 @@ impl App for Shell {
             }
             SOURCE_UEVENT => {
                 let (power, backlight) = self.drain_uevents();
+                let changed = self.refresh_device_status(power, backlight, cx);
                 if power || backlight {
-                    let now = Instant::now();
-                    let chatty = power
-                        && self
-                            .last_power_uevent
-                            .is_some_and(|last| now.duration_since(last) < UEVENT_CHATTY);
-                    if power {
-                        self.last_power_uevent = Some(now);
-                    }
-                    self.uevents_rearm_at = Some(if chatty {
-                        self.next_minute
-                    } else {
-                        now + UEVENT_COOLDOWN
-                    });
+                    self.uevents_rearm_at =
+                        self.uevent_rearm_at(power, backlight, changed, Instant::now());
                 }
-                if self.refresh_device_status(power, backlight, cx) {
+                if changed {
                     self.invalidate_chrome(cx);
                     if self.panel() == Some(Panel::Quick) {
                         cx.invalidate_surface(QUICK, Redraw::View);
@@ -5199,9 +5222,13 @@ impl App for Shell {
         }
         // On the minute the catch-up below re-arms and re-reads instead.
         if self.uevents_rearm_at.is_some_and(|due| now >= due) && now < self.next_minute {
-            self.uevents_rearm_at = None;
-            let _ = self.drain_uevents();
-            if self.refresh_device_status(true, true, cx) {
+            // Events that queued during the cooldown count as having
+            // arrived now: a chatty driver stays disarmed until the minute
+            // rather than re-arming into its next report.
+            let (power, backlight) = self.drain_uevents();
+            let changed = self.refresh_device_status(true, true, cx);
+            self.uevents_rearm_at = self.uevent_rearm_at(power, backlight, changed, now);
+            if changed {
                 self.invalidate_chrome(cx);
                 if self.panel() == Some(Panel::Quick) {
                     cx.invalidate_surface(QUICK, Redraw::View);
@@ -5221,11 +5248,12 @@ impl App for Shell {
         let mut changed = self
             .status
             .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
-        if self.uevents.is_some() {
-            let _ = self.drain_uevents();
-            self.uevents_rearm_at = None;
-        }
-        changed |= self.refresh_device_status(true, true, cx);
+        let (power, backlight) = self.drain_uevents();
+        let device_changed = self.refresh_device_status(true, true, cx);
+        changed |= device_changed;
+        // A chatty driver's reports queued while disarmed keep it disarmed
+        // for another minute; re-arming would only wake on its next one.
+        self.uevents_rearm_at = self.uevent_rearm_at(power, backlight, device_changed, now);
         if self.pulse.is_none() && !self.deterministic {
             self.pulse = crystal_ui::pulse::Subscription::connect().ok();
             changed |= self.status.refresh_sink();
@@ -5442,7 +5470,9 @@ fn main() -> Result<()> {
         },
         next_minute: next_minute_boundary(),
         next_frame: None,
-        next_usage: (!deterministic).then(|| Instant::now() + USAGE_REFRESH),
+        // The closed tray samples on the minute; only the open usage panel
+        // refreshes every 2 s (`set_panel`).
+        next_usage: None,
         usage_asleep: false,
         wallpaper_applied: None,
         scale: crystal_ui::geom::Scale::ONE,

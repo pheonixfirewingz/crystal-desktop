@@ -1936,6 +1936,54 @@ fn uevent_cooldown_rearms_within_seconds_instead_of_waiting_a_minute() {
     assert!(shell.uevents_rearm_at.is_none());
 }
 
+/// A battery that reports twice a second costs no wakeup beyond the
+/// minute's: a report that changes nothing disarms uevents until the
+/// minute, and reports queued since keep them disarmed.
+#[test]
+fn a_chatty_battery_stays_disarmed_until_the_minute() {
+    let mut shell = test_shell("uevent-chatty");
+    let now = Instant::now();
+    shell.next_minute = now + Duration::from_secs(60);
+    // A report that changes nothing shown: chatty at once, no cooldown timer.
+    assert_eq!(
+        shell.uevent_rearm_at(true, false, false, now),
+        Some(shell.next_minute)
+    );
+    // At the minute, reports queued while disarmed keep it so.
+    shell.next_minute = now + Duration::from_secs(120);
+    let minute = now + Duration::from_secs(60);
+    assert_eq!(
+        shell.uevent_rearm_at(true, false, false, minute),
+        Some(shell.next_minute)
+    );
+    // Nothing queued re-arms.
+    assert_eq!(shell.uevent_rearm_at(false, false, false, minute), None);
+
+    // A real change (the charger) on a quiet driver waits out the
+    // cooldown; a report queued in it means chatty after all.
+    let mut shell = test_shell("uevent-plug");
+    shell.next_minute = now + Duration::from_secs(60);
+    assert_eq!(
+        shell.uevent_rearm_at(true, false, true, now),
+        Some(now + UEVENT_COOLDOWN)
+    );
+    let cooldown = now + UEVENT_COOLDOWN;
+    assert_eq!(
+        shell.uevent_rearm_at(true, false, false, cooldown),
+        Some(shell.next_minute)
+    );
+    // Brightness keys are not a chatty battery.
+    let mut shell = test_shell("uevent-backlight");
+    assert_eq!(
+        shell.uevent_rearm_at(false, true, false, now),
+        Some(now + UEVENT_COOLDOWN)
+    );
+    assert_eq!(
+        shell.uevent_rearm_at(false, true, true, cooldown),
+        Some(cooldown + UEVENT_COOLDOWN)
+    );
+}
+
 /// I8: the taskbar shows which consumer reads windows, with a label a
 /// screen reader can speak, and nothing while none does.
 #[test]
