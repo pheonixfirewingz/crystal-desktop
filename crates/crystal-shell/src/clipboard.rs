@@ -146,15 +146,14 @@ fn item_card(item: &ClipboardItem, selected: bool) -> Node<Msg> {
     if item.pinned {
         pin = pin.active(true);
     }
-    let actions = Node::row(
-        Row::new(vec![
-            Node::icon_button(pin).on_click(Msg::ClipboardPin(item.id, !item.pinned)),
-            Node::icon_button(IconButton::new(IconName::TrashCan, "Delete").with_size(28.0))
-                .on_click(Msg::ClipboardDelete(item.id)),
-        ])
-        .with_gap(2.0)
-        .with_align(Align::Center),
-    );
+    let actions = Row::new(vec![
+        Node::icon_button(pin).on_click(Msg::ClipboardPin(item.id, !item.pinned)),
+        Node::icon_button(IconButton::new(IconName::TrashCan, "Delete").with_size(28.0))
+            .on_click(Msg::ClipboardDelete(item.id)),
+    ])
+    .with_gap(2.0)
+    .with_align(Align::Center)
+    .node();
     let label = Node::label(
         Label::new(preview_text(&item.text))
             .with_style(TextStyle::body().with_wrap(TextWrap::Word))
@@ -167,22 +166,20 @@ fn item_card(item: &ClipboardItem, selected: bool) -> Node<Msg> {
         (Kind::Text, _) => None,
     };
     let text = match lead {
-        Some(lead) => Node::row(
-            Row::new(vec![lead, label.grow(1.0)])
-                .with_gap(10.0)
-                .with_align(Align::Center),
-        ),
+        Some(lead) => Row::new(vec![lead, label.grow(1.0)])
+            .with_gap(10.0)
+            .with_align(Align::Center)
+            .node(),
         None => label,
     }
     .grow(1.0);
     Node::panel_box(
         PanelBox::new(
-            Node::row(
-                Row::new(vec![text, actions])
-                    .with_gap(8.0)
-                    .with_align(Align::Start),
-            )
-            .fill_width(),
+            Row::new(vec![text, actions])
+                .with_gap(8.0)
+                .with_align(Align::Start)
+                .node()
+                .fill_width(),
         )
         .with_background(ColorToken::WindowPanel)
         .with_border(if selected {
@@ -232,7 +229,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .grow(1.0),
         );
     } else {
-        header_children.push(Node::column(Column::new(Vec::new())).grow(1.0));
+        header_children.push(Node::column(Vec::new()).grow(1.0));
     }
     let clear = if state.has_unpinned() {
         Button::new("Clear all").on_click(Msg::ClipboardClear)
@@ -241,12 +238,11 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     };
     header_children.push(Node::button(clear));
 
-    let header = Node::row(
-        Row::new(header_children)
-            .with_gap(8.0)
-            .with_align(Align::Center),
-    )
-    .fill_width();
+    let header = Row::new(header_children)
+        .with_gap(8.0)
+        .with_align(Align::Center)
+        .node()
+        .fill_width();
 
     let body = if state.items.is_empty() {
         empty_state_with_hint(
@@ -261,7 +257,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .enumerate()
             .map(|(idx, item)| item_card(item, idx == state.selected))
             .collect();
-        let list = Node::column(Column::new(cards).with_gap(8.0)).fill_width();
+        let list = Column::new(cards).with_gap(8.0).node().fill_width();
         let mut scroll = Node::scroll(Scroll::vertical(list)).fill_width();
         scroll.layout.max_height = Some(MAX_LIST_HEIGHT);
         scroll
@@ -273,9 +269,12 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .with_style(TextStyle::note()),
     );
 
-    let content = Node::column(Column::new(vec![header, body, footer]).with_gap(12.0)).fill_width();
+    let content = Column::new(vec![header, body, footer])
+        .with_gap(12.0)
+        .node()
+        .fill_width();
 
-    Node::column(Column::new(vec![popover(content, 14.0).fill_width()]))
+    Node::column(vec![popover(content, 14.0).fill_width()])
         .padding(Insets::new(
             SHADOW_TOP as f32,
             SHADOW_SIDE as f32,

@@ -748,19 +748,17 @@ fn section(title: &str) -> Node<Msg> {
 }
 
 fn line(left: String, right: String) -> Node<Msg> {
-    Node::row(
-        Row::new(vec![
-            Node::label(Label::new(left).with_style(TextStyle::body().with_ellipsis(true)))
-                .grow(1.0),
-            Node::label(
-                Label::new(right)
-                    .with_style(TextStyle::small().with_tabular(true))
-                    .secondary(),
-            ),
-        ])
-        .with_gap(8.0)
-        .with_align(Align::Center),
-    )
+    Row::new(vec![
+        Node::label(Label::new(left).with_style(TextStyle::body().with_ellipsis(true))).grow(1.0),
+        Node::label(
+            Label::new(right)
+                .with_style(TextStyle::small().with_tabular(true))
+                .secondary(),
+        ),
+    ])
+    .with_gap(8.0)
+    .with_align(Align::Center)
+    .node()
     .fill_width()
 }
 
@@ -854,19 +852,18 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
             None => "Not available".to_owned(),
         };
         rows.push(
-            Node::row(
-                Row::new(vec![
-                    Node::icon(
-                        Icon::new(IconName::Sun)
-                            .with_size(14.0)
-                            .with_box_size(16.0)
-                            .with_color(ColorToken::Text2),
-                    ),
-                    Node::label(Label::new(text).with_style(TextStyle::body())),
-                ])
-                .with_gap(8.0)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                Node::icon(
+                    Icon::new(IconName::Sun)
+                        .with_size(14.0)
+                        .with_box_size(16.0)
+                        .with_color(ColorToken::Text2),
+                ),
+                Node::label(Label::new(text).with_style(TextStyle::body())),
+            ])
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
         );
     }
@@ -900,13 +897,12 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
             .collect(),
     };
     rows.push(
-        Node::row(
-            Row::new(timer_row)
-                .with_gap(6.0)
-                .with_align(Align::Center)
-                .with_justify(Justify::Start),
-        )
-        .fill_width(),
+        Row::new(timer_row)
+            .with_gap(6.0)
+            .with_align(Align::Center)
+            .with_justify(Justify::Start)
+            .node()
+            .fill_width(),
     );
 
     rows.push(section("Alarm"));
@@ -914,38 +910,36 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
     let alarm_time = parse_alarm(config.preference("alarm_time", "07:00")).unwrap_or((7, 0));
     let alarm_text = clock_text(i64::from(alarm_time.0 * 3600 + alarm_time.1 * 60), 0, h24);
     rows.push(
-        Node::row(
-            Row::new(vec![
-                pill_button(None, "−15", false, Msg::Alarm(Some(-15))),
-                Node::label(
-                    Label::new(alarm_text).with_style(
-                        TextStyle::body()
-                            .with_size(15.0)
-                            .with_weight(FontWeight::Semibold)
-                            .with_tabular(true),
-                    ),
+        Row::new(vec![
+            pill_button(None, "−15", false, Msg::Alarm(Some(-15))),
+            Node::label(
+                Label::new(alarm_text).with_style(
+                    TextStyle::body()
+                        .with_size(15.0)
+                        .with_weight(FontWeight::Semibold)
+                        .with_tabular(true),
                 ),
-                pill_button(None, "+15", false, Msg::Alarm(Some(15))),
-                Node::column(Column::new(Vec::new())).grow(1.0),
-                pill_button(
-                    Some(IconName::Bell),
-                    if alarm_on { "On" } else { "Off" },
-                    alarm_on,
-                    Msg::Alarm(None),
-                ),
-            ])
-            .with_gap(8.0)
-            .with_align(Align::Center),
-        )
+            ),
+            pill_button(None, "+15", false, Msg::Alarm(Some(15))),
+            Node::column(Vec::new()).grow(1.0),
+            pill_button(
+                Some(IconName::Bell),
+                if alarm_on { "On" } else { "Off" },
+                alarm_on,
+                Msg::Alarm(None),
+            ),
+        ])
+        .with_gap(8.0)
+        .with_align(Align::Center)
+        .node()
         .fill_width(),
     );
 
-    Node::column(
-        Column::new(rows)
-            .with_gap(8.0)
-            .with_padding(Insets::xy(4.0, 0.0)),
-    )
-    .fill_width()
+    Column::new(rows)
+        .with_gap(8.0)
+        .with_padding(Insets::xy(4.0, 0.0))
+        .node()
+        .fill_width()
 }
 
 #[cfg(test)]

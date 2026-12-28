@@ -375,30 +375,26 @@ fn caption(text: String) -> Node<Msg> {
 }
 
 fn meter(icon: IconName, title: &str, value: String, fraction: f32, detail: String) -> Node<Msg> {
-    Node::column(
-        Column::new(vec![
-            Node::row(
-                Row::new(vec![
-                    Node::icon(
-                        Icon::new(icon)
-                            .with_size(14.0)
-                            .with_box_size(16.0)
-                            .with_color(ColorToken::Text2),
-                    ),
-                    Node::label(Label::new(title).with_style(TextStyle::label())).grow(1.0),
-                    Node::label(
-                        Label::new(value).with_style(TextStyle::label().with_tabular(true)),
-                    ),
-                ])
-                .with_gap(8.0)
-                .with_align(Align::Center),
-            )
-            .fill_width(),
-            usage_bar(fraction),
-            caption(detail),
+    Column::new(vec![
+        Row::new(vec![
+            Node::icon(
+                Icon::new(icon)
+                    .with_size(14.0)
+                    .with_box_size(16.0)
+                    .with_color(ColorToken::Text2),
+            ),
+            Node::label(Label::new(title).with_style(TextStyle::label())).grow(1.0),
+            Node::label(Label::new(value).with_style(TextStyle::label().with_tabular(true))),
         ])
-        .with_gap(6.0),
-    )
+        .with_gap(8.0)
+        .with_align(Align::Center)
+        .node()
+        .fill_width(),
+        usage_bar(fraction),
+        caption(detail),
+    ])
+    .with_gap(6.0)
+    .node()
     .fill_width()
 }
 
@@ -415,17 +411,16 @@ fn app_row(app: &AppUsage) -> Node<Msg> {
                 .with_color(color),
         )
     };
-    Node::row(
-        Row::new(vec![
-            leading,
-            Node::label(Label::new(&app.name).with_style(TextStyle::body().with_ellipsis(true)))
-                .grow(1.0),
-            caption(format_tenths_percent(app.cpu_tenths)).width_px(46.0),
-            caption(size_text(app.memory_kib)).width_px(64.0),
-        ])
-        .with_gap(10.0)
-        .with_align(Align::Center),
-    )
+    Row::new(vec![
+        leading,
+        Node::label(Label::new(&app.name).with_style(TextStyle::body().with_ellipsis(true)))
+            .grow(1.0),
+        caption(format_tenths_percent(app.cpu_tenths)).width_px(46.0),
+        caption(size_text(app.memory_kib)).width_px(64.0),
+    ])
+    .with_gap(10.0)
+    .with_align(Align::Center)
+    .node()
     .fill_width()
 }
 
@@ -466,15 +461,15 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     ];
     children.extend(usage.apps.iter().map(app_row));
     children.push(caption("Updates every 2 seconds".into()));
-    let content = Node::column(Column::new(children).with_gap(12.0));
-    Node::column(
-        Column::new(vec![popover(content, 16.0).fill_width()]).with_padding(Insets::new(
+    let content = Column::new(children).with_gap(12.0).node();
+    Column::new(vec![popover(content, 16.0).fill_width()])
+        .with_padding(Insets::new(
             SHADOW_TOP as f32,
             SHADOW_SIDE as f32,
             SHADOW_BOTTOM as f32,
             SHADOW_SIDE as f32,
-        )),
-    )
+        ))
+        .node()
 }
 
 #[cfg(test)]
