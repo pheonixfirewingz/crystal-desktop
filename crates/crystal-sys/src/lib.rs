@@ -1383,6 +1383,11 @@ pub mod process {
 
     /// Inspects `pid` to discover its launch origin (AppImage, Flatpak, or
     /// executable path). Returns an empty [`ProcessOrigin`] when unavailable.
+    ///
+    /// `appimage`, `appdir` and `flatpak_id` come from the process's own
+    /// environment, which it controls: use them only for presentation
+    /// (taskbar grouping, icons), never to grant anything. A spoof then only
+    /// mis-groups. Only `executable` is checked against `/proc/<pid>/exe`.
     pub fn launch_origin(pid: u32) -> ProcessOrigin {
         crate::platform::process::launch_origin(pid)
     }
@@ -1910,7 +1915,8 @@ pub mod input {
     pub struct InputConfig {
         /// Wheel and two-finger scrolling move content with the fingers.
         pub natural_scroll: bool,
-        /// Two-finger touchpad scrolling gesture (off by default).
+        /// Two-finger touchpad scrolling gesture (off by default; touchpads
+        /// that offer edge scrolling scroll along their edge instead).
         pub two_finger_scroll: bool,
         /// Tap-to-click (on by default).
         pub tap_to_click: bool,

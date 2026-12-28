@@ -125,7 +125,8 @@ crystal_install_unlock_pam() {
 }
 
 # Installs the Crystal portal backend (`xdg-desktop-portal-crystal` and
-# `crystal-capture`) and power/backlight udev rules. With $1 = 0 (crystal-greeter
+# `crystal-capture`) and power/backlight udev rules. Callers pass 0 whenever
+# crystal-greeter is (or is about to be) the enabled display manager. With $1 = 0 (crystal-greeter
 # is the display manager), input devices get no seat ACL: the greeter's root
 # worker hands the compositor its devices and revokes them on a VT switch, so
 # no other process of the user can read the keyboard. With $1 = 1 (another
@@ -261,6 +262,12 @@ crystal_finish_install() {
         crystal_install_wayland_session "$HOME/.local/bin/crystal-session"
         crystal_install_admin_helper "$target"
         crystal_install_unlock_pam
-        crystal_install_system_extras
+        # Never re-add the seat ACL while crystal-greeter is the display
+        # manager: it would let every process of the user read the keyboard.
+        if systemctl is-enabled --quiet crystal-greeter.service 2>/dev/null; then
+            crystal_install_system_extras 0
+        else
+            crystal_install_system_extras 1
+        fi
     fi
 }
