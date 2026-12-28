@@ -198,14 +198,10 @@ fn split_device(device: u32) -> (u32, u32) {
 mod tests {
     #[test]
     fn splits_kernel_device_numbers() {
+        const { assert!(std::mem::size_of::<super::VtMode>() == 8) };
         // tty2 is 4:2; /dev/pts/3 is 136:3; a large minor uses the high bits.
         assert_eq!(super::split_device(0x0402), (4, 2));
         assert_eq!(super::split_device(0x8803), (136, 3));
         assert_eq!(super::split_device(0x0010_0401), (4, 0x101));
-    }
-
-    #[test]
-    fn vt_mode_matches_the_kernel_layout() {
-        assert_eq!(std::mem::size_of::<super::VtMode>(), 8);
     }
 }

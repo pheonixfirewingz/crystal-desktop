@@ -262,6 +262,12 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(by_name("a\0b").is_err());
+        let root_group = group("root").unwrap();
+        assert_eq!(root_group.gid, 0);
+        assert_eq!(
+            group("no-such-group-crystal").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -271,15 +277,5 @@ mod tests {
         assert!(roots[0].groups.contains(&0));
         assert!(list(&mut |_| true, 0).is_empty());
         assert!(list(&mut |_| true, 2).len() <= 2);
-    }
-
-    #[test]
-    fn looks_up_groups() {
-        let root = group("root").unwrap();
-        assert_eq!(root.gid, 0);
-        assert_eq!(
-            group("no-such-group-crystal").unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
     }
 }

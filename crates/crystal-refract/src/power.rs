@@ -262,14 +262,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_the_sleep_dropin() {
+    fn offers_only_what_the_machine_can_do() {
         let sleep = "# Written by Crystal Refract\n[Sleep]\nHibernateDelaySec=2h\n";
         assert_eq!(parse_delay(sleep).as_deref(), Some("2h"));
         assert_eq!(parse_delay("HibernateDelaySec=7d\n"), None);
-    }
 
-    #[test]
-    fn offers_only_what_the_machine_can_do() {
         let policy = Policy {
             lid_battery: LidAction::Suspend,
             lid_plugged: LidAction::Lock,

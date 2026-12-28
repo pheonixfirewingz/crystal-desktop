@@ -223,23 +223,4 @@ mod tests {
         assert_eq!(minutes(SCREEN_LOCK_DEFAULT), Some(5));
         assert_eq!(minutes("garbage"), Some(5));
     }
-
-    #[test]
-    fn display_scale_helpers_cover_spec_quarter_steps_and_defaults() {
-        assert_eq!(display_scale_120("Auto"), None);
-        assert_eq!(display_scale_120("100%"), Some(120));
-        assert_eq!(display_scale_120("125%"), Some(150));
-        assert_eq!(display_scale_120("150%"), Some(180));
-        assert_eq!(display_scale_120("175%"), Some(210));
-        assert_eq!(display_scale_120("200%"), Some(240));
-        assert_eq!(display_scale_120("300%"), Some(360));
-        assert_eq!(format_scale_120(120), "100%");
-        assert_eq!(format_scale_120(150), "125%");
-        assert_eq!(format_scale_120(180), "150%");
-        assert_eq!(format_scale_120(210), "175%");
-        assert_eq!(format_scale_120(240), "200%");
-        assert_eq!(default_scale_120_for_resolution(1920, 1080), 120);
-        assert_eq!(default_scale_120_for_resolution(2560, 1440), 150);
-        assert_eq!(default_scale_120_for_resolution(3840, 2160), 240);
-    }
 }

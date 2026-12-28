@@ -184,6 +184,15 @@ mod tests {
                 PathBuf::from("/var/log/test.log"),
             ]
         );
+
+        let path = Path::new("/tmp/My Notes/caf\u{00e9}~.txt");
+        assert_eq!(file_uri(path), "file:///tmp/My%20Notes/caf%C3%A9~.txt");
+        assert_eq!(
+            percent_decode(&percent_encode_path(path)).unwrap(),
+            path.as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(percent_decode("a%2"), None);
+        assert_eq!(percent_decode("a%zz"), None);
     }
 
     #[test]
@@ -199,17 +208,5 @@ mod tests {
         assert_eq!(shell_quote("a=b@c"), "a=b@c");
         assert_eq!(shell_quote(""), "''");
         assert_eq!(shell_quote("$HOME"), "'$HOME'");
-    }
-
-    #[test]
-    fn percent_escapes_round_trip_and_bad_ones_are_refused() {
-        let path = Path::new("/tmp/My Notes/caf\u{00e9}~.txt");
-        assert_eq!(file_uri(path), "file:///tmp/My%20Notes/caf%C3%A9~.txt");
-        assert_eq!(
-            percent_decode(&percent_encode_path(path)).unwrap(),
-            path.as_os_str().as_encoded_bytes()
-        );
-        assert_eq!(percent_decode("a%2"), None);
-        assert_eq!(percent_decode("a%zz"), None);
     }
 }

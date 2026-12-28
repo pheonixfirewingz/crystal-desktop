@@ -427,10 +427,8 @@ mod tests {
             None
         );
         assert!(s.pixels().iter().all(|&p| p == tokens.window));
-    }
 
-    #[test]
-    fn overlay_scrollbar_snaps_without_fade_when_motion_disabled() {
+        // With motion disabled, the scrollbar snaps visible and hidden without fading.
         let font = SoftwareFont::from_bytes(minimal_ttf()).unwrap();
         let mut s: HeadlessSurface<Msg> = HeadlessSurface::new(120, 100, Scale::ONE, font);
         s.surface.motion_policy = MotionPolicy {

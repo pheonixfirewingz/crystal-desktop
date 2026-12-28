@@ -709,10 +709,8 @@ mod tests {
         assert_eq!(pick_side(0.51, Some(Side::Dim)), Side::Dim);
         assert_eq!(pick_side(0.55, Some(Side::Dim)), Side::Dim);
         assert_eq!(pick_side(0.551, Some(Side::Dim)), Side::Bright);
-    }
 
-    #[test]
-    fn middle_factor_matches_spec_formulas() {
+        // Middle factor ramps linearly between the extremes and 0.50.
         assert!((middle_factor(Side::Bright, 0.85) - 0.0).abs() < 1e-6);
         assert!((middle_factor(Side::Bright, 0.90) - 0.0).abs() < 1e-6);
         assert!((middle_factor(Side::Bright, 0.50) - 1.0).abs() < 1e-6);
@@ -781,10 +779,16 @@ mod tests {
         assert_eq!(dim.ok, 0xff3a_d07a);
         assert_eq!(dim.warn, 0xffff_ad33);
         assert_eq!(dim.error, 0xffff_5c50);
-    }
 
-    #[test]
-    fn tint_tables_at_k_one_match_spec() {
+        // Backdrop brightness and card/reading shades at extremes (k = 0).
+        assert!((bright.backdrop_luma - 0.9415).abs() < 0.002);
+        assert_eq!(bright.window_panel, rgba(0xf4_f7fe, 219));
+        assert_eq!(bright.window_read, rgba(0xf7_faff, 235));
+        assert!((dim.backdrop_luma - 0.1100).abs() < 0.002);
+        assert_eq!(dim.window_panel, rgba(0x28_2b32, 219));
+        assert_eq!(dim.window_read, rgba(0x14_171e, 235));
+
+        // Tint tables at k = 1.
         let bright_mid = Tokens::derive(0.50, Some(Side::Bright), None, true);
         assert!((bright_mid.k - 1.0).abs() < 1e-6);
         assert_eq!(bright_mid.glass, rgba(0xec_f1fa, 153));
@@ -798,29 +802,6 @@ mod tests {
         assert_eq!(dim_mid.glass_hi, rgba(0x50_5464, 140));
         assert_eq!(dim_mid.window_glass, rgba(0x2e_303a, 168));
         assert_eq!(dim_mid.window_page, rgba(0x28_2a32, 69));
-    }
-
-    #[test]
-    fn backdrop_brightness_and_card_reading_shades_match_spec() {
-        // Bright at L = 0.90 (k = 0):
-        // win_luma = lum([246,247,250]) = 0.9681, over(0.50, 0.90) = 0.9340
-        // page_luma = lum([250,251,253]) = 0.9840, B = over(0.15, 0.9340) = 0.9415
-        let bright = Tokens::derive(0.90, None, None, true);
-        assert!((bright.backdrop_luma - 0.9415).abs() < 0.002);
-        // cardL = min(0.97, B + 0.10) = 0.97 -> x = 247 -> [244, 247, 254], alpha 0.86 (219)
-        assert_eq!(bright.window_panel, rgba(0xf4_f7fe, 219));
-        // readL = min(0.98, B + 0.14) = 0.98 -> x = 250 -> [247, 250, 255], alpha 0.92 (235)
-        assert_eq!(bright.window_read, rgba(0xf7_faff, 235));
-
-        // Dim at L = 0.12 (k = 0):
-        // win_luma = lum([26,27,34]) = 0.1072, over(0.52, 0.12) = 0.1133
-        // page_luma = lum([22,23,29]) = 0.0913, B = over(0.15, 0.1133) = 0.1100
-        let dim = Tokens::derive(0.12, None, None, true);
-        assert!((dim.backdrop_luma - 0.1100).abs() < 0.002);
-        // cardL = clamp(B + 0.06, 0.14, 0.36) = 0.1700 -> x = 43 -> [40, 43, 50], alpha 0.86 (219)
-        assert_eq!(dim.window_panel, rgba(0x28_2b32, 219));
-        // readL = clamp(B - 0.02, 0.08, 0.20) = 0.0900 -> x = 23 -> [20, 23, 30], alpha 0.92 (235)
-        assert_eq!(dim.window_read, rgba(0x14_171e, 235));
     }
 
     #[test]

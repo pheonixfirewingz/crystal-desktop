@@ -387,6 +387,13 @@ mod tests {
             )
             .is_none()
         );
+        // `%f` inside an argument expands (to nothing without a target)
+        // instead of dropping the argument.
+        let inline_code = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=T\nExec=viewer --open=%f 'two words'\n",
+        )
+        .unwrap();
+        assert_eq!(inline_code.command, ["viewer", "--open=", "two words"]);
     }
 
     #[test]
@@ -408,17 +415,6 @@ mod tests {
         let ids: Vec<_> = files.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "kde4-foo", "kde4-sub-bar"]);
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn exec_keeps_codes_inside_arguments_and_single_quotes_like_glib() {
-        // `%f` inside an argument expands (to nothing without a target)
-        // instead of dropping the argument.
-        let app = parse_desktop_entry(
-            "[Desktop Entry]\nType=Application\nName=T\nExec=viewer --open=%f 'two words'\n",
-        )
-        .unwrap();
-        assert_eq!(app.command, ["viewer", "--open=", "two words"]);
     }
 
     #[test]

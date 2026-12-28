@@ -458,21 +458,17 @@ mod tests {
     }
 
     #[test]
-    fn off_night_light_never_warms_or_wakes() {
-        let night = NightLight::from_config(&config(&[]));
-        assert!(!night.enabled);
-        let state = night.evaluate(&at(23, 0), 0);
+    fn custom_schedules_wrap_midnight_and_report_the_next_change() {
+        let off = NightLight::from_config(&config(&[]));
+        assert!(!off.enabled);
         assert_eq!(
-            state,
+            off.evaluate(&at(23, 0), 0),
             NightState {
                 kelvin: None,
                 next_change: None
             }
         );
-    }
 
-    #[test]
-    fn custom_schedules_wrap_midnight_and_report_the_next_change() {
         let night = NightLight::from_config(&config(&[
             ("night_light", "on"),
             ("night_light_schedule", "Custom"),
@@ -491,18 +487,17 @@ mod tests {
         assert_eq!(dawn.kelvin, Some(2000));
         assert_eq!(dawn.next_change, Some(Duration::from_secs(60)));
         assert_eq!(night.evaluate(&at(6, 0), 0).kelvin, None);
-    }
 
-    #[test]
-    fn manual_night_light_is_always_on_without_a_timer() {
-        let night = NightLight::from_config(&config(&[
+        let manual = NightLight::from_config(&config(&[
             ("night_light", "on"),
             ("night_light_schedule", "Manual"),
         ]));
-        let state = night.evaluate(&at(12, 0), 0);
-        assert_eq!(state.kelvin, Some(night.kelvin()));
+        let state = manual.evaluate(&at(12, 0), 0);
+        assert_eq!(state.kelvin, Some(manual.kelvin()));
         assert_eq!(state.next_change, None);
-        assert!((NIGHT_LIGHT_WARMEST_KELVIN..NIGHT_LIGHT_COOLEST_KELVIN).contains(&night.kelvin()));
+        assert!(
+            (NIGHT_LIGHT_WARMEST_KELVIN..NIGHT_LIGHT_COOLEST_KELVIN).contains(&manual.kelvin())
+        );
     }
 
     #[test]
@@ -540,6 +535,11 @@ mod tests {
     fn locations_pick_the_nearest_zone() {
         let table = "# c\nFR,MC\t+4852+00220\tEurope/Paris\nGB,GG\t+513030-0000731\tEurope/London\n\
                      US\t+404251-0740023\tAmerica/New_York\tEastern\n";
+        let (lat, lon) = zone_coordinates(table, "Europe/Paris").unwrap();
+        assert!((lat - 48.866).abs() < 0.01 && (lon - 2.333).abs() < 0.01);
+        let (lat, lon) = zone_coordinates(table, "America/New_York").unwrap();
+        assert!((lat - 40.714).abs() < 0.01 && (lon + 74.006).abs() < 0.01);
+        assert_eq!(zone_coordinates(table, "Etc/UTC"), None);
         // Lyon, Manchester, Boston.
         assert_eq!(
             nearest_zone(table, 45.76, 4.84).as_deref(),
@@ -554,16 +554,6 @@ mod tests {
             Some("America/New_York")
         );
         assert_eq!(nearest_zone("", 0.0, 0.0), None);
-    }
-
-    #[test]
-    fn zone_tables_give_coordinates() {
-        let table = "# comment\nFR,MC\t+4852+00220\tEurope/Paris\nUS\t+404251-0740023\tAmerica/New_York\tEastern\n";
-        let (lat, lon) = zone_coordinates(table, "Europe/Paris").unwrap();
-        assert!((lat - 48.866).abs() < 0.01 && (lon - 2.333).abs() < 0.01);
-        let (lat, lon) = zone_coordinates(table, "America/New_York").unwrap();
-        assert!((lat - 40.714).abs() < 0.01 && (lon + 74.006).abs() < 0.01);
-        assert_eq!(zone_coordinates(table, "Etc/UTC"), None);
     }
 
     #[test]

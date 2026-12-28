@@ -127,12 +127,9 @@ mod tests {
     }
 
     #[test]
-    fn a_still_picture_has_no_playback() {
-        assert!(Playback::new(frames(1), 0, true).is_none());
-    }
-
-    #[test]
     fn frames_wait_for_the_screen_and_loops_end_on_the_last_frame() {
+        assert!(Playback::new(frames(1), 0, true).is_none());
+
         let start = Instant::now();
         let mut playback = Playback::new(frames(2), 1, true).unwrap();
         // Nothing is scheduled until the first frame is shown.

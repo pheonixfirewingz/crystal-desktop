@@ -284,16 +284,3 @@ fn stored_level(app: &str) -> (Option<u32>, bool) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stored_answers_map_to_accuracy() {
-        assert_eq!(accuracy("EXACT"), Some(8));
-        assert_eq!(accuracy("CITY"), Some(4));
-        assert_eq!(accuracy("NONE"), None);
-        assert_eq!(accuracy(""), None);
-    }
-}

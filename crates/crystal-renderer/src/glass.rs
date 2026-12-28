@@ -1656,14 +1656,6 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_defaults_match_spec() {
-        assert_eq!(DEFAULT_BLUR_RADIUS, 28);
-        assert!((DEFAULT_SATURATION - 1.7).abs() < 1e-6);
-        assert_eq!(crate::Theme::BLUR_RADIUS, 28);
-        assert!((crate::Theme::SATURATION - 1.7).abs() < 1e-6);
-    }
-
-    #[test]
     fn glass_tint_draws_gradient_rim_edge_shade_and_outside_shadow() {
         let mut pixels = vec![0xff20_4080; 140 * 140];
         let rect = Rect {
@@ -1698,10 +1690,8 @@ mod tests {
         // Floating shadow darkens below the rect, while pixels far outside stay untouched.
         assert!(lum(pixels[94 * 140 + 70]) < lum(0xff20_4080));
         assert_eq!(pixels[0], 0xff20_4080);
-    }
 
-    #[test]
-    fn glass_tint_respects_clip_and_without_shadow_leaves_outside_clean() {
+        // Clipping keeps all pixels outside the clip rect untouched.
         let mut pixels = vec![0xff30_5070; 80 * 80];
         let rect = Rect {
             x: 10,

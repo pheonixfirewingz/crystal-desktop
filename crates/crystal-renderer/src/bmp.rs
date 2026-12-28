@@ -269,8 +269,8 @@ mod tests {
     }
 
     #[test]
-    fn decodes_bottom_up_24_bit() {
-        // 2×2: bottom row blue, red; top row green, white. Rows pad to 8.
+    fn decodes_24_bit_palette_and_32_bit_bitfields() {
+        // Bottom-up 24-bit 2×2: bottom row blue, red; top row green, white. Rows pad to 8.
         let rows = [
             255, 0, 0, 0, 0, 255, 0, 0, //
             0, 255, 0, 255, 255, 255, 0, 0,
@@ -280,19 +280,14 @@ mod tests {
             image.pixels,
             [0xff00ff00, 0xffffffff, 0xff0000ff, 0xffff0000]
         );
-    }
 
-    #[test]
-    fn decodes_palette_and_top_down() {
+        // Top-down 1-bpp palette, 3 pixels wide: 1 0 1.
         let palette = [0, 0, 0, 0, 255, 255, 255, 0];
-        // 1 bpp, 3 pixels wide: 1 0 1, top-down, one row.
         let rows = [0b1010_0000, 0, 0, 0];
         let image = decode_bmp(&bmp(3, -1, 1, 0, &palette, &rows), 16).unwrap();
         assert_eq!(image.pixels, [0xffffffff, 0xff000000, 0xffffffff]);
-    }
 
-    #[test]
-    fn zero_alpha_32_bit_is_opaque_and_bitfields_premultiply() {
+        // Zero-alpha 32-bit is opaque, and bitfields premultiply.
         let rows = [0x10, 0x20, 0x30, 0x00];
         let image = decode_bmp(&bmp(1, 1, 32, 0, &[], &rows), 16).unwrap();
         assert_eq!(image.pixels, [0xff302010]);

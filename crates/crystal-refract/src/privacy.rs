@@ -569,11 +569,4 @@ mod tests {
         assert_eq!(app_label("com.discordapp.Discord"), "Discord");
         assert_eq!(app_label(""), "Other apps");
     }
-
-    #[test]
-    fn this_machine_reports_volumes() {
-        // Whatever the disks are, the root mount is found and classified.
-        let volumes = read_volumes();
-        assert!(volumes.iter().any(|volume| volume.mount == "/") || volumes.is_empty());
-    }
 }

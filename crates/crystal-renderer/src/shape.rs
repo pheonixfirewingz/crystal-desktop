@@ -646,7 +646,9 @@ mod tests {
     }
 
     #[test]
-    fn icons_draw_inside_their_box() {
+    fn icons_and_resize_pointers_stay_inside_their_bounds() {
+        use icon::CursorShape;
+
         let mut pixels = vec![0u32; 40 * 40];
         let mut canvas = Canvas::new(&mut pixels, 40, 40);
         icon::crystal_logo(&mut canvas, 12, 12, 16, 0xff0a_66e8);
@@ -663,11 +665,7 @@ mod tests {
                 .iter()
                 .all(|(x, y)| (9..34).contains(x) && (9..34).contains(y))
         );
-    }
 
-    #[test]
-    fn resize_pointers_stay_inside_their_bounds() {
-        use icon::CursorShape;
         for shape in [
             CursorShape::Arrow,
             CursorShape::ResizeHorizontal,

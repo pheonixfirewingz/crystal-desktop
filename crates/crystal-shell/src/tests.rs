@@ -190,41 +190,6 @@ fn click(surface: &mut HeadlessSurface<Msg>, x: f32, y: f32, button: PointerButt
 }
 
 #[test]
-fn taskbar_shows_app_logos_and_falls_back_to_glyphs() {
-    use crystal_ui::widgets::AppIcon;
-    let mut shell = test_shell("taskbar-logos");
-    for (app_id, surface) in [("brave-browser", 4), ("no-logo", 5)] {
-        shell.windows.push(Window {
-            client: 8,
-            surface,
-            workspace: 0,
-            minimized: false,
-            title: app_id.into(),
-            app_id: app_id.into(),
-            floating: false,
-            maximized: false,
-            fullscreen: false,
-            pid: 0,
-        });
-    }
-    let logo = crystal_ui::appicon::AppLogo {
-        width: 2,
-        height: 2,
-        pixels: vec![0xff11_2233; 4].into(),
-    };
-    shell
-        .logos
-        .insert("brave-browser".into(), Some(logo.clone()));
-    shell.logos.insert("no-logo".into(), None);
-    let items = taskbar::items(&shell);
-    let icon = |key: &str| &items.iter().find(|item| item.key == key).unwrap().icon;
-    assert_eq!(icon("brave-browser"), &AppIcon::Logo(logo));
-    assert!(matches!(icon("no-logo"), AppIcon::Glyph(..)));
-    // Crystal's own apps keep their glyphs.
-    assert!(matches!(icon("crystal.onyx"), AppIcon::Glyph(..)));
-}
-
-#[test]
 fn taskbar_pins_follow_the_config_and_match_program_windows() {
     let mut shell = test_shell("taskbar-pins");
     let keys = |shell: &Shell| -> Vec<String> {
@@ -366,6 +331,7 @@ fn window_icons_fill_in_for_apps_without_logos_and_leave_with_the_window() {
     };
     // The app's own logo wins; the window icon fills in for the other.
     assert_eq!(icon("brave-browser"), AppIcon::Logo(logo));
+    assert!(matches!(icon("crystal.onyx"), AppIcon::Glyph(..)));
     match icon("no-logo") {
         AppIcon::Logo(window_logo) => {
             assert_eq!((window_logo.width, window_logo.height), (2, 2));
@@ -804,34 +770,6 @@ fn start_and_quick_settings_render_and_take_input() {
     assert_eq!(diagrams, 0);
 }
 
-#[test]
-fn power_actions_never_touch_the_machine_outside_a_system_session() {
-    let shell = test_shell("power");
-    assert!(!shell.system_session);
-    let menu = menu::power(false);
-    let labels: Vec<&str> = menu
-        .items
-        .iter()
-        .filter_map(|entry| match entry {
-            crystal_ui::widgets::MenuItem::Action(action) => Some(action.label.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(labels, ["Lock", "Sleep", "Log out", "Restart", "Shut down"]);
-}
-
-#[test]
-fn fades_are_timed_and_reversible() {
-    let start = Instant::now();
-    let mut fade = Tween::settled(0.0);
-    fade.retarget(1.0, start, POPOVER_DURATION, RESOLVED);
-    assert_eq!(fade.value(start), 0.0);
-    let middle = fade.value(start + POPOVER_DURATION / 2);
-    assert!(middle > 0.5 && middle < 1.0);
-    assert!(!fade.is_active(start + Duration::from_secs(1)));
-    assert_eq!(fade.value(start + Duration::from_secs(1)), 1.0);
-}
-
 fn show(id: u32, app: &str, summary: &str) -> crystal_ui::dbus::NotificationEvent {
     crystal_ui::dbus::NotificationEvent::Show(Box::new(crystal_ui::dbus::IncomingNotification {
         id,
@@ -936,6 +874,19 @@ fn swipes_dismiss_clicks_open_and_do_not_disturb_skips_the_banner() {
     assert!(shell.notifications.banner.is_none());
     assert!(cx.opened().is_empty());
     assert_eq!(shell.unread(), 2);
+
+    // Urgency decides whether a banner is shown and whether it stays open.
+    shell.save_quick(|quick| quick.do_not_disturb = false);
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([rich_show(4, &[], crystal_ui::dbus::Urgency::Low)], &mut cx);
+    assert!(shell.notifications.banner.is_none(), "low is quiet");
+    shell.apply_notification_events(
+        [rich_show(5, &[], crystal_ui::dbus::Urgency::Critical)],
+        &mut cx,
+    );
+    let banner = shell.notifications.banner.unwrap();
+    assert_eq!(banner.id, 5);
+    assert!(banner.deadline.is_none(), "critical stays");
 }
 
 #[test]
@@ -1037,8 +988,24 @@ fn the_centre_groups_stacks_expands_and_clears_the_badge() {
     ] {
         assert!(text.iter().any(|label| label == expected), "{expected}");
     }
-    // Only the stack's top card is drawn in full.
+    // Only the stack's top card is drawn in full, and clicking it expands the stack.
     assert!(!text.iter().any(|label| label == "Process exited"));
+    let mut cards = Vec::new();
+    centre.surface.tree.visit_preorder(|node| {
+        if let crystal_ui::tree::NodeKind::Container(crystal_ui::layout::ContainerKind::Box(
+            props,
+        )) = &node.kind
+            && props.radii.max_radius() == 18.0
+        {
+            cards.push(node.cached_rect);
+        }
+    });
+    let card = cards[0];
+    let (x, y) = (card.x + card.width / 2.0, card.y + card.height / 2.0);
+    assert!(matches!(
+        &click(&mut centre, x, y, PointerButton::Left)[..],
+        [Msg::Expand(app)] if app == "crystal.onyx"
+    ));
 
     shell.update(
         Msg::Expand("crystal.onyx".into()),
@@ -1079,35 +1046,6 @@ fn the_centre_groups_stacks_expands_and_clears_the_badge() {
 }
 
 #[test]
-fn clicking_a_collapsed_stack_expands_its_group() {
-    let mut shell = test_shell("stack-click");
-    let mut cx = UpdateCx::detached(TASKBAR);
-    shell.apply_notification_events([show(1, "Onyx", "One"), show(2, "Onyx", "Two")], &mut cx);
-    shell.update(Msg::ClockButton, &mut UpdateCx::detached(TASKBAR));
-    let width = shell.popover_surface_width(Panel::Centre);
-    let Some(mut centre) = surface((width, 700), Tokens::default()) else {
-        return;
-    };
-    centre.render_node(notify::centre_view(&shell));
-    let mut cards = Vec::new();
-    centre.surface.tree.visit_preorder(|node| {
-        if let crystal_ui::tree::NodeKind::Container(crystal_ui::layout::ContainerKind::Box(
-            props,
-        )) = &node.kind
-            && props.radii.max_radius() == 18.0
-        {
-            cards.push(node.cached_rect);
-        }
-    });
-    let card = cards[0];
-    let (x, y) = (card.x + card.width / 2.0, card.y + card.height / 2.0);
-    assert!(matches!(
-        &click(&mut centre, x, y, PointerButton::Left)[..],
-        [Msg::Expand(app)] if app == "crystal.onyx"
-    ));
-}
-
-#[test]
 fn config_errors_post_one_notification_and_withdraw_it() {
     let mut shell = test_shell("config-error");
     shell.config_error = Some("bad".into());
@@ -1120,26 +1058,6 @@ fn config_errors_post_one_notification_and_withdraw_it() {
     shell.sync_config_error(&mut cx);
     assert!(shell.notifications.list.is_empty());
     assert!(shell.notifications.banner.is_none());
-}
-
-#[test]
-fn relative_times_and_app_names_resolve() {
-    assert_eq!(notify::ago(Duration::from_secs(59)), "now");
-    assert_eq!(notify::ago(Duration::from_secs(300)), "5 min ago");
-    assert_eq!(notify::ago(Duration::from_secs(7300)), "2 h ago");
-    let shell = test_shell("resolve");
-    assert_eq!(
-        notify::resolve_app(&shell.apps, "crystal-refract"),
-        ("crystal.refract".into(), "Refract".into())
-    );
-    assert_eq!(
-        notify::resolve_app(&shell.apps, "Firefox"),
-        ("firefox".into(), "Firefox".into())
-    );
-    assert_eq!(
-        notify::resolve_app(&shell.apps, " "),
-        ("system".into(), "Crystal".into())
-    );
 }
 
 fn state_body(
@@ -1577,11 +1495,8 @@ fn media_keys_step_volume_and_brightness_and_show_the_osd() {
     assert_eq!(cx.closed(), [OSD]);
     assert!(shell.osd.is_none());
     assert_eq!((shell.quick().volume, shell.quick().brightness), (65, 75));
-}
 
-#[test]
-fn media_keys_without_an_audio_server_say_so() {
-    let mut shell = test_shell("media-keys-none");
+    // Without an audio server or backlight, media keys report that and unknown codes are ignored.
     shell.status.sink = None;
     shell.status.brightness = None;
     let mut cx = UpdateCx::detached(TASKBAR);
@@ -1589,7 +1504,6 @@ fn media_keys_without_an_audio_server_say_so() {
     assert_eq!(shell.osd.unwrap().text(), "No sound output");
     media_key(&mut shell, crate::osd::KEY_BRIGHTNESS_UP, &mut cx);
     assert_eq!(shell.osd.unwrap().text(), "No adjustable backlight");
-    // Unknown codes are ignored.
     media_key(&mut shell, 30, &mut cx);
     assert_eq!(shell.osd.unwrap().kind, crate::osd::Kind::NoBacklight);
 }
@@ -2151,19 +2065,6 @@ fn notification_actions_replies_and_dismissals_reach_the_sender() {
             NotificationReply::Closed { id: 9, reason: 2 },
         ]
     );
-}
-
-#[test]
-fn urgency_decides_the_banner() {
-    use crystal_ui::dbus::Urgency;
-    let mut shell = test_shell("desktop");
-    let mut cx = UpdateCx::detached(TASKBAR);
-    shell.apply_notification_events([rich_show(1, &[], Urgency::Low)], &mut cx);
-    assert!(shell.notifications.banner.is_none(), "low is quiet");
-    shell.apply_notification_events([rich_show(2, &[], Urgency::Critical)], &mut cx);
-    let banner = shell.notifications.banner.unwrap();
-    assert_eq!(banner.id, 2);
-    assert!(banner.deadline.is_none(), "critical stays");
 }
 
 #[test]

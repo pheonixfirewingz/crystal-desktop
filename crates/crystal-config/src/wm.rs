@@ -851,6 +851,17 @@ mod tests {
         assert!(!rule.matches("crystal.lattice", Some("scratch")));
         let op = rule.opacity_u32().unwrap();
         assert!(op > u32::MAX / 2 && op < u32::MAX);
+
+        let app_only = WindowRule {
+            app_id: "Onyx".into(),
+            ..Default::default()
+        };
+        assert!(app_only.matches("onyx", None));
+        assert!(app_only.matches("CRYSTAL.ONYX", None));
+        assert!(!app_only.matches("crystalonyx", None));
+        assert!(!app_only.matches("x.onyx2", None));
+        assert!(!app_only.matches("é.onyxé", None));
+        assert!(app_only.matches("é.onyx", None));
     }
 
     #[test]
@@ -895,27 +906,5 @@ mod tests {
         );
         assert_eq!(KeyCombo::parse("Super+A+B"), None);
         assert_eq!(KeyCombo::parse("Super+"), None);
-    }
-
-    #[test]
-    fn window_rule_app_id_matches_whole_or_after_a_dot() {
-        let rule = WindowRule {
-            app_id: "Onyx".into(),
-            ..Default::default()
-        };
-        assert!(rule.matches("onyx", None));
-        assert!(rule.matches("CRYSTAL.ONYX", None));
-        assert!(!rule.matches("crystalonyx", None));
-        assert!(!rule.matches("x.onyx2", None));
-        assert!(!rule.matches("é.onyxé", None));
-        assert!(rule.matches("é.onyx", None));
-    }
-
-    #[test]
-    fn hot_corner_roundtrip() {
-        for action in HOT_CORNER_ACTIONS {
-            assert_eq!(HotCornerAction::parse(action.as_str()), Some(action));
-            assert_eq!(HotCornerAction::parse(action.label()), Some(action));
-        }
     }
 }

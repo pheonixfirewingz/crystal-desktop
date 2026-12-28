@@ -351,7 +351,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_viewer_takes_only_the_types_it_reads() {
+    fn reads_handlers_from_desktop_files() {
         let viewer = parse_handler(
             "crystal.opal.desktop",
             "[Desktop Entry]\nName=Opal\nMimeType=image/png;image/jpeg;image/webp;\n",
@@ -362,10 +362,7 @@ mod tests {
             ["image/png", "image/jpeg", "image/webp"]
         );
         assert_eq!(types_for(&ROLES[0], None).len(), ROLES[0].mime_types.len());
-    }
 
-    #[test]
-    fn reads_handlers_from_desktop_files() {
         let handler = parse_handler(
             "org.gnome.Loupe.desktop",
             "[Desktop Entry]\nName=Image Viewer\nName[de]=Bildbetrachter\n\

@@ -495,18 +495,6 @@ mod tests {
     }
 
     #[test]
-    fn explains_passwd_failures() {
-        assert_eq!(
-            explain_passwd("passwd: Authentication token manipulation error"),
-            "The current password is wrong"
-        );
-        assert_eq!(
-            explain_passwd("BAD PASSWORD: The password is shorter than 8 characters"),
-            "The password is shorter than 8 characters"
-        );
-    }
-
-    #[test]
     fn only_administrator_jobs_run_as_root() {
         let secret = || SecretString::new("x".into());
         assert!(

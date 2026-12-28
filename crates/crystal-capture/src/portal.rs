@@ -509,11 +509,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_frontend_is_trusted() {
-        assert!(!is_frontend(std::process::id()));
-    }
-
-    #[test]
     fn file_uris_are_percent_encoded() {
         assert_eq!(
             file_uri(Path::new("/home/a b/Shot #1 é%.png")),

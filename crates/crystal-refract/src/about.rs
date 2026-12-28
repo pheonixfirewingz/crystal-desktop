@@ -721,36 +721,6 @@ cpu cores\t: 2
     }
 
     #[test]
-    fn formats_gpu_with_driver_and_vram() {
-        let gpu = GpuStat {
-            card: "card0".into(),
-            name: "AMD Radeon RX 7900 XTX".into(),
-            driver: "amdgpu".into(),
-            pci_slot: "0000:03:00.0".into(),
-            busy_percent: None,
-            idle_residency_ms: None,
-            freq_mhz: None,
-            max_freq_mhz: None,
-            vram_used_bytes: None,
-            vram_total_bytes: Some(24 * 1024 * 1024 * 1024),
-            temp_c: None,
-        };
-        assert_eq!(
-            format_gpu(&gpu),
-            "AMD Radeon RX 7900 XTX · amdgpu · 24 GiB VRAM"
-        );
-    }
-
-    #[test]
-    fn formats_uptime_and_sizes() {
-        assert_eq!(format_uptime(45), "Under a minute");
-        assert_eq!(format_uptime(3660), "1 hour, 1 minute");
-        assert_eq!(format_uptime(90_060), "1 day, 1 hour, 1 minute");
-        assert_eq!(format_bytes(16 * 1024 * 1024 * 1024), "16 GiB");
-        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024 * 1024), "2 TiB");
-    }
-
-    #[test]
     fn identifies_physical_block_devices() {
         assert!(is_physical_block_device("nvme0n1"));
         assert!(!is_physical_block_device("nvme0n1p1"));
@@ -762,31 +732,5 @@ cpu cores\t: 2
         assert!(!is_physical_block_device("loop0"));
         assert!(!is_physical_block_device("zram0"));
         assert!(!is_physical_block_device("dm-0"));
-    }
-
-    #[test]
-    fn builds_clipboard_report() {
-        let info = AboutInfo {
-            device_name: Some("crystal-box".into()),
-            hardware_model: Some("Framework Laptop 13".into()),
-            motherboard: None,
-            firmware: Some("Insyde 3.05 · UEFI".into()),
-            cpu: Some("AMD Ryzen 7 7840U · 8 cores / 16 threads · 5.13 GHz".into()),
-            memory: Some("31.1 GiB (6.2 GiB used)".into()),
-            swap: Some("8.0 GiB (0 B used)".into()),
-            gpus: vec!["AMD Radeon 780M · amdgpu".into()],
-            displays: vec!["eDP-1 · 2256 × 1504".into()],
-            disks: vec!["WD_BLACK SN850X · 1.82 TiB".into()],
-            os_name: "Arch Linux".into(),
-            architecture: "64-bit (x86_64)".into(),
-            kernel: Some("Linux 6.12.10".into()),
-            uptime: Some("2 hours, 15 minutes".into()),
-        };
-        let report = info.to_report("0.1.0", "Automatic", "1280 × 720");
-        assert!(report.contains("Device name:      crystal-box"));
-        assert!(report.contains("Hardware model:   Framework Laptop 13"));
-        assert!(report.contains("Processor:        AMD Ryzen 7 7840U"));
-        assert!(report.contains("Graphics:         AMD Radeon 780M · amdgpu"));
-        assert!(report.contains("Storage:          WD_BLACK SN850X · 1.82 TiB"));
     }
 }

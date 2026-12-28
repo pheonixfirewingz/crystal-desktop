@@ -568,12 +568,6 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn page_ranges_read_as_the_user_counts() {
-        assert_eq!(pages_label(&[(0, 2), (4, 4)]), "1–3, 5");
-        assert_eq!(pages_label(&[]), "");
-    }
-
-    #[test]
     fn a_stalled_document_stops_on_cancel_and_deadline() {
         let (ours, theirs) = crystal_sys::net::UnixStream::pair().unwrap();
         let cancel = Waker::new().unwrap();
@@ -635,6 +629,8 @@ mod tests {
         assert_eq!(job.orientation, 4);
         assert_eq!(job.media, "na_letter_8.5x11in");
         assert_eq!(job.sides, "two-sided-long-edge");
+        assert_eq!(pages_label(&parsed.page_ranges), "1–3, 5");
+        assert_eq!(pages_label(&[]), "");
     }
 
     #[test]

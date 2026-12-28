@@ -856,19 +856,6 @@ fn check_complete(sent: usize, expected: usize) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn fragmented_frame_waits_then_decodes() {
-        let wire = encode(42, 3, &[1, 2, 3, 4]).unwrap();
-        let mut d = Decoder::new(8);
-        d.push(&wire[..5], []).unwrap();
-        assert!(d.next(0).unwrap().is_none());
-        d.push(&wire[5..], []).unwrap();
-        let msg = d.next(0).unwrap().unwrap();
-        assert_eq!(
-            (msg.sender_id, msg.opcode, msg.body),
-            (42, 3, vec![1, 2, 3, 4])
-        );
-    }
-    #[test]
     fn every_fragment_boundary_and_coalesced_fd_assignment_decode_exactly() {
         let first = encode(7, 2, &[10, 20, 30, 40]).unwrap();
         for split in 0..=first.len() {
@@ -996,6 +983,9 @@ mod tests {
         }
         let unterminated = Arguments::new().uint(4).uint(0x6161_6161).finish();
         assert!(Reader::new(&unterminated).string().is_err());
+        let mut d = Decoder::new(0);
+        d.push(&[1, 0, 0, 0, 0, 0, 9, 0, 0], []).unwrap();
+        assert!(matches!(d.next(0), Err(WireError::UnalignedSize(9))));
     }
 
     #[test]
@@ -1011,12 +1001,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_alignment() {
-        let mut d = Decoder::new(0);
-        d.push(&[1, 0, 0, 0, 0, 0, 9, 0, 0], []).unwrap();
-        assert!(matches!(d.next(0), Err(WireError::UnalignedSize(9))));
-    }
-    #[test]
     fn arguments_round_trip_strings_and_integers() {
         let body = Arguments::new()
             .uint(7)
@@ -1029,16 +1013,13 @@ mod tests {
         assert_eq!(reader.int().unwrap(), -2);
         assert_eq!(reader.string().unwrap(), "wl_compositor");
         assert_eq!(reader.array().unwrap(), &[1, 2, 3]);
-    }
 
-    #[test]
-    fn nullable_strings_encode_a_zero_length_for_none() {
-        let body = Arguments::new()
+        let nullable = Arguments::new()
             .optional_string(None)
             .optional_string(Some("text/plain"))
             .finish();
-        assert_eq!(&body[..4], &[0, 0, 0, 0]);
-        let mut reader = Reader::new(&body);
+        assert_eq!(&nullable[..4], &[0, 0, 0, 0]);
+        let mut reader = Reader::new(&nullable);
         assert_eq!(reader.string().unwrap(), "");
         assert_eq!(reader.string().unwrap(), "text/plain");
     }

@@ -208,10 +208,11 @@ pub fn generate_rust(interfaces: &[Interface]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn reads_protocol_subset_and_fd_metadata() {
-        let xml = r#"<protocol name="x"><interface name="wl_shm" version="1"><request name="create_pool"><arg name="id" type="new_id"/><arg name="fd" type="fd"/></request><event name="format"><arg name="format" type="uint"/></event></interface></protocol>"#;
-        let parsed = parse(xml).unwrap();
+    fn generated_source_shape_is_stable() {
+        let shm_xml = r#"<protocol name="x"><interface name="wl_shm" version="1"><request name="create_pool"><arg name="id" type="new_id"/><arg name="fd" type="fd"/></request><event name="format"><arg name="format" type="uint"/></event></interface></protocol>"#;
+        let parsed = parse(shm_xml).unwrap();
         assert_eq!(
             parsed[0].requests[0],
             Message {
@@ -220,10 +221,7 @@ mod tests {
             }
         );
         assert!(generate_rust(&parsed).contains("REQ_CREATE_POOL"));
-    }
 
-    #[test]
-    fn generated_source_shape_is_stable() {
         let xml = r#"<interface name="a_v1" version="3"><request name="destroy" type="destructor"/><request name="send"><arg name="fd" type="fd"/></request></interface>"#;
         assert_eq!(
             generate_rust(&parse(xml).unwrap()),
@@ -245,10 +243,6 @@ mod tests {
             .map(|m| m.name.clone())
             .collect();
         assert_eq!(names, ["first"]);
-    }
-
-    #[test]
-    fn attributes_match_whole_names_only() {
         assert_eq!(attr(r#"type_name="x" name="y""#, "name"), Some("y"));
         assert_eq!(attr(r#"name="y""#, "name"), Some("y"));
         assert_eq!(attr(r#"type_name="x""#, "name"), None);

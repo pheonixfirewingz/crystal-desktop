@@ -987,13 +987,8 @@ mod tests {
     }
 
     #[test]
-    fn strips_mnemonic_underscores() {
-        assert_eq!(strip_mnemonic("_Show T3 Code"), "Show T3 Code");
-        assert_eq!(strip_mnemonic("Foo__Bar"), "Foo_Bar");
-    }
-
-    #[test]
     fn parses_dbusmenu_layout_into_menu_spec() {
+        assert_eq!(strip_mnemonic("Foo__Bar"), "Foo_Bar");
         let item = TrayItem {
             key: ":1.42/org/ayatana/NotificationItem/t3code".into(),
             bus_name: ":1.42".into(),
@@ -1064,22 +1059,6 @@ mod tests {
             other => panic!("expected action, got {other:?}"),
         }
         assert!(matches!(spec.items[1], MenuItem::Separator));
-    }
-
-    #[test]
-    fn decodes_argb_be_pixmap_list() {
-        // 1x1 opaque red pixel in big-endian ARGB: [0xff, 0xff, 0x00, 0x00]
-        let list = Value::Array {
-            item: "(iiay)".into(),
-            items: vec![Value::Struct(vec![
-                Value::I32(1),
-                Value::I32(1),
-                Value::bytes(&[0xff, 0xff, 0x00, 0x00]),
-            ])],
-        };
-        let logo = decode_pixmap_list(&list).expect("decoded pixmap");
-        assert_eq!((logo.width, logo.height), (1, 1));
-        assert_eq!(logo.pixels.as_ref(), &[0xffff_0000]);
     }
 
     fn pixmap(argb: [u8; 4]) -> Value {

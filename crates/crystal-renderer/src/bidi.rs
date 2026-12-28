@@ -831,27 +831,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ascii_takes_fast_ltr_path() {
+    fn reorders_ascii_rtl_mixed_and_digit_runs() {
+        // ASCII takes the fast LTR path.
         let info = reorder_line("Hello, Crystal 123!", BaseDirection::Auto);
         assert!(!info.is_rtl());
         assert_eq!(info.runs.len(), 1);
         assert_eq!(info.runs[0].start, 0);
         assert_eq!(info.runs[0].end, "Hello, Crystal 123!".len());
         assert!(!info.runs[0].is_rtl());
-    }
 
-    #[test]
-    fn pure_arabic_detects_rtl_paragraph_direction() {
+        // Pure Arabic detects RTL paragraph direction.
         let text = "مرحبا بالعالم";
         let info = reorder_line(text, BaseDirection::Auto);
         assert!(info.is_rtl());
         assert_eq!(info.runs.len(), 1);
         assert!(info.runs[0].is_rtl());
         assert_eq!(&text[info.runs[0].start..info.runs[0].end], text);
-    }
 
-    #[test]
-    fn mixed_ltr_paragraph_with_embedded_arabic_and_numbers() {
+        // Mixed LTR paragraph with embedded Arabic and numbers.
         let text = "Hello مرحبا 123 world";
         let info = reorder_line(text, BaseDirection::Auto);
         assert!(!info.is_rtl());
@@ -860,27 +857,20 @@ mod tests {
             .iter()
             .map(|r| (&text[r.start..r.end], r.is_rtl()))
             .collect();
-        // In LTR base, "Hello " is LTR, "مرحبا" is RTL, "123" is LTR inside RTL or LTR, " world" is LTR.
         assert_eq!(slices[0], ("Hello ", false));
         assert!(slices.iter().any(|&(s, rtl)| s.contains("مرحبا") && rtl));
         assert!(slices.iter().any(|&(s, rtl)| s.contains("123") && !rtl));
         assert!(slices.last().unwrap().0.contains("world"));
-    }
 
-    #[test]
-    fn rtl_paragraph_reorders_latin_runs_visually() {
-        // Logical: Arabic "مرحبا" + " " + Latin "ABC"
-        // Visual (left-to-right): Latin "ABC" on the left, then " ", then Arabic "مرحبا" on the right.
+        // RTL paragraph reorders Latin runs visually.
         let text = "مرحبا ABC";
         let info = reorder_line(text, BaseDirection::Auto);
         assert!(info.is_rtl());
         let visual_texts: Vec<&str> = info.runs.iter().map(|r| &text[r.start..r.end]).collect();
         assert_eq!(visual_texts.first().copied(), Some("ABC"));
         assert!(visual_texts.last().unwrap().contains("مرحبا"));
-    }
 
-    #[test]
-    fn hebrew_with_digits_keeps_digits_ltr() {
+        // Hebrew with digits keeps digits LTR.
         let text = "שלום 42";
         let info = reorder_line(text, BaseDirection::Auto);
         assert!(info.is_rtl());

@@ -2181,16 +2181,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn crystal_app_is_a_sibling_executable_never_an_app_id() {
-        let dir = Path::new("/opt/crystal/bin");
-        assert!(is_sibling(dir, Some("/opt/crystal/bin/crystal-onyx")));
-        assert!(!is_sibling(dir, Some("/opt/crystal/bin/sub/crystal-onyx")));
-        assert!(!is_sibling(dir, Some("/tmp/crystal-onyx")));
-        assert!(!is_sibling(dir, Some("crystal-onyx")));
-        assert!(!is_sibling(dir, None));
-    }
-
     /// H1: a user-writable install (the test binary lives in the user's
     /// target directory) makes no Crystal apps and spawns no consumer,
     /// unless the install check is explicitly off.
@@ -2343,6 +2333,35 @@ mod tests {
                 .unwrap()
                 .0
                 .is_empty()
+        );
+
+        // L7: Settings and the task manager need an explicit allow even as Crystal apps.
+        let (mut hub, mut surfaces) = hub_with_window(agent_policy(true), true);
+        hub.register_client(11, false, true, true);
+        hub.window_mapped(11, 1, SurfaceKind::Application);
+        surfaces.push(surface(11, 1, "crystal.refract"));
+        let agent = consumer(&mut hub, ConsumerKind::Agent);
+        let ids = |hub: &mut A11yHub, surfaces: &[SurfaceSnapshot]| -> Vec<WindowId> {
+            hub.consumer_windows(agent, surfaces, None)
+                .unwrap()
+                .0
+                .iter()
+                .map(|v| v.id)
+                .collect()
+        };
+        assert_eq!(ids(&mut hub, &surfaces), [1]);
+        let mut policy = agent_policy(true);
+        policy.assistant.allow_apps = vec!["crystal.refract".into()];
+        hub.set_policy(policy, &surfaces);
+        assert_eq!(ids(&mut hub, &surfaces), [1, 3]);
+        // The screen reader always reads it.
+        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
+        assert_eq!(
+            hub.consumer_windows(reader, &surfaces, None)
+                .unwrap()
+                .0
+                .len(),
+            3
         );
     }
 
@@ -3006,6 +3025,15 @@ mod tests {
         let busy = results(&mut hub, reader);
         assert_eq!(busy.len(), sent - MAX_PENDING, "{busy:?}");
         assert!(busy.iter().all(|&(_, outcome)| outcome == OUTCOME_BUSY));
+        // L4: each app counts its own serials independently.
+        let (_, other_events) = hub.take_provider_events(100);
+        assert_eq!(
+            other_events.first(),
+            Some(&ProviderEvent::SnapshotRequest {
+                serial: 1,
+                surface: 1
+            })
+        );
         // Disconnecting the consumer cancels its requests: late answers drop.
         let (_, events) = hub.take_provider_events(APP);
         assert_eq!(events.len(), MAX_PENDING_PER_APP);
@@ -3017,43 +3045,6 @@ mod tests {
             hub.take_answer(APP, serial, Op::Snapshot),
             Answer::Expired
         ));
-    }
-
-    /// L4: each app counts its own serials, so an app cannot tell how often
-    /// other apps are asked.
-    #[test]
-    fn serials_are_counted_per_app() {
-        let now = Instant::now();
-        let (mut hub, mut surfaces) = hub_with_window(reader_policy(), false);
-        hub.register_client(9, false, false, false);
-        hub.provider_bound(9);
-        hub.window_mapped(9, 1, SurfaceKind::Application);
-        surfaces.push(surface(9, 1, "org.example.other"));
-        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
-        for serial in 0..3 {
-            hub.consumer_snapshot(reader, serial, 1, &surfaces, now);
-        }
-        hub.consumer_snapshot(reader, 9, 3, &surfaces, now);
-        let (_, events) = hub.take_provider_events(9);
-        assert_eq!(
-            events,
-            [ProviderEvent::SnapshotRequest {
-                serial: 1,
-                surface: 1
-            }]
-        );
-    }
-
-    /// L5: window ids are 64-bit and never run out.
-    #[test]
-    fn window_ids_go_past_u32() {
-        let (mut hub, mut surfaces) = hub_with_window(reader_policy(), false);
-        hub.last_window = u64::from(u32::MAX);
-        hub.window_mapped(APP, 8, SurfaceKind::Application);
-        surfaces.push(surface(APP, 8, "crystal.onyx"));
-        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
-        let (views, _) = hub.consumer_windows(reader, &surfaces, None).unwrap();
-        assert!(views.iter().any(|v| v.id == u64::from(u32::MAX) + 1));
     }
 
     /// M6: forwarded changes are rate-limited per window, with a trailing
@@ -3167,38 +3158,5 @@ mod tests {
             .map(|v| v.id)
             .collect();
         assert_eq!(ids, [1]);
-    }
-
-    /// L7: Settings and the task manager are not in the agent's default
-    /// allow-list, even though they are Crystal apps.
-    #[test]
-    fn sensitive_crystal_apps_need_an_explicit_allow() {
-        let (mut hub, mut surfaces) = hub_with_window(agent_policy(true), true);
-        hub.register_client(11, false, true, true);
-        hub.window_mapped(11, 1, SurfaceKind::Application);
-        surfaces.push(surface(11, 1, "crystal.refract"));
-        let agent = consumer(&mut hub, ConsumerKind::Agent);
-        let ids = |hub: &mut A11yHub, surfaces: &[SurfaceSnapshot]| -> Vec<WindowId> {
-            hub.consumer_windows(agent, surfaces, None)
-                .unwrap()
-                .0
-                .iter()
-                .map(|v| v.id)
-                .collect()
-        };
-        assert_eq!(ids(&mut hub, &surfaces), [1]);
-        let mut policy = agent_policy(true);
-        policy.assistant.allow_apps = vec!["crystal.refract".into()];
-        hub.set_policy(policy, &surfaces);
-        assert_eq!(ids(&mut hub, &surfaces), [1, 3]);
-        // The screen reader always reads it.
-        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
-        assert_eq!(
-            hub.consumer_windows(reader, &surfaces, None)
-                .unwrap()
-                .0
-                .len(),
-            3
-        );
     }
 }

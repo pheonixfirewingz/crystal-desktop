@@ -430,22 +430,13 @@ mod tests {
     }
 
     #[test]
-    fn watcher_ignores_other_files_in_the_directory() {
-        let path = test_path("watch-other/config.json");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let _store = ConfigStore::open(path.clone()).unwrap();
-        let mut watcher = ConfigWatcher::new(&path).unwrap();
-        crystal_sys::fs::write_atomic(&path.with_file_name("beryl.json"), b"{}", None).unwrap();
-        assert!(!watcher.changed().unwrap());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
     fn inotify_observes_atomic_replacement() {
         let path = test_path("watch/config.json");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let mut store = ConfigStore::open(path.clone()).unwrap();
         let mut watcher = ConfigWatcher::new(&path).unwrap();
+        crystal_sys::fs::write_atomic(&path.with_file_name("beryl.json"), b"{}", None).unwrap();
+        assert!(!watcher.changed().unwrap());
         let mut changed = store.current().clone();
         changed.animations = false;
         store.save(changed).unwrap();

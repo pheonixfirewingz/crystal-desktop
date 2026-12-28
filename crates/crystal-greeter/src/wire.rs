@@ -298,6 +298,21 @@ mod tests {
         assert!(closed);
         let mut huge = &u32::MAX.to_le_bytes()[..];
         assert!(Reader::default().read(&mut huge).is_err());
+
+        let mut blocking = Vec::new();
+        send(&mut blocking, &["prompt", "secret", "Password:"]).unwrap();
+        send(&mut blocking, &["authenticated"]).unwrap();
+        let mut slice = &blocking[..];
+        let mut reader = Reader::default();
+        assert_eq!(
+            reader.read_one(&mut slice).unwrap().unwrap(),
+            ["prompt", "secret", "Password:"]
+        );
+        assert_eq!(
+            reader.read_one(&mut slice).unwrap().unwrap(),
+            ["authenticated"]
+        );
+        assert_eq!(reader.read_one(&mut slice).unwrap(), None);
     }
 
     #[test]
@@ -320,24 +335,6 @@ mod tests {
             }
         }
         assert_eq!(total, 10_000);
-    }
-
-    #[test]
-    fn reads_one_message_at_a_time_from_blocking_stream() {
-        let mut bytes = Vec::new();
-        send(&mut bytes, &["prompt", "secret", "Password:"]).unwrap();
-        send(&mut bytes, &["authenticated"]).unwrap();
-        let mut slice = &bytes[..];
-        let mut reader = Reader::default();
-        assert_eq!(
-            reader.read_one(&mut slice).unwrap().unwrap(),
-            ["prompt", "secret", "Password:"]
-        );
-        assert_eq!(
-            reader.read_one(&mut slice).unwrap().unwrap(),
-            ["authenticated"]
-        );
-        assert_eq!(reader.read_one(&mut slice).unwrap(), None);
     }
 
     #[test]

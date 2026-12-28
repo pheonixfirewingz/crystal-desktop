@@ -457,10 +457,7 @@ mod tests {
         // A newer query stops an older one.
         assert!(run_query(&path, &root, "tax", 0, &generation).is_empty());
         let _ = std::fs::remove_dir_all(&root);
-    }
 
-    #[test]
-    fn scores_lines() {
         assert_eq!(score("F\tDocuments/Report.pdf", "rep"), Some((0, false)));
         assert_eq!(score("F\tDocuments/Report.pdf", "port"), Some((1, false)));
         assert_eq!(score("F\tDocuments/Report.pdf", "docu"), Some((2, false)));

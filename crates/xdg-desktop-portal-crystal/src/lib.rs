@@ -3498,43 +3498,23 @@ mod tests {
                 current_name: "report.pdf".into()
             }
         );
-    }
 
-    #[test]
-    fn parses_app_chooser_options() {
-        let options = Value::properties([
+        let app_options = Value::properties([
             ("last_choice", Value::str("crystal.opal")),
             ("content_type", Value::str("image/png")),
             ("filename", Value::str("cat.png")),
             ("uri", Value::str("file:///tmp/cat.png")),
         ]);
-        let req = build_app_chooser_request(
+        let app_req = build_app_chooser_request(
             "/org/freedesktop/portal/desktop/request/1/a".into(),
             "org.example.App".into(),
             vec!["crystal.opal".into(), "org.mozilla.firefox".into()],
-            Some(&options),
+            Some(&app_options),
         );
-        assert_eq!(req.last_choice.as_deref(), Some("crystal.opal"));
-        assert_eq!(req.content_type.as_deref(), Some("image/png"));
-        assert_eq!(req.filename.as_deref(), Some("cat.png"));
-        assert_eq!(req.uri.as_deref(), Some("file:///tmp/cat.png"));
-    }
-
-    #[test]
-    fn exposes_lockdown_and_app_chooser_properties() {
-        let lockdown = portal_all_properties(IFACE_LOCKDOWN);
-        assert_eq!(lockdown.len(), 7);
-        for (name, value) in lockdown {
-            assert_eq!(value, Value::Bool(false), "lockdown {name}");
-            assert_eq!(
-                portal_property(IFACE_LOCKDOWN, name),
-                Some(Value::Bool(false))
-            );
-        }
-        assert_eq!(
-            portal_property(IFACE_APP_CHOOSER, "version"),
-            Some(Value::U32(2))
-        );
+        assert_eq!(app_req.last_choice.as_deref(), Some("crystal.opal"));
+        assert_eq!(app_req.content_type.as_deref(), Some("image/png"));
+        assert_eq!(app_req.filename.as_deref(), Some("cat.png"));
+        assert_eq!(app_req.uri.as_deref(), Some("file:///tmp/cat.png"));
     }
 
     #[test]

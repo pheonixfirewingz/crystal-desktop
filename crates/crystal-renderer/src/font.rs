@@ -2100,14 +2100,8 @@ mod tests {
         font.draw(&mut pixels, 160, 48, 4, 4, "Crystal AV", 0xffffffff, 20);
         assert_eq!(font.cached_glyphs(), cached);
         assert_eq!(font.cache_bytes(), bytes_before);
-    }
 
-    #[test]
-    fn layout_and_measure_match_and_draw_run_matches_pen_advance() {
-        let Some(path) = default_font_path() else {
-            return;
-        };
-        let mut font = SoftwareFont::open(&path).unwrap();
+        // Layout and measure agree, and draw_run advances by run.width.
         let text = "AVATAR Crystal 0123456789";
         let run = font.layout(text, FontFace::Ui, 18);
         assert_eq!(run.width, font.measure_face(text, FontFace::Ui, 18));
@@ -2390,29 +2384,23 @@ mod tests {
             .any(|&p| (p & 0xff) > 200 && ((p >> 16) & 0xff) < 40 && ((p >> 8) & 0xff) < 40);
         assert!(has_red, "expected red COLR layer pixels");
         assert!(has_blue, "expected blue COLR layer pixels");
-    }
 
-    #[test]
-    fn colr_foreground_color_glyph_respects_foreground_changes() {
-        let Some(ui_path) = default_font_path() else {
-            return;
-        };
-        let colr_bytes = FontBytes::from(Arc::<[u8]>::from(
+        // Foreground-colored COLR layer (0xFFFF) respects foreground color changes.
+        let fg_bytes = FontBytes::from(Arc::<[u8]>::from(
             build_synthetic_colr_ttf_with_layer1_palette(0xFFFF),
         ));
-        let mut font = SoftwareFont::open(&ui_path)
+        let mut fg_font = SoftwareFont::open(&ui_path)
             .unwrap()
-            .with_fallback(colr_bytes)
+            .with_fallback(fg_bytes)
             .unwrap();
 
-        let run = font.layout("⭐", FontFace::Ui, 32);
-        assert_eq!(run.glyphs.len(), 1);
-        assert_eq!(run.glyphs[0].font_index, 1);
+        let fg_run = fg_font.layout("⭐", FontFace::Ui, 32);
+        assert_eq!(fg_run.glyphs.len(), 1);
+        assert_eq!(fg_run.glyphs[0].font_index, 1);
 
-        // Draw first with bright green foreground.
         let mut green_pixels = vec![0xff00_0000u32; 64 * 64];
         let mut green_canvas = Canvas::new(&mut green_pixels, 64, 64);
-        font.draw_run(&mut green_canvas, 4, 4, &run, 0xff00_ff00);
+        fg_font.draw_run(&mut green_canvas, 4, 4, &fg_run, 0xff00_ff00);
         assert!(
             green_pixels
                 .iter()
@@ -2420,10 +2408,9 @@ mod tests {
             "expected green foreground COLR layer"
         );
 
-        // Draw again with bright cyan foreground: cache must not return the stale green bitmap.
         let mut cyan_pixels = vec![0xff00_0000u32; 64 * 64];
         let mut cyan_canvas = Canvas::new(&mut cyan_pixels, 64, 64);
-        font.draw_run(&mut cyan_canvas, 4, 4, &run, 0xff00_ffff);
+        fg_font.draw_run(&mut cyan_canvas, 4, 4, &fg_run, 0xff00_ffff);
         assert!(
             cyan_pixels
                 .iter()

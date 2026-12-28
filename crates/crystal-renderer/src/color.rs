@@ -1022,10 +1022,8 @@ mod tests {
         let vcgt = profile.vcgt.unwrap();
         assert!(close(vcgt.eval(1, 1.0), 60000.0 / 65535.0, 1e-9));
         assert!(close(vcgt.eval(2, 0.5), 25000.0 / 65535.0, 1e-9));
-    }
 
-    #[test]
-    fn malformed_icc_profiles_are_rejected() {
+        // Malformed profiles are rejected.
         assert_eq!(parse_icc(b"not a profile"), Err(ParseIccError::BadSize));
         let mut truncated = sample_icc();
         truncated.truncate(200);

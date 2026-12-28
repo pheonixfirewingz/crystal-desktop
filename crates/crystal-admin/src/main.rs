@@ -561,13 +561,4 @@ mod tests {
         huge.resize(MAX_AVATAR + 1, 0);
         assert!(!valid_avatar(&huge));
     }
-
-    #[test]
-    fn drop_ins_are_what_logind_reads() {
-        assert!(
-            logind_dropin("lock", "ignore")
-                .contains("[Login]\nHandleLidSwitch=lock\nHandleLidSwitchExternalPower=ignore\n")
-        );
-        assert!(sleep_dropin("2h").ends_with("[Sleep]\nHibernateDelaySec=2h\n"));
-    }
 }

@@ -975,6 +975,13 @@ pub mod secret {
             assert!(secret.is_empty() && secret.push_str("wxyz"));
             secret.clear();
             assert!(secret.is_empty());
+
+            let mut unlimited = SecretString::default();
+            for _ in 0..100 {
+                assert!(unlimited.push('x'));
+            }
+            assert_eq!(unlimited.len(), 100);
+            assert_eq!(SecretString::new("pw".into()).as_bytes(), b"pw");
         }
 
         #[test]
@@ -996,16 +1003,6 @@ pub mod secret {
             wipe_text(&mut text);
             assert!(text.is_empty() && text.capacity() >= 16);
             assert!(spare(&mut text).iter().all(|&b| b == 0));
-        }
-
-        #[test]
-        fn unlimited_secrets_grow() {
-            let mut secret = SecretString::default();
-            for _ in 0..100 {
-                assert!(secret.push('x'));
-            }
-            assert_eq!(secret.len(), 100);
-            assert_eq!(SecretString::new("pw".into()).as_bytes(), b"pw");
         }
 
         #[test]

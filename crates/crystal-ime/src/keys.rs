@@ -304,11 +304,7 @@ mod tests {
             }]
         );
         assert!(queue.release_forwarded().is_empty());
-    }
 
-    #[test]
-    fn held_presses_are_released_when_the_grab_ends() {
-        let mut queue = KeyQueue::default();
         queue.press_forward(42);
         queue.take_decided();
         assert_eq!(queue.release_forwarded(), [42]);

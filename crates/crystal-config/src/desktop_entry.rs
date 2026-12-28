@@ -620,15 +620,11 @@ mod tests {
     }
 
     #[test]
-    fn splits_on_unquoted_blanks() {
+    fn double_quotes_group_and_escape_only_four_characters() {
         assert_eq!(split("app"), ["app"]);
         assert_eq!(split("  app   -a\t-b \n c  "), ["app", "-a", "-b", "c"]);
         assert!(split("").is_empty());
         assert!(split("   ").is_empty());
-    }
-
-    #[test]
-    fn double_quotes_group_and_escape_only_four_characters() {
         assert_eq!(
             split(r#""/opt/My App/run" "a b""#),
             ["/opt/My App/run", "a b"]
@@ -650,10 +646,6 @@ mod tests {
         assert_eq!(split(r#"run c\ d e\"f"#), ["run", "c d", "e\"f"]);
         assert_eq!(split(r#"x '"' "'""#), ["x", "\"", "'"]);
         assert_eq!(split("x ''"), ["x", ""]);
-    }
-
-    #[test]
-    fn malformed_lines_are_errors() {
         assert_eq!(Exec::parse(r#"x "open"#), Err(ExecError::UnclosedQuote));
         assert_eq!(Exec::parse("x 'open"), Err(ExecError::UnclosedQuote));
         assert_eq!(Exec::parse(r#"x "\"#), Err(ExecError::UnclosedQuote));

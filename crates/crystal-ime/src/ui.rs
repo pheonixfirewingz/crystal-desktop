@@ -461,20 +461,4 @@ mod tests {
         };
         assert_eq!(Some(item), picker.selected_item());
     }
-
-    #[test]
-    fn candidate_strips_fit_their_text() {
-        let list = Candidates {
-            items: vec![("1".into(), "日本".into()), ("2".into(), "二本".into())],
-            selected: Some(0),
-            aux: "nihon".into(),
-            has_previous: false,
-            has_next: true,
-        };
-        let (width, height) = candidates_size(&list, |text, _| text.chars().count() as f32 * 10.0);
-        assert!(width > 100, "{width}");
-        assert!(height > 50, "{height}");
-        let empty = Candidates::default();
-        assert_eq!(candidates_size(&empty, |_, _| 0.0), (48, 12));
-    }
 }

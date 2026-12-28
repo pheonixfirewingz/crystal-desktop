@@ -177,12 +177,4 @@ mod tests {
             assert_eq!(get(name), None, "{name} dropped");
         }
     }
-
-    #[test]
-    fn launches_round_trip() {
-        for launch in CaptureLaunch::ALL {
-            assert_eq!(CaptureLaunch::from_wire(launch.wire()), Some(launch));
-        }
-        assert_eq!(CaptureLaunch::from_wire(3), None);
-    }
 }

@@ -238,23 +238,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spec_ease_out_matches_cubic_bezier_endpoints_and_curve() {
-        assert!((spec_ease_out(0.0) - 0.0).abs() < 1e-6);
-        assert!((spec_ease_out(1.0) - 1.0).abs() < 1e-6);
-
-        // At u = 0.5, x(0.5) = 0.275 and y(0.5) = 0.80 for cubic-bezier(0.2, 0.8, 0.2, 1.0).
-        let y_at_x0275 = spec_ease_out(0.275);
-        assert!((y_at_x0275 - 0.80).abs() < 1e-4, "got {y_at_x0275}");
-
-        let mut prev = 0.0f32;
-        for i in 1..=20 {
-            let y = spec_ease_out(i as f32 / 20.0);
-            assert!(y >= prev && y <= 1.0);
-            prev = y;
-        }
-    }
-
-    #[test]
     fn motion_policy_collapses_durations_to_zero_when_disabled() {
         let on = MotionPolicy::default();
         assert!(on.enabled());

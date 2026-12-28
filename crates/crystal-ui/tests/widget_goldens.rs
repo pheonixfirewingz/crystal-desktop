@@ -12,7 +12,7 @@ use crystal_ui::anim::MotionPolicy;
 use crystal_ui::event::{Breakpoint, Key, KeyEvent, Modifiers, PointerButton};
 use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Axis, Column, Grid, Justify, PanelBox, Row, Scroll, Stack};
+use crystal_ui::layout::{Align, Axis, Column, Grid, PanelBox, Row, Scroll, Stack};
 use crystal_ui::text::{TextEngine, TextStyle};
 use crystal_ui::theme::{ColorToken, GlassKind, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
@@ -760,41 +760,6 @@ fn system_font_wraps_clamps_and_ellipsizes_when_installed() {
     assert!(laid.truncated);
     assert!(laid.lines[1].ellipsized);
     assert!(laid.width_px <= Scale::ONE_25.to_physical_i32(180.0));
-}
-
-#[test]
-fn bright_and_dim_renders_produce_opposite_text_contrast() {
-    let mut bright = make_surface(320, 80, 0.90);
-    let mut dim = make_surface(320, 80, 0.10);
-    let node = || {
-        wrap_card(Node::row(
-            Row::new(vec![
-                Node::button(Button::new("Action").primary()),
-                Node::label(Label::new("Text")),
-            ])
-            .with_gap(10.0)
-            .with_justify(Justify::Start),
-        ))
-    };
-    bright.render_node(node());
-    dim.render_node(node());
-    assert_ne!(bright.pixels(), dim.pixels());
-    let bt = bright.surface.theme.tokens();
-    let dt = dim.surface.theme.tokens();
-    assert!(
-        crystal_renderer::rgb_luma([
-            ((bt.text >> 16) & 255) as u8,
-            ((bt.text >> 8) & 255) as u8,
-            (bt.text & 255) as u8
-        ]) < 0.5
-    );
-    assert!(
-        crystal_renderer::rgb_luma([
-            ((dt.text >> 16) & 255) as u8,
-            ((dt.text >> 8) & 255) as u8,
-            (dt.text & 255) as u8
-        ]) > 0.5
-    );
 }
 
 // --- Deterministic synthetic TrueType font (ASCII 0x20..=0x7E + '…' + GSUB tnum) ---

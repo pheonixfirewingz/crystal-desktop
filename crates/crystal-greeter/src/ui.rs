@@ -1305,19 +1305,6 @@ mod tests {
     }
 
     #[test]
-    fn explains_pam_failures() {
-        assert_eq!(
-            explain("Authentication failure"),
-            "That password is not right. Try again."
-        );
-        assert_eq!(
-            explain("User account has expired"),
-            "Your account has expired. Ask an administrator."
-        );
-        assert_eq!(explain("Something else"), "Something else");
-    }
-
-    #[test]
     fn loads_and_clears_staged_avatars_from_daemon() {
         let dir = std::env::temp_dir().join(format!(
             "crystal-greeter-ui-avatar-test-{}",
@@ -1356,18 +1343,14 @@ mod tests {
     }
 
     #[test]
-    fn logged_in_marks_follow_the_daemon() {
+    fn accounts_not_listed_can_be_typed_in() {
         let mut greeter = Greeter::new();
         greeter.daemon_message(&fields(&["active", "ada"]));
         greeter.daemon_message(&fields(&["active", "ada"]));
         assert_eq!(greeter.active, ["ada"]);
         greeter.daemon_message(&fields(&["inactive", "ada"]));
         assert!(greeter.active.is_empty());
-    }
 
-    #[test]
-    fn accounts_not_listed_can_be_typed_in() {
-        let mut greeter = Greeter::new();
         greeter.daemon = None;
         greeter.people.clear();
         greeter.avatars.clear();

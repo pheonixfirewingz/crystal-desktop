@@ -223,11 +223,9 @@ mod tests {
             None
         );
         assert!(tiled.draggable_at(tiled.maximize.x + 1, tiled.maximize.y + 1));
-    }
 
-    #[test]
-    fn maximized_decoration_has_no_outer_border() {
-        let layout = DecorationLayout::for_window(
+        // Maximized decoration has no outer border.
+        let maximized = DecorationLayout::for_window(
             Rect {
                 x: 0,
                 y: 48,
@@ -240,7 +238,7 @@ mod tests {
             },
         );
         assert_eq!(
-            layout.frame,
+            maximized.frame,
             Rect {
                 x: 0,
                 y: 18,
@@ -248,6 +246,6 @@ mod tests {
                 height: 434
             }
         );
-        assert_eq!(layout.titlebar.height, Theme::TITLEBAR_HEIGHT);
+        assert_eq!(maximized.titlebar.height, Theme::TITLEBAR_HEIGHT);
     }
 }

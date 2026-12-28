@@ -488,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tapped_modifier_holds_until_the_next_key() {
+    fn sticky_keys_latch_lock_and_release() {
         let mut motor = sticky();
         assert_eq!(
             feed(&mut motor, &[(SHIFT, true), (SHIFT, false)]),
@@ -504,10 +504,8 @@ mod tests {
             feed(&mut motor, &[(A, true), (B, true), (A, false)]),
             [(A, true), (SHIFT, false), (B, true), (A, false)]
         );
-    }
 
-    #[test]
-    fn a_second_tap_locks_and_a_third_releases() {
+        // A second tap locks and a third releases.
         let mut motor = sticky();
         let tap = [(SHIFT, true), (SHIFT, false)];
         feed(&mut motor, &tap);
@@ -522,8 +520,12 @@ mod tests {
     }
 
     #[test]
-    fn chords_do_not_latch_and_clicks_end_a_latch() {
+    fn sticky_keys_handle_chords_clicks_and_mode_changes() {
+        // A modifier held while sticky keys turn on is released.
         let mut motor = sticky();
+        assert_eq!(feed(&mut motor, &[(SHIFT, false)]), [(SHIFT, false)]);
+
+        // Chords do not latch, and clicks end a latch.
         let keys = [(SHIFT, true), (A, true), (A, false), (SHIFT, false)];
         assert_eq!(feed(&mut motor, &keys), keys);
         feed(&mut motor, &[(SHIFT, true), (SHIFT, false)]);
@@ -538,12 +540,6 @@ mod tests {
             motor.configure(MotorSettings::default()),
             [Output::Key(SHIFT, false)]
         );
-    }
-
-    #[test]
-    fn a_modifier_held_while_sticky_keys_turn_on_is_released() {
-        let mut motor = sticky();
-        assert_eq!(feed(&mut motor, &[(SHIFT, false)]), [(SHIFT, false)]);
     }
 
     #[test]

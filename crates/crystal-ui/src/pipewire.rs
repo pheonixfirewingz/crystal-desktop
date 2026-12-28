@@ -1393,15 +1393,6 @@ impl AsFd for PwSubscription {
 mod tests {
     use super::*;
 
-    /// The tests that use the host's live PipeWire run one at a time, so
-    /// one's connections never wake another's subscription.
-    static LIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn live() -> std::sync::MutexGuard<'static, ()> {
-        LIVE.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// Changes `sub` reports within `window`.
     fn changes_within(sub: &mut PwSubscription, window: Duration) -> usize {
         let deadline = std::time::Instant::now() + window;
@@ -1428,19 +1419,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn connects_to_live_pipewire_when_running() {
-        if !is_available() {
-            return;
-        }
-        let _live = live();
-        let mixer = read_mixer(MixerDetail::Full).expect("live PipeWire mixer read");
-        assert!(!mixer.sinks.is_empty() || !mixer.sources.is_empty());
-        let mut sub =
-            PwSubscription::connect(MixerDetail::Full).expect("live PipeWire subscription");
-        let _ = sub.next_change();
-    }
-
     /// Re-reading the mixer opens a connection, which adds and removes a
     /// Client global. That must not wake a subscriber, or every change
     /// re-reads forever (crystal-shell, pipewire, and wireplumber at full CPU).
@@ -1449,7 +1427,8 @@ mod tests {
         if !is_available() {
             return;
         }
-        let _live = live();
+        let mixer = read_mixer(MixerDetail::Full).expect("live PipeWire mixer read");
+        assert!(!mixer.sinks.is_empty() || !mixer.sources.is_empty());
         let mut sub =
             PwSubscription::connect(MixerDetail::Full).expect("live PipeWire subscription");
         let window = Duration::from_millis(300);

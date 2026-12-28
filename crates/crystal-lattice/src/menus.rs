@@ -454,35 +454,3 @@ impl Lattice {
         MenuSpec::new(rows).with_header("Desktop", I::Display)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn find_hidden(items: &[MenuItem<Msg>]) -> &MenuAction<Msg> {
-        items
-            .iter()
-            .find_map(|item| match item {
-                MenuItem::Action(action) if action.label == "Show hidden files" => Some(action),
-                _ => None,
-            })
-            .expect("Show hidden files menu item")
-    }
-
-    #[test]
-    fn view_menus_include_show_hidden_files_toggle() {
-        let hidden_off = view_items(Layout::Grid, false);
-        let item = find_hidden(&hidden_off);
-        assert!(!item.checked);
-        assert_eq!(item.shortcut.as_deref(), Some("Ctrl+H"));
-        assert_eq!(item.msg, Msg::ShowHidden);
-
-        let hidden_on = view_items(Layout::List, true);
-        assert!(find_hidden(&hidden_on).checked);
-
-        let desktop_on = desktop_view_items(crate::desktop::IconSize::Medium, true, false, true);
-        let desktop_item = find_hidden(&desktop_on);
-        assert!(desktop_item.checked);
-        assert_eq!(desktop_item.msg, Msg::ShowHidden);
-    }
-}

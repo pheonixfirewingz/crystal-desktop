@@ -382,10 +382,6 @@ mod tests {
         let new = newer_than(burst, (0, 0));
         assert_eq!(new.len(), MAX_BATCH);
         assert_eq!(new.last().unwrap().pid, 19);
-    }
-
-    #[test]
-    fn seen_marker_round_trips() {
         assert_eq!(
             parse_seen("1795702407000000 15025\n"),
             Some((1795702407000000, 15025))

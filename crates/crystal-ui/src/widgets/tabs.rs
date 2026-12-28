@@ -600,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_with_one_tab_and_visible_with_two_plus() {
+    fn pill_tabs_render_active_ring_hover_close_and_middle_click() {
         assert!(
             Tabs::pills(make_items(1), 0)
                 .build(Breakpoint::Desktop)
@@ -622,10 +622,7 @@ mod tests {
                 .build(Breakpoint::Desktop)
                 .is_some()
         );
-    }
 
-    #[test]
-    fn pill_tabs_render_active_ring_hover_close_and_middle_click() {
         for (width, luma) in [(720, 0.84), (390, 0.12)] {
             let font = SoftwareFont::from_bytes(minimal_ttf()).unwrap();
             let mut s: HeadlessSurface<Msg> = HeadlessSurface::new(width, 60, Scale::ONE, font);

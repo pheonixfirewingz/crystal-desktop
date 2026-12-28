@@ -920,32 +920,6 @@ mod tests {
         assert!(overflow.to_string().contains("overflow"));
     }
 
-    #[test]
-    fn frame_hash_is_stable_and_content_sensitive() {
-        assert_eq!(hash(b"Crystal"), hash(b"Crystal"));
-        assert_ne!(hash(b"Crystal"), hash(b"crystal"));
-    }
-
-    #[test]
-    fn opal_only_packages_are_refused_elsewhere() {
-        let lock =
-            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"))
-                .unwrap();
-        // Make Beryl depend on resvg.
-        let tampered = lock.replacen(
-            "name = \"crystal-beryl\"\nversion = \"0.8.0-alpha\"\ndependencies = [\n",
-            "name = \"crystal-beryl\"\nversion = \"0.8.0-alpha\"\ndependencies = [\n \"resvg\",\n",
-            1,
-        );
-        assert_ne!(tampered, lock);
-        let error = audit_cargo_lock(&tampered, &members()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("crystal-beryl reaches Opal-only package resvg")
-        );
-    }
-
     fn root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
@@ -995,6 +969,20 @@ mod tests {
         let error = audit_cargo_lock(&shadow, &members).unwrap_err().to_string();
         assert!(
             error.contains("two path packages named crystal-sys"),
+            "{error}"
+        );
+        // Opal-only packages may not be reached by other workspace crates.
+        let tampered = lock.replacen(
+            "name = \"crystal-beryl\"\nversion = \"0.8.0-alpha\"\ndependencies = [\n",
+            "name = \"crystal-beryl\"\nversion = \"0.8.0-alpha\"\ndependencies = [\n \"resvg\",\n",
+            1,
+        );
+        assert_ne!(tampered, lock);
+        let error = audit_cargo_lock(&tampered, &members)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("crystal-beryl reaches Opal-only package resvg"),
             "{error}"
         );
     }

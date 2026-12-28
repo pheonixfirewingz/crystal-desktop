@@ -2714,10 +2714,6 @@ mod tests {
     #[test]
     fn magnifier_and_filters_match_the_software_reference() {
         views_match_the_software_reference(false);
-    }
-
-    #[test]
-    fn magnifier_and_filters_match_in_hdr() {
         views_match_the_software_reference(true);
     }
 
@@ -2852,10 +2848,10 @@ mod tests {
 
     /// Typing into a window over another one leaves the backdrop of its
     /// live glass as it was: the blur is reused, and the frame is the same
-    /// as one blurred from scratch. Moving the window changes the backdrop
-    /// and blurs again, reusing its images.
+    /// as one blurred from scratch. Moving or resizing the window blurs
+    /// again, reusing its images without edge bleed.
     #[test]
-    fn live_glass_reuses_an_unchanged_backdrop() {
+    fn live_glass_reuses_backdrop_and_blur_images() {
         let device = match Device::open(None, false) {
             Ok(device) => device,
             Err(error) => {
@@ -2883,7 +2879,16 @@ mod tests {
                 .map(|pair| pair.backdrop)
                 .collect::<Vec<_>>()
         };
+        let images = |backend: &OffscreenBackend| {
+            backend
+                .gpu
+                .blur
+                .iter()
+                .map(|pair| (pair.image.width(), pair.image.height()))
+                .collect::<Vec<_>>()
+        };
         let before = backdrops(&warm);
+        let before_images = images(&warm);
         assert!(before.iter().any(Option::is_some), "no live glass to reuse");
         // New text in the front window only.
         let front = &mut layers[3];
@@ -2923,46 +2928,13 @@ mod tests {
             cold.gpu.read_target(0).unwrap(),
             "a moved blur differs from a fresh one"
         );
-    }
-
-    /// Resizing a window re-blurs its live glass into the pair it had
-    /// while that still fits, and draws as a fresh blur does: nothing of
-    /// the larger image's unused part bleeds in at the edge.
-    #[test]
-    fn resized_live_glass_reuses_its_images_without_edge_bleed() {
-        let device = match Device::open(None, false) {
-            Ok(device) => device,
-            Err(error) => {
-                eprintln!("skipping: {error}");
-                return;
-            }
-        };
-        let (w, h) = (480, 360);
-        let open = || {
-            let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
-            gpu.add_offscreen_target().unwrap();
-            let mut desktop = DesktopState::new(w, h);
-            desktop.set_blur_radius(28);
-            (OffscreenBackend::new(gpu), desktop)
-        };
-        let (mut warm, mut warm_desktop) = open();
-        warm_desktop.set_layers(scene_with_front(w, h, 150, (260, 180)));
-        warm_desktop.render(&mut warm).unwrap();
-        let images = |backend: &OffscreenBackend| {
-            backend
-                .gpu
-                .blur
-                .iter()
-                .map(|pair| (pair.image.width(), pair.image.height()))
-                .collect::<Vec<_>>()
-        };
-        let before = images(&warm);
-        // Shrunk, then grown by a few pixels: the same images each time.
+        // Shrunk, then grown by a few pixels: the same images each time,
+        // without edge bleed.
         for size in [(236, 164), (244, 170)] {
             let layers = scene_with_front(w, h, 150, size);
             warm_desktop.set_layers(layers.clone());
             warm_desktop.render(&mut warm).unwrap();
-            assert_eq!(images(&warm), before, "{size:?} made a new pair");
+            assert_eq!(images(&warm), before_images, "{size:?} made a new pair");
             let (mut cold, mut cold_desktop) = open();
             cold_desktop.set_layers(layers);
             cold_desktop.render(&mut cold).unwrap();

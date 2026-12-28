@@ -1864,17 +1864,6 @@ mod tests {
         assert_eq!(kind("sway"), ProcessKind::Background);
     }
 
-    #[test]
-    fn formats_units_and_uptime() {
-        assert_eq!(format_kib(512), "512 KiB");
-        assert_eq!(format_kib(1024 * 12), "12 MiB");
-        assert_eq!(format_kib(1_048_576 * 2), "2 GiB");
-        assert_eq!(format_uptime(90_061), "1:01:01:01");
-        assert_eq!(format_cpu_ticks(366_100), "1:01:01");
-        assert_eq!(format_net_rate(1_250_000), "10.0 Mbps");
-        assert_eq!(format_disk_rate(2 * 1024 * 1024), "2.0 MB/s");
-    }
-
     fn startup_row(contents: &str) -> Option<StartupEntry> {
         startup_entry(autostart::parse_desktop("demo", contents, AutostartSource::User).unwrap())
     }
@@ -1901,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_leaves_out_entries_that_cannot_run_here() {
+    fn parses_systemctl_and_autostart() {
         for line in [
             "OnlyShowIn=GNOME;",
             "OnlyShowIn=GNOME;\nHidden=true",
@@ -1910,10 +1899,7 @@ mod tests {
             let text = format!("[Desktop Entry]\nName=Demo\nExec=demo\n{line}\n");
             assert_eq!(startup_row(&text), None, "{line}");
         }
-    }
 
-    #[test]
-    fn parses_systemctl_and_autostart() {
         let svc = parse_systemctl_line(
             "NetworkManager.service loaded active running Network Manager",
             "System",

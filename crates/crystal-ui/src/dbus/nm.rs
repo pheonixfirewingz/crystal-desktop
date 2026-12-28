@@ -2544,17 +2544,19 @@ mod tests {
     }
 
     #[test]
-    fn classifies_security_flags() {
+    fn builds_profiles_for_each_kind_of_network() {
         assert_eq!(security(0, 0, 0), Security::Open);
         assert_eq!(security(1, 0, 0), Security::Wep);
         assert_eq!(security(1, 0x108, 0x108), Security::Psk);
         assert_eq!(security(1, 0, 0x500), Security::Psk);
         assert_eq!(security(1, 0, 0x400), Security::Sae);
         assert_eq!(security(1, 0, 0x200), Security::Enterprise);
-    }
 
-    #[test]
-    fn builds_profiles_for_each_kind_of_network() {
+        assert!(check_password(&"a1".repeat(32)).is_ok());
+        assert!(check_password(&"zz".repeat(32)).is_err());
+        assert!(check_password("short").is_err());
+        assert!(check_password("eight ch").is_ok());
+
         let section = |sections: &Sections, name: &str| {
             sections
                 .iter()
@@ -2768,14 +2770,6 @@ mod tests {
                 .and_then(Value::as_str),
             Some("wpa-psk")
         );
-    }
-
-    #[test]
-    fn a_64_character_key_must_be_hex() {
-        assert!(check_password(&"a1".repeat(32)).is_ok());
-        assert!(check_password(&"zz".repeat(32)).is_err());
-        assert!(check_password("short").is_err());
-        assert!(check_password("eight ch").is_ok());
     }
 
     #[test]
@@ -3112,20 +3106,6 @@ mod link_tests {
     }
 
     #[test]
-    fn names_vpn_protocols() {
-        assert_eq!(vpn_kind("wireguard"), "WireGuard");
-        assert_eq!(
-            vpn_kind("org.freedesktop.NetworkManager.openvpn"),
-            "OpenVPN"
-        );
-        assert_eq!(
-            vpn_kind("org.freedesktop.NetworkManager.vpnc"),
-            "Cisco IPsec"
-        );
-        assert_eq!(vpn_kind("org.example.ziggy"), "Ziggy");
-    }
-
-    #[test]
     fn sign_in_keeps_the_profile_and_saves_the_password() {
         let settings = Value::settings([
             (
@@ -3272,6 +3252,17 @@ mod link_tests {
         assert_eq!(nm.known_networks(), 0);
         assert!(nm.forget_profile("/s/2"));
         assert!(nm.hotspot().is_none());
+
+        assert_eq!(vpn_kind("wireguard"), "WireGuard");
+        assert_eq!(
+            vpn_kind("org.freedesktop.NetworkManager.openvpn"),
+            "OpenVPN"
+        );
+        assert_eq!(
+            vpn_kind("org.freedesktop.NetworkManager.vpnc"),
+            "Cisco IPsec"
+        );
+        assert_eq!(vpn_kind("org.example.ziggy"), "Ziggy");
     }
 }
 

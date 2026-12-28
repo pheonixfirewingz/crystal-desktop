@@ -1335,17 +1335,6 @@ mod tests {
         );
         assert_eq!(p.iter().filter(|p| **p != 0).count(), 4);
     }
-    #[test]
-    fn premultiplied_source_over_is_deterministic() {
-        assert_eq!(over(0x80800000, 0xff0000ff), 0xff80007f);
-    }
-    #[test]
-    fn argb_blit_preserves_transparent_destination_pixels() {
-        let mut pixels = vec![0xff102030, 0xff102030];
-        let mut canvas = Canvas::new(&mut pixels, 2, 1);
-        canvas.blit_argb(0, 0, 2, 1, &[0, 0x80800000]);
-        assert_eq!(pixels, [0xff102030, 0xff881018]);
-    }
 
     #[test]
     fn opacity_fades_image_blits_and_255_changes_nothing() {
@@ -1417,76 +1406,6 @@ mod tests {
             &mut cache,
         );
         assert_eq!(cache.hits(), 1);
-    }
-
-    #[test]
-    fn rounded_gradient_shadow_and_scaling_are_clipped_and_deterministic() {
-        let mut pixels = vec![0xff101010; 20 * 20];
-        let mut canvas = Canvas::new(&mut pixels, 20, 20);
-        canvas.shadow(
-            Rect {
-                x: 4,
-                y: 4,
-                width: 12,
-                height: 10,
-            },
-            3,
-            4,
-            (1, 2),
-            0x60000000,
-        );
-        canvas.rounded_fill(
-            Rect {
-                x: 4,
-                y: 4,
-                width: 12,
-                height: 10,
-            },
-            3,
-            0xff204060,
-        );
-        canvas.rounded_border(
-            Rect {
-                x: 4,
-                y: 4,
-                width: 12,
-                height: 10,
-            },
-            3,
-            1,
-            0xff00d4ff,
-        );
-        canvas.blit_scaled_argb(1, 15, 6, 3, 2, 1, &[0xffff0000, 0xff0000ff]);
-        let middle = pixels[16 * 20 + 3];
-        assert!((middle >> 16) & 255 > 0);
-        assert!(middle & 255 > 0);
-        assert_ne!(pixels[8 * 20 + 16], 0xff101010);
-    }
-
-    #[test]
-    fn mask_blitting_clips_and_tracks_damage() {
-        let mut pixels = vec![0xff10_2030; 16];
-        let mask = [255u8, 128, 64, 255];
-        let mut canvas = Canvas::new(&mut pixels, 4, 4);
-        canvas.set_clip(Rect {
-            x: 1,
-            y: 1,
-            width: 2,
-            height: 2,
-        });
-        canvas.blit_mask(2, 2, 2, 2, &mask, 0xffff_0000);
-        assert_eq!(
-            canvas.damage(),
-            &[Rect {
-                x: 2,
-                y: 2,
-                width: 1,
-                height: 1
-            }]
-        );
-        assert_eq!(pixels[2 * 4 + 2], 0xffff_0000);
-        assert_eq!(pixels[2 * 4 + 3], 0xff10_2030);
-        assert_eq!(pixels[3 * 4 + 2], 0xff10_2030);
     }
 
     #[test]

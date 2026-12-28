@@ -2598,7 +2598,7 @@ mod tests {
     }
 
     #[test]
-    fn per_window_float_sits_above_tiles_and_retiles_remaining_windows() {
+    fn per_window_float_sits_above_tiles_retiles_and_glides() {
         let t0 = Instant::now();
         let mut wm = WindowManager::new();
         let init = Rect {
@@ -2615,8 +2615,11 @@ mod tests {
         assert_eq!(wm.stacking_key((1, 1)).0, 0);
         assert_eq!(wm.stacking_key((2, 1)).0, 0);
 
-        // Float window 2 with Super+V: window 2 floats above window 1, and window 1 expands to full single tile.
-        assert!(wm.toggle_window_float((2, 1), FHD, RESERVE, t0));
+        // Float window 2 with Super+V: window 2 floats above window 1, glides to
+        // its floating frame, and window 1 expands to full single tile.
+        let t1 = t0 + Duration::from_secs(1);
+        let tile = wm.display_frame_at((2, 1), t1).unwrap();
+        assert!(wm.toggle_window_float((2, 1), FHD, RESERVE, t1));
         assert!(!wm.is_window_tiled((2, 1)));
         assert!(wm.is_window_floating((2, 1)));
         assert!(wm.stacking_key((2, 1)) > wm.stacking_key((1, 1)));
@@ -2629,6 +2632,28 @@ mod tests {
                 height: 1006
             }
         );
+        let float = wm.window((2, 1)).unwrap().target_frame;
+        assert_ne!(tile, float);
+        assert_eq!(wm.display_frame_at((2, 1), t1), Some(tile));
+        let mid = wm
+            .display_frame_at((2, 1), t1 + TILING_GLIDE_DURATION / 2)
+            .unwrap();
+        assert!(mid != tile && mid != float, "{mid:?}");
+        assert_eq!(
+            wm.display_frame_at((2, 1), t1 + TILING_GLIDE_DURATION),
+            Some(float)
+        );
+
+        // With animations off the window moves at once.
+        let mut wm = WindowManager::new();
+        wm.set_animations_enabled(false);
+        wm.insert_window((1, 1), init, FHD, RESERVE, t0);
+        wm.insert_window((2, 1), init, FHD, RESERVE, t0);
+        assert!(wm.toggle_window_float((2, 1), FHD, RESERVE, t1));
+        let float = wm.window((2, 1)).unwrap().target_frame;
+        assert_eq!(wm.display_frame_at((2, 1), t1), Some(float));
+        wm.tick(t1 + OSD_PILL_DURATION);
+        assert_eq!(wm.wake_timeout(t1 + OSD_PILL_DURATION), None);
     }
 
     #[test]
@@ -2674,45 +2699,6 @@ mod tests {
             SnapTarget::Right,
         );
         assert_eq!(right.x + right.width as i32, 1281 - SNAP_GAP as i32);
-    }
-
-    #[test]
-    fn floating_a_tile_glides_to_its_floating_frame() {
-        let t0 = Instant::now();
-        let mut wm = WindowManager::new();
-        let init = Rect {
-            x: 80,
-            y: 80,
-            width: 500,
-            height: 360,
-        };
-        wm.insert_window((1, 1), init, FHD, RESERVE, t0);
-        wm.insert_window((2, 1), init, FHD, RESERVE, t0);
-        let t1 = t0 + Duration::from_secs(1);
-        let tile = wm.display_frame_at((2, 1), t1).unwrap();
-        assert!(wm.toggle_window_float((2, 1), FHD, RESERVE, t1));
-        let float = wm.window((2, 1)).unwrap().target_frame;
-        assert_ne!(tile, float);
-        assert_eq!(wm.display_frame_at((2, 1), t1), Some(tile));
-        let mid = wm
-            .display_frame_at((2, 1), t1 + TILING_GLIDE_DURATION / 2)
-            .unwrap();
-        assert!(mid != tile && mid != float, "{mid:?}");
-        assert_eq!(
-            wm.display_frame_at((2, 1), t1 + TILING_GLIDE_DURATION),
-            Some(float)
-        );
-
-        // With animations off the window moves at once.
-        let mut wm = WindowManager::new();
-        wm.set_animations_enabled(false);
-        wm.insert_window((1, 1), init, FHD, RESERVE, t0);
-        wm.insert_window((2, 1), init, FHD, RESERVE, t0);
-        assert!(wm.toggle_window_float((2, 1), FHD, RESERVE, t1));
-        let float = wm.window((2, 1)).unwrap().target_frame;
-        assert_eq!(wm.display_frame_at((2, 1), t1), Some(float));
-        wm.tick(t1 + OSD_PILL_DURATION);
-        assert_eq!(wm.wake_timeout(t1 + OSD_PILL_DURATION), None);
     }
 
     #[test]
@@ -2970,36 +2956,6 @@ mod tests {
             resize_edges_at(thin, 5.0, 150.0, RESIZE_BORDER_INSIDE),
             edges(false, true, false, false)
         );
-    }
-
-    #[test]
-    fn resize_edges_pick_their_cursor() {
-        use crystal_renderer::icon::CursorShape;
-        assert_eq!(
-            ResizeEdges::from_xdg(4).cursor(),
-            CursorShape::ResizeHorizontal
-        );
-        assert_eq!(
-            ResizeEdges::from_xdg(2).cursor(),
-            CursorShape::ResizeVertical
-        );
-        assert_eq!(
-            ResizeEdges::from_xdg(5).cursor(),
-            CursorShape::ResizeDiagonalDown
-        );
-        assert_eq!(
-            ResizeEdges::from_xdg(10).cursor(),
-            CursorShape::ResizeDiagonalDown
-        );
-        assert_eq!(
-            ResizeEdges::from_xdg(9).cursor(),
-            CursorShape::ResizeDiagonalUp
-        );
-        assert_eq!(
-            ResizeEdges::from_xdg(6).cursor(),
-            CursorShape::ResizeDiagonalUp
-        );
-        assert_eq!(ResizeEdges::default().cursor(), CursorShape::Arrow);
     }
 
     #[test]

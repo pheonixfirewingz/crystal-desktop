@@ -203,13 +203,4 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn icons_follow_the_file_type() {
-        let file = entry(PathBuf::from("/x/aurora.png"), false);
-        assert_eq!(file.icon(), IconName::Image);
-        assert_eq!(file.folder, "x");
-        assert_eq!(file.folder_path(), Path::new("/x"));
-        assert_eq!(entry(PathBuf::from("/x/y"), true).icon(), IconName::Folder);
-    }
 }

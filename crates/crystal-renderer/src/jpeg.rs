@@ -1361,37 +1361,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idct_of_a_dc_only_block_is_flat() {
+    fn idct_huffman_and_byte_stuffing_primitives() {
+        // IDCT of a DC-only block is flat.
         let mut block = [0i16; 64];
         block[0] = 8; // (8 × q 8) / 8 = +8 above mid grey.
         let q = [8u16; 64];
         let mut out = [0u8; 64];
         idct_block(&block, &q, &mut out, 8);
         assert!(out.iter().all(|&v| v == 136), "{out:?}");
-    }
 
-    #[test]
-    fn huffman_decodes_canonical_codes() {
-        // Two 2-bit codes (00 → 5, 01 → 7) and one 3-bit code (100 → 9).
+        // Canonical Huffman codes: two 2-bit (00 → 5, 01 → 7) and one 3-bit (100 → 9).
         let mut counts = [0u8; 16];
         counts[1] = 2;
         counts[2] = 1;
         let table = Huffman::new(&counts, &[5, 7, 9]).unwrap();
-        // Bits: 01 100 00 + padding.
         let data = [0b0110_0000u8, 0x00];
         let mut bits = Bits::new(&data);
         assert_eq!(bits.decode(&table).unwrap(), 7);
         assert_eq!(bits.decode(&table).unwrap(), 9);
         assert_eq!(bits.decode(&table).unwrap(), 5);
-    }
 
-    #[test]
-    fn byte_stuffing_and_markers_read_correctly() {
+        // Byte stuffing and EOI marker.
         let data = [0xff, 0x00, 0x80, 0xff, 0xd9];
         let mut bits = Bits::new(&data);
         assert_eq!(bits.bits(8), 0xff);
         assert_eq!(bits.bits(8), 0x80);
-        // The EOI marker reads as zeros.
         assert_eq!(bits.bits(16), 0);
     }
 

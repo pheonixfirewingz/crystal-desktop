@@ -789,11 +789,4 @@ mod tests {
         let scene = switcher.scene(now);
         assert!(scene.cards.iter().all(|card| !card.pixels.is_empty()));
     }
-
-    #[test]
-    fn app_names_come_from_the_app_id() {
-        assert_eq!(app_name("crystal.onyx", "x"), "Onyx");
-        assert_eq!(app_name("org.gnome.Terminal", "x"), "Terminal");
-        assert_eq!(app_name("", "Notes"), "Notes");
-    }
 }

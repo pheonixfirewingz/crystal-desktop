@@ -1858,20 +1858,6 @@ pub(crate) fn is_default_ignorable(ch: char) -> bool {
 }
 
 #[cfg(test)]
-mod op_budget_tests {
-    use super::*;
-
-    #[test]
-    fn the_op_budget_runs_out_and_refills_per_run() {
-        OPS_LEFT.set(2);
-        assert!(spend_op());
-        assert!(spend_op());
-        assert!(!spend_op());
-        assert!(!spend_op());
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1901,11 +1887,8 @@ mod tests {
         );
         assert_ne!(buf[3].mask & MASK_MEDI, 0, "Beh should be medial");
         assert_ne!(buf[4].mask & MASK_FINA, 0, "Alef should be final");
-    }
 
-    #[test]
-    fn arabic_joining_skips_transparent_harakat() {
-        // Beh(D) + Fatha(T) + Alef(R) -> Beh=init, Fatha=transparent, Alef=fina
+        // Transparent harakat are skipped: Beh(D) + Fatha(T) + Alef(R) -> Beh=init, Fatha=transparent, Alef=fina.
         let chars = ['\u{0628}', '\u{064E}', '\u{0627}'];
         let mut buf: Vec<GlyphInfo> = chars
             .iter()

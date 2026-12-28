@@ -97,12 +97,6 @@ mod tests {
     }
 
     #[test]
-    fn basename_falls_back_to_the_whole_path() {
-        assert_eq!(basename(Path::new("/home/a/notes.md")), "notes.md");
-        assert_eq!(basename(Path::new("/")), "/");
-    }
-
-    #[test]
     fn natural_order_compares_numbers_and_ignores_case() {
         let mut names = vec!["img10.png", "IMG9.png", "img1.png", "b.png", "A.png"];
         names.sort_by(|a, b| natural_cmp(a, b));

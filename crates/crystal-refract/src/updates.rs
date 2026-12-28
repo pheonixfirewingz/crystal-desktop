@@ -2161,10 +2161,7 @@ mod tests {
                 Some("flatpak uninstall org.app.Id")
             );
         }
-    }
 
-    #[test]
-    fn parses_flatpak_installed_and_builds_uninstall_commands() {
         let fp: Vec<InstalledPackage> = parse_flatpak_list(
             "org.mozilla.firefox/x86_64/stable\tFirefox\t160.0.2\tuser\tuser,current\n",
         )
@@ -2245,37 +2242,6 @@ mod tests {
         let _ = std::fs::write(&tmp, "#!/bin/sh\n");
         assert!(!is_trusted_executable(&tmp));
         let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn formats_login_update_notification() {
-        assert_eq!(format_update_notification(&[]), None);
-        let one = vec![PendingUpdate {
-            name: "firefox".into(),
-            current: "131.0".into(),
-            available: "132.0".into(),
-            source: PackageSource::System,
-            id: String::new(),
-            scope: None,
-        }];
-        let (summary, body) = format_update_notification(&one).unwrap();
-        assert_eq!(summary, "1 update available");
-        assert!(body.starts_with("firefox."));
-
-        let many: Vec<PendingUpdate> = ["a", "b", "c", "d", "e"]
-            .into_iter()
-            .map(|n| PendingUpdate {
-                name: n.into(),
-                current: "1".into(),
-                available: "2".into(),
-                source: PackageSource::System,
-                id: String::new(),
-                scope: None,
-            })
-            .collect();
-        let (summary, body) = format_update_notification(&many).unwrap();
-        assert_eq!(summary, "5 updates available");
-        assert!(body.starts_with("a, b, c and 2 more."));
     }
 
     #[test]

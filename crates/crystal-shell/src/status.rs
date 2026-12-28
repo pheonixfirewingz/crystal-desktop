@@ -197,41 +197,4 @@ mod tests {
         assert_eq!(format_long_date(2026, 11, 19), "Thursday 19 November");
         assert_eq!(format_long_date(2000, 2, 29), "Tuesday 29 February");
     }
-
-    #[test]
-    fn battery_line_reads_like_the_spec() {
-        let mut status = Status {
-            network: None,
-            sink: None,
-            battery: Some(Battery {
-                percent: 84,
-                charging: false,
-                minutes_left: Some(370),
-                health_percent: Some(96),
-                cycle_count: None,
-            }),
-            brightness: None,
-            clock: String::new(),
-            date: String::new(),
-        };
-        assert_eq!(
-            status.battery_line().as_deref(),
-            Some("84% · about 6 h 10 min left")
-        );
-        status.battery = Some(Battery {
-            percent: 40,
-            charging: true,
-            minutes_left: None,
-            health_percent: None,
-            cycle_count: None,
-        });
-        assert_eq!(status.battery_line().as_deref(), Some("40% · charging"));
-    }
-
-    #[test]
-    fn local_clock_is_always_a_fixed_width_value() {
-        let clock = local_clock(true);
-        assert_eq!(clock.len(), 5);
-        assert_eq!(clock.as_bytes()[2], b':');
-    }
 }

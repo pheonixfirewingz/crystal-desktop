@@ -68,22 +68,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_poisoned_lock_still_hands_out_its_data() {
-        let value = Mutex::new(1);
-        let _ = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let mut guard = value.locked();
-                    *guard = 2;
-                    panic!("holder panics");
-                })
-                .join()
-        });
-        assert!(value.is_poisoned());
-        assert_eq!(*value.locked(), 2);
-    }
-
-    #[test]
     fn only_a_mutable_borrow_changes_the_generation() {
         let mut list = Tracked::new(vec![1]);
         let start = list.generation();

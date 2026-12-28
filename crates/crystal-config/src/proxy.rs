@@ -144,16 +144,12 @@ mod tests {
     }
 
     #[test]
-    fn off_leaves_the_environment_alone() {
+    fn manual_sets_each_protocol() {
         assert!(
             config(&[("proxy_http", "proxy:3128")])
                 .proxy_environment()
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn manual_sets_each_protocol() {
         let env = config(&[
             ("proxy", "manual"),
             ("proxy_http", "proxy.example.org:3128"),

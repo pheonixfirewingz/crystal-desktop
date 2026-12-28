@@ -727,11 +727,17 @@ mod tests {
         assert!(info.contains("hello%20world.txt"));
         assert!(info.contains("DeletionDate=20"));
         assert_eq!(decode_origin(&info, None).unwrap(), source);
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00");
+        assert_eq!(iso_utc(1_704_067_200), "2024-01-01T00:00:00");
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn trash_on_another_disk_stays_on_that_disk() {
+        assert_eq!(
+            unescape_mount("/run/media/ada/MY\\040DISK"),
+            "/run/media/ada/MY DISK"
+        );
         // Needs two filesystems: the data home on /dev/shm, the file in the
         // temporary folder.
         let data =
@@ -772,20 +778,6 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&data);
         let _ = fs::remove_dir_all(&source_dir);
-    }
-
-    #[test]
-    fn reads_mountinfo_escapes() {
-        assert_eq!(
-            unescape_mount("/run/media/ada/MY\\040DISK"),
-            "/run/media/ada/MY DISK"
-        );
-    }
-
-    #[test]
-    fn formats_freedesktop_deletion_timestamp() {
-        assert_eq!(iso_utc(0), "1970-01-01T00:00:00");
-        assert_eq!(iso_utc(1_704_067_200), "2024-01-01T00:00:00");
     }
 
     #[test]

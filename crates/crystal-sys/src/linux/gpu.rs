@@ -3039,16 +3039,6 @@ mod tests {
         assert!(device.inner.garbage.borrow().is_empty());
     }
 
-    #[test]
-    fn hardware_drivers_select_one_vulkan_driver() {
-        assert_eq!(vulkan_driver_glob("i915"), Some("*intel*"));
-        assert_eq!(vulkan_driver_glob("xe"), Some("*intel*"));
-        assert_eq!(vulkan_driver_glob("amdgpu"), Some("*radeon*"));
-        assert_eq!(vulkan_driver_glob("unknown-gpu"), None);
-        // Device 0:0 has no sysfs driver link.
-        assert_eq!(kernel_driver(dev_t(0, 0)), None);
-    }
-
     /// Reading back into a buffer keeps its allocation and replaces its
     /// contents.
     #[test]

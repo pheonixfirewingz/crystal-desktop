@@ -3560,7 +3560,38 @@ mod tests {
     fn settings_pages_reconcile_at_both_breakpoints() {
         let path =
             std::env::temp_dir().join(format!("crystal-refract-test-{}", std::process::id()));
-        let store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
+        let mut store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
+        let mut config = store.current().clone();
+        config.wallpaper_schedule.enabled = true;
+        config.wallpaper_schedule.rules = vec![
+            crystal_config::WallpaperRule {
+                name: "Christmas".into(),
+                when: crystal_config::WallpaperWindow::Holiday {
+                    holiday: crystal_config::Holiday::Christmas,
+                    span: crystal_config::HolidaySpan::MonthUntilDayAfter,
+                },
+                wallpaper: "snow".into(),
+                enabled: true,
+            },
+            crystal_config::WallpaperRule {
+                name: "Autumn".into(),
+                when: crystal_config::WallpaperWindow::Season(crystal_config::Season::Autumn),
+                wallpaper: "ember".into(),
+                enabled: true,
+            },
+            crystal_config::WallpaperRule {
+                name: "Night".into(),
+                when: crystal_config::WallpaperWindow::TimeRange {
+                    start_hour: 20,
+                    start_minute: 0,
+                    end_hour: 6,
+                    end_minute: 0,
+                },
+                wallpaper: "midnight".into(),
+                enabled: true,
+            },
+        ];
+        store.save(config).unwrap();
         let mut app = Refract::new(Settings::new(store), Page::Appearance, false, None);
         assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 22);
         for (width, height) in [(880, 620), (390, 740)] {
@@ -3634,60 +3665,6 @@ mod tests {
         apply(&mut config, "bluetooth", "on".into());
         assert!(config.quick.bluetooth && !config.quick.wifi);
         assert_eq!(config.preference("airplane", "off"), "off");
-    }
-
-    #[test]
-    fn wallpaper_page_renders_with_scheduled_rules() {
-        let path = std::env::temp_dir().join(format!(
-            "crystal-refract-wallpaper-schedule-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        let mut store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
-        let mut config = store.current().clone();
-        config.wallpaper_schedule.enabled = true;
-        config.wallpaper_schedule.rules = vec![
-            crystal_config::WallpaperRule {
-                name: "Christmas".into(),
-                when: crystal_config::WallpaperWindow::Holiday {
-                    holiday: crystal_config::Holiday::Christmas,
-                    span: crystal_config::HolidaySpan::MonthUntilDayAfter,
-                },
-                wallpaper: "snow".into(),
-                enabled: true,
-            },
-            crystal_config::WallpaperRule {
-                name: "Autumn".into(),
-                when: crystal_config::WallpaperWindow::Season(crystal_config::Season::Autumn),
-                wallpaper: "ember".into(),
-                enabled: true,
-            },
-            crystal_config::WallpaperRule {
-                name: "Night".into(),
-                when: crystal_config::WallpaperWindow::TimeRange {
-                    start_hour: 20,
-                    start_minute: 0,
-                    end_hour: 6,
-                    end_minute: 0,
-                },
-                wallpaper: "midnight".into(),
-                enabled: true,
-            },
-        ];
-        store.save(config).unwrap();
-        let mut app = Refract::new(Settings::new(store), Page::Wallpaper, false, None);
-        for (width, height) in [(880, 620), (390, 740)] {
-            app.compact = width < 640;
-            let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
-                break;
-            };
-            let mut surface =
-                crystal_ui::HeadlessSurface::new(width, height, crystal_ui::geom::Scale::ONE, font);
-            let frame = surface.render_app(&app);
-            assert!(!frame.damage.is_empty());
-            assert!(surface.render_app(&app).damage.is_empty());
-        }
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

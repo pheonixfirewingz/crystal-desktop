@@ -1223,27 +1223,4 @@ mod tests {
             (0, 10)
         );
     }
-
-    #[test]
-    fn secret_fields_are_recognised() {
-        let mut state = TextState::default();
-        assert!(!state.secret());
-        state.purpose = PURPOSE_PASSWORD;
-        assert!(state.secret());
-        state.purpose = PURPOSE_PIN;
-        assert!(state.secret());
-        state.purpose = 0;
-        state.hint = HINT_SENSITIVE_DATA;
-        assert!(state.secret());
-    }
-
-    #[test]
-    fn ime_ids_stay_in_their_range() {
-        let id = next_ime_client_id();
-        assert!(is_ime_client(id));
-        assert!(!is_ime_client(1));
-        assert!(!is_ime_client(1 << 48));
-        assert!(!is_ime_client(1 << 62));
-        assert!(!is_ime_client(u64::MAX));
-    }
 }

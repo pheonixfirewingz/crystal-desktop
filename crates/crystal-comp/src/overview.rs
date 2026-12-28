@@ -1436,6 +1436,11 @@ mod tests {
         assert!(view.scene(now).cards.is_empty());
         assert!(view.scene(now).texts.iter().any(|t| t.text == NO_MATCHES));
         assert_eq!(view.key(KEY_ESC), ViewAction::None);
+        // A paste is cut at MAX_QUERY.
+        assert!(view.type_text(&"x".repeat(200)));
+        assert_eq!(view.query().chars().count(), MAX_QUERY);
+        assert!(!view.type_text("y"));
+        assert_eq!(view.key(KEY_ESC), ViewAction::None);
         assert_eq!(view.key(KEY_ESC), ViewAction::Cancel);
     }
 
@@ -1633,14 +1638,5 @@ mod tests {
         let updated = view.scene(now);
         let changed = updated.pixel_changes(&first).unwrap();
         assert_eq!(changed, vec![updated.cards[0].rect]);
-    }
-
-    #[test]
-    fn a_paste_is_cut_at_the_query_limit() {
-        let fixture = Fixture::new(1);
-        let mut view = Overview::open(&fixture.sources(&[0]), 0, 1, OUTPUT, false, Instant::now());
-        assert!(view.type_text(&"x".repeat(200)));
-        assert_eq!(view.query().chars().count(), MAX_QUERY);
-        assert!(!view.type_text("y"));
     }
 }

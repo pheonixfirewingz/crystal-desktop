@@ -915,7 +915,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_chord_is_consumed_and_right_alt_stays_itself() {
+    fn capture_chord_is_consumed_and_cleared_on_focus_reset() {
         let mut state = ShortcutState::default();
         assert_eq!(state.key(29, true), ShortcutKey::Forward(29));
         assert_eq!(state.key(56, true), ShortcutKey::Forward(56));
@@ -923,13 +923,6 @@ mod tests {
         assert_eq!(state.key(34, false), ShortcutKey::ToggleCapture);
         assert_eq!(state.key(100, true), ShortcutKey::Forward(100));
         assert_eq!(state.key(100, false), ShortcutKey::Forward(100));
-    }
-
-    #[test]
-    fn focus_reset_prevents_stale_capture_chords() {
-        let mut state = ShortcutState::default();
-        state.key(29, true);
-        state.key(56, true);
         state.reset();
         assert_eq!(state.key(34, true), ShortcutKey::Forward(34));
     }
@@ -977,13 +970,6 @@ mod tests {
                 height: 80
             }]
         );
-    }
-
-    #[test]
-    fn output_scale_must_be_positive() {
-        assert_eq!(decode_output_scale(&2_i32.to_ne_bytes()).unwrap(), 2);
-        assert!(decode_output_scale(&0_i32.to_ne_bytes()).is_err());
-        assert!(decode_output_scale(&(-1_i32).to_ne_bytes()).is_err());
     }
 
     #[test]

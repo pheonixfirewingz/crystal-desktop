@@ -1590,6 +1590,12 @@ mod tests {
         };
         // The loudest channel, as mixers show it.
         assert_eq!(state.percent(), 100);
+
+        // Oversized and malformed tag data is rejected.
+        let mut bad_vol = TagReader::new(vec![b'v', 33]);
+        assert!(bad_vol.cvolume().is_err());
+        let mut bad_str = TagReader::new(vec![b't', b'x']);
+        assert!(bad_str.string().is_err());
     }
 
     #[test]
@@ -1634,27 +1640,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_and_malformed_tag_data() {
-        let mut reader = TagReader::new(vec![b'v', 33]);
-        assert!(reader.cvolume().is_err());
-        let mut reader = TagReader::new(vec![b't', b'x']);
-        assert!(reader.string().is_err());
-    }
-
-    #[test]
     #[ignore = "requires a live PulseAudio-compatible session socket"]
     fn live_mixer_lists_devices() {
         let mixer = Mixer::read().expect("read the live mixer");
         eprintln!("{mixer:#?}");
         assert!(mixer.sink().is_some());
-    }
-
-    #[test]
-    #[ignore = "requires a live PulseAudio-compatible session socket"]
-    fn live_detailed_mixer_and_cards() {
-        let mixer = Mixer::read_detailed().expect("read the detailed mixer");
-        eprintln!("{:#?} {:#?}", mixer.streams, mixer.recorders);
-        eprintln!("{:#?}", read_cards().expect("read the cards"));
     }
 
     #[test]

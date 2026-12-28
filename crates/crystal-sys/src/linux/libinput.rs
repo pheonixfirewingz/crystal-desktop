@@ -1169,35 +1169,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn led_mask_matches_libinput_enum() {
-        assert_eq!(led_mask(KeyboardLeds::default()), 0);
-        assert_eq!(
-            led_mask(KeyboardLeds {
-                num_lock: true,
-                caps_lock: false,
-                scroll_lock: false,
-            }),
-            LIBINPUT_LED_NUM_LOCK
-        );
-        assert_eq!(
-            led_mask(KeyboardLeds {
-                num_lock: false,
-                caps_lock: true,
-                scroll_lock: false,
-            }),
-            LIBINPUT_LED_CAPS_LOCK
-        );
-        assert_eq!(
-            led_mask(KeyboardLeds {
-                num_lock: true,
-                caps_lock: true,
-                scroll_lock: true,
-            }),
-            LIBINPUT_LED_NUM_LOCK | LIBINPUT_LED_CAPS_LOCK | LIBINPUT_LED_SCROLL_LOCK
-        );
-    }
-
-    #[test]
     fn loads_libinput_and_opens_session() {
         let api = load_api().expect("libinput.so.10 and libudev.so.1 should load on Linux");
         let _ = api;

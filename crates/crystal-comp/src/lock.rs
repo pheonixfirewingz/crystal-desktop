@@ -833,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn uk_layout_reads_the_characters_on_the_keys() {
+    fn non_us_layouts_and_dead_keys_work_on_lock_screen() {
         let mut lock = LockScreen::new().expect("lock screen");
         lock.set_layout("gb");
         lock.lock();
@@ -860,18 +860,15 @@ mod tests {
         us.handle_key(40, true);
         us.handle_key(3, true);
         assert_eq!(us.password, b"\"@");
-    }
 
-    #[test]
-    fn dead_keys_work_on_lock_screen() {
-        let mut lock = LockScreen::new().expect("lock screen");
-        lock.set_xkb_config("us", "intl", "", "");
-        lock.lock();
+        let mut intl = LockScreen::new().expect("lock screen");
+        intl.set_xkb_config("us", "intl", "", "");
+        intl.lock();
         // Dead acute (evdev 40) + e (evdev 18) -> "é".
-        assert!(!lock.handle_key(40, true));
-        assert!(lock.handle_key(18, true));
-        assert_eq!(lock.password, "é".as_bytes());
-        assert_eq!(lock.view().unwrap().dots, 1);
+        assert!(!intl.handle_key(40, true));
+        assert!(intl.handle_key(18, true));
+        assert_eq!(intl.password, "é".as_bytes());
+        assert_eq!(intl.view().unwrap().dots, 1);
     }
 }
 

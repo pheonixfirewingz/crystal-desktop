@@ -134,10 +134,7 @@ mod tests {
         }
         assert_eq!(started_at, [1, 3, 7, 15, 31, 63]);
         assert!(service.thread.is_none());
-    }
 
-    #[test]
-    fn a_healthy_run_resets_the_backoff() {
         let mut backoff = Backoff::default();
         for _ in 0..MAX_FAILURES {
             backoff.ended(Duration::from_secs(1));

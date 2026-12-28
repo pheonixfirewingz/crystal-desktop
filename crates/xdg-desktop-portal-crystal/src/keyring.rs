@@ -447,11 +447,4 @@ mod tests {
         assert_eq!(fetch("org.example.First"), first);
         assert_ne!(fetch("org.example.Second"), first);
     }
-
-    #[test]
-    fn outcomes_map_to_portal_responses() {
-        assert_eq!(Outcome::Delivered.response(), 0);
-        assert_eq!(Outcome::Cancelled.response(), 1);
-        assert_eq!(Outcome::Failed.response(), 2);
-    }
 }

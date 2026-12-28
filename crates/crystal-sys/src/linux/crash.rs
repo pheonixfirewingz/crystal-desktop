@@ -144,6 +144,16 @@ mod tests {
         assert_eq!(crash.command, "crystal-comp");
         let (crash, ..) = parse_name(&format!("core.Web\\x20Content.1000.{BOOT}.7.1.zst")).unwrap();
         assert_eq!(crash.command, "Web Content");
+        for foreign in [
+            format!(".#core.brave.1000.{BOOT}.1.1"),
+            format!("core.brave.x.{BOOT}.1.1"),
+            "core.brave.1000.nothex.1.1".to_owned(),
+            format!("core.brave.1000.{BOOT}.1"),
+            format!("core.brave.1000.{BOOT}.1.1.zst.extra"),
+            "coredump.txt".to_owned(),
+        ] {
+            assert_eq!(parse_name(&foreign), None, "{foreign}");
+        }
     }
 
     /// Needs systemd-coredump: `cargo test -p crystal-sys -- --ignored live_store`.
@@ -172,20 +182,6 @@ mod tests {
                     break;
                 }
             }
-        }
-    }
-
-    #[test]
-    fn rejects_foreign_names() {
-        for name in [
-            format!(".#core.brave.1000.{BOOT}.1.1"),
-            format!("core.brave.x.{BOOT}.1.1"),
-            "core.brave.1000.nothex.1.1".to_owned(),
-            format!("core.brave.1000.{BOOT}.1"),
-            format!("core.brave.1000.{BOOT}.1.1.zst.extra"),
-            "coredump.txt".to_owned(),
-        ] {
-            assert_eq!(parse_name(&name), None, "{name}");
         }
     }
 }

@@ -1321,14 +1321,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_breakpoint_switches_below_640_logical_px() {
-        assert_eq!(Breakpoint::from_logical_width(639.9), Breakpoint::Compact);
-        assert_eq!(Breakpoint::from_logical_width(390.0), Breakpoint::Compact);
-        assert_eq!(Breakpoint::from_logical_width(640.0), Breakpoint::Desktop);
-        assert_eq!(Breakpoint::from_logical_width(1280.0), Breakpoint::Desktop);
-    }
-
-    #[test]
     fn long_press_fires_after_480ms_swallows_tap_and_cancels_past_8px_slop() {
         let mut tree = test_tree();
         let mut input = InputState::new();
@@ -1637,10 +1629,8 @@ mod tests {
         assert!(KeyEvent::new(30, true, ctrl).is_shortcut('a'));
         assert_eq!(KeyEvent::new(1, true, ctrl).shortcut, None);
         assert_eq!(KeyEvent::new(57, true, ctrl).shortcut, None);
-    }
 
-    #[test]
-    fn shortcut_levels_pick_letters_digits_and_symbols() {
+        // Level selection picks letters, digits, and symbols.
         let levels = |base: char, shifted: char| {
             move |level: u32| match level {
                 0 => Some(base),

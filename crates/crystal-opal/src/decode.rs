@@ -490,15 +490,12 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_is_not_a_picture() {
+    fn malformed_headers_return_errors_without_panicking() {
         let error = decode_bytes(b"plain text", Some("png"), None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(is_picture_path(Path::new("/a/B.JPG")));
         assert!(!is_picture_path(Path::new("/a/notes.txt")));
-    }
 
-    #[test]
-    fn malformed_headers_return_errors_without_panicking() {
         let cases: &[(&[u8], Option<&str>)] = &[
             (b"", None),
             (b"\x89PNG\r\n\x1a\n", Some("png")),

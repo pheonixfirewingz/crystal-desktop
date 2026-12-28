@@ -147,7 +147,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_days_from_the_unix_epoch() {
+    fn civil_from_days_inverts_days_from_civil() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
         assert_eq!(days_from_civil(1969, 12, 31), -1);
@@ -155,10 +155,6 @@ mod tests {
             days_from_civil(2024, 12, 31) - days_from_civil(2024, 1, 1),
             365
         );
-    }
-
-    #[test]
-    fn civil_from_days_inverts_days_from_civil() {
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
         for days in -800_000..800_000 {
@@ -191,17 +187,13 @@ mod tests {
     }
 
     #[test]
-    fn clock_reads_both_ways() {
+    fn clock_and_relative_times_read_like_the_spec() {
         assert_eq!(clock_text(0, 5, true), "00:05");
         assert_eq!(clock_text(0, 5, false), "12:05 AM");
         assert_eq!(clock_text(12, 30, false), "12:30 PM");
         assert_eq!(clock_text(22, 45, false), "10:45 PM");
         assert_eq!(clock_text(22, 45, true), "22:45");
         assert_eq!(clock_text(9, 0, false), "9:00 AM");
-    }
-
-    #[test]
-    fn relative_times_read_like_the_spec() {
         assert_eq!(relative_time(0), "now");
         assert_eq!(relative_time(59), "now");
         assert_eq!(relative_time(300), "5 min ago");

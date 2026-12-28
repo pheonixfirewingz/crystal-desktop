@@ -264,10 +264,7 @@ mod tests {
         // Idempotent.
         let once = set_ini(text, "Settings", &[("a", "b".into())]);
         assert_eq!(set_ini(&once, "Settings", &[("a", "b".into())]), once);
-    }
 
-    #[test]
-    fn imports_crystal_colours_once() {
         let css = with_import("window { color: red; }\n");
         assert!(css.starts_with("@import url(\"crystal-colors.css\");\n"));
         assert_eq!(with_import(&css), css);

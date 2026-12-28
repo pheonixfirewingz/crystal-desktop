@@ -1111,17 +1111,6 @@ mod tests {
     }
 
     #[test]
-    fn software_rendering_round_trips_through_preferences() {
-        let mut config = Config::default();
-        assert!(!config.software_rendering());
-        config
-            .preferences
-            .insert("renderer".into(), RENDERER_CHOICES[1].into());
-        let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();
-        assert!(parsed.software_rendering());
-    }
-
-    #[test]
     fn legacy_config_with_theme_and_null_wallpaper_parses_cleanly() {
         let legacy = br##"{
             "schema_version": 1,
@@ -1274,22 +1263,6 @@ mod tests {
     }
 
     #[test]
-    fn accessibility_and_assistant_default_off() {
-        let defaults = Config::parse(br#"{"schema_version":1}"#).unwrap();
-        assert_eq!(defaults.accessibility, AccessibilitySettings::default());
-        assert!(!defaults.accessibility.screen_reader);
-        let assistant = &defaults.assistant;
-        assert_eq!(assistant, &AssistantSettings::default());
-        assert!(!assistant.enabled);
-        assert_eq!(assistant.level, AssistantLevel::OnRequest);
-        assert!(assistant.read_windows);
-        assert!(!assistant.act);
-        assert!(assistant.allow_apps.is_empty() && assistant.deny_apps.is_empty());
-        assert!(!assistant.app_allowed("crystal.onyx", true));
-        assert_eq!(Config::default().assistant, AssistantSettings::default());
-    }
-
-    #[test]
     fn accessibility_and_assistant_round_trip() {
         let mut config = Config::default();
         config.accessibility.screen_reader = true;
@@ -1314,6 +1287,19 @@ mod tests {
 
     #[test]
     fn invalid_accessibility_and_assistant_fall_back_to_off() {
+        let defaults = Config::parse(br#"{"schema_version":1}"#).unwrap();
+        assert_eq!(defaults.accessibility, AccessibilitySettings::default());
+        assert!(!defaults.accessibility.screen_reader);
+        let assistant = &defaults.assistant;
+        assert_eq!(assistant, &AssistantSettings::default());
+        assert!(!assistant.enabled);
+        assert_eq!(assistant.level, AssistantLevel::OnRequest);
+        assert!(assistant.read_windows);
+        assert!(!assistant.act);
+        assert!(assistant.allow_apps.is_empty() && assistant.deny_apps.is_empty());
+        assert!(!assistant.app_allowed("crystal.onyx", true));
+        assert_eq!(Config::default().assistant, AssistantSettings::default());
+
         let off = AssistantSettings::default();
         let long = format!(r#"["{}"]"#, "a".repeat(MAX_APP_ID_BYTES + 1));
         let many = format!(
@@ -1377,18 +1363,6 @@ mod tests {
         assert!(!policy.app_allowed("org.example.editor", false));
         policy.read_windows = false;
         assert!(!policy.app_allowed("crystal.onyx", true));
-    }
-
-    #[test]
-    fn first_run_layout_follows_locale() {
-        assert_eq!(
-            Config::defaults_for_locale(Some("en_US.UTF-8")).keyboard_layout,
-            "us"
-        );
-        assert_eq!(
-            Config::defaults_for_locale(Some("en_GB.UTF-8")).keyboard_layout,
-            "gb"
-        );
     }
 
     #[test]

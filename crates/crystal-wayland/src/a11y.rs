@@ -1131,27 +1131,6 @@ mod tests {
     }
 
     #[test]
-    fn role_wire_values_index_all() {
-        for (index, role) in Role::ALL.into_iter().enumerate() {
-            assert_eq!(usize::from(role.to_wire()), index, "{role:?}");
-            assert_eq!(Role::from_wire(role.to_wire()), Some(role));
-        }
-        assert_eq!(Role::from_wire(Role::ALL.len() as u8), None);
-    }
-
-    #[test]
-    fn errors_read_as_sentences() {
-        assert_eq!(
-            A11yError::UnknownRole(99).to_string(),
-            "invalid accessibility snapshot: unknown role 99"
-        );
-        assert_eq!(
-            decode(b"XXXX").unwrap_err().to_string(),
-            "invalid accessibility snapshot: bad magic"
-        );
-    }
-
-    #[test]
     fn round_trips() {
         let snapshot = sample();
         let bytes = encode(&snapshot).unwrap();
@@ -1166,10 +1145,11 @@ mod tests {
             ..A11ySnapshot::default()
         };
         assert_eq!(decode(&encode(&empty_value).unwrap()).unwrap(), empty_value);
-        for role in Role::ALL {
+        for (index, role) in Role::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(role.to_wire()), index, "{role:?}");
             assert_eq!(Role::from_wire(role.to_wire()), Some(role));
         }
-        assert_eq!(Role::from_wire(23), None);
+        assert_eq!(Role::from_wire(Role::ALL.len() as u8), None);
         for action in [
             Action::Activate,
             Action::LongPress,

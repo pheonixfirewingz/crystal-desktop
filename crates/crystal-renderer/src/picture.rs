@@ -715,11 +715,6 @@ mod tests {
             draw(Orientation::from_exif(7), &picture),
             [5, 2, 4, 1, 3, 0]
         );
-    }
-
-    #[test]
-    fn applying_an_orientation_matches_drawing_it() {
-        let picture = image(3, 2);
         for exif in 1..=8 {
             let orientation = Orientation::from_exif(exif);
             let turned: Vec<u32> = orientation
@@ -752,15 +747,6 @@ mod tests {
         );
         assert_eq!(pixels[0], 0xff808080);
     }
-
-    #[test]
-    fn decodes_a_png_through_the_shared_entry() {
-        let png = crate::encode_png(2, 1, &[0xffff0000, 0x80000080]).unwrap();
-        let picture = decode_picture(&png, 16).unwrap();
-        assert_eq!(picture.image().pixels, [0xffff0000, 0x80000080]);
-        assert!(!picture.is_animated());
-        assert!(decode_picture(&png, 1).is_err());
-    }
 }
 
 #[cfg(test)]
@@ -769,6 +755,12 @@ mod cover_tests {
 
     #[test]
     fn large_pictures_shrink_to_cover_the_screen() {
+        let small_png = crate::encode_png(2, 1, &[0xffff0000, 0x80000080]).unwrap();
+        let picture = decode_picture(&small_png, 16).unwrap();
+        assert_eq!(picture.image().pixels, [0xffff0000, 0x80000080]);
+        assert!(!picture.is_animated());
+        assert!(decode_picture(&small_png, 1).is_err());
+
         // 1000x600 grey PNG on a 300x100 screen: factor min(3, 6) = 3.
         let png = crate::encode_png(1000, 600, &vec![0xff80_8080; 600_000]).unwrap();
         let image = decode_picture_to_cover(&png, 300, 100, 1 << 20, 1 << 20).unwrap();

@@ -123,16 +123,13 @@ fn form(generation: u64, focused: u64, name: &str) -> A11ySnapshot {
 }
 
 #[test]
-fn a_focused_window_is_introduced_with_its_focused_item() {
+fn focus_moves_and_edits_are_spoken() {
     let (_, out) = reading(form(1, 2, ""));
     assert_eq!(
         spoken(&out),
         [("Notes, Beryl. Name, text field, blank", true)]
     );
-}
 
-#[test]
-fn focus_moves_and_edits_are_spoken() {
     let (mut reader, _) = reading(form(1, 2, "ab"));
     assert_eq!(
         spoken(&update(&mut reader, form(2, 2, "abc"))),
@@ -292,10 +289,7 @@ fn say_all_reads_from_the_cursor_and_leaves_it_at_the_end() {
         )]
     );
     assert_eq!(spoken(&reader.command(COMMAND_NEXT)), [("End", true)]);
-}
 
-#[test]
-fn say_all_is_bounded() {
     let long = "x".repeat(4000);
     let nodes = (1..=20).map(|id| node(id, Role::Label, &long)).collect();
     let (mut reader, _) = reading(tree(1, nodes));

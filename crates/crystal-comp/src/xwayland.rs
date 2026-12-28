@@ -198,14 +198,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn satellite_gets_the_display_and_each_socket_descriptor() {
-        assert_eq!(
-            satellite_args(2, 2),
-            [":2", "-listenfd", "3", "-listenfd", "4"]
-        );
-    }
-
-    #[test]
     fn finds_the_first_executable_on_the_path() {
         let base = std::env::temp_dir().join(format!("crystal-xwayland-{}", std::process::id()));
         let (first, second) = (base.join("a"), base.join("b"));

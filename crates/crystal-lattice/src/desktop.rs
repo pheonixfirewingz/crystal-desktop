@@ -1369,6 +1369,12 @@ mod tests {
         restarted.set_custom(true);
         assert_eq!(names(&restarted, true), ["b", "c", "a", "d"]);
         let _ = fs::remove_dir_all(&dir);
+
+        for size in [IconSize::Small, IconSize::Medium, IconSize::Large] {
+            let cell = size.cell();
+            let snapped = place_at(Point::new(cell * 1.4, cell * 2.6), cell, (1280, 720), true);
+            assert_eq!(snapped, Point::new(cell, cell * 3.0));
+        }
     }
 
     #[test]
@@ -1389,14 +1395,5 @@ mod tests {
             SavedLayout::parse("other\ncustom 1\n"),
             SavedLayout::default()
         );
-    }
-
-    #[test]
-    fn snap_uses_icon_size_cell() {
-        for size in [IconSize::Small, IconSize::Medium, IconSize::Large] {
-            let cell = size.cell();
-            let snapped = place_at(Point::new(cell * 1.4, cell * 2.6), cell, (1280, 720), true);
-            assert_eq!(snapped, Point::new(cell, cell * 3.0));
-        }
     }
 }

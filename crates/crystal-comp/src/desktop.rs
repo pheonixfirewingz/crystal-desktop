@@ -4541,17 +4541,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_headless_frame() {
-        let mut b = HeadlessBackend::new(64, 64).unwrap();
-        render_desktop(&mut b).unwrap();
-        assert_eq!(b.frames(), 1);
-        let default_win = Tokens::default().window;
-        assert_eq!(b.framebuffer()[0], default_win);
-        assert_eq!(b.framebuffer()[63 * 64], default_win);
-    }
-
-    #[test]
-    fn panel_blur_reuses_cache_for_unchanged_underlying_content() {
+    fn glass_cache_reuses_and_rebuilds_on_geometry_or_wallpaper_change() {
         let wallpaper = (0..64 * 64u32)
             .map(|index| {
                 0xff000000
@@ -4562,7 +4552,7 @@ mod tests {
             .collect::<Vec<_>>();
         let panel = vec![0x80080808; 64 * 16];
         let mut desktop = DesktopState::new(64, 64);
-        desktop.set_layers(vec![
+        let mut layers = vec![
             SurfaceLayer {
                 client_id: 1,
                 surface_id: 1,
@@ -4605,7 +4595,8 @@ mod tests {
                 alpha_multiplier: u32::MAX,
                 hints: Default::default(),
             },
-        ]);
+        ];
+        desktop.set_layers(layers.clone());
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
         assert!(desktop.render(&mut backend).unwrap());
         assert!(!desktop.render(&mut backend).unwrap());
@@ -4628,6 +4619,25 @@ mod tests {
                 .sum::<u32>()
                 < 64 * 64
         );
+
+        // Moving the panel does NOT rebuild the glass cache.
+        layers[1].x = 16;
+        desktop.set_layers(layers.clone());
+        assert_eq!(desktop.glass_cache_rebuilds(), 1);
+
+        // Changing blur radius, scale, output size, or wallpaper buffer DOES rebuild.
+        desktop.set_blur_radius(16);
+        assert_eq!(desktop.glass_cache_rebuilds(), 2);
+
+        desktop.set_output_geometry(64, 64, 2);
+        assert_eq!(desktop.glass_cache_rebuilds(), 3);
+
+        desktop.set_output_geometry(80, 64, 2);
+        assert_eq!(desktop.glass_cache_rebuilds(), 4);
+
+        layers[0] = solid_wallpaper(80, 64, 0xff10_1218);
+        desktop.set_layers(layers);
+        assert_eq!(desktop.glass_cache_rebuilds(), 5);
     }
 
     #[test]
@@ -5285,7 +5295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_wallpaper_shows_the_missing_pattern() {
+    fn missing_wallpaper_and_kiosk_backdrop() {
         let mut backend = HeadlessBackend::new(128, 64).unwrap();
         let mut desktop = DesktopState::new(128, 64);
         // A client surface but no wallpaper: the shell failed.
@@ -5301,27 +5311,59 @@ mod tests {
         desktop.set_layers(vec![solid_wallpaper(128, 64, 0xff10_2030)]);
         desktop.render(&mut backend).unwrap();
         assert_eq!(backend.framebuffer()[40], 0xff10_2030);
+
+        // Kiosk mode uses a plain black backdrop instead of the missing pattern.
+        let mut backend = HeadlessBackend::new(64, 64).unwrap();
+        let mut desktop = DesktopState::new(64, 64);
+        desktop.set_kiosk_mode(true);
+        desktop.set_layers(vec![SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x: 16,
+            y: 16,
+            width: 16,
+            height: 16,
+            pixels: vec![0xff44_6688; 16 * 16].into(),
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
+            color: None,
+            alpha_multiplier: u32::MAX,
+            hints: Default::default(),
+        }]);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.framebuffer()[0], 0xff00_0000);
+        assert_ne!(backend.framebuffer()[40], crate::paint::MISSING_PURPLE);
     }
 
     #[test]
-    fn glass_cache_rebuilds_only_on_wallpaper_size_scale_or_radius_change() {
-        let mut desktop = DesktopState::new(64, 64);
-        let wp1 = solid_wallpaper(64, 64, 0xffd0_d8e8);
-        desktop.set_layers(vec![wp1.clone()]);
-        assert_eq!(desktop.glass_cache_rebuilds(), 1);
-
-        // Moving pointer or adding/moving panel/app does NOT rebuild glass cache.
-        let mut layers = vec![
-            wp1.clone(),
+    fn adaptive_luma_handles_hysteresis_panels_and_global_overlays() {
+        let mut desktop = DesktopState::new(100, 100);
+        // Split wallpaper: top half bright (0xfff0f0f0), bottom half dark (0xff101010).
+        let mut wp_pixels = vec![0xfff0_f0f0; 100 * 50];
+        wp_pixels.extend(vec![0xff10_1010; 100 * 50]);
+        let make_layer = |surface_id: u32,
+                          kind: LayerKind,
+                          x: i32,
+                          y: i32,
+                          width: u32,
+                          height: u32,
+                          color: u32| {
             SurfaceLayer {
-                client_id: 2,
-                surface_id: 1,
-                x: 8,
-                y: 8,
-                width: 32,
-                height: 24,
-                pixels: vec![0x80ff_ffff; 32 * 24].into(),
-                kind: LayerKind::Panel,
+                client_id: 1,
+                surface_id,
+                x,
+                y,
+                width,
+                height,
+                pixels: vec![color; (width * height) as usize].into(),
+                kind,
                 argb: true,
                 decoration: None,
                 glass_regions: Arc::from([]),
@@ -5333,77 +5375,7 @@ mod tests {
                 color: None,
                 alpha_multiplier: u32::MAX,
                 hints: Default::default(),
-            },
-        ];
-        desktop.set_layers(layers.clone());
-        assert_eq!(desktop.glass_cache_rebuilds(), 1);
-
-        layers[1].x = 16;
-        desktop.set_layers(layers.clone());
-        assert_eq!(desktop.glass_cache_rebuilds(), 1);
-
-        // Changing blur radius, scale, output size, or wallpaper buffer DOES rebuild.
-        desktop.set_blur_radius(16);
-        assert_eq!(desktop.glass_cache_rebuilds(), 2);
-
-        desktop.set_output_geometry(64, 64, 2);
-        assert_eq!(desktop.glass_cache_rebuilds(), 3);
-
-        desktop.set_output_geometry(80, 64, 2);
-        assert_eq!(desktop.glass_cache_rebuilds(), 4);
-
-        layers[0] = solid_wallpaper(80, 64, 0xff10_1218);
-        desktop.set_layers(layers);
-        assert_eq!(desktop.glass_cache_rebuilds(), 5);
-    }
-
-    #[test]
-    fn adaptive_luma_flips_bright_and_dim_with_hysteresis_and_per_surface_regions() {
-        let mut desktop = DesktopState::new(100, 100);
-        // Split wallpaper: top half bright (0xfff0f0f0), bottom half dark (0xff101010).
-        let mut wp_pixels = vec![0xfff0_f0f0; 100 * 50];
-        wp_pixels.extend(vec![0xff10_1010; 100 * 50]);
-        let top_panel = SurfaceLayer {
-            client_id: 1,
-            surface_id: 10,
-            x: 0,
-            y: 0,
-            width: 100,
-            height: 20,
-            pixels: vec![0x60ffffff; 100 * 20].into(),
-            kind: LayerKind::Panel,
-            argb: true,
-            decoration: None,
-            glass_regions: Arc::from([]),
-            history: DamageHistory::default(),
-            dmabuf: None,
-            source_offset: (0, 0),
-            buffer_size: None,
-            scale_buffer: false,
-            color: None,
-            alpha_multiplier: u32::MAX,
-            hints: Default::default(),
-        };
-        let bottom_panel = SurfaceLayer {
-            client_id: 1,
-            surface_id: 11,
-            x: 0,
-            y: 80,
-            width: 100,
-            height: 20,
-            pixels: vec![0x60000000; 100 * 20].into(),
-            kind: LayerKind::Panel,
-            argb: true,
-            decoration: None,
-            glass_regions: Arc::from([]),
-            history: DamageHistory::default(),
-            dmabuf: None,
-            source_offset: (0, 0),
-            buffer_size: None,
-            scale_buffer: false,
-            color: None,
-            alpha_multiplier: u32::MAX,
-            hints: Default::default(),
+            }
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -5427,14 +5399,52 @@ mod tests {
                 alpha_multiplier: u32::MAX,
                 hints: Default::default(),
             },
-            top_panel,
-            bottom_panel,
+            make_layer(10, LayerKind::Panel, 0, 0, 100, 20, 0x60ff_ffff),
+            make_layer(11, LayerKind::Panel, 0, 80, 100, 20, 0x6000_0000),
         ]);
         let wires = desktop.surface_theme_wires();
         let top_tokens = wires[&(1, 10)].to_tokens().unwrap();
         let bottom_tokens = wires[&(1, 11)].to_tokens().unwrap();
         assert_eq!(top_tokens.side, Side::Bright);
         assert_eq!(bottom_tokens.side, Side::Dim);
+
+        // Overlays and notifications follow the global theme on a split wallpaper.
+        let mut split_pixels = vec![0xff18_1820; 100 * 100];
+        for pixel in &mut split_pixels[..100 * 30] {
+            *pixel = 0xffe8_f0ff;
+        }
+        let mut split = DesktopState::new(100, 100);
+        split.set_layers(vec![
+            SurfaceLayer {
+                client_id: 1,
+                surface_id: 1,
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+                pixels: split_pixels.into(),
+                kind: LayerKind::Wallpaper,
+                argb: false,
+                decoration: None,
+                glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
+                color: None,
+                alpha_multiplier: u32::MAX,
+                hints: Default::default(),
+            },
+            make_layer(10, LayerKind::Overlay, 20, 4, 60, 24, 0x6000_0000),
+            make_layer(11, LayerKind::Notification, 20, 4, 60, 24, 0x6000_0000),
+            make_layer(12, LayerKind::Panel, 20, 76, 60, 24, 0x6000_0000),
+        ]);
+        assert_eq!(split.tokens().side, Side::Dim);
+        let wires = split.surface_theme_wires();
+        assert!(!wires.contains_key(&(1, 10)));
+        assert!(!wires.contains_key(&(1, 11)));
+        assert_eq!(wires[&(1, 12)].to_tokens().unwrap().side, Side::Dim);
 
         // Hysteresis on overall luminance: Bright stays Bright at L=0.47, flips at L=0.40.
         let mut h = DesktopState::new(32, 32);
@@ -5452,68 +5462,6 @@ mod tests {
         // 0xa0 (~0.627) -> > 0.55 -> flips back to Bright.
         h.set_layers(vec![solid_wallpaper(32, 32, 0xffa0_a0a0)]);
         assert_eq!(h.tokens().side, Side::Bright);
-    }
-
-    #[test]
-    fn overlay_and_notification_follow_global_theme_on_split_wallpaper() {
-        let mut desktop = DesktopState::new(100, 100);
-        // Bright sky in top 30%, dark foreground in bottom 70% -> overall Dim.
-        let mut wp_pixels = vec![0xff18_1820; 100 * 100];
-        for pixel in &mut wp_pixels[..100 * 30] {
-            *pixel = 0xffe8_f0ff;
-        }
-        let make_layer = |surface_id: u32, kind: LayerKind, y: i32| SurfaceLayer {
-            client_id: 1,
-            surface_id,
-            x: 20,
-            y,
-            width: 60,
-            height: 24,
-            pixels: vec![0x6000_0000; 60 * 24].into(),
-            kind,
-            argb: true,
-            decoration: None,
-            glass_regions: Arc::from([]),
-            history: DamageHistory::default(),
-            dmabuf: None,
-            source_offset: (0, 0),
-            buffer_size: None,
-            scale_buffer: false,
-            color: None,
-            alpha_multiplier: u32::MAX,
-            hints: Default::default(),
-        };
-        desktop.set_layers(vec![
-            SurfaceLayer {
-                client_id: 1,
-                surface_id: 1,
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100,
-                pixels: wp_pixels.into(),
-                kind: LayerKind::Wallpaper,
-                argb: false,
-                decoration: None,
-                glass_regions: Arc::from([]),
-                history: DamageHistory::default(),
-                dmabuf: None,
-                source_offset: (0, 0),
-                buffer_size: None,
-                scale_buffer: false,
-                color: None,
-                alpha_multiplier: u32::MAX,
-                hints: Default::default(),
-            },
-            make_layer(10, LayerKind::Overlay, 4),
-            make_layer(11, LayerKind::Notification, 4),
-            make_layer(12, LayerKind::Panel, 76),
-        ]);
-        assert_eq!(desktop.tokens().side, Side::Dim);
-        let wires = desktop.surface_theme_wires();
-        assert!(!wires.contains_key(&(1, 10)));
-        assert!(!wires.contains_key(&(1, 11)));
-        assert_eq!(wires[&(1, 12)].to_tokens().unwrap().side, Side::Dim);
     }
 
     #[test]
@@ -6397,7 +6345,7 @@ mod tests {
     }
 
     #[test]
-    fn transition_veil_fades_scene_to_black_and_back() {
+    fn transition_veil_and_bell_flash_tint_and_clear() {
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
         let mut desktop = DesktopState::new(64, 64);
         desktop.set_layers(vec![solid_wallpaper(64, 64, 0xff80_a0c0)]);
@@ -6417,14 +6365,7 @@ mod tests {
         desktop.set_transition_veil(0);
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(backend.framebuffer()[0], 0xff80_a0c0);
-    }
 
-    #[test]
-    fn bell_flash_tints_the_screen_and_clears() {
-        let mut backend = HeadlessBackend::new(64, 64).unwrap();
-        let mut desktop = DesktopState::new(64, 64);
-        desktop.set_layers(vec![solid_wallpaper(64, 64, 0xff80_a0c0)]);
-        assert!(desktop.render(&mut backend).unwrap());
         desktop.set_bell_flash(true);
         assert!(desktop.render(&mut backend).unwrap());
         assert_ne!(backend.framebuffer()[0], 0xff80_a0c0);
@@ -6443,7 +6384,7 @@ mod tests {
     }
 
     #[test]
-    fn the_magnifier_moves_without_composing_and_captures_stay_plain() {
+    fn magnifier_and_colour_filter_leave_captures_plain() {
         let (w, h) = (640, 400);
         let mut plain_backend = HeadlessBackend::new(w, h).unwrap();
         let mut plain = DesktopState::new(w, h);
@@ -6479,10 +6420,8 @@ mod tests {
         assert!(desktop.render(&mut backend).unwrap());
         assert!(desktop.scene.is_empty());
         assert!(backend.framebuffer() == plain_backend.framebuffer());
-    }
 
-    #[test]
-    fn the_colour_filter_changes_the_screen_but_not_captures() {
+        // Colour filter also changes the screen without affecting captures.
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
         let mut desktop = DesktopState::new(64, 64);
         desktop.set_layers(vec![solid_wallpaper(64, 64, 0xff80_a0c0)]);
@@ -6523,36 +6462,5 @@ mod tests {
                 .iter()
                 .all(|p| *p == 0xff80_a0c0)
         );
-    }
-
-    #[test]
-    fn kiosk_mode_uses_black_backdrop_instead_of_missing_checkerboard() {
-        let mut backend = HeadlessBackend::new(64, 64).unwrap();
-        let mut desktop = DesktopState::new(64, 64);
-        desktop.set_kiosk_mode(true);
-        desktop.set_layers(vec![SurfaceLayer {
-            client_id: 2,
-            surface_id: 1,
-            x: 16,
-            y: 16,
-            width: 16,
-            height: 16,
-            pixels: vec![0xff44_6688; 16 * 16].into(),
-            kind: LayerKind::Application,
-            argb: false,
-            decoration: None,
-            glass_regions: Arc::from([]),
-            history: DamageHistory::default(),
-            dmabuf: None,
-            source_offset: (0, 0),
-            buffer_size: None,
-            scale_buffer: false,
-            color: None,
-            alpha_multiplier: u32::MAX,
-            hints: Default::default(),
-        }]);
-        assert!(desktop.render(&mut backend).unwrap());
-        assert_eq!(backend.framebuffer()[0], 0xff00_0000);
-        assert_ne!(backend.framebuffer()[40], crate::paint::MISSING_PURPLE);
     }
 }

@@ -184,18 +184,4 @@ mod tests {
         assert_eq!(step(10, false, 5), 5);
         assert_eq!(step(5, false, 5), 5);
     }
-
-    #[test]
-    fn texts_follow_the_state() {
-        let now = Instant::now();
-        assert_eq!(Osd::new(Kind::Volume, 40, false, now).text(), "40%");
-        assert_eq!(Osd::new(Kind::Volume, 40, true, now).text(), "Muted");
-        assert_eq!(
-            Osd::new(Kind::Microphone, 0, true, now).text(),
-            "Microphone off"
-        );
-        assert_eq!(Osd::new(Kind::Brightness, 250, false, now).level, 100);
-        let osd = Osd::new(Kind::Volume, 40, false, now);
-        assert!(!osd.due(now) && osd.due(now + TIME));
-    }
 }

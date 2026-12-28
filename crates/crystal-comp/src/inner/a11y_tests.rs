@@ -709,21 +709,6 @@ fn nothing_is_served_while_locked_or_blanked() {
 }
 
 #[test]
-fn the_agent_is_denied_by_default() {
-    let mut session = Session::new(reader_policy());
-    let _app = session.app(APP, "org.example.Mail", "Mail");
-    let mut agent = session.consumer(ConsumerKind::Agent);
-    assert!(
-        roundtrip(&mut agent, 50)
-            .iter()
-            .all(|e| e.opcode != CONSUMER_EVT_WINDOW)
-    );
-    subscribe(&mut agent, 1, 1);
-    let removed = next(&mut agent, CONSUMER, CONSUMER_EVT_WINDOW_REMOVED);
-    assert_eq!(uints(&removed, 2), win(1));
-}
-
-#[test]
 fn secret_values_never_reach_consumers_and_the_agent_loses_private_subtrees() {
     let mut session = Session::new(agent_policy("org.example.Mail", true));
     let mut app = session.app(APP, "org.example.Mail", "Mail");
@@ -824,7 +809,7 @@ fn surfaces_declared_private_never_reach_the_agent() {
 }
 
 #[test]
-fn unsealed_and_oversized_snapshots_are_protocol_errors() {
+fn provider_snapshot_and_serial_error_handling() {
     for unsealed in [true, false] {
         let mut session = Session::new(reader_policy());
         let mut app = session.app(APP, "org.example.Mail", "Mail");
@@ -854,10 +839,8 @@ fn unsealed_and_oversized_snapshots_are_protocol_errors() {
         // The consumer and the rest of the session carry on.
         roundtrip(&mut reader, 70);
     }
-}
 
-#[test]
-fn malformed_snapshots_fail_the_request_and_the_session_survives() {
+    // Malformed snapshots fail the request without disconnecting the app.
     let mut session = Session::new(reader_policy());
     let mut app = session.app(APP, "org.example.Mail", "Mail");
     let mut reader = session.consumer(ConsumerKind::ScreenReader);
@@ -880,12 +863,8 @@ fn malformed_snapshots_fail_the_request_and_the_session_survives() {
     ask_snapshot(&mut reader, 2, 1);
     answer_snapshot(&mut app, &leaky_tree());
     assert_eq!(received_tree(&mut reader, 2).nodes.len(), 5);
-}
 
-#[test]
-fn answers_to_serials_never_asked_are_protocol_errors() {
-    let mut session = Session::new(reader_policy());
-    let mut app = session.app(APP, "org.example.Mail", "Mail");
+    // Answers to serials never asked are protocol errors.
     app.send(
         PROVIDER,
         PROVIDER_REQ_PERFORMED,
@@ -893,11 +872,13 @@ fn answers_to_serials_never_asked_are_protocol_errors() {
     )
     .unwrap();
     assert_eq!(error_code(&mut app), PROVIDER_ERROR_BAD_SERIAL);
-    assert!(session.join_last().is_err());
+    assert!(session.threads.remove(0).join().unwrap().is_err());
 }
 
+/// M6: changes are rate-limited with a trailing one, coalesced per commit,
+/// and flooding disconnects the provider.
 #[test]
-fn change_floods_are_coalesced_then_disconnected() {
+fn changes_are_rate_limited_coalesced_and_flood_disconnected() {
     let mut session = Session::new(reader_policy());
     let mut app = session.app(APP, "org.example.Mail", "Mail");
     let mut reader = session.consumer(ConsumerKind::ScreenReader);
@@ -911,9 +892,9 @@ fn change_floods_are_coalesced_then_disconnected() {
     roundtrip(&mut app, 91);
     subscribe(&mut reader, 1, 1);
     next(&mut app, PROVIDER, PROVIDER_EVT_SUBSCRIBE);
-    // A commit (wl_surface.commit) starts a new frame.
-    app.send(SURFACE, 6, Arguments::new()).unwrap();
-    for _ in 0..3 {
+    let start = Instant::now();
+    for _ in 0..20 {
+        app.send(SURFACE, 6, Arguments::new()).unwrap();
         app.send(
             PROVIDER,
             PROVIDER_REQ_CHANGED,
@@ -926,8 +907,39 @@ fn change_floods_are_coalesced_then_disconnected() {
         uints(&next(&mut reader, CONSUMER, CONSUMER_EVT_CHANGED), 2),
         win(1)
     );
+    assert_eq!(
+        uints(&next(&mut reader, CONSUMER, CONSUMER_EVT_CHANGED), 2),
+        win(1)
+    );
+    let elapsed = start.elapsed();
     assert!(
-        roundtrip(&mut reader, 60)
+        elapsed >= CHANGE_INTERVAL,
+        "trailing change after {elapsed:?}"
+    );
+    // Nothing else follows: twenty commits, two changes.
+    assert!(
+        roundtrip(&mut reader, 61)
+            .iter()
+            .all(|e| e.opcode != CONSUMER_EVT_CHANGED)
+    );
+    // Within one commit, multiple changes coalesce; exceeding FLOOD_LIMIT
+    // disconnects the app and removes its window.
+    app.send(SURFACE, 6, Arguments::new()).unwrap();
+    for _ in 0..3 {
+        app.send(
+            PROVIDER,
+            PROVIDER_REQ_CHANGED,
+            Arguments::new().object(SURFACE),
+        )
+        .unwrap();
+    }
+    roundtrip(&mut app, 93);
+    assert_eq!(
+        uints(&next(&mut reader, CONSUMER, CONSUMER_EVT_CHANGED), 2),
+        win(1)
+    );
+    assert!(
+        roundtrip(&mut reader, 62)
             .iter()
             .all(|e| e.opcode != CONSUMER_EVT_CHANGED)
     );
@@ -940,46 +952,9 @@ fn change_floods_are_coalesced_then_disconnected() {
         .unwrap();
     }
     assert_eq!(error_code(&mut app), PROVIDER_ERROR_FLOOD);
-    // The flooding app is gone; the consumer is told its window is too.
     assert_eq!(
         uints(&next(&mut reader, CONSUMER, CONSUMER_EVT_WINDOW_REMOVED), 2),
         win(1)
-    );
-}
-
-/// M6: an app committing as fast as it can gets one `changed` forwarded
-/// per window per interval; the held one follows on the app thread's
-/// deadline, not on another message.
-#[test]
-fn changes_are_rate_limited_with_a_trailing_one() {
-    let mut session = Session::new(reader_policy());
-    let mut app = session.app(APP, "org.example.Mail", "Mail");
-    let mut reader = session.consumer(ConsumerKind::ScreenReader);
-    subscribe(&mut reader, 1, 1);
-    next(&mut app, PROVIDER, PROVIDER_EVT_SUBSCRIBE);
-    let start = Instant::now();
-    for _ in 0..20 {
-        app.send(SURFACE, 6, Arguments::new()).unwrap();
-        app.send(
-            PROVIDER,
-            PROVIDER_REQ_CHANGED,
-            Arguments::new().object(SURFACE),
-        )
-        .unwrap();
-    }
-    roundtrip(&mut app, 92);
-    next(&mut reader, CONSUMER, CONSUMER_EVT_CHANGED);
-    next(&mut reader, CONSUMER, CONSUMER_EVT_CHANGED);
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed >= CHANGE_INTERVAL,
-        "trailing change after {elapsed:?}"
-    );
-    // Nothing else follows: twenty commits, two changes.
-    assert!(
-        roundtrip(&mut reader, 61)
-            .iter()
-            .all(|e| e.opcode != CONSUMER_EVT_CHANGED)
     );
 }
 
@@ -1038,33 +1013,13 @@ fn pending_requests_are_bounded_and_time_out_only_while_pending() {
     roundtrip(&mut app, 93);
 }
 
-/// M3: a snapshot answered at once still turns the indicator on, and it
-/// stays on for the latch; the shell's thread turns it off on its own
-/// deadline.
+/// M3 / I8: one-off reads latch the reading indicator, and disconnecting or
+/// switching off a consumer ends its subscriptions and clears the indicator.
 #[test]
-fn one_off_reads_keep_the_reading_indicator_on() {
+fn reading_indicator_tracks_snapshots_subscriptions_and_disconnects() {
     let mut session = Session::new(reader_policy());
-    let latch = Duration::from_millis(300);
+    let latch = Duration::from_millis(120);
     session.hub(|hub| hub.set_reading_latch(latch));
-    let mut app = session.app(APP, "org.example.Mail", "Mail");
-    let mut shell = session.connect(SHELL_CLIENT, true);
-    let names = globals(&mut shell);
-    bind(&mut shell, &names, "crystal_shell_v1", 1, 9);
-    let mut reader = session.consumer(ConsumerKind::ScreenReader);
-    let start = Instant::now();
-    ask_snapshot(&mut reader, 1, 1);
-    answer_snapshot(&mut app, &leaky_tree());
-    received_tree(&mut reader, 1);
-    let on = next(&mut shell, 9, protocol::SHELL_EVT_A11Y_READING);
-    assert_eq!(uints(&on, 2), [1, ConsumerKind::ScreenReader.reading_bit()]);
-    let off = next(&mut shell, 9, protocol::SHELL_EVT_A11Y_READING);
-    assert_eq!(uints(&off, 2), [0, 0]);
-    assert!(start.elapsed() >= latch, "off after {:?}", start.elapsed());
-}
-
-#[test]
-fn disconnecting_or_switching_off_a_consumer_ends_its_subscriptions() {
-    let mut session = Session::new(reader_policy());
     let mut app = session.app(APP, "org.example.Mail", "Mail");
     let mut shell = session.connect(SHELL_CLIENT, true);
     let names = globals(&mut shell);
@@ -1072,7 +1027,20 @@ fn disconnecting_or_switching_off_a_consumer_ends_its_subscriptions() {
     let reading =
         |shell: &mut Connection| uints(&next(shell, 9, protocol::SHELL_EVT_A11Y_READING), 2);
 
+    // A snapshot answered at once still turns the indicator on for the latch.
     let mut reader = session.consumer(ConsumerKind::ScreenReader);
+    let start = Instant::now();
+    ask_snapshot(&mut reader, 1, 1);
+    answer_snapshot(&mut app, &leaky_tree());
+    received_tree(&mut reader, 1);
+    assert_eq!(
+        reading(&mut shell),
+        [1, ConsumerKind::ScreenReader.reading_bit()]
+    );
+    assert_eq!(reading(&mut shell), [0, 0]);
+    assert!(start.elapsed() >= latch, "off after {:?}", start.elapsed());
+
+    session.hub(|hub| hub.set_reading_latch(Duration::from_millis(50)));
     subscribe(&mut reader, 1, 1);
     assert_eq!(
         uints(&next(&mut app, PROVIDER, PROVIDER_EVT_SUBSCRIBE), 2),

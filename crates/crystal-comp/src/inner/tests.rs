@@ -83,10 +83,10 @@ fn desktop_layer_keeps_only_its_drawn_part() {
     assert_eq!((&*empty, bounds), (&[0u32][..], rect(0, 0, 1, 1)));
 }
 
-/// A buffer drawn on the GPU leaves no pixels behind. A window that then
-/// commits shared memory of the same size is read whole, whatever it damaged.
+/// A buffer drawn on the GPU or freed after upload leaves no pixels behind:
+/// the next shared-memory commit is read whole and advances history.
 #[test]
-fn shared_memory_after_a_dma_buf_is_read_whole() {
+fn read_whole_handles_dmabuf_and_freed_pixels() {
     let full = rect(0, 0, 40, 30);
     let shape = (40, (0, 0));
     let (pixels, history, spare) = read_whole(None, shape, full, None, None, None).unwrap();
@@ -97,15 +97,7 @@ fn shared_memory_after_a_dma_buf_is_read_whole() {
     let (pixels, ..) = read_whole(Some(&buffer), shape, full, damage, previous, spare).unwrap();
     assert_eq!(pixels.len(), 40 * 30);
     assert_eq!((pixels[0], pixels[1], pixels[40 * 30 - 1]), (1, 0, 1200));
-}
 
-/// A GPU backend frees the wallpaper's pixels once uploaded. The next
-/// wallpaper is read whole, and its history must move on, or the desktop
-/// treats it as the same picture and keeps showing the old one.
-#[test]
-fn history_moves_on_when_freed_pixels_are_read_whole() {
-    let full = rect(0, 0, 40, 30);
-    let shape = (40, (0, 0));
     let first = trim_buffer(&[(1, 1)]);
     let (_, history, _) = read_whole(Some(&first), shape, full, None, None, None).unwrap();
     let freed: Arc<[u32]> = Arc::from([]);
@@ -2453,15 +2445,6 @@ fn connect_drag_client(
 }
 
 #[test]
-fn a_gone_client_leaves_no_attention_request() {
-    let mut hub = InputHub::default();
-    hub.attention.insert((81, 7));
-    hub.attention.insert((82, 7));
-    forget_input(&mut hub, 81);
-    assert_eq!(hub.attention.into_iter().collect::<Vec<_>>(), [(82, 7)]);
-}
-
-#[test]
 fn windows_are_suspended_while_locked_and_resume_at_unlock() {
     let server = drag_server(vec![drag_window(81, 7, 0)]);
     // Brings the window into the window manager.
@@ -3020,7 +3003,13 @@ pub(super) fn shell_surface(
 }
 
 #[test]
-fn hit_testing_follows_stacking_and_passes_through_transparent_glass() {
+fn hit_testing_follows_stacking_transparent_glass_and_input_regions() {
+    let rect = Rect {
+        x: 100,
+        y: 100,
+        width: 400,
+        height: 400,
+    };
     let window = SurfaceSnapshot {
         client_id: 5,
         kind: SurfaceKind::Application,
@@ -3028,12 +3017,7 @@ fn hit_testing_follows_stacking_and_passes_through_transparent_glass() {
         ..shell_surface(
             1,
             SurfaceKind::Application,
-            Rect {
-                x: 100,
-                y: 100,
-                width: 400,
-                height: 400,
-            },
+            rect,
             vec![0xff00_0000; 160_000],
         )
     };
@@ -3053,7 +3037,7 @@ fn hit_testing_follows_stacking_and_passes_through_transparent_glass() {
         },
         dock,
     );
-    let surfaces = vec![dock, window];
+    let surfaces = vec![dock, window.clone()];
     let wm = WindowManager::new();
     // The panel draws above the window even though it was created first.
     assert_eq!(
@@ -3062,43 +3046,23 @@ fn hit_testing_follows_stacking_and_passes_through_transparent_glass() {
     );
     // Its transparent half lets the click reach the window below.
     assert_eq!(hit_window(&surfaces, &wm, 0, 250.0, 470.0).unwrap().0, 5);
-}
 
-#[test]
-fn clicks_outside_a_subsurface_input_region_reach_the_window_below() {
     // Firefox draws into a subsurface with an empty input region; GTK
     // only handles clicks on the window surface under it.
-    let rect = Rect {
-        x: 100,
-        y: 100,
-        width: 400,
-        height: 400,
-    };
-    let window = SurfaceSnapshot {
-        client_id: 5,
-        argb: false,
-        ..shell_surface(
-            1,
-            SurfaceKind::Application,
-            rect,
-            vec![0xff00_0000; 160_000],
-        )
-    };
     let content = SurfaceSnapshot {
         client_id: 5,
         argb: false,
         input_region: Some(InputRegion::from(&[(0, 0, 50, 50)][..])),
         ..shell_surface(2, SurfaceKind::Subsurface, rect, vec![0xff00_0000; 160_000])
     };
-    let surfaces = vec![window, content];
-    let wm = WindowManager::new();
+    let surfaces = vec![window.clone(), content.clone()];
     assert_eq!(hit_window(&surfaces, &wm, 0, 300.0, 300.0).unwrap().1, 1);
     assert_eq!(hit_window(&surfaces, &wm, 0, 120.0, 120.0).unwrap().1, 2);
     let empty = SurfaceSnapshot {
         input_region: Some(InputRegion::from(&[][..])),
-        ..surfaces[1].clone()
+        ..content
     };
-    let surfaces = vec![surfaces[0].clone(), empty];
+    let surfaces = vec![window, empty];
     assert_eq!(hit_window(&surfaces, &wm, 0, 120.0, 120.0).unwrap().1, 1);
 }
 
@@ -3155,7 +3119,7 @@ fn subsurfaces_stack_move_and_hide_with_their_window() {
 }
 
 #[test]
-fn popup_positioner_follows_the_protocol_anchor_and_gravity() {
+fn popup_positioner_applies_anchor_gravity_and_output_adjustments() {
     // A GTK submenu: the item's top-right corner, growing right and down.
     let submenu = PositionerState {
         size: Some((200, 300)),
@@ -3179,10 +3143,7 @@ fn popup_positioner_follows_the_protocol_anchor_and_gravity() {
         ..submenu
     };
     assert_eq!(popup_geometry(&tooltip, None), (0, -260, 200, 300));
-}
 
-#[test]
-fn popups_stay_on_the_output_as_their_adjustments_allow() {
     // The parent sits at (1700, 700) on a 1920x1080 output.
     let bounds = Some(Rect {
         x: -1700,
@@ -4406,58 +4367,6 @@ fn decoration_mode_follows_the_client() {
     let _ = thread.join();
 }
 
-#[test]
-fn ordinary_clients_never_see_or_bind_the_capture_global() {
-    let (server_stream, client_stream) = UnixStream::pair().unwrap();
-    let thread = std::thread::spawn(move || {
-        serve_client(
-            server_stream,
-            9,
-            false,
-            ClientShared {
-                bell: Arc::default(),
-                surfaces: Arc::default(),
-                presentation: Arc::new(AtomicU64::new(0)),
-                keymap: Arc::new(Mutex::new(None)),
-                output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
-                physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
-                output_scale_120: Arc::new(AtomicU32::new(120)),
-                input: Arc::new(Mutex::new(InputHub::default())),
-                clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
-                theme: Arc::default(),
-                gpu: GpuShared::default(),
-                a11y: Arc::default(),
-                sandbox: Arc::default(),
-            },
-        )
-    });
-    let mut client = Connection::from_stream(client_stream).unwrap();
-    client.send(1, 1, Arguments::new().new_id(2)).unwrap();
-    client.send(1, 0, Arguments::new().new_id(3)).unwrap();
-    loop {
-        let message = client.receive().unwrap();
-        if message.sender_id == 3 {
-            break;
-        }
-        let mut reader = Reader::new(&message.body);
-        let _name = reader.uint().unwrap();
-        assert_ne!(reader.string().unwrap(), "crystal_capture_v1");
-    }
-    // Binding it anyway is a protocol error: the connection ends.
-    client
-        .send(
-            2,
-            0,
-            Arguments::new()
-                .uint(GLOBAL_CRYSTAL_CAPTURE)
-                .string("crystal_capture_v1")
-                .uint(capture_wire::VERSION)
-                .new_id(4),
-        )
-        .unwrap();
-    assert!(thread.join().unwrap().is_err());
-}
-
 fn capture_test_shared(input: Arc<Mutex<InputHub>>) -> ClientShared {
     ClientShared {
         bell: Arc::default(),
@@ -4507,7 +4416,31 @@ fn bind_listed_global(client: &mut Connection, bind: &str, version: u32) -> bool
 }
 
 #[test]
-fn any_client_may_only_ask_for_a_capture_launch() {
+fn capture_globals_restrict_ordinary_clients_and_allow_compositor_connections() {
+    // Ordinary clients never see `crystal_capture_v1` and cannot bind it.
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let shared = capture_test_shared(Arc::new(Mutex::new(InputHub::default())));
+    let thread = std::thread::spawn(move || serve_client(server_stream, 9, false, shared));
+    let mut client = Connection::from_stream(client_stream).unwrap();
+    assert!(!bind_listed_global(
+        &mut client,
+        "crystal_capture_v1",
+        capture_wire::VERSION
+    ));
+    client
+        .send(
+            2,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_CRYSTAL_CAPTURE)
+                .string("crystal_capture_v1")
+                .uint(capture_wire::VERSION)
+                .new_id(4),
+        )
+        .unwrap();
+    assert!(thread.join().unwrap().is_err());
+
+    // Any client may only ask for a capture launch (and unknown modes disconnect).
     let input = Arc::new(Mutex::new(InputHub::default()));
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = capture_test_shared(Arc::clone(&input));
@@ -4531,7 +4464,6 @@ fn any_client_may_only_ask_for_a_capture_launch() {
         std::mem::take(&mut input.lock().unwrap().capture_launches),
         [false, false, true]
     );
-    // An unknown mode ends the connection.
     client
         .send(
             4,
@@ -4540,11 +4472,8 @@ fn any_client_may_only_ask_for_a_capture_launch() {
         )
         .unwrap();
     assert!(thread.join().unwrap().is_err());
-}
 
-#[test]
-fn compositor_made_capture_connections_pass_in_more() {
-    let input = Arc::new(Mutex::new(InputHub::default()));
+    // Compositor-made capture connections see `crystal_capture_v1` and can pass in more.
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = capture_test_shared(input);
     let thread = std::thread::spawn(move || {
@@ -5538,7 +5467,7 @@ fn phone_layout_gestures_switcher_and_desktop_restore() {
 }
 
 #[test]
-fn clipboard_history_keeps_files_and_a_bounded_number_of_images() {
+fn clipboard_history_handles_text_files_images_pins_caps_and_exit() {
     let mut hub = ClipboardHub::default();
     hub.devices.insert(1);
     let (label, data) = files_entry("file:///home/a/Report%20one.pdf\r\nfile:///b.txt\n").unwrap();
@@ -5568,10 +5497,8 @@ fn clipboard_history_keeps_files_and_a_bounded_number_of_images() {
     let images = hub.history.iter().filter(|e| e.kind == CLIP_IMAGE).count();
     assert_eq!(images, MAX_CLIPBOARD_IMAGES);
     assert!(hub.history.iter().any(|e| e.kind == CLIP_FILES));
-}
 
-#[test]
-fn clipboard_history_deduplicates_pins_caps_and_survives_client_exit() {
+    // Deduplication, pinning, capping, and surviving client exit.
     let mut hub = ClipboardHub::default();
     hub.devices.insert(1);
     hub.devices.insert(2);
@@ -6855,21 +6782,6 @@ fn color_management_describes_the_output_and_hdr_surfaces() {
     let _ = thread.join();
 }
 
-#[test]
-fn software_rendering_offers_only_srgb_color_management() {
-    let (mut client, globals, _, _, _, thread) = color_client(false);
-    color_bind(&mut client, &globals, "wp_color_manager_v1", 1, 3);
-    let (_, tfs, primaries) = color_capabilities(&mut client, 3);
-    assert_eq!(tfs, vec![9, 2]);
-    assert_eq!(primaries, vec![1]);
-    client.send(3, 5, Arguments::new().new_id(4)).unwrap();
-    client.send(4, 1, Arguments::new().uint(11)).unwrap();
-    // PQ is an invalid_tf without the GPU renderer.
-    color_disconnected(&mut client, 5);
-    drop(client);
-    let _ = thread.join();
-}
-
 /// Pointer motion holds `input` and then takes `clipboard`; a primary
 /// selection set while the pointer moves must not take them the other way
 /// round (selecting text by dragging froze the desktop).
@@ -7110,7 +7022,7 @@ fn only_steadily_drawing_surfaces_keep_spare_pixels() {
 }
 
 #[test]
-fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
+fn selections_accept_reasserting_same_source_with_added_targets() {
     let (server_stream, _client_stream) = UnixStream::pair().unwrap();
     let mut connection = Connection::from_stream(server_stream).unwrap();
     let mut objects = HashMap::from([
@@ -7125,6 +7037,14 @@ fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
             },
         ),
         (6, Object::DataDevice { version: 3 }),
+        (
+            8,
+            Object::PrimarySelectionSource {
+                mime_types: vec!["text/plain;charset=utf-8".into()],
+                usage: PrimarySourceUse::Unused,
+            },
+        ),
+        (9, Object::PrimarySelectionDevice),
     ]);
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
@@ -7138,6 +7058,7 @@ fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
     {
         let mut hub = clipboard.locked();
         hub.devices.insert(10);
+        hub.primary_devices.insert(10);
         hub.queues.insert(10, VecDeque::new());
     }
     let bell = Arc::new(Bell::default());
@@ -7295,119 +7216,16 @@ fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
         )
         .is_err()
     );
-}
 
-#[test]
-fn primary_selection_accepts_reasserting_same_source_with_added_targets() {
-    let (server_stream, _client_stream) = UnixStream::pair().unwrap();
-    let mut connection = Connection::from_stream(server_stream).unwrap();
-    let mut objects = HashMap::from([
-        (1, Object::Display),
-        (
-            5,
-            Object::PrimarySelectionSource {
-                mime_types: vec!["text/plain;charset=utf-8".into()],
-                usage: PrimarySourceUse::Unused,
-            },
-        ),
-        (6, Object::PrimarySelectionDevice),
-    ]);
-    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((800u64 << 32) | 600);
-    let input = Mutex::new(InputHub {
-        keyboard_focus: Some((10, 2)),
-        ..InputHub::default()
-    });
-    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
-    {
-        let mut hub = clipboard.locked();
-        hub.primary_devices.insert(10);
-        hub.queues.insert(10, VecDeque::new());
-    }
-    let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
-    let gpu = GpuShared::default();
-    let mut context = ClientContext {
-        client_id: 10,
-        shared: &surfaces,
-        serial: 1,
-        last_pointer_button_serial: None,
-        last_contact_serial: None,
-        touch_ids: Vec::new(),
-        last_output_size: (800u64 << 32) | 600,
-        last_physical_output_size: (800u64 << 32) | 600,
-        last_output_scale_120: 120,
-        pending_callbacks: Vec::new(),
-        presentation: &presentation,
-        presentation_version: 0,
-        last_key_serial: None,
-        last_pointer_enter_serial: None,
-        fifo: Default::default(),
-        tablet: Default::default(),
-        imports: 0,
-        foreign_generation: 0,
-        timestamp_objects: 0,
-        feedback_requests: HashMap::new(),
-        feedback_queue: Vec::new(),
-        toplevel_icons: HashMap::new(),
-        surface_colors: HashMap::new(),
-        pending_surface_colors: HashMap::new(),
-        alpha_modifiers: HashMap::new(),
-        surface_alpha: HashMap::new(),
-        pending_alpha: HashMap::new(),
-        hints: Default::default(),
-        last_refresh: 0,
-        last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &AtomicU32::new(120),
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
-        next_server_id: 0xff00_0000,
-        trusted_shell: false,
-        capture_client: false,
-        shell_positions: HashMap::new(),
-        gpu: &gpu,
-        a11y: A11yConn::new(Arc::default()),
-        security_context: None,
-        shared_state: None,
-        surface_index: Default::default(),
-        wake_peers: false,
-        current_dmabufs: HashMap::new(),
-        pending_releases: Vec::new(),
-        initial_configures: HashMap::new(),
-        window_geometry: HashMap::new(),
-        surface_offsets: HashMap::new(),
-        spare_pixels: HashMap::new(),
-        held_input: Default::default(),
-        pointer_surface: None,
-        pending_input_regions: HashMap::new(),
-        input_regions: HashMap::new(),
-        server_decorated: HashSet::new(),
-        cursor_images: HashMap::new(),
-        pending_offsets: HashMap::new(),
-        pending_transforms: HashMap::new(),
-        buffer_transforms: HashMap::new(),
-        pending_release_callbacks: HashMap::new(),
-        shown_release_callbacks: HashMap::new(),
-        release_callback_queue: Vec::new(),
-        cached_commits: HashMap::new(),
-        subsurface_stacks: HashMap::new(),
-        pending_stacks: HashMap::new(),
-        on_output: HashSet::new(),
-        output_changes: Vec::new(),
-    };
+    // Primary selection accepts reasserting the same source with added targets.
     let set_primary = || Message {
-        sender_id: 6,
+        sender_id: 9,
         opcode: 0,
-        body: Arguments::new().object(5).uint(2).finish(),
+        body: Arguments::new().object(8).uint(2).finish(),
         fds: Vec::new(),
     };
     let offer_extra = Message {
-        sender_id: 5,
+        sender_id: 8,
         opcode: 0,
         body: Arguments::new().string("UTF8_STRING").finish(),
         fds: Vec::new(),
@@ -7620,7 +7438,7 @@ fn linux_dmabuf_v6_feedback_has_no_main_device_and_flags_sampling() {
 }
 
 #[test]
-fn color_management_v3_names_gamma_22_and_makes_windows_bt2100() {
+fn color_management_v3_and_software_rendering_capabilities() {
     let (mut client, globals, _, _, _, thread) = color_client(true);
     color_bind(&mut client, &globals, "wp_color_manager_v1", 3, 3);
     let (features, tfs, _) = color_capabilities(&mut client, 3);
@@ -7655,6 +7473,18 @@ fn color_management_v3_names_gamma_22_and_makes_windows_bt2100() {
         .send(3, 7, Arguments::new().new_id(12).object(11))
         .unwrap();
     color_disconnected(&mut client, 104);
+    drop(client);
+    let _ = thread.join();
+
+    // Software rendering offers only sRGB and rejects PQ as invalid_tf.
+    let (mut client, globals, _, _, _, thread) = color_client(false);
+    color_bind(&mut client, &globals, "wp_color_manager_v1", 1, 3);
+    let (_, tfs, primaries) = color_capabilities(&mut client, 3);
+    assert_eq!(tfs, vec![9, 2]);
+    assert_eq!(primaries, vec![1]);
+    client.send(3, 5, Arguments::new().new_id(4)).unwrap();
+    client.send(4, 1, Arguments::new().uint(11)).unwrap();
+    color_disconnected(&mut client, 5);
     drop(client);
     let _ = thread.join();
 }

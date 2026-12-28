@@ -217,6 +217,7 @@ mod tests {
     #[test]
     fn evicts_least_recently_used_first() {
         type Cache = Lru<u32, [u8; 4]>;
+        type UnitCache = Lru<u32, ()>;
         let mut cache = Cache::new(Cache::ENTRY_OVERHEAD * 2 + 8);
         cache.insert(1, [1; 4], 4);
         cache.insert(2, [2; 4], 4);
@@ -237,12 +238,9 @@ mod tests {
         assert!(cache.is_empty());
         assert_eq!(cache.bytes(), 0);
         assert!(cache.nodes.is_empty() && cache.free.is_empty());
-    }
 
-    #[test]
-    fn reuses_freed_slots_and_keeps_the_list_linked() {
-        type Cache = Lru<u32, ()>;
-        let mut cache = Cache::new(Cache::ENTRY_OVERHEAD * 3);
+        // Freed slots are reused while keeping the list linked.
+        let mut cache = UnitCache::new(UnitCache::ENTRY_OVERHEAD * 3);
         for key in 0..100 {
             cache.insert(key, (), 0);
         }

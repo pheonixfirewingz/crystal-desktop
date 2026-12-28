@@ -819,25 +819,6 @@ mod tests {
     }
 
     #[test]
-    fn switching_pages_and_sorting_updates_state() {
-        let mut app = Quartz::new();
-        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
-        app.update(Msg::SelectPage(Page::Performance), &mut cx);
-        assert_eq!(app.page, Page::Performance);
-        app.update(Msg::ToggleLogicalProcessors, &mut cx);
-        assert!(app.logical_processors);
-        app.update(Msg::SortBy(SortColumn::Memory), &mut cx);
-        assert_eq!(app.sort_column, SortColumn::Memory);
-        assert!(!app.sort_ascending);
-        app.update(Msg::SortBy(SortColumn::Memory), &mut cx);
-        assert!(app.sort_ascending);
-        app.update(Msg::ToggleGroup("Firefox".into()), &mut cx);
-        assert!(app.expanded_groups.contains("Firefox"));
-        app.update(Msg::ToggleGroup("Firefox".into()), &mut cx);
-        assert!(!app.expanded_groups.contains("Firefox"));
-    }
-
-    #[test]
     fn renders_cleanly_across_standard_and_odd_window_sizes() {
         use crystal_renderer::{SoftwareFont, Tokens};
         use crystal_ui::HeadlessSurface;

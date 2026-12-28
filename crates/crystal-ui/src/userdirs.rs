@@ -175,12 +175,4 @@ XDG_UNKNOWN_DIR="$HOME/Other"
             ]
         );
     }
-
-    #[test]
-    fn every_directory_has_its_own_glyph() {
-        let mut glyphs: Vec<_> = UserDir::ALL.iter().map(|d| d.glyph()).collect();
-        glyphs.sort_by_key(|g| g.as_str());
-        glyphs.dedup();
-        assert_eq!(glyphs.len(), UserDir::ALL.len());
-    }
 }

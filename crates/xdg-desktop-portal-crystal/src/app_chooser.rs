@@ -550,6 +550,10 @@ mod tests {
             dialog.key(&key_event(Key::Enter, None), &mut cx()),
             AppChooserOutcome::Done(Some("org.mozilla.firefox".into()))
         );
+        assert_eq!(
+            dialog.key(&key_event(Key::Escape, None), &mut cx()),
+            AppChooserOutcome::Done(None)
+        );
     }
 
     #[test]
@@ -621,25 +625,6 @@ mod tests {
         assert_eq!(
             dialog.update(AppChooserMsg::Confirm),
             AppChooserOutcome::Done(Some("crystal.opal".into()))
-        );
-    }
-
-    #[test]
-    fn escape_cancels_dialog() {
-        let apps = sample_apps();
-        let req = AppChooserRequest {
-            handle: "/h".into(),
-            app_id: String::new(),
-            choices: vec!["crystal.opal".into()],
-            last_choice: None,
-            content_type: None,
-            uri: None,
-            filename: None,
-        };
-        let mut dialog = AppChooserDialog::new(req, &apps);
-        assert_eq!(
-            dialog.key(&key_event(Key::Escape, None), &mut cx()),
-            AppChooserOutcome::Done(None)
         );
     }
 }

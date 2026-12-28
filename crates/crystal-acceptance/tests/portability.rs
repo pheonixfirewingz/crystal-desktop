@@ -117,11 +117,7 @@ fn only_crystal_sys_touches_the_operating_system() {
         "OS access outside crystal-sys; route it through crystal-sys instead:\n{}",
         found.join("\n")
     );
-}
-
-#[test]
-fn boundary_crate_exists_with_both_backends() {
-    let sys = crates_dir().join("crystal-sys");
+    let sys = crates.join("crystal-sys");
     for required in [
         "src/lib.rs",
         "src/linux/mod.rs",

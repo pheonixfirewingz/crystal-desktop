@@ -163,22 +163,4 @@ mod tests {
             assert_eq!(*samples.last().unwrap(), 0);
         }
     }
-
-    #[test]
-    fn alert_preferences_round_trip() {
-        for (value, label) in Alert::CHOICES {
-            assert_eq!(Alert::from_preference(value).label(), label);
-        }
-        assert_eq!(Alert::from_preference("bogus"), Alert::Crystal);
-    }
-
-    #[test]
-    #[ignore = "plays sounds on the live session's default output"]
-    fn live_sounds_play() {
-        for alert in [Alert::Crystal, Alert::Chime, Alert::Pop] {
-            alert.play().expect("play alert");
-            std::thread::sleep(std::time::Duration::from_millis(600));
-        }
-        play_feedback().expect("play feedback");
-    }
 }

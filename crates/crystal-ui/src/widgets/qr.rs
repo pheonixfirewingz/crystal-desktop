@@ -579,17 +579,6 @@ impl CustomWidget for QrView {
 mod tests {
     use super::*;
 
-    fn ascii(code: &QrCode) -> String {
-        let mut out = String::new();
-        for y in 0..code.size() {
-            for x in 0..code.size() {
-                out.push(if code.dark(x, y) { '#' } else { '.' });
-            }
-            out.push('\n');
-        }
-        out
-    }
-
     #[test]
     fn picks_the_smallest_version() {
         assert_eq!(QrCode::encode(b"hello").unwrap().size(), 21);
@@ -642,37 +631,5 @@ mod tests {
             wifi_join_text("Old", WifiAuth::Wep, "abcde", true),
             "WIFI:T:WEP;S:Old;P:abcde;H:true;;"
         );
-    }
-
-    /// Writes codes as PGM images for an external decoder:
-    /// `CRYSTAL_QR_OUT=dir cargo test -p crystal-ui qr::tests::export -- --ignored`.
-    #[test]
-    #[ignore = "writes images for an external decoder"]
-    fn export() {
-        let dir = std::path::PathBuf::from(std::env::var("CRYSTAL_QR_OUT").unwrap());
-        let mut samples: Vec<Vec<u8>> = vec![
-            b"hello".to_vec(),
-            wifi_join_text("crystal", WifiAuth::Wpa, "tidy-lamp-42", false).into_bytes(),
-            "Wi-Fi “Café” ✓".as_bytes().to_vec(),
-        ];
-        for len in (1..=213).step_by(4) {
-            samples.push((0..len).map(|i| b'!' + (i * 7 % 90) as u8).collect());
-        }
-        for (n, sample) in samples.iter().enumerate() {
-            let code = QrCode::encode(sample).unwrap();
-            let unit = 8;
-            let side = (code.size() + 8) * unit;
-            let mut pgm = format!("P5 {side} {side} 255\n").into_bytes();
-            for y in 0..side {
-                for x in 0..side {
-                    let (mx, my) = ((x / unit) as i64 - 4, (y / unit) as i64 - 4);
-                    let dark = mx >= 0 && my >= 0 && code.dark(mx as usize, my as usize);
-                    pgm.push(if dark { 0 } else { 255 });
-                }
-            }
-            std::fs::write(dir.join(format!("{n}.pgm")), pgm).unwrap();
-            std::fs::write(dir.join(format!("{n}.txt")), sample).unwrap();
-            let _ = ascii(&code);
-        }
     }
 }

@@ -759,10 +759,7 @@ mod tests {
         let reply = parse_http(raw).unwrap();
         assert_eq!(reply.code, 401);
         assert!(reply.authenticate.contains("Basic"));
-    }
 
-    #[test]
-    fn chunks_request_bodies() {
         let mut out = Vec::new();
         write_chunk(&mut out, b"hello, printer").unwrap();
         assert_eq!(out, b"e\r\nhello, printer\r\n");

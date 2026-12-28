@@ -966,6 +966,26 @@ mod tests {
         );
         assert!(!snapshot.truncated);
         wire::decode(&encode(&tree_of(controls()))).expect("valid encoding");
+
+        // Focus state is reported on the focused node only.
+        let mut focused_tree = tree_of(controls());
+        let mut input = InputState::new();
+        input.set_focused(
+            &mut focused_tree,
+            Some(WidgetId::from_str("settings")),
+            true,
+        );
+        let focused = super::snapshot(&focused_tree);
+        assert!(
+            by_label(&focused, "Settings")
+                .states
+                .contains(StateFlags::FOCUSED)
+        );
+        assert!(
+            !by_label(&focused, "Save")
+                .states
+                .contains(StateFlags::FOCUSED)
+        );
     }
 
     #[test]
@@ -1190,6 +1210,16 @@ mod tests {
         // The screen reader may still read it; the compositor drops it for
         // the agent.
         assert_eq!(by_label(&snapshot, "Inbox: 3 unread").role, Role::Label);
+
+        // L2: a window whose root is private declares itself.
+        assert!(!root_private(&tree_of(controls())));
+        assert!(root_private(&tree_of(
+            controls().semantics(Semantics::private())
+        )));
+        assert!(!root_private(&tree_of(
+            controls().semantics(Semantics::secret())
+        )));
+        assert!(!root_private(&Tree::<Msg>::new()));
     }
 
     #[test]
@@ -1251,24 +1281,13 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), first.nodes.len());
         assert_eq!(first.generation, second.generation, "nothing changed");
-    }
 
-    #[test]
-    fn focus_is_reported() {
-        let mut tree = tree_of(controls());
-        let mut input = InputState::new();
-        input.set_focused(&mut tree, Some(WidgetId::from_str("settings")), true);
-        let snapshot = snapshot(&tree);
-        assert!(
-            by_label(&snapshot, "Settings")
-                .states
-                .contains(StateFlags::FOCUSED)
-        );
-        assert!(
-            !by_label(&snapshot, "Save")
-                .states
-                .contains(StateFlags::FOCUSED)
-        );
+        // Semantics changes move the revision, but hover does not.
+        let start = tree.semantic_revision();
+        tree.set_hovered(WidgetId::from_str("save"), true);
+        assert_eq!(tree.semantic_revision(), start);
+        tree.reconcile(Node::label(Label::new("other")));
+        assert_ne!(tree.semantic_revision(), start);
     }
 
     #[test]
@@ -1453,30 +1472,5 @@ mod tests {
             Refusal::Stale.performed_code(),
             crate::client::protocol::A11Y_PERFORMED_REFUSED
         );
-    }
-
-    /// L2: a window whose root is private declares itself.
-    #[test]
-    fn private_roots_are_detected() {
-        assert!(!root_private(&tree_of(controls())));
-        assert!(root_private(&tree_of(
-            controls().semantics(Semantics::private())
-        )));
-        assert!(!root_private(&tree_of(
-            controls().semantics(Semantics::secret())
-        )));
-        assert!(!root_private(&Tree::<Msg>::new()));
-    }
-
-    #[test]
-    fn semantics_changes_move_the_revision_but_hover_does_not() {
-        let mut tree = tree_of(controls());
-        let start = tree.semantic_revision();
-        tree.reconcile(controls());
-        assert_eq!(tree.semantic_revision(), start);
-        tree.set_hovered(WidgetId::from_str("save"), true);
-        assert_eq!(tree.semantic_revision(), start);
-        tree.reconcile(Node::label(Label::new("other")));
-        assert_ne!(tree.semantic_revision(), start);
     }
 }

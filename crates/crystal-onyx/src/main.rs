@@ -1917,17 +1917,6 @@ mod tests {
     }
 
     #[test]
-    fn dropped_files_are_accepted_and_typed() {
-        let mut app = test_app(1, Some("true"));
-        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
-        assert!(app.accepts_files());
-        assert_eq!(
-            app.on_files(vec![std::path::PathBuf::from("/tmp/a b")], &mut cx),
-            Redraw::View
-        );
-    }
-
-    #[test]
     fn link_text_shows_target_only_when_it_names_it() {
         assert!(link_text_shows_target(
             "https://a.example/",

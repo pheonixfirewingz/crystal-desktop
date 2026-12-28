@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_and_deterministic_sessions_show_the_display_colour() {
+    fn night_light_and_deterministic_output_color() {
         let mut controller = ColorController::default();
         assert_eq!(
             controller.update(&config(&[]), false),
@@ -183,11 +183,7 @@ mod tests {
             ("hdr", "on"),
         ]);
         assert_eq!(controller.update(&warm, true), OutputColor::default());
-    }
 
-    #[test]
-    fn manual_night_light_warms_without_a_deadline() {
-        let mut controller = ColorController::default();
         let color = controller.update(
             &config(&[
                 ("night_light", "on"),
@@ -206,11 +202,7 @@ mod tests {
         assert_eq!(color.hdr_sdr_white, Some(250));
         assert_eq!(controller.deadline(), None);
         assert!(!controller.due());
-    }
 
-    #[test]
-    fn scheduled_night_light_sets_a_deadline_within_a_day() {
-        let mut controller = ColorController::default();
         controller.update(
             &config(&[("night_light", "on"), ("night_light_schedule", "Custom")]),
             false,

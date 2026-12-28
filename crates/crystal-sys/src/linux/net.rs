@@ -363,6 +363,7 @@ mod tests {
     #[test]
     fn peer_executable_names_the_connecting_process() {
         let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(&a), Some(std::process::id()));
         let own = super::super::process::launch_origin(std::process::id()).executable;
         assert!(own.is_some());
         assert_eq!(peer_executable(&a), own);
@@ -384,12 +385,6 @@ mod tests {
         // Reaped: its pid may be reused, but the descriptor knows.
         assert_eq!(pidfd_pid(&pidfd), None);
         assert!(!pidfd_alive(&pidfd));
-    }
-
-    #[test]
-    fn peer_pid_reports_local_process() {
-        let (a, _b) = UnixStream::pair().unwrap();
-        assert_eq!(peer_pid(&a), Some(std::process::id()));
     }
 
     #[test]

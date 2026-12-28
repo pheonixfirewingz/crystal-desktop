@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn helper_lines_parse() {
+    fn conversation_succeeds_and_fails() {
         assert_eq!(
             parse_helper_line("PAM_PROMPT_ECHO_OFF Password: \n"),
             HelperLine::Prompt {
@@ -1204,10 +1204,6 @@ mod tests {
         assert_eq!(parse_helper_line("SUCCESS\n"), HelperLine::Success);
         assert_eq!(parse_helper_line("FAILURE"), HelperLine::Failure);
         assert_eq!(parse_helper_line("junk"), HelperLine::Other);
-    }
-
-    #[test]
-    fn conversation_succeeds_and_fails() {
         let (link, _session, _events) = test_link();
         let outcome = run_conversation(link, |reader, writer| {
             assert_eq!(read_line(reader), "cookie-42\n");

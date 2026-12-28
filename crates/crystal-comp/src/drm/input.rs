@@ -892,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn clickpad_bottom_areas_distinguish_left_and_right_click() {
+    fn clickpad_supports_bottom_areas_and_clickfinger() {
         let start = Instant::now();
         for (x, expected) in [(200, BTN_LEFT), (800, BTN_RIGHT)] {
             let mut touchpad = pad();
@@ -936,6 +936,29 @@ mod tests {
                 ]
             );
         }
+
+        // Two-finger click becomes a right click when clickfinger is enabled.
+        let mut touchpad = pad();
+        touchpad.clickfinger = true;
+        let mut frame = Frame::default();
+        let mut press = down(BTN_TOOL_DOUBLETAP);
+        press.push(ev(EV_KEY, BTN_LEFT, 1));
+        touchpad.frame(&press, &mut frame, false, start);
+        touchpad.frame(&[ev(EV_KEY, BTN_LEFT, 0)], &mut frame, false, start);
+        let right = u32::from(BTN_RIGHT);
+        assert_eq!(
+            frame.events,
+            vec![
+                InputEvent::PointerButton {
+                    button: right,
+                    pressed: true
+                },
+                InputEvent::PointerButton {
+                    button: right,
+                    pressed: false
+                }
+            ]
+        );
     }
 
     #[test]
@@ -1019,11 +1042,11 @@ mod tests {
     }
 
     #[test]
-    fn short_still_touches_tap_when_enabled() {
+    fn tap_to_click_distinguishes_taps_from_motion() {
+        let start = Instant::now();
         for (tool, button) in [(BTN_TOOL_FINGER, BTN_LEFT), (BTN_TOOL_DOUBLETAP, BTN_RIGHT)] {
             let mut touchpad = pad();
             touchpad.tap_to_click = true;
-            let start = Instant::now();
             let mut frame = Frame::default();
             touchpad.frame(&down(tool), &mut frame, false, start);
             touchpad.frame(
@@ -1046,47 +1069,9 @@ mod tests {
                 ]
             );
         }
-    }
 
-    #[test]
-    fn wheel_scroll_respects_natural_scroll() {
-        // Traditional (default): wheel down (-1) scrolls down (+), right (+1) scrolls right (+).
-        assert_eq!(wheel_scroll_value(-1, 0, false), WHEEL_STEP);
-        assert_eq!(wheel_scroll_value(1, 0, false), -WHEEL_STEP);
-        assert_eq!(wheel_scroll_value(1, 1, false), WHEEL_STEP);
-        // Natural scrolling reverses both axes.
-        assert_eq!(wheel_scroll_value(-1, 0, true), -WHEEL_STEP);
-        assert_eq!(wheel_scroll_value(1, 0, true), WHEEL_STEP);
-        assert_eq!(wheel_scroll_value(1, 1, true), -WHEEL_STEP);
-    }
-
-    #[test]
-    fn preferences_enable_scrolling_and_reverse_direction() {
-        let start = Instant::now();
-        for (natural, sign) in [(false, 1.0), (true, -1.0)] {
-            let mut touchpad = pad();
-            touchpad.two_finger_scroll = true;
-            touchpad.natural_scroll = natural;
-            let mut frame = Frame::default();
-            touchpad.frame(&down(BTN_TOOL_DOUBLETAP), &mut frame, false, start);
-            touchpad.frame(
-                &[ev(EV_ABS, ABS_Y, 500)],
-                &mut frame,
-                false,
-                start + Duration::from_millis(16),
-            );
-            let InputEvent::PointerAxis { axis: 0, value, .. } = frame.events[0] else {
-                panic!("expected a vertical scroll");
-            };
-            assert!(value * sign > 0.0, "natural={natural} value={value}");
-        }
-    }
-
-    #[test]
-    fn moving_finger_points_and_does_not_tap() {
         let mut touchpad = pad();
         touchpad.tap_to_click = true;
-        let start = Instant::now();
         let mut frame = Frame::default();
         touchpad.frame(&down(BTN_TOOL_FINGER), &mut frame, false, start);
         touchpad.frame(
@@ -1106,29 +1091,46 @@ mod tests {
     }
 
     #[test]
-    fn two_fingers_scroll_when_enabled_and_typing_suppresses_the_pad() {
-        let mut touchpad = pad();
-        touchpad.two_finger_scroll = true;
+    fn wheel_scroll_respects_natural_scroll() {
+        // Traditional (default): wheel down (-1) scrolls down (+), right (+1) scrolls right (+).
+        assert_eq!(wheel_scroll_value(-1, 0, false), WHEEL_STEP);
+        assert_eq!(wheel_scroll_value(1, 0, false), -WHEEL_STEP);
+        assert_eq!(wheel_scroll_value(1, 1, false), WHEEL_STEP);
+        // Natural scrolling reverses both axes.
+        assert_eq!(wheel_scroll_value(-1, 0, true), -WHEEL_STEP);
+        assert_eq!(wheel_scroll_value(1, 0, true), WHEEL_STEP);
+        assert_eq!(wheel_scroll_value(1, 1, true), -WHEEL_STEP);
+    }
+
+    #[test]
+    fn two_finger_scroll_respects_natural_scroll_and_disable_while_typing() {
         let start = Instant::now();
-        let mut frame = Frame::default();
-        touchpad.frame(&down(BTN_TOOL_DOUBLETAP), &mut frame, false, start);
-        touchpad.frame(
-            &[ev(EV_ABS, ABS_Y, 500)],
-            &mut frame,
-            false,
-            start + Duration::from_millis(16),
-        );
-        assert_eq!(
-            frame.events,
-            vec![InputEvent::PointerAxis {
-                axis: 0,
-                value: 10.0 * SCROLL_SPEED,
-                source: ScrollSource::Finger,
-                v120: 0,
-                inverted: false,
-            }]
-        );
-        assert_eq!(frame.motion, (0.0, 0.0));
+        for (natural, expected_value) in
+            [(false, 10.0 * SCROLL_SPEED), (true, -10.0 * SCROLL_SPEED)]
+        {
+            let mut touchpad = pad();
+            touchpad.two_finger_scroll = true;
+            touchpad.natural_scroll = natural;
+            let mut frame = Frame::default();
+            touchpad.frame(&down(BTN_TOOL_DOUBLETAP), &mut frame, false, start);
+            touchpad.frame(
+                &[ev(EV_ABS, ABS_Y, 500)],
+                &mut frame,
+                false,
+                start + Duration::from_millis(16),
+            );
+            assert_eq!(
+                frame.events,
+                vec![InputEvent::PointerAxis {
+                    axis: 0,
+                    value: expected_value,
+                    source: ScrollSource::Finger,
+                    v120: 0,
+                    inverted: natural,
+                }]
+            );
+            assert_eq!(frame.motion, (0.0, 0.0));
+        }
 
         let mut touchpad = pad();
         let mut frame = Frame::default();
@@ -1147,32 +1149,6 @@ mod tests {
         );
         assert_eq!(frame.motion, (0.0, 0.0));
         assert!(frame.events.is_empty());
-    }
-
-    #[test]
-    fn clickpad_two_finger_click_is_a_right_click_when_clickfinger_enabled() {
-        let mut touchpad = pad();
-        touchpad.clickfinger = true;
-        let start = Instant::now();
-        let mut frame = Frame::default();
-        let mut press = down(BTN_TOOL_DOUBLETAP);
-        press.push(ev(EV_KEY, BTN_LEFT, 1));
-        touchpad.frame(&press, &mut frame, false, start);
-        touchpad.frame(&[ev(EV_KEY, BTN_LEFT, 0)], &mut frame, false, start);
-        let right = u32::from(BTN_RIGHT);
-        assert_eq!(
-            frame.events,
-            vec![
-                InputEvent::PointerButton {
-                    button: right,
-                    pressed: true
-                },
-                InputEvent::PointerButton {
-                    button: right,
-                    pressed: false
-                }
-            ]
-        );
     }
 
     #[test]

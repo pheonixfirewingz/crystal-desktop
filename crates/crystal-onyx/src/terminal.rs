@@ -2561,17 +2561,6 @@ mod tests {
     }
 
     #[test]
-    fn hyperlink_text_is_the_linked_run() {
-        let mut terminal = Terminal::new(30, 2);
-        terminal.feed(b"see \x1b]8;;https://a.example\x1b\\docs\x1b]8;;\x1b\\ now");
-        assert_eq!(
-            terminal.hyperlink_text_at_abs(0, 5).as_deref(),
-            Some("docs")
-        );
-        assert_eq!(terminal.hyperlink_text_at_abs(0, 1), None);
-    }
-
-    #[test]
     fn extracts_multiline_selection_and_finds_across_scrollback() {
         let mut terminal = Terminal::new(8, 2);
         terminal.feed(b"alpha\r\nbeta\r\ngamma");
@@ -2631,20 +2620,14 @@ mod tests {
         terminal.feed(b"\x1b]0;title\x1b[31mR");
         assert_eq!(row_text(&terminal, 0), "R");
         assert_eq!(terminal.screen_cell(0, 0).fg, TermColor::indexed(1));
-    }
 
-    #[test]
-    fn escape_inside_an_ignored_string_starts_a_new_sequence() {
         let mut terminal = Terminal::new(10, 3);
         terminal.feed(b"\x1bPq\x1b[31mR");
         assert_eq!(row_text(&terminal, 0), "R");
         assert_eq!(terminal.screen_cell(0, 0).fg, TermColor::indexed(1));
         terminal.feed(b"\x1bPq\x1b\\S");
         assert_eq!(row_text(&terminal, 0), "RS");
-    }
 
-    #[test]
-    fn double_escape_restarts_the_sequence() {
         let mut terminal = Terminal::new(10, 3);
         terminal.feed(b"\x1b]0;t\x1b\x1b[31mR");
         assert_eq!(row_text(&terminal, 0), "R");
@@ -2788,6 +2771,11 @@ mod tests {
         assert_eq!(terminal.hyperlink_at_abs(0, 0), Some("https://example.com"));
         assert_eq!(terminal.hyperlink_at_abs(0, 6), Some("https://example.com"));
         assert_eq!(terminal.hyperlink_at_abs(0, 8), None);
+
+        let mut linked = Terminal::new(30, 2);
+        linked.feed(b"see \x1b]8;;https://a.example\x1b\\docs\x1b]8;;\x1b\\ now");
+        assert_eq!(linked.hyperlink_text_at_abs(0, 5).as_deref(), Some("docs"));
+        assert_eq!(linked.hyperlink_text_at_abs(0, 1), None);
     }
 
     #[test]
@@ -2875,6 +2863,15 @@ mod tests {
         }
         assert_eq!(terminal.find_matches("bar baz").len(), 1);
         assert_eq!(terminal.find_matches("red ink").len(), 1);
+
+        // CSI 3 J clears scrollback while keeping the visible screen intact.
+        let mut erased = Terminal::new(8, 2);
+        erased.feed(b"gone\r\nkept\r\n$ ");
+        erased.feed(b"\x1b[3J");
+        assert_eq!(erased.scrollback_len(), 0);
+        assert_eq!(row_text(&erased, 0), "kept");
+        assert_eq!(row_text(&erased, 1), "$");
+        assert_eq!(erased.cursor, (2, 1));
     }
 
     #[test]
@@ -2892,17 +2889,6 @@ mod tests {
                 "{columns} columns"
             );
         }
-    }
-
-    #[test]
-    fn erase_saved_lines_keeps_the_screen() {
-        let mut terminal = Terminal::new(8, 2);
-        terminal.feed(b"gone\r\nkept\r\n$ ");
-        terminal.feed(b"\x1b[3J");
-        assert_eq!(terminal.scrollback_len(), 0);
-        assert_eq!(row_text(&terminal, 0), "kept");
-        assert_eq!(row_text(&terminal, 1), "$");
-        assert_eq!(terminal.cursor, (2, 1));
     }
 
     #[test]

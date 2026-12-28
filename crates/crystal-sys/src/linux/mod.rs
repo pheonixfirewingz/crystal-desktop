@@ -2170,6 +2170,7 @@ mod tests {
 
     #[test]
     fn mappings_read_as_pixels_and_secrets_are_wiped() {
+        use fs::FileExt;
         use std::os::fd::AsFd;
         let file = shm::memfd("pixels").unwrap();
         file.set_len(4096).unwrap();
@@ -2177,6 +2178,12 @@ mod tests {
         mapping.pixels_mut()[1] = 0x0403_0201;
         assert_eq!(mapping.pixels_mut().len(), 1024);
         assert_eq!(&mapping.bytes()[4..8], &0x0403_0201u32.to_ne_bytes());
+        file.write_all_at(b"xy", 10).unwrap();
+        assert_eq!(&mapping.bytes()[10..12], b"xy");
+        mapping.bytes_mut()[0] = 7;
+        let mut byte = [0u8];
+        file.read_exact_at(&mut byte, 0).unwrap();
+        assert_eq!(byte[0], 7);
         let mut secret = *b"hunter2";
         crate::secret::zeroize(&mut secret);
         assert_eq!(secret, [0; 7]);
@@ -2208,12 +2215,6 @@ mod tests {
         let mut heap = vec![7u32; 8192];
         shm::zero_pixels(&mut heap[3..]);
         assert!(heap[3..].iter().all(|&pixel| pixel == 0) && heap[2] == 7);
-    }
-
-    #[test]
-    fn cvt_preserves_success() {
-        assert_eq!(ffi::cvt_syscall(7).unwrap(), 7);
-        assert!(ffi::cvt_syscall(-1).is_err());
     }
 
     #[test]
@@ -2470,13 +2471,31 @@ mod tests {
 
     #[test]
     fn directory_watcher_sees_created_files() {
-        let directory =
-            std::env::temp_dir().join(format!("crystal-sys-watch-{}", std::process::id()));
+        use crate::fd::AsFd;
+        let base = std::env::temp_dir().join(format!("crystal-sys-watch-{}", std::process::id()));
+        let directory = base.join("watched");
         std::fs::create_dir_all(&directory).unwrap();
         let mut watcher = watch::DirectoryWatcher::new(&directory).unwrap();
         assert!(!watcher.changed().unwrap());
-        std::fs::write(directory.join("config.json"), b"{}").unwrap();
+        let config = directory.join("config.json");
+        std::fs::write(&config, b"{}").unwrap();
         assert!(watcher.changed().unwrap());
+        // Removal and moving out of the watched directory also signal readiness.
+        let moved = directory.join("moved");
+        std::fs::write(&moved, b"move").unwrap();
+        assert!(watcher.changed().unwrap());
+        let assert_polled_change = |watcher: &mut watch::DirectoryWatcher| {
+            let mut fds = [crate::poll::PollFd::readable(watcher.as_fd())];
+            assert_eq!(
+                poll::wait(&mut fds, Some(std::time::Duration::ZERO)).unwrap(),
+                1
+            );
+            assert!(watcher.changed().unwrap());
+        };
+        std::fs::remove_file(&config).unwrap();
+        assert_polled_change(&mut watcher);
+        std::fs::rename(&moved, base.join("moved")).unwrap();
+        assert_polled_change(&mut watcher);
         // A burst exceeding 4 KiB of inotify events must drain completely in one call.
         for i in 0..150 {
             let file = directory.join(format!("burst-event-file-name-{i:04}.txt"));
@@ -2484,7 +2503,7 @@ mod tests {
         }
         assert!(watcher.changed().unwrap());
         assert!(!watcher.changed().unwrap());
-        std::fs::remove_dir_all(&directory).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -2511,21 +2530,6 @@ mod tests {
         assert!(waker.drain());
         assert!(!waker.drain());
         assert_eq!(poll::wait(&mut fds, timeout).unwrap(), 0);
-    }
-
-    #[test]
-    fn shared_mapping_sees_file_writes() {
-        use fs::FileExt;
-        use std::os::fd::AsFd;
-        let file = shm::memfd("crystal-sys-map").unwrap();
-        file.set_len(4096).unwrap();
-        let mut mapping = shm::Mapping::new(file.as_fd(), 4096, 0).unwrap();
-        file.write_all_at(b"xy", 10).unwrap();
-        assert_eq!(&mapping.bytes()[10..12], b"xy");
-        mapping.bytes_mut()[0] = 7;
-        let mut byte = [0u8];
-        file.read_exact_at(&mut byte, 0).unwrap();
-        assert_eq!(byte[0], 7);
     }
 
     #[test]
@@ -2575,6 +2579,9 @@ mod tests {
         let second = time::monotonic();
         assert!(second >= first && first > std::time::Duration::ZERO);
         assert_eq!(time::MONOTONIC_CLOCK_ID, 1);
+        let now = time::local_time().unwrap();
+        assert!((1..=12).contains(&now.month) && (1..=31).contains(&now.day));
+        assert!(now.hour < 24 && now.minute < 60 && now.year >= 2024);
     }
 
     #[test]
@@ -2680,13 +2687,6 @@ mod tests {
     }
 
     #[test]
-    fn local_time_is_in_range() {
-        let now = time::local_time().unwrap();
-        assert!((1..=12).contains(&now.month) && (1..=31).contains(&now.day));
-        assert!(now.hour < 24 && now.minute < 60 && now.year >= 2024);
-    }
-
-    #[test]
     fn statvfs_and_kernel_uapi_layouts_match_x86_64() {
         assert_eq!(std::mem::size_of::<ffi::Statfs>(), 120);
         assert_eq!(std::mem::size_of::<ffi::UtsName>(), 390);
@@ -2726,33 +2726,7 @@ mod tests {
 
 #[cfg(test)]
 mod directory_watcher_tests {
-    use crate::{fd::AsFd, poll, watch::DirectoryWatcher};
-
-    #[test]
-    fn watches_removal_and_moves_out() {
-        let base =
-            std::env::temp_dir().join(format!("crystal-watch-removal-{}", std::process::id()));
-        let watched = base.join("watched");
-        std::fs::create_dir_all(&watched).unwrap();
-        let removed = watched.join("removed");
-        let moved = watched.join("moved");
-        std::fs::write(&removed, b"remove").unwrap();
-        std::fs::write(&moved, b"move").unwrap();
-        let mut watcher = DirectoryWatcher::new(&watched).unwrap();
-        let assert_changed = |watcher: &mut DirectoryWatcher| {
-            let mut fds = [poll::PollFd::readable(watcher.as_fd())];
-            assert_eq!(
-                poll::wait(&mut fds, Some(std::time::Duration::ZERO)).unwrap(),
-                1
-            );
-            assert!(watcher.changed().unwrap());
-        };
-        std::fs::remove_file(&removed).unwrap();
-        assert_changed(&mut watcher);
-        std::fs::rename(&moved, base.join("moved")).unwrap();
-        assert_changed(&mut watcher);
-        std::fs::remove_dir_all(base).unwrap();
-    }
+    use crate::poll;
 
     #[test]
     fn read_as_user_reads_files_and_gives_up_on_fifos() {

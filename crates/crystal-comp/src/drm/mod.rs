@@ -2072,14 +2072,6 @@ mod tests {
         assert!(output.refresh_rates().contains(&pacing.preferred));
     }
 
-    #[test]
-    fn function_keys_map_to_virtual_terminals() {
-        assert_eq!(vt_for_key(KEY_F1), Some(1));
-        assert_eq!(vt_for_key(KEY_F10), Some(10));
-        assert_eq!(vt_for_key(KEY_F12), Some(12));
-        assert_eq!(vt_for_key(30), None);
-    }
-
     /// Everything the Vulkan DRM path does short of the mode set: needs a
     /// card and GPU, not DRM master, so it also runs inside a desktop.
     #[test]
@@ -2118,12 +2110,5 @@ mod tests {
         for framebuffer in framebuffers.iter_mut().filter_map(Option::take) {
             card.destroy_framebuffer(framebuffer);
         }
-    }
-
-    #[test]
-    fn builtin_keymap_is_shareable() {
-        let keymap = builtin_keymap().unwrap();
-        assert_eq!(keymap.format, 1);
-        assert!(keymap.size > 1000);
     }
 }

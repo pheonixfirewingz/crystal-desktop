@@ -88,18 +88,15 @@ mod tests {
     const MIN: Duration = Duration::from_mins(1);
 
     #[test]
-    fn nothing_configured_means_no_deadline() {
-        let start = Instant::now();
-        let mut timer = IdleTimer::new(None, start);
-        timer.set_lock(None, start);
-        assert_eq!(timer.timeout(start, false), None);
-        assert_eq!(timer.due(start + 60 * MIN, false), IdleDue::default());
-        assert_eq!(timer.timeout(start + 60 * MIN, false), None);
-    }
-
-    #[test]
     fn one_deadline_at_a_time_and_the_lock_fires_once_per_idle_period() {
         let start = Instant::now();
+        // Nothing configured means no deadline.
+        let mut none = IdleTimer::new(None, start);
+        none.set_lock(None, start);
+        assert_eq!(none.timeout(start, false), None);
+        assert_eq!(none.due(start + 60 * MIN, false), IdleDue::default());
+        assert_eq!(none.timeout(start + 60 * MIN, false), None);
+
         let mut timer = IdleTimer::new(Some(5 * MIN), start);
         timer.set_lock(Some(15 * MIN), start);
         assert_eq!(timer.timeout(start, false), Some(5 * MIN));
@@ -122,15 +119,12 @@ mod tests {
         timer.activity(start + 31 * MIN);
         assert_eq!(timer.timeout(start + 31 * MIN, false), Some(5 * MIN));
         assert!(timer.due(start + 46 * MIN, false).lock);
-    }
 
-    #[test]
-    fn equal_delays_blank_and_lock_together() {
-        let start = Instant::now();
-        let mut timer = IdleTimer::new(Some(5 * MIN), start);
-        timer.set_lock(Some(5 * MIN), start);
+        // Equal delays blank and lock together.
+        let mut equal = IdleTimer::new(Some(5 * MIN), start);
+        equal.set_lock(Some(5 * MIN), start);
         assert_eq!(
-            timer.due(start + 5 * MIN, false),
+            equal.due(start + 5 * MIN, false),
             IdleDue {
                 blank: true,
                 lock: true
