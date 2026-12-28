@@ -122,7 +122,7 @@ pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 /// The active custom wallpaper's thumbnail, decoded on a background thread
-/// so a large PNG never stalls the UI.
+/// so a large picture never stalls the UI.
 struct PreviewLoader {
     /// The configured wallpaper value the task is decoding.
     path_key: String,
@@ -134,7 +134,7 @@ impl PreviewLoader {
         let path = crystal_ui::wallpaper::expand_home(&wallpaper);
         let task = Task::spawn("refract-preview", move || {
             let (width, height) = WALLPAPER_PREVIEW;
-            Thumbnail::load_png(&path, (width * 2.0) as u32, (height * 2.0) as u32).ok()
+            Thumbnail::load_picture(&path, (width * 2.0) as u32, (height * 2.0) as u32).ok()
         })
         .ok()?;
         Some(Self {
@@ -533,7 +533,7 @@ enum Dialog {
     },
 }
 
-/// Which setting the open wallpaper [`FileChooser`] is picking a PNG for.
+/// Which setting the open [`FileChooser`] is picking a file for.
 enum ChooserTarget {
     DefaultWallpaper,
     Avatar,
@@ -2299,7 +2299,7 @@ impl Refract {
         let (confirm, filter, start) = match target {
             ChooserTarget::Avatar => ("Set Picture", FileFilter::PNG, start),
             ChooserTarget::Vpn => ("Import", VPN_FILES, None),
-            _ => ("Set Wallpaper", FileFilter::PNG, start),
+            _ => ("Set Wallpaper", FileFilter::WALLPAPER, start),
         };
         self.chooser_target = target;
         self.chooser = Some(FileChooser::new(&title, confirm, filter, start.as_deref()));

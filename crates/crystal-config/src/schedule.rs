@@ -518,7 +518,7 @@ impl error::Error for ParseWindowError {}
 pub struct WallpaperRule {
     pub name: String,
     pub when: WallpaperWindow,
-    /// Built-in preset name or `.png` path (same format as `Config::wallpaper`).
+    /// Built-in preset name or picture path (same format as `Config::wallpaper`).
     pub wallpaper: String,
     pub enabled: bool,
 }
@@ -572,7 +572,7 @@ impl WallpaperSchedule {
     }
 }
 
-/// Scans `dir` for `.png` files whose filename stem matches a built-in season
+/// Scans `dir` for wallpaper files (PNG, JPEG, or BMP) whose filename stem matches a built-in season
 /// or holiday (e.g. `autumn.png`, `christmas.png`, `easter.png`,
 /// `halloween.png`, `spring.png`, `summer.png`, `winter.png`) and returns
 /// ready-to-use rules sorted in a deterministic order (holidays first, then
@@ -587,11 +587,7 @@ pub fn discover_wallpapers_in_dir(dir: &Path) -> Vec<WallpaperRule> {
         if !path.is_file() {
             continue;
         }
-        let is_png = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
-        if !is_png {
+        if !crate::is_wallpaper_file(&path.to_string_lossy()) {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -1176,23 +1172,23 @@ mod tests {
             r#"{"schema_version":1,"wallpaper_schedule":{"enabled":true,"rules":[{"name":"X","when":{"kind":"season","season":"monsoon"},"wallpaper":"snow"}]}}"#,
             r#"{"schema_version":1,"wallpaper_schedule":{"enabled":true,"rules":[{"name":"X","when":{"kind":"date_range","start":"13-01","end":"12-31"},"wallpaper":"snow"}]}}"#,
             r#"{"schema_version":1,"wallpaper_schedule":{"enabled":true,"rules":[{"name":"X","when":{"kind":"time_range","start":"25:00","end":"06:00"},"wallpaper":"snow"}]}}"#,
-            r#"{"schema_version":1,"wallpaper_schedule":{"enabled":true,"rules":[{"name":"X","when":{"kind":"holiday","holiday":"christmas"},"wallpaper":"/tmp/not-png.jpg"}]}}"#,
+            r#"{"schema_version":1,"wallpaper_schedule":{"enabled":true,"rules":[{"name":"X","when":{"kind":"holiday","holiday":"christmas"},"wallpaper":"/tmp/not-a-picture.txt"}]}}"#,
         ] {
             assert!(Config::parse(bad.as_bytes()).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn discovers_holiday_and_season_pngs_in_directory() {
+    fn discovers_holiday_and_season_pictures_in_directory() {
         let dir =
             std::env::temp_dir().join(format!("crystal-config-discover-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for file in [
             "spring.png",
-            "summer.png",
+            "summer.jpg",
             "autumn.png",
-            "winter.png",
+            "winter.BMP",
             "christmas.png",
             "easter.png",
             "halloween.png",

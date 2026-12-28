@@ -306,20 +306,23 @@ impl Daemon {
         }
     }
 
-    /// Stages a user's custom PNG wallpaper into `/run/crystal-greeter` owned
+    /// Stages a user's custom PNG, JPEG, or BMP wallpaper into `/run/crystal-greeter` owned
     /// by `greeter_user` (mode `0600`) so the unprivileged login screen and
     /// compositor can read it even when the user's home directory is `0700`.
     fn stage_wallpaper(&mut self, source: &Path, owner: &User, greeter: &User) -> Option<String> {
-        let bytes = read_png_bytes(
-            &mut self.reads,
-            UserFile::Wallpaper,
-            source,
-            owner,
+        let (bytes, extension) = wallpaper_bytes(
+            read_user_file(
+                &mut self.reads,
+                UserFile::Wallpaper,
+                source,
+                owner,
+                MAX_WALLPAPER_BYTES,
+            )?,
             MAX_WALLPAPER_BYTES,
         )?;
         self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
-        let dest =
-            Path::new(config::SOCKET_DIR).join(format!("wallpaper-{}.png", self.wallpaper_gen));
+        let dest = Path::new(config::SOCKET_DIR)
+            .join(format!("wallpaper-{}.{extension}", self.wallpaper_gen));
         let temp =
             Path::new(config::SOCKET_DIR).join(format!(".wallpaper-{}.tmp", self.wallpaper_gen));
         if std::fs::write(&temp, &bytes).is_err() {
@@ -1495,6 +1498,25 @@ fn png_bytes(bytes: Vec<u8>, max_bytes: u64) -> Option<Vec<u8>> {
         .then_some(bytes)
 }
 
+/// `bytes` when they are a PNG, JPEG, or BMP file of at most `max_bytes`,
+/// with the extension the staged copy gets (the configuration accepts a
+/// wallpaper by its extension; the decoders go by the content).
+fn wallpaper_bytes(bytes: Vec<u8>, max_bytes: u64) -> Option<(Vec<u8>, &'static str)> {
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    let extension = if bytes.starts_with(PNG_SIGNATURE) {
+        "png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "jpg"
+    } else if bytes.starts_with(b"BM") && bytes.len() >= 18 {
+        "bmp"
+    } else {
+        return None;
+    };
+    Some((bytes, extension))
+}
+
 /// Resolves `~/` and relative paths against the user's home, where their
 /// session starts.
 fn expand_user_path(value: &str, home: Option<&Path>) -> PathBuf {
@@ -1649,5 +1671,20 @@ mod tests {
         assert_eq!(png_bytes(png_data, 4), None);
         assert_eq!(png_bytes(b"not a png".to_vec(), 64), None);
         assert_eq!(png_bytes(Vec::new(), 64), None);
+    }
+
+    #[test]
+    fn stages_png_jpeg_and_bmp_wallpapers() {
+        let mut png_data = PNG_SIGNATURE.to_vec();
+        png_data.push(0);
+        assert_eq!(wallpaper_bytes(png_data.clone(), 64).unwrap().1, "png");
+        assert_eq!(wallpaper_bytes(png_data, 4), None);
+        let jpeg = vec![0xff, 0xd8, 0xff, 0xe0];
+        assert_eq!(wallpaper_bytes(jpeg, 64).unwrap().1, "jpg");
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(54, 0);
+        assert_eq!(wallpaper_bytes(bmp, 64).unwrap().1, "bmp");
+        assert_eq!(wallpaper_bytes(b"BM".to_vec(), 64), None);
+        assert_eq!(wallpaper_bytes(b"GIF89a".to_vec(), 64), None);
     }
 }

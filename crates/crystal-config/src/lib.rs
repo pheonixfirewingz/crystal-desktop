@@ -148,7 +148,8 @@ pub struct Config {
     pub schema_version: u64,
     /// `"system"` for the adaptive accent, or `"#RRGGBB"`.
     pub accent: String,
-    /// Built-in [`WallpaperPreset`] name or path to a `.png` wallpaper.
+    /// Built-in [`WallpaperPreset`] name or path to a PNG, JPEG, or BMP
+    /// wallpaper (see [`WALLPAPER_EXTENSIONS`]).
     pub wallpaper: String,
     /// Optional time/date/holiday/season wallpaper overrides.
     pub wallpaper_schedule: WallpaperSchedule,
@@ -484,7 +485,7 @@ impl Config {
             "wallpaper",
             WallpaperPreset::Aurora.as_str(),
             validate_wallpaper,
-            "wallpaper must be a preset name, a .png path, or null",
+            "wallpaper must be a preset name, a .png, .jpg, .jpeg, or .bmp path, or null",
         )?;
         let blur = match object.get("blur") {
             None => u64::from(DEFAULT_BLUR),
@@ -962,19 +963,31 @@ fn validate_accent(accent: &str) -> Result<(), ConfigError> {
     }
 }
 
+/// The file extensions a custom wallpaper may have: the formats the
+/// wallpaper decoder reads (it sniffs the content, not the name).
+pub const WALLPAPER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp"];
+
+/// Whether `path` names a file with one of [`WALLPAPER_EXTENSIONS`].
+pub fn is_wallpaper_file(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            WALLPAPER_EXTENSIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(ext))
+        })
+}
+
 fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
     if WallpaperPreset::parse(wallpaper).is_some() {
         return Ok(());
     }
-    if !wallpaper.is_empty()
-        && !wallpaper.contains('\0')
-        && wallpaper.len() >= 4
-        && wallpaper.as_bytes()[wallpaper.len() - 4..].eq_ignore_ascii_case(b".png")
-    {
+    if !wallpaper.contains('\0') && is_wallpaper_file(wallpaper) {
         Ok(())
     } else {
         Err(ConfigError::Invalid(
-            "wallpaper must be aurora, midnight, dusk, ember, snow, nebula, or a .png path",
+            "wallpaper must be aurora, midnight, dusk, ember, snow, nebula, or a .png, .jpg, .jpeg, or .bmp path",
         ))
     }
 }
@@ -1154,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_and_blur_validation_cover_presets_and_png_paths() {
+    fn wallpaper_and_blur_validation_cover_presets_and_picture_paths() {
         for preset in ["aurora", "midnight", "dusk", "ember", "snow", "nebula"] {
             let mut config = Config {
                 wallpaper: preset.into(),
@@ -1166,8 +1179,18 @@ mod tests {
             config.validate().unwrap();
             assert!(config.wallpaper_preset().is_none());
         }
+        for custom in ["/w/a.jpg", "/w/b.JPEG", "/w/c.bmp"] {
+            let json = format!(r#"{{"schema_version":1,"wallpaper":"{custom}"}}"#);
+            assert_eq!(Config::parse(json.as_bytes()).unwrap().wallpaper, custom);
+        }
 
-        for invalid_wall in ["\"\"", "\"unknown\"", "\"/tmp/wall.jpg\"", "123"] {
+        for invalid_wall in [
+            "\"\"",
+            "\"unknown\"",
+            "\"/tmp/wall.webp\"",
+            "\".png\"",
+            "123",
+        ] {
             let json = format!(r#"{{"schema_version":1,"wallpaper":{invalid_wall}}}"#);
             assert!(Config::parse(json.as_bytes()).is_err(), "{invalid_wall}");
         }
