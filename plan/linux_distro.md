@@ -107,7 +107,7 @@ So the smallest working non-systemd base is elogind, eudev, a
 
 | Package | Used for |
 |---|---|
-| `gnome-keyring` | The Secret Service (`org.freedesktop.secrets`) behind apps' passwords and Crystal's Secret portal. PAM unlocks it at login |
+| `gnome-keyring` | The Secret Service (`org.freedesktop.secrets`) behind apps' passwords and Crystal's Secret portal. PAM unlocks it at login. The portal moves keys over an encrypted `dh-ietf1024-sha256-aes128-cbc-pkcs7` session (`crystal_sys::secret_session`), and over `plain` only when the daemon answers `NotSupported` |
 | `fprintd` | Fingerprint login and unlock. Only with a fingerprint reader |
 | `pam-u2f` | FIDO2 security keys at login and unlock |
 | `pcsclite`, `ccid`, `opensc`, `pam_pkcs11` (AUR) | Smart cards at login and unlock |

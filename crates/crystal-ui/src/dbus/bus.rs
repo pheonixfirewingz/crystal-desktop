@@ -669,6 +669,7 @@ pub fn error_of(message: &Message) -> io::Error {
         | "org.freedesktop.PolicyKit1.Error.NotAuthorized" => io::ErrorKind::PermissionDenied,
         "org.freedesktop.DBus.Error.ServiceUnknown"
         | "org.freedesktop.DBus.Error.NameHasNoOwner" => io::ErrorKind::NotFound,
+        "org.freedesktop.DBus.Error.NotSupported" => io::ErrorKind::Unsupported,
         _ => io::ErrorKind::Other,
     };
     let text = message.text();
@@ -866,6 +867,37 @@ fn decode_message(bytes: &[u8], raw_calls: bool) -> io::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_replies_keep_the_kinds_callers_tell_apart() {
+        let reply = |name: &str| Message {
+            kind: Some(Kind::Error),
+            error_name: name.into(),
+            args: vec![Value::str("refused")],
+            ..Message::default()
+        };
+        for (name, kind) in [
+            (
+                "org.freedesktop.DBus.Error.NotSupported",
+                io::ErrorKind::Unsupported,
+            ),
+            (
+                "org.freedesktop.DBus.Error.ServiceUnknown",
+                io::ErrorKind::NotFound,
+            ),
+            (
+                "org.freedesktop.DBus.Error.AccessDenied",
+                io::ErrorKind::PermissionDenied,
+            ),
+            ("org.freedesktop.DBus.Error.Failed", io::ErrorKind::Other),
+        ] {
+            assert_eq!(
+                reply_result(reply(name)).unwrap_err().kind(),
+                kind,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn a_secret_call_sends_the_same_message() {
