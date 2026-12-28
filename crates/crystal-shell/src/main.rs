@@ -173,6 +173,9 @@ const SOURCE_TODAY: u32 = 17;
 /// The portal file chooser's folder or preview reader finished.
 const SOURCE_PORTAL_DIALOG: u32 = 18;
 const SOURCE_CHILD: u32 = 100;
+/// The shell's own notice that a wallpaper could not be shown. D-Bus ids
+/// count up from 1 and portal ids start at 0x8000_0000.
+const WALLPAPER_NOTICE_ID: u32 = 0x7fff_ff00;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 /// Kept at 12 so the shell's fixed sources (17) plus watched children stay
 /// within `MAX_FDS - 3 = 29`.
@@ -1106,10 +1109,34 @@ impl Shell {
         if self.wallpaper_applied.as_ref() == Some(&wanted) {
             return;
         }
-        let pixels = wallpaper::pixels(phys_w, phys_h, &wanted.0);
+        let (pixels, error) = wallpaper::load(phys_w, phys_h, &wanted.0);
         cx.resize_surface(WALLPAPER, logical_w, logical_h);
         cx.commit_buffer(WALLPAPER, phys_w, phys_h, false, pixels);
+        // Said once per picture, not on every resize.
+        let new_picture = self
+            .wallpaper_applied
+            .as_ref()
+            .is_none_or(|(applied, _)| *applied != wanted.0);
         self.wallpaper_applied = Some(wanted);
+        if let Some(error) = error
+            && new_picture
+            && !self.deterministic
+        {
+            let incoming = crystal_ui::dbus::IncomingNotification {
+                id: WALLPAPER_NOTICE_ID,
+                app: "Wallpaper".into(),
+                desktop_entry: "crystal.refract".into(),
+                summary: "Wallpaper not shown".into(),
+                body: error,
+                ..Default::default()
+            };
+            self.apply_notification_events(
+                [crystal_ui::dbus::NotificationEvent::Show(Box::new(
+                    incoming,
+                ))],
+                cx,
+            );
+        }
     }
 
     /// Where a popover's surface goes, `away` (0–1) of the way through its

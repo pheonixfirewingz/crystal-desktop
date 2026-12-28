@@ -1196,8 +1196,11 @@ The wallpaper sets the whole look, so the set covers both sides.
 - Gradient wallpapers are rendered once at the output's resolution into
   the wallpaper buffer and need no image file in memory. Images are decoded
   once and scaled to the output.
-- User images work the same way. Their brightness is measured from the
-  glass cache like any other wallpaper.
+- User images work the same way: PNG, JPEG or BMP, shrunk while they
+  decode to the smallest whole-factor size that still covers the output
+  (at most 16 MP kept), so a 5K or 8K picture works. Their brightness is
+  measured from the glass cache like any other wallpaper. One that cannot
+  be shown leaves Aurora and a notification saying why.
 - Glass looks best over color, so the gradient wallpapers keep soft
   saturated areas where the taskbar and popovers sit.
 
