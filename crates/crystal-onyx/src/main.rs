@@ -14,7 +14,7 @@ use crystal_ui::event::PointerButton;
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Point, Radii, Scale, Size};
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, PanelBox, Stack};
+use crystal_ui::layout::{Align, PanelBox, Stack};
 use crystal_ui::text::TextEngine;
 use crystal_ui::theme::WidgetGlass;
 use crystal_ui::tree::Node;
@@ -729,7 +729,7 @@ impl OnyxApp {
             .focus(Some(FindField::Query))
             .inline(true)
             .node();
-        Node::column(Column::new(vec![Node::divider(Divider::horizontal()), bar])).fill_width()
+        Node::column(vec![Node::divider(Divider::horizontal()), bar]).fill_width()
     }
 }
 
@@ -1149,7 +1149,7 @@ impl App for OnyxApp {
             children.push(Self::view_find_bar(find));
         }
 
-        let root_panel = PanelBox::new(Node::column(Column::new(children)))
+        let root_panel = PanelBox::new(Node::column(children))
             .with_radii(Radii::ZERO)
             .with_glass(WidgetGlass::Onyx);
         let mut layers = vec![
