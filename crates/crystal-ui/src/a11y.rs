@@ -1369,14 +1369,15 @@ mod tests {
             perform(&tree, id("volume"), Action::SetValue, Some(&long)),
             Err(Refusal::InvalidValue)
         );
-        // Two nodes sharing a key are ambiguous.
+        // A repeated key goes to the first node only; the tree gives the
+        // second its own id, so the key never names two nodes.
         let twins = tree_of(Node::column(Column::new(vec![
             Node::button(Button::new("A").on_click(Msg::Save)).key("twin"),
             Node::button(Button::new("B").on_click(Msg::Open)).key("twin"),
         ])));
         assert_eq!(
             perform(&twins, id("twin"), Action::Activate, None),
-            Err(Refusal::Unknown)
+            Ok(Some(Msg::Save))
         );
     }
 
