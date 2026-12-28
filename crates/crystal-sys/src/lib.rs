@@ -1910,7 +1910,8 @@ pub mod input {
     pub struct InputConfig {
         /// Wheel and two-finger scrolling move content with the fingers.
         pub natural_scroll: bool,
-        /// Two-finger touchpad scrolling gesture (off by default).
+        /// Two-finger touchpad scrolling gesture (off by default; touchpads
+        /// that offer edge scrolling scroll along their edge instead).
         pub two_finger_scroll: bool,
         /// Tap-to-click (on by default).
         pub tap_to_click: bool,

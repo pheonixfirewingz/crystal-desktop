@@ -71,9 +71,6 @@ const LIBINPUT_CONFIG_SCROLL_NO_SCROLL: u32 = 0;
 const LIBINPUT_CONFIG_SCROLL_2FG: u32 = 1 << 0;
 const LIBINPUT_CONFIG_SCROLL_EDGE: u32 = 1 << 1;
 
-// `enum libinput_config_dwt_state`
-const LIBINPUT_CONFIG_DWT_ENABLED: u32 = 1;
-
 // `enum libinput_device_capability`
 const LIBINPUT_DEVICE_CAP_KEYBOARD: u32 = 0;
 const LIBINPUT_DEVICE_CAP_TOUCH: u32 = 2;
@@ -83,6 +80,19 @@ const LIBINPUT_DEVICE_CAP_TABLET_TOOL: u32 = 3;
 const LIBINPUT_LED_NUM_LOCK: u32 = 1 << 0;
 const LIBINPUT_LED_CAPS_LOCK: u32 = 1 << 1;
 const LIBINPUT_LED_SCROLL_LOCK: u32 = 1 << 2;
+
+/// The scroll method for a touchpad offering `available` methods: two
+/// fingers when chosen and offered, otherwise edge scrolling when offered,
+/// otherwise none (`LIBINPUT_CONFIG_SCROLL_NO_SCROLL`).
+fn scroll_method(available: u32, two_finger: bool) -> u32 {
+    if two_finger && available & LIBINPUT_CONFIG_SCROLL_2FG != 0 {
+        LIBINPUT_CONFIG_SCROLL_2FG
+    } else if available & LIBINPUT_CONFIG_SCROLL_EDGE != 0 {
+        LIBINPUT_CONFIG_SCROLL_EDGE
+    } else {
+        LIBINPUT_CONFIG_SCROLL_NO_SCROLL
+    }
+}
 
 fn led_mask(leds: KeyboardLeds) -> u32 {
     let mut mask = 0;
@@ -224,8 +234,6 @@ struct Api {
     config_scroll_set_method: unsafe extern "C" fn(*mut c_void, u32) -> u32,
     config_scroll_has_natural_scroll: unsafe extern "C" fn(*mut c_void) -> c_int,
     config_scroll_set_natural_scroll_enabled: unsafe extern "C" fn(*mut c_void, c_int) -> u32,
-    config_dwt_is_available: unsafe extern "C" fn(*mut c_void) -> c_int,
-    config_dwt_set_enabled: unsafe extern "C" fn(*mut c_void, u32) -> u32,
 }
 
 // SAFETY: `Api` holds only immutable function pointers loaded from process-wide
@@ -467,14 +475,6 @@ fn load_api() -> io::Result<&'static Api> {
                 config_scroll_set_natural_scroll_enabled: load_sym(
                     libinput,
                     c"libinput_device_config_scroll_set_natural_scroll_enabled",
-                )?,
-                config_dwt_is_available: load_sym(
-                    libinput,
-                    c"libinput_device_config_dwt_is_available",
-                )?,
-                config_dwt_set_enabled: load_sym(
-                    libinput,
-                    c"libinput_device_config_dwt_set_enabled",
                 )?,
             })
         }
@@ -762,7 +762,8 @@ impl InputSession {
                     }
                 }
             }
-            LIBINPUT_EVENT_POINTER_SCROLL_FINGER if self.config.two_finger_scroll => {
+            // Two-finger or edge scrolling, whichever the device was given.
+            LIBINPUT_EVENT_POINTER_SCROLL_FINGER => {
                 self.push_scroll_axes(event, ScrollSource::Finger, out);
             }
             LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS => {
@@ -1098,15 +1099,14 @@ impl InputSession {
                     LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS,
                 );
             }
-            // Touchpad scroll method: off by default so multi-finger gestures
-            // are ignored; physical mouse scroll wheels are unaffected.
+            // Touchpad scroll method: two fingers when chosen. Otherwise
+            // edge scrolling where the touchpad has it (one finger along the
+            // edge, so multi-finger gestures stay ignored), else none.
+            // Physical mouse scroll wheels are unaffected.
             let scroll_methods = (self.api.config_scroll_get_methods)(dev);
-            if self.config.two_finger_scroll && (scroll_methods & LIBINPUT_CONFIG_SCROLL_2FG) != 0 {
-                let _ = (self.api.config_scroll_set_method)(dev, LIBINPUT_CONFIG_SCROLL_2FG);
-            } else if (scroll_methods & (LIBINPUT_CONFIG_SCROLL_2FG | LIBINPUT_CONFIG_SCROLL_EDGE))
-                != 0
-            {
-                let _ = (self.api.config_scroll_set_method)(dev, LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
+            let method = scroll_method(scroll_methods, self.config.two_finger_scroll);
+            if scroll_methods != 0 {
+                let _ = (self.api.config_scroll_set_method)(dev, method);
             }
             // Natural scrolling.
             if (self.api.config_scroll_has_natural_scroll)(dev) != 0 {
@@ -1115,10 +1115,8 @@ impl InputSession {
                     c_int::from(self.config.natural_scroll),
                 );
             }
-            // Disable-while-typing on built-in touchpads.
-            if (self.api.config_dwt_is_available)(dev) != 0 {
-                let _ = (self.api.config_dwt_set_enabled)(dev, LIBINPUT_CONFIG_DWT_ENABLED);
-            }
+            // Disable-while-typing has no setting: libinput's own default
+            // (on for built-in touchpads) applies.
         }
     }
 }
@@ -1150,6 +1148,24 @@ impl Drop for InputSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edge_scrolling_stands_in_when_two_fingers_are_off() {
+        let both = LIBINPUT_CONFIG_SCROLL_2FG | LIBINPUT_CONFIG_SCROLL_EDGE;
+        assert_eq!(super::scroll_method(both, true), LIBINPUT_CONFIG_SCROLL_2FG);
+        assert_eq!(
+            super::scroll_method(both, false),
+            LIBINPUT_CONFIG_SCROLL_EDGE
+        );
+        assert_eq!(
+            super::scroll_method(LIBINPUT_CONFIG_SCROLL_2FG, false),
+            LIBINPUT_CONFIG_SCROLL_NO_SCROLL
+        );
+        assert_eq!(
+            super::scroll_method(LIBINPUT_CONFIG_SCROLL_EDGE, true),
+            LIBINPUT_CONFIG_SCROLL_EDGE
+        );
+    }
+
     use super::*;
 
     #[test]
