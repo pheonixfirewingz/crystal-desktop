@@ -6,7 +6,8 @@ use crate::anim::{MotionPolicy, SCROLLBAR_FADE_DURATION, SCROLLBAR_HOLD_DURATION
 use crate::event::{Breakpoint, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 use crate::geom::{Constraints, Insets, Point, Rect, Scale, Size};
 use crate::layout::{
-    Axis, Column, ContainerKind, Dimension, Grid, LayoutStyle, PanelBox, Row, Scroll, Stack,
+    Axis, Column, ColumnProps, ContainerKind, Dimension, Grid, LayoutStyle, PanelBox, Row,
+    RowProps, Scroll, Stack,
 };
 use crate::text::TextLayout;
 use crate::theme::{Side, WidgetGlass};
@@ -180,12 +181,16 @@ impl<Msg> Node<Msg> {
         }
     }
 
-    pub fn row(row: Row<Msg>) -> Self {
-        Self::container(ContainerKind::Row(row.props), row.children)
+    /// A row with default props. Configure gap, padding, align, or justify
+    /// with `Row::new(children).with_gap(…).node()`.
+    pub fn row(children: Vec<Node<Msg>>) -> Self {
+        Self::container(ContainerKind::Row(RowProps::default()), children)
     }
 
-    pub fn column(column: Column<Msg>) -> Self {
-        Self::container(ContainerKind::Column(column.props), column.children)
+    /// A column with default props. Configure gap, padding, align, or
+    /// justify with `Column::new(children).with_gap(…).node()`.
+    pub fn column(children: Vec<Node<Msg>>) -> Self {
+        Self::container(ContainerKind::Column(ColumnProps::default()), children)
     }
 
     pub fn grid(grid: Grid<Msg>) -> Self {
@@ -508,12 +513,12 @@ impl<Msg> Node<Msg> {
 
 impl<Msg> From<Row<Msg>> for Node<Msg> {
     fn from(v: Row<Msg>) -> Self {
-        Self::row(v)
+        v.node()
     }
 }
 impl<Msg> From<Column<Msg>> for Node<Msg> {
     fn from(v: Column<Msg>) -> Self {
-        Self::column(v)
+        v.node()
     }
 }
 impl<Msg> From<Grid<Msg>> for Node<Msg> {
@@ -2043,19 +2048,15 @@ mod tests {
     fn identical_reconcile_produces_zero_dirty_flags_and_preserves_state() {
         let mut tree: Tree<()> = Tree::new();
         let make = |text_color: ColorToken, label_text: &str| {
-            Node::row(
-                Row::new(vec![
-                    Node::column(Column::new(vec![
-                        Node::label(Label::new(label_text).with_color(text_color)).key("lbl"),
-                    ]))
-                    .key("col_a"),
-                    Node::column(Column::new(vec![
-                        Node::label(Label::new("Sibling")).key("sib_lbl"),
-                    ]))
-                    .key("col_b"),
+            Row::new(vec![
+                Node::column(vec![
+                    Node::label(Label::new(label_text).with_color(text_color)).key("lbl"),
                 ])
-                .with_gap(8.0),
-            )
+                .key("col_a"),
+                Node::column(vec![Node::label(Label::new("Sibling")).key("sib_lbl")]).key("col_b"),
+            ])
+            .with_gap(8.0)
+            .node()
             .key("root")
         };
 
@@ -2139,7 +2140,7 @@ mod tests {
         let view = |first_first: bool| {
             let a = Node::button(Button::new("A")).key("a");
             let b = Node::button(Button::new("B")).key("b");
-            Node::row(Row::new(if first_first { vec![a, b] } else { vec![b, a] }))
+            Node::row(if first_first { vec![a, b] } else { vec![b, a] })
         };
         tree.reconcile(view(true));
         let a_id = WidgetId::from_str("a");
@@ -2155,10 +2156,10 @@ mod tests {
     fn duplicate_keys_do_not_alias_state() {
         let mut tree: Tree<()> = Tree::new();
         let view = || {
-            Node::row(Row::new(vec![
+            Node::row(vec![
                 Node::button(Button::new("A")).key("same"),
                 Node::button(Button::new("B")).key("same"),
-            ]))
+            ])
         };
         tree.reconcile(view());
         let first = tree.index_of(WidgetId::from_str("same")).unwrap();
@@ -2310,17 +2311,14 @@ mod tests {
     #[test]
     fn pointer_hover_skips_damage_on_non_visual_containers() {
         let mut tree: Tree<()> = Tree::new();
-        let root = Node::column(Column::new(vec![
-            Node::column(Column::new(vec![]))
-                .key("bg")
-                .on_pointer_down(|_| ()),
+        let root = Node::column(vec![
+            Node::column(vec![]).key("bg").on_pointer_down(|_| ()),
             Node::panel_box(
-                PanelBox::new(Node::column(Column::new(vec![])))
-                    .pressable(crate::layout::PressStyle::Selection),
+                PanelBox::new(Node::column(vec![])).pressable(crate::layout::PressStyle::Selection),
             )
             .key("icon"),
             Node::button(Button::new("OK")).key("btn"),
-        ]))
+        ])
         .key("root");
         tree.reconcile(root);
         for slot in tree.nodes.iter_mut().flatten() {

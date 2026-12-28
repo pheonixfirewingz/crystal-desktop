@@ -13,7 +13,7 @@ use crystal_ui::dbus::{Bus, BusKind, Value};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::Size;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, Row};
+use crystal_ui::layout::{Align, Justify, Row};
 use crystal_ui::text::TextStyle;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
@@ -92,25 +92,24 @@ impl EndSession {
         let verb = self.verb();
         let count = self.blockers.len();
         let mut rows = vec![
-            Node::row(
-                Row::new(vec![
-                    Node::icon(
-                        Icon::new(IconName::PowerOff)
-                            .with_size(20.0)
-                            .with_color(ColorToken::Warn),
-                    ),
-                    Node::label(
-                        Label::new(if count == 1 {
-                            "1 app is busy".to_owned()
-                        } else {
-                            format!("{count} apps are busy")
-                        })
-                        .with_style(TextStyle::title()),
-                    ),
-                ])
-                .with_gap(10.0)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                Node::icon(
+                    Icon::new(IconName::PowerOff)
+                        .with_size(20.0)
+                        .with_color(ColorToken::Warn),
+                ),
+                Node::label(
+                    Label::new(if count == 1 {
+                        "1 app is busy".to_owned()
+                    } else {
+                        format!("{count} apps are busy")
+                    })
+                    .with_style(TextStyle::title()),
+                ),
+            ])
+            .with_gap(10.0)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
             Node::label(
                 Label::new(format!(
@@ -124,7 +123,7 @@ impl EndSession {
         ];
         for blocker in self.blockers.iter().take(MAX_SHOWN) {
             rows.push(
-                Node::column(Column::new(vec![
+                Node::column(vec![
                     Node::label(Label::new(&blocker.who).with_style(TextStyle::body())),
                     Node::label(
                         Label::new(if blocker.why.is_empty() {
@@ -136,7 +135,7 @@ impl EndSession {
                         .with_color(ColorToken::Text2)
                         .wrap(Some(2)),
                     ),
-                ]))
+                ])
                 .fill_width(),
             );
         }
@@ -148,19 +147,18 @@ impl EndSession {
             ));
         }
         rows.push(
-            Node::row(
-                Row::new(vec![
-                    Node::button(Button::new("Wait").on_click(Msg::EndSession(EndMsg::Wait))),
-                    Node::button(
-                        Button::new(format!("{verb} anyway"))
-                            .primary()
-                            .on_click(Msg::EndSession(EndMsg::Anyway)),
-                    ),
-                ])
-                .with_gap(10.0)
-                .with_justify(Justify::End)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                Node::button(Button::new("Wait").on_click(Msg::EndSession(EndMsg::Wait))),
+                Node::button(
+                    Button::new(format!("{verb} anyway"))
+                        .primary()
+                        .on_click(Msg::EndSession(EndMsg::Anyway)),
+                ),
+            ])
+            .with_gap(10.0)
+            .with_justify(Justify::End)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
         );
         crystal_ui::widgets::dialog_card(rows, 12.0, WIDTH, viewport)

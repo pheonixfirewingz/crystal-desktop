@@ -124,7 +124,7 @@ pub fn step(level: u8, up: bool, min: u8) -> u8 {
 
 pub fn view(osd: Option<&Osd>) -> Node<Msg> {
     let Some(osd) = osd else {
-        return Node::column(Column::new(Vec::new()));
+        return Node::column(Vec::new());
     };
     let icon = Node::icon(
         Icon::new(osd.icon())
@@ -138,11 +138,11 @@ pub fn view(osd: Option<&Osd>) -> Node<Msg> {
     );
     let text = |text: String| Label::new(text).with_style(TextStyle::label().with_tabular(true));
     let row = if osd.has_bar() {
-        let bar = Node::column(Column::new(vec![usage_bar(if osd.muted {
+        let bar = Node::column(vec![usage_bar(if osd.muted {
             0.0
         } else {
             f32::from(osd.level) / 100.0
-        })]))
+        })])
         .grow(1.0);
         Row::new(vec![
             icon,
@@ -152,17 +152,19 @@ pub fn view(osd: Option<&Osd>) -> Node<Msg> {
     } else {
         Row::new(vec![icon, Node::label(text(osd.text())).grow(1.0)])
     };
-    let content = Node::row(row.with_gap(12.0).with_align(Align::Center)).fill_width();
-    Node::column(
-        Column::new(vec![popover(content, 14.0).fill_width().key("osd")]).with_padding(
-            Insets::new(
-                SHADOW_TOP as f32,
-                SHADOW_SIDE as f32,
-                SHADOW_BOTTOM as f32,
-                SHADOW_SIDE as f32,
-            ),
-        ),
-    )
+    let content = row
+        .with_gap(12.0)
+        .with_align(Align::Center)
+        .node()
+        .fill_width();
+    Column::new(vec![popover(content, 14.0).fill_width().key("osd")])
+        .with_padding(Insets::new(
+            SHADOW_TOP as f32,
+            SHADOW_SIDE as f32,
+            SHADOW_BOTTOM as f32,
+            SHADOW_SIDE as f32,
+        ))
+        .node()
 }
 
 #[cfg(test)]

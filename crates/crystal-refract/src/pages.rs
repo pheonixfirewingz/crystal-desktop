@@ -29,18 +29,20 @@ pub(crate) fn action_sub(
 ) -> Item {
     row(
         &label.into(),
-        Node::row(
-            Row::new(vec![
-                value(sub),
-                Node::button(Button::new(title).on_click(msg)),
-            ])
-            .with_gap(10.0)
-            .with_align(crystal_ui::layout::Align::Center),
-        ),
+        Row::new(vec![
+            value(sub),
+            Node::button(Button::new(title).on_click(msg)),
+        ])
+        .with_gap(10.0)
+        .with_align(crystal_ui::layout::Align::Center)
+        .node(),
     )
 }
 pub(crate) fn section(rows: Vec<Item>, note: &str) -> Item {
-    Node::column(Column::new(vec![group(rows), footnote(note)]).with_gap(6.0)).fill_width()
+    Column::new(vec![group(rows), footnote(note)])
+        .with_gap(6.0)
+        .node()
+        .fill_width()
 }
 pub(crate) fn graphic(icon: IconName) -> Item {
     Node::icon(Icon::new(icon).with_size(46.0))
@@ -124,10 +126,13 @@ impl Refract {
 
     /// `field` with its open dropdown of `buttons` below it.
     pub(crate) fn open_dropdown(&self, field: Item, buttons: Vec<Item>) -> Item {
-        Node::column(Column::new(vec![
+        Node::column(vec![
             field,
-            Node::column(Column::new(buttons).with_gap(4.0)).padding(self.dropdown_insets()),
-        ]))
+            Column::new(buttons)
+                .with_gap(4.0)
+                .node()
+                .padding(self.dropdown_insets()),
+        ])
         .fill_width()
     }
 
@@ -382,17 +387,16 @@ impl Refract {
         };
         system_rows.push(row(
             "System report",
-            Node::row(
-                Row::new(vec![
-                    Node::button(
-                        Button::new(refresh_label)
-                            .disabled(self.hardware.about_loading())
-                            .on_click(Msg::RefreshAbout),
-                    ),
-                    Node::button(Button::new(copy_label).on_click(Msg::CopySystemInfo)),
-                ])
-                .with_gap(6.0),
-            ),
+            Row::new(vec![
+                Node::button(
+                    Button::new(refresh_label)
+                        .disabled(self.hardware.about_loading())
+                        .on_click(Msg::RefreshAbout),
+                ),
+                Node::button(Button::new(copy_label).on_click(Msg::CopySystemInfo)),
+            ])
+            .with_gap(6.0)
+            .node(),
         ));
 
         vec![

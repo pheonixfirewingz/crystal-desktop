@@ -85,7 +85,9 @@ impl Refract {
                 .on_click(Msg::AppPage(self.app_page + 1));
             apps.push(row(
                 &format!("Apps · {} of {pages}", self.app_page + 1),
-                Node::row(Row::new(vec![Node::button(back), Node::button(more)]).with_gap(6.0)),
+                Row::new(vec![Node::button(back), Node::button(more)])
+                    .with_gap(6.0)
+                    .node(),
             ));
         }
         vec![
@@ -152,13 +154,12 @@ impl Refract {
                     shown("Appearance", "Adaptive"),
                     stacked_row(
                         "Wallpaper brightness",
-                        Node::column(
-                            Column::new(vec![
-                                gauge(luma),
-                                value(format!("{:.0}% · {look}", luma * 100.0)),
-                            ])
-                            .with_gap(6.0),
-                        ),
+                        Column::new(vec![
+                            gauge(luma),
+                            value(format!("{:.0}% · {look}", luma * 100.0)),
+                        ])
+                        .with_gap(6.0)
+                        .node(),
                     ),
                     stacked_row(
                         "Accent colour",

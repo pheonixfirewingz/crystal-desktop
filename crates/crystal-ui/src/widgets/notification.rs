@@ -100,27 +100,26 @@ pub fn notification_card_with<Msg>(
     close: Option<Msg>,
     footer: Option<NotificationFooter<Msg>>,
 ) -> Node<Msg> {
-    let head = Node::row(
-        Row::new(vec![
-            Node::label(
-                Label::new(content.app)
-                    .with_style(
-                        TextStyle::small()
-                            .with_weight(FontWeight::Semibold)
-                            .with_ellipsis(true),
-                    )
-                    .secondary(),
-            )
-            .grow(1.0),
-            Node::label(
-                Label::new(content.when)
-                    .with_style(TextStyle::caption().with_tabular(true))
-                    .muted(),
-            ),
-        ])
-        .with_gap(8.0)
-        .with_align(Align::Center),
-    );
+    let head = Row::new(vec![
+        Node::label(
+            Label::new(content.app)
+                .with_style(
+                    TextStyle::small()
+                        .with_weight(FontWeight::Semibold)
+                        .with_ellipsis(true),
+                )
+                .secondary(),
+        )
+        .grow(1.0),
+        Node::label(
+            Label::new(content.when)
+                .with_style(TextStyle::caption().with_tabular(true))
+                .muted(),
+        ),
+    ])
+    .with_gap(8.0)
+    .with_align(Align::Center)
+    .node();
     let mut lines = vec![
         head,
         Node::label(Label::new(content.title).with_style(TextStyle::label().with_ellipsis(true))),
@@ -135,12 +134,10 @@ pub fn notification_card_with<Msg>(
     if let Some(progress) = content.progress {
         lines.push(progress_bar(progress));
     }
-    let text = Node::column(Column::new(lines).with_gap(if style == CardStyle::Banner {
-        2.0
-    } else {
-        1.0
-    }))
-    .grow(1.0);
+    let text = Column::new(lines)
+        .with_gap(if style == CardStyle::Banner { 2.0 } else { 1.0 })
+        .node()
+        .grow(1.0);
     let glyph = Node::icon(
         Icon::new(content.glyph)
             .with_size(30.0)
@@ -151,9 +148,16 @@ pub fn notification_card_with<Msg>(
     if let Some(image) = content.image {
         row.push(image.node(8.0).width_px(IMAGE_SIZE).height_px(IMAGE_SIZE));
     }
-    let row = Node::row(Row::new(row).with_gap(12.0).with_align(Align::Start)).fill_width();
+    let row = Row::new(row)
+        .with_gap(12.0)
+        .with_align(Align::Start)
+        .node()
+        .fill_width();
     let inner = match footer.map(footer_view) {
-        Some(footer) => Node::column(Column::new(vec![row, footer]).with_gap(10.0)).fill_width(),
+        Some(footer) => Column::new(vec![row, footer])
+            .with_gap(10.0)
+            .node()
+            .fill_width(),
         None => row,
     };
     let mut panel = PanelBox::new(inner).with_padding(Insets::xy(14.0, 12.0));
@@ -174,13 +178,15 @@ pub fn notification_card_with<Msg>(
         card = card.on_swipe(swipe);
     }
     let mut layers = vec![
-        Node::column(Column::new(vec![card]).with_padding(Insets::new(
-            CLOSE_OVERHANG,
-            CLOSE_OVERHANG,
-            0.0,
-            CLOSE_OVERHANG,
-        )))
-        .fill_width(),
+        Column::new(vec![card])
+            .with_padding(Insets::new(
+                CLOSE_OVERHANG,
+                CLOSE_OVERHANG,
+                0.0,
+                CLOSE_OVERHANG,
+            ))
+            .node()
+            .fill_width(),
     ];
     if let Some(close) = close {
         layers.push(close_button(close));
@@ -193,19 +199,22 @@ fn progress_bar<Msg>(percent: u8) -> Node<Msg> {
     let percent = f32::from(percent.min(100));
     let part = |fill: ColorToken, weight: f32| {
         Node::panel_box(
-            PanelBox::new(Node::column(Column::new(Vec::new())))
+            PanelBox::new(Node::column(Vec::new()))
                 .with_background(fill)
                 .with_radii(Radii::uniform(2.0)),
         )
         .height_px(4.0)
         .grow(weight.max(0.001))
     };
-    let bar = Node::row(Row::new(vec![
+    let bar = Node::row(vec![
         part(ColorToken::Accent, percent),
         part(ColorToken::Hover, 100.0 - percent),
-    ]))
+    ])
     .fill_width();
-    Node::column(Column::new(vec![bar]).with_padding(Insets::new(6.0, 0.0, 2.0, 0.0))).fill_width()
+    Column::new(vec![bar])
+        .with_padding(Insets::new(6.0, 0.0, 2.0, 0.0))
+        .node()
+        .fill_width()
 }
 
 /// Action buttons on one line, or the reply line: the typed text (or the
@@ -229,12 +238,11 @@ fn footer_view<Msg>(footer: NotificationFooter<Msg>) -> Node<Msg> {
             .with_padding(Insets::xy(10.0, 6.0)),
         )
         .grow(1.0);
-        return Node::row(
-            Row::new(vec![field, pill_button(None, "Send", !empty, send)])
-                .with_gap(8.0)
-                .with_align(Align::Center),
-        )
-        .fill_width();
+        return Row::new(vec![field, pill_button(None, "Send", !empty, send)])
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node()
+            .fill_width();
     }
     let buttons = footer
         .actions
@@ -259,7 +267,7 @@ fn footer_view<Msg>(footer: NotificationFooter<Msg>) -> Node<Msg> {
             .on_click(msg)
         })
         .collect();
-    Node::row(Row::new(buttons).with_gap(6.0)).fill_width()
+    Row::new(buttons).with_gap(6.0).node().fill_width()
 }
 
 /// The ✕ (`.n-x`): a 22px `glass strong` circle with an `edge` ring.
@@ -287,19 +295,18 @@ fn close_button<Msg>(msg: Msg) -> Node<Msg> {
 /// its translucent fill.
 pub fn notification_stack<Msg>(card: Node<Msg>, more: usize) -> Node<Msg> {
     let ghost = |inset: f32, height: f32, bottom: f32, fill: ColorToken| {
-        Node::column(
-            Column::new(vec![
-                Node::panel_box(
-                    PanelBox::new(Node::column(Column::new(Vec::new())))
-                        .with_background(fill)
-                        .with_border(ColorToken::Edge)
-                        .with_radii(Radii::new(0.0, 0.0, height, height)),
-                )
-                .fill_width()
-                .height_px(height),
-            ])
-            .with_padding(Insets::new(0.0, inset, bottom, inset)),
-        )
+        Column::new(vec![
+            Node::panel_box(
+                PanelBox::new(Node::column(Vec::new()))
+                    .with_background(fill)
+                    .with_border(ColorToken::Edge)
+                    .with_radii(Radii::new(0.0, 0.0, height, height)),
+            )
+            .fill_width()
+            .height_px(height),
+        ])
+        .with_padding(Insets::new(0.0, inset, bottom, inset))
+        .node()
         .fill_width()
     };
     let mut layers = Vec::new();
@@ -313,7 +320,9 @@ pub fn notification_stack<Msg>(card: Node<Msg>, more: usize) -> Node<Msg> {
         ColorToken::GlassHi,
     ));
     layers.push(
-        Node::column(Column::new(vec![card]).with_padding(Insets::new(0.0, 0.0, STACK_PEEK, 0.0)))
+        Column::new(vec![card])
+            .with_padding(Insets::new(0.0, 0.0, STACK_PEEK, 0.0))
+            .node()
             .fill_width(),
     );
     Node::stack(Stack::new(layers).with_align(Align::Start, Align::End)).fill_width()
@@ -336,9 +345,12 @@ pub fn pill_button<Msg>(icon: Option<IconName>, label: &str, on: bool, msg: Msg)
         Label::new(label).with_style(TextStyle::small().with_weight(FontWeight::Medium)),
     ));
     Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(children).with_gap(6.0).with_align(Align::Center),
-        ))
+        PanelBox::new(
+            Row::new(children)
+                .with_gap(6.0)
+                .with_align(Align::Center)
+                .node(),
+        )
         .pressable(PressStyle::Field)
         .selected(on)
         .with_radii(Radii::uniform(14.0))
@@ -396,11 +408,10 @@ pub fn empty_state_with_hint<Msg>(icon: IconName, text: &str, hint: Option<&str>
             .fill_width(),
         );
     }
-    Node::column(
-        Column::new(children)
-            .with_gap(6.0)
-            .with_align(Align::Center)
-            .with_padding(Insets::xy(12.0, 28.0)),
-    )
-    .fill_width()
+    Column::new(children)
+        .with_gap(6.0)
+        .with_align(Align::Center)
+        .with_padding(Insets::xy(12.0, 28.0))
+        .node()
+        .fill_width()
 }

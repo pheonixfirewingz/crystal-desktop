@@ -382,7 +382,7 @@ fn result_row(shell: &Shell, item: Item, selected: bool) -> Node<Msg> {
         }
         Item::File(index) => {
             let Some(hit) = shell.start.files.as_ref().and_then(|f| f.hits.get(index)) else {
-                return Node::column(Column::new(Vec::new()));
+                return Node::column(Vec::new());
             };
             let file = RecentFile {
                 name: hit.name.clone(),
@@ -420,9 +420,12 @@ fn nav_pill(label: &str, icon: IconName, icon_first: bool, msg: Msg) -> Node<Msg
         vec![text, glyph]
     };
     Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(children).with_gap(5.0).with_align(Align::Center),
-        ))
+        PanelBox::new(
+            Row::new(children)
+                .with_gap(5.0)
+                .with_align(Align::Center)
+                .node(),
+        )
         .pressable(PressStyle::Field)
         .with_radii(Radii::uniform(8.0))
         .with_padding(Insets::xy(8.0, 4.0)),
@@ -472,18 +475,17 @@ fn idle_body(shell: &Shell, compact: bool) -> Node<Msg> {
             .any(|item| matches!(item, Item::App(i) if *i == index))
     });
     let header = if has_more_apps {
-        Node::row(
-            Row::new(vec![
-                Node::label(Label::new("Pinned").with_style(TextStyle::label())).grow(1.0),
-                nav_pill(
-                    "All apps",
-                    IconName::ChevronRight,
-                    false,
-                    Msg::StartAllApps(true),
-                ),
-            ])
-            .with_align(Align::Center),
-        )
+        Row::new(vec![
+            Node::label(Label::new("Pinned").with_style(TextStyle::label())).grow(1.0),
+            nav_pill(
+                "All apps",
+                IconName::ChevronRight,
+                false,
+                Msg::StartAllApps(true),
+            ),
+        ])
+        .with_align(Align::Center)
+        .node()
     } else {
         section_header(
             "Pinned",
@@ -512,7 +514,7 @@ fn idle_body(shell: &Shell, compact: bool) -> Node<Msg> {
             Grid::fixed(if compact { 1 } else { 2 }, recent).with_gap(4.0),
         ));
     }
-    let column = Node::column(Column::new(children));
+    let column = Node::column(children);
     if compact || count > 6 {
         Node::scroll(Scroll::vertical(column))
     } else {
@@ -533,46 +535,41 @@ fn apps_count(count: usize, omitted: usize) -> String {
 fn all_apps_body(shell: &Shell) -> Node<Msg> {
     let items = shell.start_items();
     let count = items.len();
-    let header = Node::row(
+    let header = Row::new(vec![
         Row::new(vec![
-            Node::row(
-                Row::new(vec![
-                    Node::label(Label::new("All apps").with_style(TextStyle::label())),
-                    Node::label(
-                        Label::new(apps_count(count, shell.apps_omitted))
-                            .with_style(TextStyle::small())
-                            .secondary(),
-                    ),
-                ])
-                .with_gap(8.0)
-                .with_align(Align::End),
-            )
-            .grow(1.0),
-            nav_pill(
-                "Back",
-                IconName::ChevronLeft,
-                true,
-                Msg::StartAllApps(false),
+            Node::label(Label::new("All apps").with_style(TextStyle::label())),
+            Node::label(
+                Label::new(apps_count(count, shell.apps_omitted))
+                    .with_style(TextStyle::small())
+                    .secondary(),
             ),
         ])
-        .with_align(Align::Center),
-    );
+        .with_gap(8.0)
+        .with_align(Align::End)
+        .node()
+        .grow(1.0),
+        nav_pill(
+            "Back",
+            IconName::ChevronLeft,
+            true,
+            Msg::StartAllApps(false),
+        ),
+    ])
+    .with_align(Align::Center)
+    .node();
     let rows = items
         .into_iter()
         .enumerate()
         .map(|(index, item)| result_row(shell, item, shell.start.selection == Some(index)))
         .collect();
-    Node::column(
-        Column::new(vec![
-            header,
-            Node::scroll(Scroll::vertical(Node::column(
-                Column::new(rows).with_gap(2.0),
-            )))
+    Column::new(vec![
+        header,
+        Node::scroll(Scroll::vertical(Column::new(rows).with_gap(2.0).node()))
             .grow(1.0)
             .fill_width(),
-        ])
-        .with_gap(8.0),
-    )
+    ])
+    .with_gap(8.0)
+    .node()
 }
 
 fn search_body(shell: &Shell, _compact: bool) -> Node<Msg> {
@@ -589,9 +586,7 @@ fn search_body(shell: &Shell, _compact: bool) -> Node<Msg> {
         .enumerate()
         .map(|(index, item)| result_row(shell, item, index == selection))
         .collect();
-    Node::scroll(Scroll::vertical(Node::column(
-        Column::new(rows).with_gap(2.0),
-    )))
+    Node::scroll(Scroll::vertical(Column::new(rows).with_gap(2.0).node()))
 }
 
 pub fn view(shell: &Shell) -> Node<Msg> {
@@ -613,49 +608,43 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     .height_px(BODY_HEIGHT)
     .fill_width();
     let name = user_name();
-    let footer = Node::column(Column::new(vec![
+    let footer = Node::column(vec![
         Node::divider(Divider::horizontal()),
-        Node::row(
+        Row::new(vec![
             Row::new(vec![
-                Node::row(
-                    Row::new(vec![
-                        Node::avatar(
-                            Avatar::new(name, 30.0).with_image(shell.start.avatar.image()),
-                        ),
-                        Node::label(
-                            Label::new(name)
-                                .with_style(TextStyle::body().with_weight(FontWeight::Medium)),
-                        ),
-                    ])
-                    .with_gap(10.0)
-                    .with_align(Align::Center),
-                ),
-                Node::icon_button(
-                    IconButton::new(IconName::PowerOff, "Power options")
-                        .with_icon_size(14.0)
-                        .on_click(Msg::StartPower),
+                Node::avatar(Avatar::new(name, 30.0).with_image(shell.start.avatar.image())),
+                Node::label(
+                    Label::new(name).with_style(TextStyle::body().with_weight(FontWeight::Medium)),
                 ),
             ])
+            .with_gap(10.0)
             .with_align(Align::Center)
-            .with_justify(Justify::SpaceBetween)
-            .with_padding(Insets::xy(20.0, 10.0)),
-        )
+            .node(),
+            Node::icon_button(
+                IconButton::new(IconName::PowerOff, "Power options")
+                    .with_icon_size(14.0)
+                    .on_click(Msg::StartPower),
+            ),
+        ])
+        .with_align(Align::Center)
+        .with_justify(Justify::SpaceBetween)
+        .with_padding(Insets::xy(20.0, 10.0))
+        .node()
         .fill_width(),
-    ]));
-    let content = Node::column(Column::new(vec![
-        Node::column(
-            Column::new(vec![search, body])
-                .with_gap(16.0)
-                .with_padding(Insets::new(20.0, 20.0, 16.0, 20.0)),
-        ),
+    ]);
+    let content = Node::column(vec![
+        Column::new(vec![search, body])
+            .with_gap(16.0)
+            .with_padding(Insets::new(20.0, 20.0, 16.0, 20.0))
+            .node(),
         footer,
-    ]));
-    Node::column(
-        Column::new(vec![popover(content, 0.0).fill_width()]).with_padding(Insets::new(
+    ]);
+    Column::new(vec![popover(content, 0.0).fill_width()])
+        .with_padding(Insets::new(
             SHADOW_TOP as f32,
             SHADOW_SIDE as f32,
             SHADOW_BOTTOM as f32,
             SHADOW_SIDE as f32,
-        )),
-    )
+        ))
+        .node()
 }

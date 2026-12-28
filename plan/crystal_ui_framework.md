@@ -212,6 +212,9 @@ anything themselves.
 - Containers: `Row`, `Column` (gap, padding, align, justify, grow), `Grid`
   (fixed columns or auto-fill with a minimum width), `Stack` (overlay),
   `Scroll` (one axis). That covers every screen in the demo.
+- `Node::row(children)` and `Node::column(children)` build a row or column
+  with default props. One that sets gap, padding, align, or justify is
+  built as `Row::new(children).with_gap(8.0)….node()` (likewise `Column`).
 - Two passes: `measure(constraints) -> Size`, then `arrange(rect)`. Results
   are cached per node and cleared only on dirty nodes and their ancestors.
 - `Breakpoint::Compact` is true below 640 logical px. Widgets can render a

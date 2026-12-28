@@ -71,7 +71,9 @@ impl Beryl {
                 panes.push(Node::divider(Divider::vertical()).fill_height());
             }
             panes.push(self.editor_pane(compact).grow(1.0).fill_height());
-            Node::row(Row::new(panes).with_align(Align::Stretch))
+            Row::new(panes)
+                .with_align(Align::Stretch)
+                .node()
                 .fill_width()
                 .grow(1.0)
         };
@@ -83,9 +85,7 @@ impl Beryl {
         }
         top_stack.push(body);
 
-        let main_layout = Node::column(Column::new(top_stack))
-            .fill_width()
-            .fill_height();
+        let main_layout = Node::column(top_stack).fill_width().fill_height();
 
         let Some(overlay) = &self.overlay else {
             return main_layout;
@@ -278,7 +278,7 @@ impl Beryl {
         }
 
         // Spacer pushing right-side tools to the trailing edge.
-        items.push(Node::row(Row::new(Vec::new())).grow(1.0));
+        items.push(Node::row(Vec::new()).grow(1.0));
 
         items.push(toolbar_icon(
             IconName::MagnifyingGlass,
@@ -373,7 +373,10 @@ impl Beryl {
 
         Node::panel_box(
             PanelBox::new(
-                Node::row(Row::new(items).with_gap(4.0).with_align(Align::Center))
+                Row::new(items)
+                    .with_gap(4.0)
+                    .with_align(Align::Center)
+                    .node()
                     .fill_width()
                     .fill_height(),
             )
@@ -419,26 +422,25 @@ impl Beryl {
             ));
         }
 
-        let header = Node::row(
-            Row::new(vec![
-                Node::label(
-                    Label::new(format!("Files ({})", filtered.len()))
-                        .secondary()
-                        .with_style(TextStyle::caption().with_weight(FontWeight::Medium)),
-                )
-                .grow(1.0),
-                toolbar_icon(
-                    IconName::ArrowsRotate,
-                    "Refresh files",
-                    24.0,
-                    false,
-                    false,
-                    Message::RefreshNotes,
-                ),
-            ])
-            .with_align(Align::Center)
-            .with_gap(4.0),
-        )
+        let header = Row::new(vec![
+            Node::label(
+                Label::new(format!("Files ({})", filtered.len()))
+                    .secondary()
+                    .with_style(TextStyle::caption().with_weight(FontWeight::Medium)),
+            )
+            .grow(1.0),
+            toolbar_icon(
+                IconName::ArrowsRotate,
+                "Refresh files",
+                24.0,
+                false,
+                false,
+                Message::RefreshNotes,
+            ),
+        ])
+        .with_align(Align::Center)
+        .with_gap(4.0)
+        .node()
         .fill_width();
 
         let now = now_unix_secs();
@@ -458,7 +460,7 @@ impl Beryl {
                 .enumerate()
                 .map(|(idx, entry)| self.note_row(entry, idx, now, compact))
                 .collect();
-            Node::column(Column::new(rows).with_gap(4.0)).fill_width()
+            Column::new(rows).with_gap(4.0).node().fill_width()
         };
 
         let list = Node::scroll(Scroll::vertical(list_content).with_offset(self.sidebar_scroll))
@@ -468,15 +470,17 @@ impl Beryl {
 
         Node::panel_box(
             PanelBox::new(
-                Node::column(
-                    Column::new(vec![
-                        header,
-                        Node::row(Row::new(search_row).with_gap(4.0).with_align(Align::Center))
-                            .fill_width(),
-                        list,
-                    ])
-                    .with_gap(8.0),
-                )
+                Column::new(vec![
+                    header,
+                    Row::new(search_row)
+                        .with_gap(4.0)
+                        .with_align(Align::Center)
+                        .node()
+                        .fill_width(),
+                    list,
+                ])
+                .with_gap(8.0)
+                .node()
                 .fill_width()
                 .fill_height(),
             )
@@ -538,7 +542,11 @@ impl Beryl {
         };
 
         let card = Column::new(vec![
-            Node::row(Row::new(top_items).with_gap(6.0).with_align(Align::Center)).fill_width(),
+            Row::new(top_items)
+                .with_gap(6.0)
+                .with_align(Align::Center)
+                .node()
+                .fill_width(),
             Node::label(
                 Label::new(preview)
                     .with_color(sub_color)
@@ -550,7 +558,7 @@ impl Beryl {
         .with_gap(2.0);
 
         Node::panel_box(
-            PanelBox::new(Node::column(card).fill_width())
+            PanelBox::new(card.node().fill_width())
                 .with_padding(Insets::xy(10.0, if compact { 10.0 } else { 7.0 }))
                 .with_radii(Radii::uniform(8.0))
                 .pressable(if selected {
@@ -582,9 +590,7 @@ impl Beryl {
         children.push(Node::divider(Divider::horizontal()).fill_width());
         children.push(self.status_bar(tab, compact));
 
-        Node::column(Column::new(children))
-            .fill_width()
-            .fill_height()
+        Node::column(children).fill_width().fill_height()
     }
 
     fn find_bar(&self, find: &FindState, compact: bool) -> Node<Message> {
@@ -650,24 +656,23 @@ impl Beryl {
 
         Node::panel_box(
             PanelBox::new(
-                Node::row(
-                    Row::new(vec![
-                        Node::label(
-                            Label::new(left_text)
-                                .secondary()
-                                .with_style(TextStyle::caption())
-                                .ellipsis(true),
-                        )
-                        .grow(1.0),
-                        Node::label(
-                            Label::new(right_text)
-                                .secondary()
-                                .with_style(TextStyle::caption().with_tabular(true)),
-                        ),
-                    ])
-                    .with_gap(12.0)
-                    .with_align(Align::Center),
-                )
+                Row::new(vec![
+                    Node::label(
+                        Label::new(left_text)
+                            .secondary()
+                            .with_style(TextStyle::caption())
+                            .ellipsis(true),
+                    )
+                    .grow(1.0),
+                    Node::label(
+                        Label::new(right_text)
+                            .secondary()
+                            .with_style(TextStyle::caption().with_tabular(true)),
+                    ),
+                ])
+                .with_gap(12.0)
+                .with_align(Align::Center)
+                .node()
                 .fill_width()
                 .fill_height(),
             )
@@ -722,26 +727,25 @@ impl Beryl {
 fn error_banner(error: &str) -> Node<Message> {
     Node::panel_box(
         PanelBox::new(
-            Node::row(
-                Row::new(vec![
-                    Node::label(
-                        Label::new(error)
-                            .with_color(ColorToken::Error)
-                            .ellipsis(true),
-                    )
-                    .grow(1.0),
-                    toolbar_icon(
-                        IconName::Xmark,
-                        "Dismiss error",
-                        24.0,
-                        false,
-                        false,
-                        Message::DismissError,
-                    ),
-                ])
-                .with_gap(8.0)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                Node::label(
+                    Label::new(error)
+                        .with_color(ColorToken::Error)
+                        .ellipsis(true),
+                )
+                .grow(1.0),
+                toolbar_icon(
+                    IconName::Xmark,
+                    "Dismiss error",
+                    24.0,
+                    false,
+                    false,
+                    Message::DismissError,
+                ),
+            ])
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
         )
         .with_padding(Insets::xy(10.0, 6.0))

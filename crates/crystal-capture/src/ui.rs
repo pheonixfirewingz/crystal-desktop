@@ -113,31 +113,31 @@ impl App for Prompt {
     fn view(&self, cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
         let (body, allow) = self.request.wording();
         let mut rows = vec![
-            Node::row(
-                Row::new(vec![
-                    Icon::new(IconName::Display)
-                        .with_size(20.0)
-                        .with_color(ColorToken::Accent)
-                        .into(),
-                    Node::label(Label::new("Screen capture").with_style(TextStyle::title())),
-                ])
-                .with_gap(10.0)
-                .with_align(Align::Center),
-            ),
+            Row::new(vec![
+                Icon::new(IconName::Display)
+                    .with_size(20.0)
+                    .with_color(ColorToken::Accent)
+                    .into(),
+                Node::label(Label::new("Screen capture").with_style(TextStyle::title())),
+            ])
+            .with_gap(10.0)
+            .with_align(Align::Center)
+            .node(),
             Node::label(Label::new(body).wrap(None)).fill_width(),
         ];
         if self.request == Request::Screenshot {
             let area = |label: &str, area: Area| {
                 pill_button(None, label, self.area == area, Msg::Area(area))
             };
-            rows.push(Node::row(
+            rows.push(
                 Row::new(vec![
                     area("Screen", Area::Screen),
                     area("Window", Area::Window),
                     area("Region", Area::Region),
                 ])
-                .with_gap(6.0),
-            ));
+                .with_gap(6.0)
+                .node(),
+            );
             let delay = |seconds: u32| {
                 let label = if seconds == 0 {
                     "Now".to_owned()
@@ -151,9 +151,11 @@ impl App for Prompt {
                     Msg::Delay(seconds),
                 )
             };
-            rows.push(Node::row(
-                Row::new(vec![delay(0), delay(3), delay(5)]).with_gap(6.0),
-            ));
+            rows.push(
+                Row::new(vec![delay(0), delay(3), delay(5)])
+                    .with_gap(6.0)
+                    .node(),
+            );
         }
         rows.push(
             Node::label(
@@ -164,14 +166,13 @@ impl App for Prompt {
             .fill_width(),
         );
         rows.push(
-            Node::row(
-                Row::new(vec![
-                    Node::button(Button::new("Cancel").on_click(Msg::Deny)),
-                    Node::button(Button::new(allow).primary().on_click(Msg::Allow)),
-                ])
-                .with_gap(10.0)
-                .with_justify(Justify::End),
-            )
+            Row::new(vec![
+                Node::button(Button::new("Cancel").on_click(Msg::Deny)),
+                Node::button(Button::new(allow).primary().on_click(Msg::Allow)),
+            ])
+            .with_gap(10.0)
+            .with_justify(Justify::End)
+            .node()
             .fill_width(),
         );
         // The window is the dialog: the card spans it less the margin.
@@ -525,22 +526,24 @@ impl App for Editor {
                 .on_pointer_down(Msg::Down)
                 .on_pointer_drag(Msg::Drag)
                 .on_pointer_up(Msg::Up),
-            None => Node::column(Column::new(Vec::new())),
+            None => Node::column(Vec::new()),
         };
-        Node::column(
-            Column::new(vec![
-                Node::row(Row::new(bar).with_gap(8.0).with_align(Align::Center)).fill_width(),
-                Node::column(
-                    Column::new(vec![image])
-                        .with_align(Align::Center)
-                        .with_justify(Justify::Center),
-                )
+        Column::new(vec![
+            Row::new(bar)
+                .with_gap(8.0)
+                .with_align(Align::Center)
+                .node()
+                .fill_width(),
+            Column::new(vec![image])
+                .with_align(Align::Center)
+                .with_justify(Justify::Center)
+                .node()
                 .fill_width()
                 .grow(1.0),
-            ])
-            .with_gap(8.0)
-            .with_padding(Insets::all(12.0)),
-        )
+        ])
+        .with_gap(8.0)
+        .with_padding(Insets::all(12.0))
+        .node()
         .fill_width()
         .fill_height()
     }

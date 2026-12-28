@@ -225,18 +225,17 @@ impl AppChooserDialog {
         query: fn(EditorPointer) -> M,
     ) -> Node<M> {
         let mut rows: Vec<Node<M>> = vec![
-            Node::row(
-                Row::new(vec![
-                    Node::icon(
-                        Icon::new(IconName::Grip)
-                            .with_size(20.0)
-                            .with_color(ColorToken::Accent),
-                    ),
-                    Node::label(Label::new("Open With").with_style(TextStyle::title())),
-                ])
-                .with_gap(10.0)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                Node::icon(
+                    Icon::new(IconName::Grip)
+                        .with_size(20.0)
+                        .with_color(ColorToken::Accent),
+                ),
+                Node::label(Label::new("Open With").with_style(TextStyle::title())),
+            ])
+            .with_gap(10.0)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
         ];
 
@@ -303,7 +302,7 @@ impl AppChooserDialog {
                     Node::button(button).fill_width()
                 })
                 .collect();
-            rows.push(Node::column(Column::new(buttons).with_gap(4.0)).fill_width());
+            rows.push(Column::new(buttons).with_gap(4.0).node().fill_width());
         }
 
         let mut footer = Vec::new();
@@ -329,13 +328,12 @@ impl AppChooserDialog {
                 .on_click(wrap(AppChooserMsg::Confirm)),
         ));
         rows.push(
-            Node::row(
-                Row::new(footer)
-                    .with_gap(10.0)
-                    .with_justify(Justify::End)
-                    .with_align(Align::Center),
-            )
-            .fill_width(),
+            Row::new(footer)
+                .with_gap(10.0)
+                .with_justify(Justify::End)
+                .with_align(Align::Center)
+                .node()
+                .fill_width(),
         );
 
         crystal_ui::widgets::dialog_card(rows, 14.0, MODAL_WIDTH, viewport)

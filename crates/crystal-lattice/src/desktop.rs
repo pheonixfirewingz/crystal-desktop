@@ -908,14 +908,14 @@ impl Lattice {
 
     pub(super) fn desktop_view(&self, cx: &ViewCx<'_, Msg>) -> Node<Msg> {
         let Some(desk) = self.desktop.as_ref() else {
-            return Node::column(Column::new(vec![]));
+            return Node::column(vec![]);
         };
         if desk.phone == PHONE_APP {
-            return Node::column(Column::new(vec![]));
+            return Node::column(vec![]);
         }
         let compact = cx.is_compact();
         let bg_menu = |p| Msg::Context(Target::Background, p);
-        let mut background = Node::column(Column::new(vec![]))
+        let mut background = Node::column(vec![])
             .fill_width()
             .fill_height()
             .on_pointer_down(start)
@@ -974,11 +974,12 @@ impl Lattice {
                     )
                 };
                 let mut node = Node::panel_box(
-                    PanelBox::new(Node::column(
+                    PanelBox::new(
                         Column::new(vec![visual, label])
                             .with_align(Align::Center)
-                            .with_gap(4.0),
-                    ))
+                            .with_gap(4.0)
+                            .node(),
+                    )
                     .with_padding(Insets::all(6.0))
                     .with_radii(Radii::uniform(12.0))
                     .pressable(PressStyle::Selection)
@@ -1025,8 +1026,7 @@ impl Lattice {
             if w > 2.0 && h > 2.0 {
                 layers.push(
                     Node::panel_box(
-                        PanelBox::new(Node::column(Column::new(vec![])))
-                            .with_border(ColorToken::Accent),
+                        PanelBox::new(Node::column(vec![])).with_border(ColorToken::Accent),
                     )
                     .width_px(w)
                     .height_px(h)

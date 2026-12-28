@@ -19,7 +19,7 @@ impl GridView {
 pub struct ListView;
 impl ListView {
     pub fn build<M>(items: Vec<Node<M>>) -> Node<M> {
-        Node::column(Column::new(items).with_gap(2.0)).fill_width()
+        Column::new(items).with_gap(2.0).node().fill_width()
     }
 }
 
@@ -28,25 +28,20 @@ pub struct SubGroup;
 impl SubGroup {
     pub fn build<M>(name: &str, count: usize, content: Option<Node<M>>, toggle: M) -> Node<M> {
         let arrow = if content.is_some() { "⌄" } else { "›" };
-        let header = Node::row(
-            Row::new(vec![
-                Node::label(Label::new(arrow).secondary()).width_px(12.0),
-                Node::label(
-                    Label::new(name)
-                        .with_style(TextStyle::caption().with_weight(FontWeight::Semibold)),
-                ),
-                Node::label(Label::new(format!("({count})")).secondary()),
-                Node::panel_box(
-                    PanelBox::new(Node::column(Column::new(vec![])))
-                        .with_background(ColorToken::Edge),
-                )
+        let header = Row::new(vec![
+            Node::label(Label::new(arrow).secondary()).width_px(12.0),
+            Node::label(
+                Label::new(name).with_style(TextStyle::caption().with_weight(FontWeight::Semibold)),
+            ),
+            Node::label(Label::new(format!("({count})")).secondary()),
+            Node::panel_box(PanelBox::new(Node::column(vec![])).with_background(ColorToken::Edge))
                 .height_px(1.0)
                 .grow(1.0),
-            ])
-            .with_align(Align::Center)
-            .with_gap(6.0)
-            .with_padding(Insets::all(4.0)),
-        )
+        ])
+        .with_align(Align::Center)
+        .with_gap(6.0)
+        .with_padding(Insets::all(4.0))
+        .node()
         .fill_width()
         .height_px(30.0)
         .on_click(toggle);
@@ -78,9 +73,9 @@ impl Breadcrumb {
             );
         }
         Node::panel_box(
-            PanelBox::new(Node::scroll(Scroll::horizontal(Node::row(
-                Row::new(items).with_align(Align::Center),
-            ))))
+            PanelBox::new(Node::scroll(Scroll::horizontal(
+                Row::new(items).with_align(Align::Center).node(),
+            )))
             .with_glass(WidgetGlass::Panel)
             .with_radii(Radii::uniform(12.0)),
         )
@@ -167,11 +162,11 @@ impl InlineRename {
                 ))
                 .with_background(ColorToken::Accent),
             );
-            Node::row(Row::new(vec![
+            Node::row(vec![
                 text(&self.text[..self.selection.start]),
                 selection,
                 text(&self.text[self.selection.end..]),
-            ]))
+            ])
         };
         Node::panel_box(
             PanelBox::new(content)

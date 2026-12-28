@@ -615,7 +615,7 @@ impl Greeter {
                 .map(|(index, person)| {
                     let selected = index == self.selected;
                     Node::panel_box(
-                        PanelBox::new(Node::column(
+                        PanelBox::new(
                             Column::new(vec![
                                 self.avatar(index, 36.0),
                                 Node::label(
@@ -624,8 +624,9 @@ impl Greeter {
                                 ),
                             ])
                             .with_gap(4.0)
-                            .with_align(Align::Center),
-                        ))
+                            .with_align(Align::Center)
+                            .node(),
+                        )
                         .with_padding(Insets::all(6.0))
                         .with_radii(Radii::uniform(10.0))
                         .with_background(if selected {
@@ -649,17 +650,16 @@ impl Greeter {
             ));
         } else if let Some(person) = self.people.get(self.selected) {
             rows.push(
-                Node::column(
-                    Column::new(vec![
-                        self.avatar(self.selected, AVATAR),
-                        Node::label(
-                            Label::new(&person.name)
-                                .with_style(TextStyle::title().with_align(TextAlign::Center)),
-                        ),
-                    ])
-                    .with_gap(8.0)
-                    .with_align(Align::Center),
-                )
+                Column::new(vec![
+                    self.avatar(self.selected, AVATAR),
+                    Node::label(
+                        Label::new(&person.name)
+                            .with_style(TextStyle::title().with_align(TextAlign::Center)),
+                    ),
+                ])
+                .with_gap(8.0)
+                .with_align(Align::Center)
+                .node()
                 .fill_width(),
             );
             if self.active.contains(&person.user) {
@@ -691,20 +691,19 @@ impl Greeter {
                 input_node
             };
             rows.push(
-                Node::row(
-                    Row::new(vec![
-                        prompt_field(&field_label, field_inner, true).grow(1.0),
-                        Node::icon_button(
-                            IconButton::new(IconName::ChevronRight, "Log in")
-                                .disabled(matches!(self.step, Step::Checking | Step::Starting))
-                                .with_size(36.0)
-                                .with_icon_size(16.0)
-                                .on_click(Msg::Submit),
-                        ),
-                    ])
-                    .with_gap(4.0)
-                    .with_align(Align::End),
-                )
+                Row::new(vec![
+                    prompt_field(&field_label, field_inner, true).grow(1.0),
+                    Node::icon_button(
+                        IconButton::new(IconName::ChevronRight, "Log in")
+                            .disabled(matches!(self.step, Step::Checking | Step::Starting))
+                            .with_size(36.0)
+                            .with_icon_size(16.0)
+                            .on_click(Msg::Submit),
+                    ),
+                ])
+                .with_gap(4.0)
+                .with_align(Align::End)
+                .node()
                 .fill_width(),
             );
         }
@@ -769,7 +768,7 @@ impl Greeter {
             ),
         ];
         if let Some((percent, charging)) = self.battery {
-            left_controls.push(Node::row(
+            left_controls.push(
                 Row::new(vec![
                     Node::icon(
                         Icon::new(battery_icon(percent, charging))
@@ -783,8 +782,9 @@ impl Greeter {
                     ),
                 ])
                 .with_gap(3.0)
-                .with_align(Align::Center),
-            ));
+                .with_align(Align::Center)
+                .node(),
+            );
         }
         let power = |icon: IconName, label: &'static str, action: &'static str| {
             Node::icon_button(
@@ -807,23 +807,20 @@ impl Greeter {
         right_controls.push(power(IconName::ArrowsRotate, "Restart", "reboot"));
         right_controls.push(power(IconName::PowerOff, "Shut down", "poweroff"));
         rows.push(
-            Node::row(
-                Row::new(vec![
-                    Node::row(
-                        Row::new(left_controls)
-                            .with_gap(6.0)
-                            .with_align(Align::Center),
-                    )
+            Row::new(vec![
+                Row::new(left_controls)
+                    .with_gap(6.0)
+                    .with_align(Align::Center)
+                    .node()
                     .grow(1.0),
-                    Node::row(
-                        Row::new(right_controls)
-                            .with_gap(6.0)
-                            .with_align(Align::Center),
-                    ),
-                ])
-                .with_gap(8.0)
-                .with_align(Align::Center),
-            )
+                Row::new(right_controls)
+                    .with_gap(6.0)
+                    .with_align(Align::Center)
+                    .node(),
+            ])
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
         );
         if self.a11y_open {
@@ -832,20 +829,19 @@ impl Greeter {
                 Node::button(if active { button.primary() } else { button })
             };
             rows.push(
-                Node::row(
-                    Row::new(vec![
-                        toggle("Contrast", self.high_contrast, "contrast"),
-                        toggle("Bold", self.bold_text, "bold"),
-                        toggle("Reader", self.screen_reader, "screen_reader"),
-                    ])
-                    .with_gap(6.0)
-                    .with_justify(Justify::Center),
-                )
+                Row::new(vec![
+                    toggle("Contrast", self.high_contrast, "contrast"),
+                    toggle("Bold", self.bold_text, "bold"),
+                    toggle("Reader", self.screen_reader, "screen_reader"),
+                ])
+                .with_gap(6.0)
+                .with_justify(Justify::Center)
+                .node()
                 .fill_width(),
             );
         }
         Node::panel_box(
-            PanelBox::new(Node::column(Column::new(rows).with_gap(12.0)))
+            PanelBox::new(Column::new(rows).with_gap(12.0).node())
                 .with_glass(WidgetGlass::Glass { floating: true })
                 .with_radii(Radii::uniform(20.0))
                 .with_padding(Insets::all(20.0)),
@@ -862,16 +858,15 @@ impl Greeter {
         while chips.peek().is_some() {
             let row: Vec<Node<Msg>> = chips.by_ref().take(CHIPS_PER_ROW).collect();
             rows.push(
-                Node::row(
-                    Row::new(row)
-                        .with_gap(CHIP_GAP)
-                        .with_justify(Justify::Center),
-                )
-                .fill_width(),
+                Row::new(row)
+                    .with_gap(CHIP_GAP)
+                    .with_justify(Justify::Center)
+                    .node()
+                    .fill_width(),
             );
         }
         let count = rows.len();
-        let column = Node::column(Column::new(rows).with_gap(CHIP_GAP)).fill_width();
+        let column = Column::new(rows).with_gap(CHIP_GAP).node().fill_width();
         if count as f32 <= CHIP_ROWS_SHOWN {
             return column;
         }
@@ -906,7 +901,7 @@ impl App for Greeter {
     fn view(&self, cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
         let viewport = cx.viewport();
         let clock = Node::panel_box(
-            PanelBox::new(Node::column(
+            PanelBox::new(
                 Column::new(vec![
                     Node::label(
                         Label::new(&self.clock.0).with_style(
@@ -926,8 +921,9 @@ impl App for Greeter {
                     ),
                 ])
                 .with_gap(4.0)
-                .with_align(Align::Center),
-            ))
+                .with_align(Align::Center)
+                .node(),
+            )
             .with_glass(WidgetGlass::Glass { floating: true })
             .with_radii(Radii::uniform(20.0))
             .with_padding(Insets::xy(28.0, 14.0)),
@@ -936,14 +932,13 @@ impl App for Greeter {
             Some(setup) => setup.view(),
             None => self.card(),
         };
-        let middle = Node::column(
-            Column::new(vec![clock, card])
-                .with_gap(24.0)
-                .with_align(Align::Center)
-                .with_justify(Justify::Center),
-        )
-        .fill_width()
-        .fill_height();
+        let middle = Column::new(vec![clock, card])
+            .with_gap(24.0)
+            .with_align(Align::Center)
+            .with_justify(Justify::Center)
+            .node()
+            .fill_width()
+            .fill_height();
         let mut layers = Vec::new();
         if let Some((_, background)) = &self.background {
             layers.push(
@@ -975,30 +970,33 @@ impl App for Greeter {
             let mut buttons = buttons.into_iter().peekable();
             while buttons.peek().is_some() {
                 let line: Vec<Node<Msg>> = buttons.by_ref().take(SESSIONS_PER_ROW).collect();
-                lines.push(Node::row(
+                lines.push(
                     Row::new(line)
                         .with_gap(6.0)
                         .with_align(Align::Center)
-                        .with_justify(Justify::End),
-                ));
+                        .with_justify(Justify::End)
+                        .node(),
+                );
             }
             let session_pill = Node::panel_box(
-                PanelBox::new(Node::column(
-                    Column::new(lines).with_gap(6.0).with_align(Align::End),
-                ))
+                PanelBox::new(
+                    Column::new(lines)
+                        .with_gap(6.0)
+                        .with_align(Align::End)
+                        .node(),
+                )
                 .with_glass(WidgetGlass::Glass { floating: true })
                 .with_radii(Radii::uniform(14.0))
                 .with_padding(Insets::all(6.0)),
             );
-            let bar = Node::row(
-                Row::new(vec![Node::row(Row::new(vec![])).grow(1.0), session_pill])
-                    .with_align(Align::Center)
-                    .with_padding(Insets::all(16.0)),
-            )
-            .fill_width();
+            let bar = Row::new(vec![Node::row(vec![]).grow(1.0), session_pill])
+                .with_align(Align::Center)
+                .with_padding(Insets::all(16.0))
+                .node()
+                .fill_width();
             body.push(bar);
         }
-        layers.push(Node::column(Column::new(body)).fill_width().fill_height());
+        layers.push(Node::column(body).fill_width().fill_height());
         Node::stack(Stack::new(layers).with_align(Align::Stretch, Align::Stretch))
             .fill_width()
             .fill_height()

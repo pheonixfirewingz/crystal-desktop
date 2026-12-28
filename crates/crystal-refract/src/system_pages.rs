@@ -9,7 +9,7 @@ use crystal_ui::widgets::settings::{detail_row, device_glyph, footnote, group, h
 use crystal_ui::widgets::{Avatar, Button, IconButton};
 
 fn buttons(items: Vec<Item>) -> Item {
-    Node::row(Row::new(items).with_gap(6.0))
+    Row::new(items).with_gap(6.0).node()
 }
 
 impl Refract {

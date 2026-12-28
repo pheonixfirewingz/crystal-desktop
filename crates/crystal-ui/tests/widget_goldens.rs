@@ -393,8 +393,7 @@ fn golden_label_variants_and_tabular_digits() {
         let mut s = make_surface(p.width, 210, p.luma);
         assert_eq!(s.surface.breakpoint(), p.expected_bp);
 
-        let root = wrap_card(Node::column(
-            Column::new(vec![
+        let root = wrap_card(Column::new(vec![
                 Node::label(Label::new("Crystal UI Title").with_style(TextStyle::title())),
                 Node::label(
                     Label::new("Primary body label with adaptive foreground contrast")
@@ -408,16 +407,13 @@ fn golden_label_variants_and_tabular_digits() {
                         .ellipsis(true),
                 )
                 .width_px(260.0),
-                Node::row(
-                    Row::new(vec![
+                Row::new(vec![
                         Node::label(Label::new("12:57").tabular(true).accent()),
                         Node::label(Label::new("84%").tabular(true).secondary()),
                     ])
-                    .with_gap(16.0),
-                ),
+                    .with_gap(16.0).node(),
             ])
-            .with_gap(8.0),
-        ));
+            .with_gap(8.0).node());
 
         s.render_node(root);
         let (w, h) = s.size_px();
@@ -429,7 +425,7 @@ fn golden_label_variants_and_tabular_digits() {
 fn golden_icon_variants_and_data_colors() {
     for p in PROFILES {
         let mut s = make_surface(p.width, 130, p.luma);
-        let root = wrap_card(Node::row(
+        let root = wrap_card(
             Row::new(vec![
                 Node::icon(
                     Icon::new(IconName::Terminal)
@@ -473,8 +469,9 @@ fn golden_icon_variants_and_data_colors() {
                 ),
             ])
             .with_gap(12.0)
-            .with_align(Align::Center),
-        ));
+            .with_align(Align::Center)
+            .node(),
+        );
 
         s.render_node(root);
         let (w, h) = s.size_px();
@@ -486,32 +483,30 @@ fn golden_icon_variants_and_data_colors() {
 fn golden_button_variants_and_focus_ring() {
     for p in PROFILES {
         let mut s = make_surface(p.width, 190, p.luma);
-        let root = wrap_card(Node::column(
+        let root = wrap_card(
             Column::new(vec![
-                Node::row(
-                    Row::new(vec![
-                        Node::button(Button::new("Save").primary().with_icon(IconName::Check))
-                            .key("btn_primary"),
-                        Node::button(Button::new("Open").with_icon(IconName::Folder))
-                            .key("btn_std"),
-                        Node::button(Button::new("Cancel").ghost()).key("btn_ghost"),
-                    ])
-                    .with_gap(10.0)
-                    .with_align(Align::Center),
-                ),
-                Node::row(
-                    Row::new(vec![
-                        Node::button(Button::new("Delete").danger().with_icon(IconName::TrashCan))
-                            .key("btn_danger"),
-                        Node::button(Button::new("Disabled").disabled(true)).key("btn_disabled"),
-                        Node::button(Button::new("Compact")).key("btn_focused"),
-                    ])
-                    .with_gap(10.0)
-                    .with_align(Align::Center),
-                ),
+                Row::new(vec![
+                    Node::button(Button::new("Save").primary().with_icon(IconName::Check))
+                        .key("btn_primary"),
+                    Node::button(Button::new("Open").with_icon(IconName::Folder)).key("btn_std"),
+                    Node::button(Button::new("Cancel").ghost()).key("btn_ghost"),
+                ])
+                .with_gap(10.0)
+                .with_align(Align::Center)
+                .node(),
+                Row::new(vec![
+                    Node::button(Button::new("Delete").danger().with_icon(IconName::TrashCan))
+                        .key("btn_danger"),
+                    Node::button(Button::new("Disabled").disabled(true)).key("btn_disabled"),
+                    Node::button(Button::new("Compact")).key("btn_focused"),
+                ])
+                .with_gap(10.0)
+                .with_align(Align::Center)
+                .node(),
             ])
-            .with_gap(12.0),
-        ));
+            .with_gap(12.0)
+            .node(),
+        );
 
         s.render_node(root);
         // Tab until btn_focused has keyboard focus ring visible!
@@ -542,7 +537,7 @@ fn golden_button_variants_and_focus_ring() {
 fn golden_icon_button_variants_and_focus_ring() {
     for p in PROFILES {
         let mut s = make_surface(p.width, 130, p.luma);
-        let root = wrap_card(Node::row(
+        let root = wrap_card(
             Row::new(vec![
                 Node::icon_button(IconButton::new(IconName::ChevronLeft, "Back")).key("ib_ghost"),
                 Node::icon_button(IconButton::new(IconName::Plus, "New folder").surface())
@@ -559,8 +554,9 @@ fn golden_icon_button_variants_and_focus_ring() {
                 .key("ib_disabled"),
             ])
             .with_gap(12.0)
-            .with_align(Align::Center),
-        ));
+            .with_align(Align::Center)
+            .node(),
+        );
 
         s.render_node(root);
         s.key(Key::Tab, true);
@@ -587,7 +583,7 @@ fn golden_icon_button_variants_and_focus_ring() {
 fn golden_chip_variants_and_focus_ring() {
     for p in PROFILES {
         let mut s = make_surface(p.width, 130, p.luma);
-        let root = wrap_card(Node::row(
+        let root = wrap_card(
             Row::new(vec![
                 Node::chip(
                     Chip::new("Do not disturb")
@@ -600,8 +596,9 @@ fn golden_chip_variants_and_focus_ring() {
                 Node::chip(Chip::new("Locked").disabled(true)).key("chip_dis"),
             ])
             .with_gap(10.0)
-            .with_align(Align::Center),
-        ));
+            .with_align(Align::Center)
+            .node(),
+        );
 
         s.render_node(root);
         s.surface.input.set_focused(
@@ -631,22 +628,22 @@ fn golden_chip_variants_and_focus_ring() {
 fn golden_divider_horizontal_and_vertical() {
     for p in PROFILES {
         let mut s = make_surface(p.width, 140, p.luma);
-        let root = wrap_card(Node::column(
+        let root = wrap_card(
             Column::new(vec![
-                Node::row(
-                    Row::new(vec![
-                        Node::label(Label::new("1 2 3")),
-                        Node::divider(Divider::vertical().with_length(24.0)),
-                        Node::icon(Icon::new(IconName::TableColumns).with_size(16.0)),
-                    ])
-                    .with_gap(10.0)
-                    .with_align(Align::Center),
-                ),
+                Row::new(vec![
+                    Node::label(Label::new("1 2 3")),
+                    Node::divider(Divider::vertical().with_length(24.0)),
+                    Node::icon(Icon::new(IconName::TableColumns).with_size(16.0)),
+                ])
+                .with_gap(10.0)
+                .with_align(Align::Center)
+                .node(),
                 Node::divider(Divider::horizontal().with_inset(4.0)),
                 Node::label(Label::new("Below divider").secondary()),
             ])
-            .with_gap(10.0),
-        ));
+            .with_gap(10.0)
+            .node(),
+        );
 
         s.render_node(root);
         let (w, h) = s.size_px();
@@ -658,7 +655,7 @@ fn golden_divider_horizontal_and_vertical() {
 fn golden_containers_grid_stack_and_scroll_with_scrollbar() {
     for p in PROFILES {
         let mut s = make_surface(p.width, 280, p.luma);
-        let root = wrap_card(Node::column(
+        let root = wrap_card(
             Column::new(vec![
                 Node::grid(
                     Grid::auto_fill(
@@ -682,44 +679,42 @@ fn golden_containers_grid_stack_and_scroll_with_scrollbar() {
                         )
                         .fill_width()
                         .height_px(40.0),
-                        Node::row(
-                            Row::new(vec![
-                                Node::icon(
-                                    Icon::new(IconName::Bell).with_color(ColorToken::Accent),
-                                ),
-                                Node::label(
-                                    Label::new("Stacked overlay").with_style(TextStyle::label()),
-                                ),
-                            ])
-                            .with_gap(8.0)
-                            .with_align(Align::Center),
-                        ),
+                        Row::new(vec![
+                            Node::icon(Icon::new(IconName::Bell).with_color(ColorToken::Accent)),
+                            Node::label(
+                                Label::new("Stacked overlay").with_style(TextStyle::label()),
+                            ),
+                        ])
+                        .with_gap(8.0)
+                        .with_align(Align::Center)
+                        .node(),
                     ])
                     .with_align(Align::Center, Align::Center),
                 ),
-                Node::scroll(Scroll::vertical(Node::column(
+                Node::scroll(Scroll::vertical(
                     Column::new(
                         (1..=8)
                             .map(|i| {
-                                Node::row(
-                                    Row::new(vec![
-                                        Node::icon(Icon::new(IconName::File).with_size(14.0)),
-                                        Node::label(Label::new(format!("Item {i}"))),
-                                    ])
-                                    .with_gap(8.0)
-                                    .with_align(Align::Center),
-                                )
+                                Row::new(vec![
+                                    Node::icon(Icon::new(IconName::File).with_size(14.0)),
+                                    Node::label(Label::new(format!("Item {i}"))),
+                                ])
+                                .with_gap(8.0)
+                                .with_align(Align::Center)
+                                .node()
                             })
                             .collect(),
                     )
-                    .with_gap(6.0),
-                )))
+                    .with_gap(6.0)
+                    .node(),
+                ))
                 .fill_width()
                 .height_px(96.0)
                 .key("list_scroll"),
             ])
-            .with_gap(12.0),
-        ));
+            .with_gap(12.0)
+            .node(),
+        );
 
         s.render_node(root);
         // Trigger scroll so the thin auto-hiding scrollbar thumb is visible in the golden.

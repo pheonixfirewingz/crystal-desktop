@@ -27,7 +27,7 @@ pub(super) fn placed<M>(node: Node<M>, x: f32, y: f32) -> Node<M> {
 
 pub(super) fn scrim<M>(opacity: f32, close: M) -> Node<M> {
     Node::panel_box(
-        PanelBox::new(Node::column(Column::new(Vec::new())))
+        PanelBox::new(Node::column(Vec::new()))
             .with_background(ColorToken::Scrim((opacity * 255.0).round() as u8)),
     )
     .fill_width()
@@ -109,21 +109,20 @@ impl Dialog {
                 fields.push(Node::divider(Divider::horizontal()));
             }
             fields.push(
-                Node::row(
-                    Row::new(vec![
-                        text(label, 13.5, ColorToken::Text),
-                        Node::label(
-                            Label::new(value)
-                                .secondary()
-                                .ellipsis(true)
-                                .align(TextAlign::End),
-                        )
-                        .grow(1.0),
-                    ])
-                    .with_align(Align::Center)
-                    .with_gap(12.0)
-                    .with_padding(Insets::xy(12.0, 0.0)),
-                )
+                Row::new(vec![
+                    text(label, 13.5, ColorToken::Text),
+                    Node::label(
+                        Label::new(value)
+                            .secondary()
+                            .ellipsis(true)
+                            .align(TextAlign::End),
+                    )
+                    .grow(1.0),
+                ])
+                .with_align(Align::Center)
+                .with_gap(12.0)
+                .with_padding(Insets::xy(12.0, 0.0))
+                .node()
                 .height_px(40.0),
             );
         }
@@ -132,41 +131,38 @@ impl Dialog {
                 fields.push(Node::divider(Divider::horizontal()));
             }
             fields.push(
-                Node::row(
-                    Row::new(vec![
-                        text(label, 13.5, ColorToken::Text).grow(1.0),
-                        crate::widgets::settings::switch(on, toggle).named(label),
-                    ])
-                    .with_align(Align::Center)
-                    .with_gap(12.0)
-                    .with_padding(Insets::xy(12.0, 0.0)),
-                )
+                Row::new(vec![
+                    text(label, 13.5, ColorToken::Text).grow(1.0),
+                    crate::widgets::settings::switch(on, toggle).named(label),
+                ])
+                .with_align(Align::Center)
+                .with_gap(12.0)
+                .with_padding(Insets::xy(12.0, 0.0))
+                .node()
                 .height_px(40.0),
             );
         }
         let fields = Node::panel_box(
-            PanelBox::new(Node::column(Column::new(fields)))
+            PanelBox::new(Node::column(fields))
                 .with_background(ColorToken::WindowPanel)
                 .with_border(ColorToken::Edge)
                 .with_radii(Radii::uniform(12.0)),
         )
         .fill_width();
-        let button = Node::row(
-            Row::new(vec![Node::button(
-                Button::new("Close").on_click(dismiss.clone()),
-            )])
-            .with_justify(Justify::End),
-        )
+        let button = Row::new(vec![Node::button(
+            Button::new("Close").on_click(dismiss.clone()),
+        )])
+        .with_justify(Justify::End)
+        .node()
         .fill_width();
         let card = glass(
-            Node::column(
-                Column::new(vec![
-                    header(&self.title, self.subtitle.as_deref(), self.icon).height_px(36.0),
-                    fields,
-                    button,
-                ])
-                .with_gap(12.0),
-            ),
+            Column::new(vec![
+                header(&self.title, self.subtitle.as_deref(), self.icon).height_px(36.0),
+                fields,
+                button,
+            ])
+            .with_gap(12.0)
+            .node(),
             18.0,
             Insets::all(16.0),
         )
@@ -250,10 +246,14 @@ impl<M: Clone> Prompt<M> {
             buttons.push(Node::button(Button::new(label).primary().on_click(msg)));
         }
         children.push(
-            Node::row(Row::new(buttons).with_gap(8.0).with_justify(Justify::End)).fill_width(),
+            Row::new(buttons)
+                .with_gap(8.0)
+                .with_justify(Justify::End)
+                .node()
+                .fill_width(),
         );
         let card = glass(
-            Node::column(Column::new(children).with_gap(12.0)),
+            Column::new(children).with_gap(12.0).node(),
             18.0,
             Insets::all(16.0),
         )
@@ -349,19 +349,18 @@ impl<'a, M: Clone> FieldBox<'a, M> {
             None => field,
         };
         let content = match self.icon {
-            Some(icon) => Node::row(
-                Row::new(vec![
-                    Node::icon(
-                        crate::widgets::Icon::new(icon)
-                            .with_size(12.0)
-                            .with_color(ColorToken::Text2),
-                    ),
-                    field.grow(1.0),
-                ])
-                .with_gap(6.0)
-                .with_align(Align::Center)
-                .with_padding(Insets::new(0.0, 0.0, 0.0, 8.0)),
-            )
+            Some(icon) => Row::new(vec![
+                Node::icon(
+                    crate::widgets::Icon::new(icon)
+                        .with_size(12.0)
+                        .with_color(ColorToken::Text2),
+                ),
+                field.grow(1.0),
+            ])
+            .with_gap(6.0)
+            .with_align(Align::Center)
+            .with_padding(Insets::new(0.0, 0.0, 0.0, 8.0))
+            .node()
             .fill_width()
             .fill_height(),
             None => field,
@@ -384,28 +383,27 @@ impl<'a, M: Clone> FieldBox<'a, M> {
 /// A password field with a show/hide button at its end. `revealed` is the
 /// field's state (`!TextField::is_masked`); `toggle` flips it.
 pub fn reveal_field<M: Clone>(field: Node<M>, revealed: bool, toggle: M) -> Node<M> {
-    Node::row(
-        Row::new(vec![
-            field.grow(1.0),
-            Node::icon_button(
-                IconButton::new(
-                    IconName::Eye,
-                    if revealed {
-                        "Hide password"
-                    } else {
-                        "Show password"
-                    },
-                )
-                .active(revealed)
-                .with_size(28.0)
-                .with_icon_size(14.0)
-                .on_click(toggle),
-            ),
-        ])
-        .with_gap(4.0)
-        .with_align(Align::Center)
-        .with_padding(Insets::new(0.0, 4.0, 0.0, 0.0)),
-    )
+    Row::new(vec![
+        field.grow(1.0),
+        Node::icon_button(
+            IconButton::new(
+                IconName::Eye,
+                if revealed {
+                    "Hide password"
+                } else {
+                    "Show password"
+                },
+            )
+            .active(revealed)
+            .with_size(28.0)
+            .with_icon_size(14.0)
+            .on_click(toggle),
+        ),
+    ])
+    .with_gap(4.0)
+    .with_align(Align::Center)
+    .with_padding(Insets::new(0.0, 4.0, 0.0, 0.0))
+    .node()
     .fill_width()
     .fill_height()
 }
@@ -413,13 +411,12 @@ pub fn reveal_field<M: Clone>(field: Node<M>, revealed: bool, toggle: M) -> Node
 /// A labelled text field for [`Prompt::view_with`]. Only the focused field
 /// gets the accent border.
 pub fn prompt_field<M: Clone>(label: &str, field: Node<M>, focused: bool) -> Node<M> {
-    Node::column(
-        Column::new(vec![
-            Node::label(Label::new(label).secondary().with_style(TextStyle::small())),
-            FieldBox::new(field).focused(focused).node(),
-        ])
-        .with_gap(4.0),
-    )
+    Column::new(vec![
+        Node::label(Label::new(label).secondary().with_style(TextStyle::small())),
+        FieldBox::new(field).focused(focused).node(),
+    ])
+    .with_gap(4.0)
+    .node()
     .fill_width()
 }
 

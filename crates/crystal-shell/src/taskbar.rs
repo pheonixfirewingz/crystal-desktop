@@ -512,29 +512,29 @@ fn battery_indicator(battery: crystal_sys::power::Battery, power_saver: bool) ->
         (false, false) => 26.0,
     };
     let body = Node::panel_box(
-        PanelBox::new(Node::row(
+        PanelBox::new(
             Row::new(inside)
                 .with_gap(1.0)
                 .with_align(Align::Center)
-                .with_justify(Justify::Center),
-        ))
+                .with_justify(Justify::Center)
+                .node(),
+        )
         .with_border(tone)
         .with_radii(Radii::uniform(4.0)),
     )
     .width_px(body_width)
     .height_px(16.0);
     let nub = Node::panel_box(
-        PanelBox::new(Node::row(Row::new(Vec::new())))
+        PanelBox::new(Node::row(Vec::new()))
             .with_background(tone)
             .with_radii(Radii::new(0.0, 1.5, 1.5, 0.0)),
     )
     .width_px(2.0)
     .height_px(7.0);
-    Node::row(
-        Row::new(vec![body, nub])
-            .with_gap(1.0)
-            .with_align(Align::Center),
-    )
+    Row::new(vec![body, nub])
+        .with_gap(1.0)
+        .with_align(Align::Center)
+        .node()
 }
 
 /// `a11y_reading` bit for the screen reader and the agent.
@@ -566,9 +566,12 @@ pub fn reading_indicator(shell: &Shell) -> Option<Node<Msg>> {
     }
     Some(
         Node::panel_box(
-            PanelBox::new(Node::row(
-                Row::new(icons).with_gap(6.0).with_align(Align::Center),
-            ))
+            PanelBox::new(
+                Row::new(icons)
+                    .with_gap(6.0)
+                    .with_align(Align::Center)
+                    .node(),
+            )
             .with_padding(Insets::xy(8.0, 0.0)),
         )
         .height_px(40.0)
@@ -637,7 +640,10 @@ fn status_button(shell: &Shell) -> Node<Msg> {
         icons.push(battery_indicator(battery, quick.power_saver));
     }
     taskbar_button(
-        Node::row(Row::new(icons).with_gap(8.0).with_align(Align::Center)),
+        Row::new(icons)
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node(),
         10.0,
         shell.panel() == Some(Panel::Quick),
     )
@@ -650,16 +656,15 @@ fn usage_button(shell: &Shell) -> Node<Msg> {
         Node::label(Label::new(text).with_style(TextStyle::small().with_tabular(true)))
     };
     taskbar_button(
-        Node::row(
-            Row::new(vec![
-                small_icon(IconName::Microchip, ColorToken::Text, false),
-                figure(shell.usage.cpu_text()),
-                small_icon(IconName::Memory, ColorToken::Text, false),
-                figure(shell.usage.memory_text()),
-            ])
-            .with_gap(6.0)
-            .with_align(Align::Center),
-        ),
+        Row::new(vec![
+            small_icon(IconName::Microchip, ColorToken::Text, false),
+            figure(shell.usage.cpu_text()),
+            small_icon(IconName::Memory, ColorToken::Text, false),
+            figure(shell.usage.memory_text()),
+        ])
+        .with_gap(6.0)
+        .with_align(Align::Center)
+        .node(),
         10.0,
         shell.panel() == Some(Panel::Usage),
     )
@@ -671,7 +676,7 @@ fn clock_button(shell: &Shell) -> Node<Msg> {
     if shell.unread() > 0 {
         children.push(Node::badge(Badge::new(shell.unread())));
     }
-    children.push(Node::column(
+    children.push(
         Column::new(vec![
             Node::label(
                 Label::new(&shell.status.clock).with_style(
@@ -687,10 +692,14 @@ fn clock_button(shell: &Shell) -> Node<Msg> {
                     .secondary(),
             ),
         ])
-        .with_align(Align::End),
-    ));
+        .with_align(Align::End)
+        .node(),
+    );
     taskbar_button(
-        Node::row(Row::new(children).with_gap(8.0).with_align(Align::Center)),
+        Row::new(children)
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node(),
         10.0,
         shell.panel() == Some(Panel::Centre),
     )
@@ -711,7 +720,7 @@ fn app_semantics(name: &str, running: bool) -> crystal_ui::a11y::Semantics {
 
 pub fn view(shell: &Shell) -> Node<Msg> {
     if shell.output.0 == 0 {
-        return Node::column(Column::new(Vec::new()));
+        return Node::column(Vec::new());
     }
     let items = items(shell);
     let compact = shell.compact();
@@ -767,13 +776,12 @@ pub fn view(shell: &Shell) -> Node<Msg> {
 
     if compact {
         centre.insert(0, start);
-        let dock_row = Node::row(
-            Row::new(centre)
-                .with_gap(GAP)
-                .with_align(Align::Center)
-                .with_justify(Justify::Center),
-        )
-        .fill_width();
+        let dock_row = Row::new(centre)
+            .with_gap(GAP)
+            .with_align(Align::Center)
+            .with_justify(Justify::Center)
+            .node()
+            .fill_width();
         let bar = Node::panel_box(
             PanelBox::new(dock_row)
                 .with_radii(Radii::uniform(Theme::PHONE_TASKBAR_RADIUS as f32))
@@ -784,9 +792,9 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         .fill_width();
         let margin = Theme::TASKBAR_MARGIN as f32;
         let top = PHONE_TASKBAR_SURFACE_HEIGHT as f32 - Theme::PHONE_TASKBAR_HEIGHT as f32 - margin;
-        return Node::column(
-            Column::new(vec![bar]).with_padding(Insets::new(top, margin, margin, margin)),
-        );
+        return Column::new(vec![bar])
+            .with_padding(Insets::new(top, margin, margin, margin))
+            .node();
     }
 
     let side = side_width(shell, items.len());
@@ -802,14 +810,13 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             )
         })
         .collect();
-    let switcher = Node::row(
-        Row::new(pills)
-            .with_gap(4.0)
-            .with_align(Align::Center)
-            .with_padding(Insets::xy(4.0, 0.0)),
-    )
-    .height_px(BUTTON)
-    .on_scroll(Msg::WorkspaceStep(-1), Msg::WorkspaceStep(1));
+    let switcher = Row::new(pills)
+        .with_gap(4.0)
+        .with_align(Align::Center)
+        .with_padding(Insets::xy(4.0, 0.0))
+        .node()
+        .height_px(BUTTON)
+        .on_scroll(Msg::WorkspaceStep(-1), Msg::WorkspaceStep(1));
     let kind = match shell.layout {
         Layout::Tiling => DiagramKind::Tiling,
         Layout::Floating => DiagramKind::Floating,
@@ -831,19 +838,17 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     .semantics(
         crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button).with_label("Overview"),
     );
-    let left = Node::row(
-        Row::new(vec![
-            switcher,
-            Node::row(
-                Row::new(vec![Node::divider(Divider::vertical().with_length(24.0))])
-                    .with_padding(Insets::xy(6.0, 0.0)),
-            ),
-            layout_button,
-            overview_button,
-        ])
-        .with_gap(GAP)
-        .with_align(Align::Center),
-    )
+    let left = Row::new(vec![
+        switcher,
+        Row::new(vec![Node::divider(Divider::vertical().with_length(24.0))])
+            .with_padding(Insets::xy(6.0, 0.0))
+            .node(),
+        layout_button,
+        overview_button,
+    ])
+    .with_gap(GAP)
+    .with_align(Align::Center)
+    .node()
     .width_px(side);
 
     // The apps are placed by hand so they can slide while one is reordered.
@@ -895,18 +900,19 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         clock_button(shell),
         show_desktop_strip,
     ]);
-    let right = Node::row(
-        Row::new(right_items)
-            .with_gap(GAP)
-            .with_align(Align::Center)
-            .with_justify(Justify::End),
-    )
-    .width_px(side);
+    let right = Row::new(right_items)
+        .with_gap(GAP)
+        .with_align(Align::Center)
+        .with_justify(Justify::End)
+        .node()
+        .width_px(side);
 
     let bar = Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(vec![left, centre, right]).with_align(Align::Center),
-        ))
+        PanelBox::new(
+            Row::new(vec![left, centre, right])
+                .with_align(Align::Center)
+                .node(),
+        )
         .with_radii(Radii::uniform(Theme::TASKBAR_RADIUS as f32))
         .with_padding(Insets::xy(PADDING, 0.0))
         .with_glass(WidgetGlass::Glass { floating: true }),
@@ -915,7 +921,9 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     .fill_width();
     let margin = Theme::TASKBAR_MARGIN as f32;
     let top = TASKBAR_SURFACE_HEIGHT as f32 - Theme::TASKBAR_HEIGHT as f32 - margin;
-    Node::column(Column::new(vec![bar]).with_padding(Insets::new(top, margin, margin, margin)))
+    Column::new(vec![bar])
+        .with_padding(Insets::new(top, margin, margin, margin))
+        .node()
 }
 
 /// Top status strip shown on phones (`PHONE_STATUS_HEIGHT`): time (+ unread
@@ -923,19 +931,20 @@ pub fn view(shell: &Shell) -> Node<Msg> {
 /// on the right opening Quick Settings.
 pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
     if shell.output.0 == 0 {
-        return Node::column(Column::new(Vec::new()));
+        return Node::column(Vec::new());
     }
     let time_text = if shell.unread() > 0 {
         format!("{}  •{}", shell.status.clock, shell.unread())
     } else {
         shell.status.clock.clone()
     };
-    let left = status_strip_button(Node::row(
+    let left = status_strip_button(
         Row::new(vec![Node::label(
             Label::new(time_text).with_style(TextStyle::label().with_tabular(true)),
         )])
-        .with_align(Align::Center),
-    ))
+        .with_align(Align::Center)
+        .node(),
+    )
     .on_click(Msg::ClockButton);
 
     let quick = shell.quick();
@@ -957,11 +966,12 @@ pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
     if let Some(battery) = shell.status.battery {
         right_icons.push(battery_indicator(battery, quick.power_saver));
     }
-    let right = status_strip_button(Node::row(
+    let right = status_strip_button(
         Row::new(right_icons)
             .with_gap(6.0)
-            .with_align(Align::Center),
-    ))
+            .with_align(Align::Center)
+            .node(),
+    )
     .on_click(Msg::StatusButton);
 
     status_strip(left, right)

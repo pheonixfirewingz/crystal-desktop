@@ -1933,7 +1933,7 @@ impl App for Shell {
             USAGE => usage::view(self),
             CLIPBOARD => clipboard::view(self),
             MENU => self.menu.as_ref().map_or_else(
-                || Node::column(crystal_ui::layout::Column::new(Vec::new())),
+                || Node::column(Vec::new()),
                 |menu| {
                     menu.view(
                         Size::new(self.output.0 as f32, self.output.1 as f32),
@@ -1957,7 +1957,7 @@ impl App for Shell {
                     };
                     dialog.view(viewport, bp)
                 } else {
-                    Node::column(crystal_ui::layout::Column::new(Vec::new()))
+                    Node::column(Vec::new())
                 }
             }
             CENTRE => notify::centre_view(self),

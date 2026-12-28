@@ -19,7 +19,7 @@ pub fn group<M>(rows: Vec<Node<M>>) -> Node<M> {
         })
         .collect();
     Node::panel_box(
-        PanelBox::new(Node::column(Column::new(rows)))
+        PanelBox::new(Node::column(rows))
             .with_glass(WidgetGlass::Panel)
             .with_radii(Radii::uniform(14.0)),
     )
@@ -37,15 +37,13 @@ pub fn value<M>(value: impl Into<String>) -> Node<M> {
 /// A labelled row; a switch or slider in it is named by `label` for
 /// assistive technology ([`Node::named`]).
 pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
-    Node::row(
-        Row::new(vec![
-            Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true)))
-                .grow(1.0),
-            control.named(label),
-        ])
-        .with_align(Align::Center)
-        .with_gap(10.0),
-    )
+    Row::new(vec![
+        Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))).grow(1.0),
+        control.named(label),
+    ])
+    .with_align(Align::Center)
+    .with_gap(10.0)
+    .node()
     .padding(Insets::xy(14.0, 0.0))
     .height_px(44.0)
     .fill_width()
@@ -53,13 +51,12 @@ pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
 
 /// A label over its control, named as in [`row`].
 pub fn stacked_row<M>(label: &str, control: Node<M>) -> Node<M> {
-    Node::column(
-        Column::new(vec![
-            Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))),
-            control.named(label),
-        ])
-        .with_gap(8.0),
-    )
+    Column::new(vec![
+        Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))),
+        control.named(label),
+    ])
+    .with_gap(8.0)
+    .node()
     .padding(Insets::xy(14.0, 9.0))
     .fill_width()
 }
@@ -76,22 +73,21 @@ pub fn footnote<M>(text: &str) -> Node<M> {
 }
 
 pub fn hero<M>(graphic: Node<M>, title: &str, subtitle: &str) -> Node<M> {
-    Node::column(
-        Column::new(vec![
-            graphic,
-            Node::label(
-                Label::new(title).with_style(
-                    TextStyle::body()
-                        .with_size(24.0)
-                        .with_weight(FontWeight::Bold)
-                        .with_ellipsis(true),
-                ),
+    Column::new(vec![
+        graphic,
+        Node::label(
+            Label::new(title).with_style(
+                TextStyle::body()
+                    .with_size(24.0)
+                    .with_weight(FontWeight::Bold)
+                    .with_ellipsis(true),
             ),
-            value(subtitle),
-        ])
-        .with_align(Align::Center)
-        .with_gap(6.0),
-    )
+        ),
+        value(subtitle),
+    ])
+    .with_align(Align::Center)
+    .with_gap(6.0)
+    .node()
     .fill_width()
 }
 
@@ -247,9 +243,12 @@ pub fn category<M>(
         ));
     }
     Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(children).with_align(Align::Center).with_gap(8.0),
-        ))
+        PanelBox::new(
+            Row::new(children)
+                .with_align(Align::Center)
+                .with_gap(8.0)
+                .node(),
+        )
         .pressable(if selected {
             PressStyle::Accent
         } else {
@@ -278,33 +277,27 @@ pub fn sidebar_with_footer<M>(content: Node<M>, footer: Option<Node<M>>, width: 
         .grow(1.0)
         .fill_height();
     let rail = match footer {
-        Some(footer) => Node::column(Column::new(vec![scroll, footer]))
-            .grow(1.0)
-            .fill_height(),
+        Some(footer) => Node::column(vec![scroll, footer]).grow(1.0).fill_height(),
         None => scroll,
     };
-    Node::row(Row::new(vec![
-        rail,
-        Node::divider(Divider::vertical()).fill_height(),
-    ]))
-    .width_px(width)
-    .fill_height()
-    .glass(WidgetGlass::Sidebar)
+    Node::row(vec![rail, Node::divider(Divider::vertical()).fill_height()])
+        .width_px(width)
+        .fill_height()
+        .glass(WidgetGlass::Sidebar)
 }
 
 pub fn toolbar_back<M>(label: &str, msg: M) -> Node<M> {
-    let content = Node::row(
-        Row::new(vec![
-            Node::icon(
-                Icon::new(IconName::ChevronLeft)
-                    .with_size(12.0)
-                    .with_color(ColorToken::Accent),
-            ),
-            Node::label(Label::new(label).with_color(ColorToken::Accent)),
-        ])
-        .with_gap(4.0)
-        .with_align(Align::Center),
-    );
+    let content = Row::new(vec![
+        Node::icon(
+            Icon::new(IconName::ChevronLeft)
+                .with_size(12.0)
+                .with_color(ColorToken::Accent),
+        ),
+        Node::label(Label::new(label).with_color(ColorToken::Accent)),
+    ])
+    .with_gap(4.0)
+    .with_align(Align::Center)
+    .node();
     Node::panel_box(
         PanelBox::new(content)
             .pressable(PressStyle::Hover)
@@ -324,7 +317,10 @@ pub fn toolbar<M>(leading: Vec<Node<M>>, title: &str, compact: bool) -> Node<M> 
                 .with_ellipsis(true),
         ),
     );
-    let leading = Node::row(Row::new(leading).with_align(Align::Center).with_gap(4.0));
+    let leading = Row::new(leading)
+        .with_align(Align::Center)
+        .with_gap(4.0)
+        .node();
     let bar = if compact {
         Node::stack(
             Stack::new(vec![
@@ -335,11 +331,10 @@ pub fn toolbar<M>(leading: Vec<Node<M>>, title: &str, compact: bool) -> Node<M> 
             .with_align(Align::Center, Align::Center),
         )
     } else {
-        Node::row(
-            Row::new(vec![leading, title.grow(1.0)])
-                .with_align(Align::Center)
-                .with_gap(8.0),
-        )
+        Row::new(vec![leading, title.grow(1.0)])
+            .with_align(Align::Center)
+            .with_gap(8.0)
+            .node()
     };
     bar.padding(Insets::xy(12.0, 0.0))
         .height_px(44.0)
@@ -477,18 +472,17 @@ pub fn signal_bars<M>(level: u8) -> Node<M> {
 }
 
 pub fn segmented<M>(options: impl IntoIterator<Item = (&'static str, bool, M)>) -> Node<M> {
-    Node::row(
-        Row::new(
-            options
-                .into_iter()
-                .map(|(label, selected, msg)| {
-                    let button = Button::new(label).on_click(msg);
-                    Node::button(if selected { button.primary() } else { button }).grow(1.0)
-                })
-                .collect(),
-        )
-        .with_gap(4.0),
+    Row::new(
+        options
+            .into_iter()
+            .map(|(label, selected, msg)| {
+                let button = Button::new(label).on_click(msg);
+                Node::button(if selected { button.primary() } else { button }).grow(1.0)
+            })
+            .collect(),
     )
+    .with_gap(4.0)
+    .node()
 }
 
 /// Accent choices are theme inputs, resolved to the resulting theme's accent.
@@ -501,33 +495,32 @@ pub fn swatches<M>(current: &str, select: impl Fn(&'static str) -> M) -> Node<M>
         ("#16a072", Some(0x16a072)),
         ("#5b6474", Some(0x5b6474)),
     ];
-    Node::row(
-        Row::new(
-            choices
-                .into_iter()
-                .map(|(id, rgb)| {
-                    let dot = Node::panel_box(
-                        PanelBox::new(Node::column(Column::new(vec![])))
-                            .with_background(ColorToken::AccentChoice(rgb))
-                            .with_radii(Radii::uniform(12.0)),
-                    )
-                    .width_px(24.0)
-                    .height_px(24.0);
-                    Node::panel_box(
-                        PanelBox::new(dot)
-                            .with_padding(Insets::all(2.0))
-                            .with_radii(Radii::uniform(14.0))
-                            .pressable(PressStyle::Field)
-                            .selected(current == id),
-                    )
-                    .width_px(28.0)
-                    .height_px(28.0)
-                    .on_click(select(id))
-                })
-                .collect(),
-        )
-        .with_gap(5.0),
+    Row::new(
+        choices
+            .into_iter()
+            .map(|(id, rgb)| {
+                let dot = Node::panel_box(
+                    PanelBox::new(Node::column(vec![]))
+                        .with_background(ColorToken::AccentChoice(rgb))
+                        .with_radii(Radii::uniform(12.0)),
+                )
+                .width_px(24.0)
+                .height_px(24.0);
+                Node::panel_box(
+                    PanelBox::new(dot)
+                        .with_padding(Insets::all(2.0))
+                        .with_radii(Radii::uniform(14.0))
+                        .pressable(PressStyle::Field)
+                        .selected(current == id),
+                )
+                .width_px(28.0)
+                .height_px(28.0)
+                .on_click(select(id))
+            })
+            .collect(),
     )
+    .with_gap(5.0)
+    .node()
 }
 
 const THUMB_WIDTH: u32 = 96;
@@ -704,21 +697,19 @@ impl<T> PushStack<T> {
 }
 
 pub fn icon_row<M>(label: &str, icon: IconName, color: ColorToken, control: Node<M>) -> Node<M> {
-    Node::row(
-        Row::new(vec![
-            Node::icon(
-                Icon::new(icon)
-                    .with_size(16.0)
-                    .with_box_size(20.0)
-                    .with_color(color),
-            ),
-            Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true)))
-                .grow(1.0),
-            control,
-        ])
-        .with_align(Align::Center)
-        .with_gap(8.0),
-    )
+    Row::new(vec![
+        Node::icon(
+            Icon::new(icon)
+                .with_size(16.0)
+                .with_box_size(20.0)
+                .with_color(color),
+        ),
+        Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))).grow(1.0),
+        control,
+    ])
+    .with_align(Align::Center)
+    .with_gap(8.0)
+    .node()
     .padding(Insets::xy(14.0, 0.0))
     .height_px(44.0)
     .fill_width()
@@ -727,22 +718,20 @@ pub fn icon_row<M>(label: &str, icon: IconName, color: ColorToken, control: Node
 /// A settings row preceded by a 10px colour dot (e.g. Storage categories).
 pub fn color_dot_row<M>(label: &str, color: ColorToken, control: Node<M>) -> Node<M> {
     let dot = Node::panel_box(
-        PanelBox::new(Node::column(Column::new(vec![])))
+        PanelBox::new(Node::column(vec![]))
             .with_background(color)
             .with_radii(Radii::uniform(5.0)),
     )
     .width_px(10.0)
     .height_px(10.0);
-    Node::row(
-        Row::new(vec![
-            dot,
-            Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true)))
-                .grow(1.0),
-            control,
-        ])
-        .with_align(Align::Center)
-        .with_gap(10.0),
-    )
+    Row::new(vec![
+        dot,
+        Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))).grow(1.0),
+        control,
+    ])
+    .with_align(Align::Center)
+    .with_gap(10.0)
+    .node()
     .padding(Insets::xy(14.0, 0.0))
     .height_px(44.0)
     .fill_width()
@@ -751,20 +740,19 @@ pub fn color_dot_row<M>(label: &str, color: ColorToken, control: Node<M>) -> Nod
 /// Hero block for the Storage page: bold used total, secondary capacity line,
 /// and a segmented usage bar across the full column width.
 pub fn storage_hero<M>(used: &str, detail: &str, segments: &[(f32, ColorToken)]) -> Node<M> {
-    Node::column(
-        Column::new(vec![
-            Node::label(
-                Label::new(used).with_style(
-                    TextStyle::body()
-                        .with_size(24.0)
-                        .with_weight(FontWeight::Bold),
-                ),
+    Column::new(vec![
+        Node::label(
+            Label::new(used).with_style(
+                TextStyle::body()
+                    .with_size(24.0)
+                    .with_weight(FontWeight::Bold),
             ),
-            value(detail),
-            segmented_bar(segments),
-        ])
-        .with_gap(6.0),
-    )
+        ),
+        value(detail),
+        segmented_bar(segments),
+    ])
+    .with_gap(6.0)
+    .node()
     .padding(Insets::xy(4.0, 2.0))
     .fill_width()
 }
@@ -779,18 +767,21 @@ pub fn detail_row<M>(
     trailing: Vec<Node<M>>,
     msg: Option<M>,
 ) -> Node<M> {
-    let meta = Node::column(Column::new(vec![
+    let meta = Node::column(vec![
         Node::label(Label::new(title).with_style(TextStyle::body().with_ellipsis(true))),
         Node::label(
             Label::new(subtitle)
                 .secondary()
                 .with_style(TextStyle::note().with_ellipsis(true)),
         ),
-    ]))
+    ])
     .grow(1.0);
     let mut children = vec![leading, meta];
     children.extend(trailing);
-    let content = Node::row(Row::new(children).with_align(Align::Center).with_gap(10.0));
+    let content = Row::new(children)
+        .with_align(Align::Center)
+        .with_gap(10.0)
+        .node();
     let mut node = match msg {
         Some(msg) => Node::panel_box(
             PanelBox::new(content)

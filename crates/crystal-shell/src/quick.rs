@@ -168,38 +168,36 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                     ColorToken::Text2
                 };
                 let caption = || TextStyle::small().with_tabular(true);
-                Node::row(
+                Row::new(vec![
                     Row::new(vec![
-                        Node::row(
-                            Row::new(vec![
-                                Node::icon(
-                                    Icon::new(icon)
-                                        .with_size(14.0)
-                                        .with_box_size(16.0)
-                                        .with_color(ColorToken::Text2),
-                                ),
-                                Node::label(
-                                    Label::new(name)
-                                        .with_style(caption().with_ellipsis(true))
-                                        .secondary(),
-                                ),
-                            ])
-                            .with_gap(6.0)
-                            .with_align(Align::Center),
+                        Node::icon(
+                            Icon::new(icon)
+                                .with_size(14.0)
+                                .with_box_size(16.0)
+                                .with_color(ColorToken::Text2),
                         ),
                         Node::label(
-                            Label::new(format!("{percent}%"))
-                                .with_style(caption())
-                                .with_color(tone),
+                            Label::new(name)
+                                .with_style(caption().with_ellipsis(true))
+                                .secondary(),
                         ),
                     ])
+                    .with_gap(6.0)
                     .with_align(Align::Center)
-                    .with_justify(Justify::SpaceBetween),
-                )
+                    .node(),
+                    Node::label(
+                        Label::new(format!("{percent}%"))
+                            .with_style(caption())
+                            .with_color(tone),
+                    ),
+                ])
+                .with_align(Align::Center)
+                .with_justify(Justify::SpaceBetween)
+                .node()
                 .fill_width()
             })
             .collect();
-        children.push(Node::column(Column::new(rows).with_gap(6.0)));
+        children.push(Column::new(rows).with_gap(6.0).node());
     }
     if !shell.compact() {
         children.push(Node::label(
@@ -230,55 +228,53 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             } else {
                 tone
             };
-            Node::row(
-                Row::new(vec![
-                    Node::icon(
-                        Icon::new(icon)
-                            .with_size(14.0)
-                            .with_box_size(16.0)
-                            .with_color(icon_color),
-                    ),
-                    Node::label(
-                        Label::new(line)
-                            .with_style(TextStyle::small().with_tabular(true))
-                            .secondary(),
-                    ),
-                ])
-                .with_gap(6.0)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                Node::icon(
+                    Icon::new(icon)
+                        .with_size(14.0)
+                        .with_box_size(16.0)
+                        .with_color(icon_color),
+                ),
+                Node::label(
+                    Label::new(line)
+                        .with_style(TextStyle::small().with_tabular(true))
+                        .secondary(),
+                ),
+            ])
+            .with_gap(6.0)
+            .with_align(Align::Center)
+            .node()
         }
-        _ => Node::row(Row::new(Vec::new())),
+        _ => Node::row(Vec::new()),
     };
     children.push(
-        Node::row(
-            Row::new(vec![
-                battery,
-                Node::row(Row::new(vec![
-                    Node::icon_button(
-                        IconButton::new(IconName::Gear, "Open Refract settings")
-                            .with_icon_size(14.0)
-                            .on_click(Msg::OpenSettings),
-                    ),
-                    Node::icon_button(
-                        IconButton::new(IconName::PowerOff, "Power options")
-                            .with_icon_size(14.0)
-                            .on_click(Msg::QuickPower),
-                    ),
-                ])),
-            ])
-            .with_align(Align::Center)
-            .with_justify(Justify::SpaceBetween),
-        )
+        Row::new(vec![
+            battery,
+            Node::row(vec![
+                Node::icon_button(
+                    IconButton::new(IconName::Gear, "Open Refract settings")
+                        .with_icon_size(14.0)
+                        .on_click(Msg::OpenSettings),
+                ),
+                Node::icon_button(
+                    IconButton::new(IconName::PowerOff, "Power options")
+                        .with_icon_size(14.0)
+                        .on_click(Msg::QuickPower),
+                ),
+            ]),
+        ])
+        .with_align(Align::Center)
+        .with_justify(Justify::SpaceBetween)
+        .node()
         .fill_width(),
     );
-    let content = Node::column(Column::new(children).with_gap(14.0));
-    Node::column(
-        Column::new(vec![popover(content, 16.0).fill_width()]).with_padding(Insets::new(
+    let content = Column::new(children).with_gap(14.0).node();
+    Column::new(vec![popover(content, 16.0).fill_width()])
+        .with_padding(Insets::new(
             SHADOW_TOP as f32,
             SHADOW_SIDE as f32,
             SHADOW_BOTTOM as f32,
             SHADOW_SIDE as f32,
-        )),
-    )
+        ))
+        .node()
 }

@@ -277,18 +277,17 @@ impl PolkitModal {
         let mut children: Vec<Node<M>> = Vec::new();
 
         // Header row: lock icon + title
-        let header = Node::row(
-            Row::new(vec![
-                Node::icon(
-                    Icon::new(IconName::Lock)
-                        .with_size(20.0)
-                        .with_color(ColorToken::Accent),
-                ),
-                Node::label(Label::new("Authentication Required").with_style(TextStyle::title())),
-            ])
-            .with_gap(10.0)
-            .with_align(Align::Center),
-        )
+        let header = Row::new(vec![
+            Node::icon(
+                Icon::new(IconName::Lock)
+                    .with_size(20.0)
+                    .with_color(ColorToken::Accent),
+            ),
+            Node::label(Label::new("Authentication Required").with_style(TextStyle::title())),
+        ])
+        .with_gap(10.0)
+        .with_align(Align::Center)
+        .node()
         .fill_width();
         children.push(header);
 
@@ -332,13 +331,12 @@ impl PolkitModal {
             ));
         }
         children.push(
-            Node::row(
-                Row::new(id_items)
-                    .with_gap(8.0)
-                    .with_align(Align::Center)
-                    .with_justify(Justify::SpaceBetween),
-            )
-            .fill_width(),
+            Row::new(id_items)
+                .with_gap(8.0)
+                .with_align(Align::Center)
+                .with_justify(Justify::SpaceBetween)
+                .node()
+                .fill_width(),
         );
 
         // Password field with a show/hide button
@@ -389,24 +387,23 @@ impl PolkitModal {
         }
 
         // Action buttons
-        let buttons = Node::row(
-            Row::new(vec![
-                Node::button(Button::new("Cancel").on_click(M::from(PolkitMsg::Cancel))),
-                Node::button(
-                    Button::new(if self.busy {
-                        "Authenticating…"
-                    } else {
-                        "Authenticate"
-                    })
-                    .primary()
-                    .disabled(self.busy)
-                    .on_click(M::from(PolkitMsg::Submit)),
-                ),
-            ])
-            .with_gap(10.0)
-            .with_justify(Justify::End)
-            .with_align(Align::Center),
-        )
+        let buttons = Row::new(vec![
+            Node::button(Button::new("Cancel").on_click(M::from(PolkitMsg::Cancel))),
+            Node::button(
+                Button::new(if self.busy {
+                    "Authenticating…"
+                } else {
+                    "Authenticate"
+                })
+                .primary()
+                .disabled(self.busy)
+                .on_click(M::from(PolkitMsg::Submit)),
+            ),
+        ])
+        .with_gap(10.0)
+        .with_justify(Justify::End)
+        .with_align(Align::Center)
+        .node()
         .fill_width();
         children.push(buttons);
 

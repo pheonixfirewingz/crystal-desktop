@@ -1203,19 +1203,18 @@ mod tests {
 
     fn test_tree() -> Tree<Msg> {
         let mut tree = Tree::new();
-        let root = Node::column(
-            Column::new(vec![
-                Node::button(
-                    Button::new("First")
-                        .on_click(Msg::ClickA)
-                        .on_double_click(Msg::DoubleA)
-                        .on_long_press(Msg::LongA),
-                )
-                .key("btn_a"),
-                Node::button(Button::new("Second").on_click(Msg::ClickB)).key("btn_b"),
-            ])
-            .with_gap(12.0),
-        );
+        let root = Column::new(vec![
+            Node::button(
+                Button::new("First")
+                    .on_click(Msg::ClickA)
+                    .on_double_click(Msg::DoubleA)
+                    .on_long_press(Msg::LongA),
+            )
+            .key("btn_a"),
+            Node::button(Button::new("Second").on_click(Msg::ClickB)).key("btn_b"),
+        ])
+        .with_gap(12.0)
+        .node();
         tree.reconcile(root);
         let font = crystal_renderer::SoftwareFont::from_bytes(minimal_ttf()).unwrap();
         let text = TextEngine::from_font(font);
@@ -1244,7 +1243,7 @@ mod tests {
     fn card_tree() -> Tree<CardMsg> {
         use crate::layout::{PanelBox, Stack};
         let mut tree = Tree::new();
-        let close = Node::panel_box(PanelBox::new(Node::column(Column::new(Vec::new()))))
+        let close = Node::panel_box(PanelBox::new(Node::column(Vec::new())))
             .width_px(20.0)
             .height_px(20.0)
             .on_click(CardMsg::Close)
@@ -1256,7 +1255,7 @@ mod tests {
             .on_hover(CardMsg::Enter, CardMsg::Leave)
             .on_swipe(CardMsg::Swipe)
             .key("card");
-        tree.reconcile(Node::column(Column::new(vec![card])));
+        tree.reconcile(Node::column(vec![card]));
         let font = crystal_renderer::SoftwareFont::from_bytes(minimal_ttf()).unwrap();
         crate::layout::layout_tree(
             &mut tree,

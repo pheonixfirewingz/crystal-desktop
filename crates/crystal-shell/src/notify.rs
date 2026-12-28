@@ -465,12 +465,14 @@ pub fn widths(width: u32, compact: bool) -> (u32, u32) {
 }
 
 fn outer(content: Node<Msg>, overhang: f32) -> Node<Msg> {
-    Node::column(Column::new(vec![content]).with_padding(Insets::new(
-        SHADOW_TOP as f32 - overhang,
-        SHADOW_SIDE as f32 - overhang,
-        SHADOW_BOTTOM as f32,
-        SHADOW_SIDE as f32 - overhang,
-    )))
+    Column::new(vec![content])
+        .with_padding(Insets::new(
+            SHADOW_TOP as f32 - overhang,
+            SHADOW_SIDE as f32 - overhang,
+            SHADOW_BOTTOM as f32,
+            SHADOW_SIDE as f32 - overhang,
+        ))
+        .node()
 }
 
 fn content<'a>(notification: &'a Notification, when: &'a str) -> NotificationContent<'a> {
@@ -652,7 +654,7 @@ pub fn banner_view(shell: &Shell) -> Node<Msg> {
         .banner
         .and_then(|banner| Some((banner, state.get(banner.id)?)))
     else {
-        return Node::column(Column::new(Vec::new()));
+        return Node::column(Vec::new());
     };
     let card = notification_card_with(
         &content(notification, "now"),
@@ -696,24 +698,23 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
     };
     if shell.notifications.expanded.contains(app) {
         let mut rows = vec![
-            Node::row(
-                Row::new(vec![
-                    Node::label(
-                        Label::new(&newest.app_name)
-                            .with_style(
-                                TextStyle::small()
-                                    .with_weight(FontWeight::Semibold)
-                                    .with_ellipsis(true),
-                            )
-                            .secondary(),
-                    )
-                    .grow(1.0),
-                    text_button("Show less", Msg::Collapse(app.clone())),
-                    text_button("Clear", Msg::ClearApp(app.clone())),
-                ])
-                .with_align(Align::Center)
-                .with_padding(Insets::xy(12.0, 0.0)),
-            )
+            Row::new(vec![
+                Node::label(
+                    Label::new(&newest.app_name)
+                        .with_style(
+                            TextStyle::small()
+                                .with_weight(FontWeight::Semibold)
+                                .with_ellipsis(true),
+                        )
+                        .secondary(),
+                )
+                .grow(1.0),
+                text_button("Show less", Msg::Collapse(app.clone())),
+                text_button("Clear", Msg::ClearApp(app.clone())),
+            ])
+            .with_align(Align::Center)
+            .with_padding(Insets::xy(12.0, 0.0))
+            .node()
             .key(format!("head-{app}")),
         ];
         rows.extend(
@@ -721,19 +722,18 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
                 centre_card(shell, notification, Msg::CardOpen(notification.id))
             }),
         );
-        return Node::column(Column::new(rows).with_gap(6.0)).fill_width();
+        return Column::new(rows).with_gap(6.0).node().fill_width();
     }
     let more = group.len() - 1;
-    Node::column(
-        Column::new(vec![
-            notification_stack(centre_card(shell, newest, Msg::Expand(app.clone())), more),
-            Node::label(
-                caption(format!("{more} more from {}", newest.app_name)).align(TextAlign::Center),
-            )
-            .fill_width(),
-        ])
-        .with_gap(2.0),
-    )
+    Column::new(vec![
+        notification_stack(centre_card(shell, newest, Msg::Expand(app.clone())), more),
+        Node::label(
+            caption(format!("{more} more from {}", newest.app_name)).align(TextAlign::Center),
+        )
+        .fill_width(),
+    ])
+    .with_gap(2.0)
+    .node()
     .fill_width()
     .key(format!("stack-{app}"))
 }
@@ -742,22 +742,21 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
 /// all pills, and the grouped list (or the empty state).
 pub fn centre_view(shell: &Shell) -> Node<Msg> {
     let state = &shell.notifications;
-    let header = Node::column(
-        Column::new(vec![
-            Node::label(
-                Label::new(&shell.status.clock)
-                    .with_style(TextStyle::clock().with_tabular(true).with_line_height(1.0)),
-            ),
-            Node::label(
-                Label::new(&state.date)
-                    .with_style(TextStyle::body().with_weight(FontWeight::Medium))
-                    .secondary(),
-            ),
-        ])
-        .with_gap(2.0)
-        .with_align(Align::Center)
-        .with_padding(Insets::new(4.0, 0.0, 6.0, 0.0)),
-    )
+    let header = Column::new(vec![
+        Node::label(
+            Label::new(&shell.status.clock)
+                .with_style(TextStyle::clock().with_tabular(true).with_line_height(1.0)),
+        ),
+        Node::label(
+            Label::new(&state.date)
+                .with_style(TextStyle::body().with_weight(FontWeight::Medium))
+                .secondary(),
+        ),
+    ])
+    .with_gap(2.0)
+    .with_align(Align::Center)
+    .with_padding(Insets::new(4.0, 0.0, 6.0, 0.0))
+    .node()
     .fill_width();
     let mut bar = vec![pill_button(
         Some(IconName::Moon),
@@ -768,13 +767,12 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
     if !state.list.is_empty() {
         bar.push(pill_button(None, "Clear all", false, Msg::ClearAll));
     }
-    let bar = Node::row(
-        Row::new(bar)
-            .with_align(Align::Center)
-            .with_justify(Justify::SpaceBetween)
-            .with_padding(Insets::xy(4.0, 0.0)),
-    )
-    .fill_width();
+    let bar = Row::new(bar)
+        .with_align(Align::Center)
+        .with_justify(Justify::SpaceBetween)
+        .with_padding(Insets::xy(4.0, 0.0))
+        .node()
+        .fill_width();
     let list = if state.list.is_empty() {
         empty_state(IconName::Bell, "No notifications")
     } else {
@@ -783,12 +781,11 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
             .iter()
             .map(|group| group_view(shell, group))
             .collect();
-        Node::column(
-            Column::new(groups)
-                .with_gap(10.0)
-                .with_padding(Insets::new(0.0, 0.0, 4.0, 0.0)),
-        )
-        .fill_width()
+        Column::new(groups)
+            .with_gap(10.0)
+            .with_padding(Insets::new(0.0, 0.0, 4.0, 0.0))
+            .node()
+            .fill_width()
     };
     let reserve = if shell.compact() {
         COMPACT_CENTRE_RESERVE
@@ -800,25 +797,24 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
         .key("list");
     list.layout.max_height =
         Some((shell.output.1 as f32 - reserve - CENTRE_HEADER - 40.0).max(120.0));
-    let tabs = Node::row(
-        Row::new(vec![
-            pill_button(
-                Some(IconName::Bell),
-                "Notifications",
-                state.tab == CentreTab::Notifications,
-                Msg::CentreTab(CentreTab::Notifications),
-            ),
-            pill_button(
-                Some(IconName::Calendar),
-                "Today",
-                state.tab == CentreTab::Today,
-                Msg::CentreTab(CentreTab::Today),
-            ),
-        ])
-        .with_gap(6.0)
-        .with_align(Align::Center)
-        .with_justify(Justify::Center),
-    )
+    let tabs = Row::new(vec![
+        pill_button(
+            Some(IconName::Bell),
+            "Notifications",
+            state.tab == CentreTab::Notifications,
+            Msg::CentreTab(CentreTab::Notifications),
+        ),
+        pill_button(
+            Some(IconName::Calendar),
+            "Today",
+            state.tab == CentreTab::Today,
+            Msg::CentreTab(CentreTab::Today),
+        ),
+    ])
+    .with_gap(6.0)
+    .with_align(Align::Center)
+    .with_justify(Justify::Center)
+    .node()
     .fill_width();
     let mut rows = vec![header, tabs];
     if state.tab == CentreTab::Today {
@@ -835,7 +831,7 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
         rows.push(list);
     }
     let panel = Node::panel_box(
-        PanelBox::new(Node::column(Column::new(rows).with_gap(12.0)))
+        PanelBox::new(Column::new(rows).with_gap(12.0).node())
             .with_radii(Radii::uniform(26.0))
             .with_padding(Insets::new(18.0, 14.0, 14.0, 14.0))
             .with_glass(WidgetGlass::Glass { floating: true }),

@@ -140,6 +140,12 @@ impl<Msg> Row<Msg> {
         }
     }
 
+    /// The configured row as a node. A row with default props is
+    /// `Node::row(children)`.
+    pub fn node(self) -> Node<Msg> {
+        Node::container(ContainerKind::Row(self.props), self.children)
+    }
+
     pub fn with_gap(mut self, gap: f32) -> Self {
         self.props.gap = gap.max(0.0);
         self
@@ -181,6 +187,12 @@ impl<Msg> Column<Msg> {
             props: ColumnProps::default(),
             children,
         }
+    }
+
+    /// The configured column as a node. A column with default props is
+    /// `Node::column(children)`.
+    pub fn node(self) -> Node<Msg> {
+        Node::container(ContainerKind::Column(self.props), self.children)
     }
 
     pub fn with_gap(mut self, gap: f32) -> Self {
@@ -1775,54 +1787,50 @@ mod tests {
         let theme = Theme::default();
         let mut tree: Tree<()> = Tree::new();
 
-        let root = Node::column(
-            Column::new(vec![
-                Node::row(
-                    Row::new(vec![
-                        Node::button(Button::new("Left")).key("left"),
-                        Node::panel_box(PanelBox::new(Node::label(Label::new("Mid"))))
-                            .grow(1.0)
-                            .key("spacer"),
-                        Node::button(Button::new("Right")).key("right"),
-                    ])
-                    .with_gap(10.0),
-                )
-                .key("header"),
-                Node::grid(
-                    Grid::auto_fill(
-                        120.0,
-                        vec![
-                            Node::button(Button::new("G1")).key("g1"),
-                            Node::button(Button::new("G2")).key("g2"),
-                            Node::button(Button::new("G3")).key("g3"),
-                        ],
-                    )
-                    .with_gap(10.0),
-                )
-                .key("grid"),
-                Node::scroll(Scroll::vertical(Node::column(Column::new(
-                    (0..10)
-                        .map(|i| {
-                            Node::button(Button::new(format!("Item {i}"))).key(format!("i{i}"))
-                        })
-                        .collect(),
-                ))))
-                .height_px(100.0)
-                .key("scroll"),
-                Node::stack(
-                    Stack::new(vec![
-                        Node::panel_box(PanelBox::new(Node::label(Label::new("Base"))))
-                            .width_px(100.0)
-                            .height_px(40.0),
-                        Node::label(Label::new("Top")).key("top"),
-                    ])
-                    .with_align(Align::Center, Align::Center),
-                )
-                .key("stack"),
+        let root = Column::new(vec![
+            Row::new(vec![
+                Node::button(Button::new("Left")).key("left"),
+                Node::panel_box(PanelBox::new(Node::label(Label::new("Mid"))))
+                    .grow(1.0)
+                    .key("spacer"),
+                Node::button(Button::new("Right")).key("right"),
             ])
-            .with_padding(Insets::all(10.0))
-            .with_gap(10.0),
-        );
+            .with_gap(10.0)
+            .node()
+            .key("header"),
+            Node::grid(
+                Grid::auto_fill(
+                    120.0,
+                    vec![
+                        Node::button(Button::new("G1")).key("g1"),
+                        Node::button(Button::new("G2")).key("g2"),
+                        Node::button(Button::new("G3")).key("g3"),
+                    ],
+                )
+                .with_gap(10.0),
+            )
+            .key("grid"),
+            Node::scroll(Scroll::vertical(Node::column(
+                (0..10)
+                    .map(|i| Node::button(Button::new(format!("Item {i}"))).key(format!("i{i}")))
+                    .collect(),
+            )))
+            .height_px(100.0)
+            .key("scroll"),
+            Node::stack(
+                Stack::new(vec![
+                    Node::panel_box(PanelBox::new(Node::label(Label::new("Base"))))
+                        .width_px(100.0)
+                        .height_px(40.0),
+                    Node::label(Label::new("Top")).key("top"),
+                ])
+                .with_align(Align::Center, Align::Center),
+            )
+            .key("stack"),
+        ])
+        .with_padding(Insets::all(10.0))
+        .with_gap(10.0)
+        .node();
 
         tree.reconcile(root);
         layout_tree(
@@ -1920,7 +1928,7 @@ mod tests {
         let theme = Theme::default();
         let mut tree: Tree<u32> = Tree::new();
         tree.reconcile(
-            Node::scroll(Scroll::vertical(Node::column(Column::new(
+            Node::scroll(Scroll::vertical(Node::column(
                 (0..12)
                     .map(|i| {
                         Node::button(Button::new(format!("Item {i}")))
@@ -1930,7 +1938,7 @@ mod tests {
                             .key(format!("item-{i}"))
                     })
                     .collect(),
-            ))))
+            )))
             .height_px(100.0)
             .on_scroll_position(|y| y as u32 + 1000)
             .key("scroll"),
@@ -1994,7 +2002,7 @@ mod tests {
         let mut tree: Tree<()> = Tree::new();
         let make_root = |offset: f32| {
             Node::scroll(
-                Scroll::vertical(Node::column(Column::new(
+                Scroll::vertical(Node::column(
                     (0..12)
                         .map(|i| {
                             Node::button(Button::new(format!("Item {i}")))
@@ -2002,7 +2010,7 @@ mod tests {
                                 .key(format!("item-{i}"))
                         })
                         .collect(),
-                )))
+                ))
                 .with_offset(offset),
             )
             .height_px(100.0)
@@ -2064,7 +2072,7 @@ mod tests {
         )
         .width_px(60.0)
         .height_px(32.0);
-        tree.reconcile(Node::column(Column::new(vec![card])));
+        tree.reconcile(Node::column(vec![card]));
         layout_tree(
             &mut tree,
             Size::new(200.0, 60.0),

@@ -69,7 +69,10 @@ pub fn candidates(list: &Candidates) -> Node<Msg> {
             Label::new(text.clone()).with_style(candidate_style()),
         ));
         cells.push(cell(
-            Node::row(Row::new(parts).with_gap(GAP).with_align(Align::Center)),
+            Row::new(parts)
+                .with_gap(GAP)
+                .with_align(Align::Center)
+                .node(),
             list.selected == Some(index),
             Msg::Candidate(index),
         ));
@@ -90,11 +93,14 @@ pub fn candidates(list: &Candidates) -> Node<Msg> {
         ));
     }
     if !cells.is_empty() {
-        rows.push(Node::row(
-            Row::new(cells).with_gap(2.0).with_align(Align::Center),
-        ));
+        rows.push(
+            Row::new(cells)
+                .with_gap(2.0)
+                .with_align(Align::Center)
+                .node(),
+        );
     }
-    card(Node::column(Column::new(rows).with_gap(2.0)))
+    card(Column::new(rows).with_gap(2.0).node())
 }
 
 /// The candidate strip's logical size, from text widths `measure` gives.
@@ -322,27 +328,26 @@ impl Picker {
             SearchField::new(self.query.clone(), "Search emoji and symbols").focused(true),
         )
         .fill_width();
-        let tabs = Node::row(
-            Row::new(
-                self.tabs()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (icon, _))| {
-                        Node::panel_box(
-                            PanelBox::new(Node::label(
-                                Label::new(icon).with_style(TextStyle::body().with_size(15.0)),
-                            ))
-                            .pressable(PressStyle::Selection)
-                            .selected(!searching && index == self.tab)
-                            .with_radii(Radii::uniform(8.0))
-                            .with_padding(Insets::all(5.0)),
-                        )
-                        .on_click(Msg::Tab(index))
-                    })
-                    .collect(),
-            )
-            .with_gap(1.0),
-        );
+        let tabs = Row::new(
+            self.tabs()
+                .into_iter()
+                .enumerate()
+                .map(|(index, (icon, _))| {
+                    Node::panel_box(
+                        PanelBox::new(Node::label(
+                            Label::new(icon).with_style(TextStyle::body().with_size(15.0)),
+                        ))
+                        .pressable(PressStyle::Selection)
+                        .selected(!searching && index == self.tab)
+                        .with_radii(Radii::uniform(8.0))
+                        .with_padding(Insets::all(5.0)),
+                    )
+                    .on_click(Msg::Tab(index))
+                })
+                .collect(),
+        )
+        .with_gap(1.0)
+        .node();
         let start = self.first_row * COLUMNS;
         let end = (start + COLUMNS * ROWS).min(self.shown.len());
         let cells: Vec<Node<Msg>> = (start..end)
@@ -389,7 +394,7 @@ impl Picker {
             (false, false) => format!("{heading} · {title}"),
             (false, true) => format!("{title} · Enter copies"),
         };
-        card(Node::column(
+        card(
             Column::new(vec![
                 search,
                 tabs,
@@ -402,8 +407,9 @@ impl Picker {
                 .fill_width(),
                 body,
             ])
-            .with_gap(6.0),
-        ))
+            .with_gap(6.0)
+            .node(),
+        )
     }
 }
 

@@ -432,28 +432,28 @@ impl App for IdleTestApp {
 
     fn view(&self, _cx: &mut ViewCx<'_, Self::Msg>) -> Node<Self::Msg> {
         Node::panel_box(
-            PanelBox::new(Node::column(
+            PanelBox::new(
                 Column::new(vec![
                     Node::label(
                         Label::new("Crystal UI Idle Verification").with_style(TextStyle::title()),
                     ),
-                    Node::row(
-                        Row::new(vec![
-                            Node::icon(Icon::new(IconName::ShieldHalved)),
-                            Node::button(
-                                Button::new("Confirm")
-                                    .primary()
-                                    .on_click(TestMsg::Activated),
-                            ),
-                            Node::icon_button(IconButton::new(IconName::Gear, "Settings")),
-                            Node::chip(Chip::new("Zero Idle").selected(true)),
-                        ])
-                        .with_gap(8.0),
-                    ),
+                    Row::new(vec![
+                        Node::icon(Icon::new(IconName::ShieldHalved)),
+                        Node::button(
+                            Button::new("Confirm")
+                                .primary()
+                                .on_click(TestMsg::Activated),
+                        ),
+                        Node::icon_button(IconButton::new(IconName::Gear, "Settings")),
+                        Node::chip(Chip::new("Zero Idle").selected(true)),
+                    ])
+                    .with_gap(8.0)
+                    .node(),
                     Node::divider(Divider::horizontal()),
                 ])
-                .with_gap(12.0),
-            ))
+                .with_gap(12.0)
+                .node(),
+            )
             .with_padding(Insets::all(16.0))
             .with_radii(Radii::uniform(18.0))
             .with_glass(WidgetGlass::WindowFrame),
@@ -465,13 +465,14 @@ impl App for IdleTestApp {
             self.view(cx)
         } else {
             Node::panel_box(
-                PanelBox::new(Node::row(
+                PanelBox::new(
                     Row::new(vec![
                         Node::icon(Icon::new(IconName::Bell)),
                         Node::label(Label::new("Floating Panel").with_style(TextStyle::caption())),
                     ])
-                    .with_gap(8.0),
-                ))
+                    .with_gap(8.0)
+                    .node(),
+                )
                 .with_padding(Insets::all(10.0))
                 .with_radii(Radii::uniform(16.0))
                 .with_glass(WidgetGlass::Glass { floating: true }),

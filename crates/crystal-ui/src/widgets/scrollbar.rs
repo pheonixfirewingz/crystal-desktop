@@ -355,13 +355,11 @@ mod tests {
     }
 
     fn build_scene(seq: u64) -> Node<Msg> {
-        let behind = Node::panel_box(crate::layout::PanelBox::new(Node::row(
-            crate::layout::Row::new(Vec::new()),
-        )))
-        .fill_width()
-        .fill_height()
-        .on_click(Msg::BehindClick)
-        .key("behind");
+        let behind = Node::panel_box(crate::layout::PanelBox::new(Node::row(Vec::new())))
+            .fill_width()
+            .fill_height()
+            .on_click(Msg::BehindClick)
+            .key("behind");
         let sb = Node::scrollbar(
             Scrollbar::vertical(50.0, 100.0, 500.0)
                 .activity(seq)
