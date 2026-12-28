@@ -3561,7 +3561,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .unwrap();
     let failed = client.receive().unwrap();
     assert_eq!((failed.sender_id, failed.opcode), (10, 1));
-    // A y-inverted buffer cannot be drawn: `create_immed` marks it failed
+    // An interlaced buffer cannot be drawn: `create_immed` marks it failed
     // rather than ending the client, and the buffer stays destroyable.
     client.send(4, 1, Arguments::new().new_id(20)).unwrap();
     plane(&mut client, 20, 0);
@@ -3569,7 +3569,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .send(
             20,
             3,
-            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(1),
+            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(2),
         )
         .unwrap();
     let failed = client.receive().unwrap();
@@ -3577,6 +3577,14 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     client.send(21, 0, Arguments::new()).unwrap();
     let deleted = client.receive().unwrap();
     assert_eq!((deleted.sender_id, deleted.opcode), (1, 1));
+    // A y-inverted one is created, and drawn flipped.
+    client.send(4, 1, Arguments::new().new_id(22)).unwrap();
+    plane(&mut client, 22, 0);
+    client
+        .send(22, 2, Arguments::new().int(4).int(4).uint(argb).uint(1))
+        .unwrap();
+    let created = client.receive().unwrap();
+    assert_eq!((created.sender_id, created.opcode), (22, 0));
     {
         let surfaces = server.surfaces.locked();
         let surface = &surfaces[0];

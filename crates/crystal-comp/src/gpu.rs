@@ -1274,7 +1274,7 @@ impl GpuPainter {
             self.draw_window_image(
                 rect,
                 (image, content),
-                layer.argb,
+                (layer.argb, buffer.y_inverted),
                 buffer_limit,
                 offset,
                 radius,
@@ -1296,7 +1296,7 @@ impl GpuPainter {
         self.draw_window_image(
             rect,
             (&surface.image, surface.content),
-            layer.argb,
+            (layer.argb, false),
             buffer_limit,
             (0, 0),
             radius,
@@ -1316,7 +1316,7 @@ impl GpuPainter {
         &mut self,
         rect: Rect,
         (image, content): (&Image, u64),
-        argb: bool,
+        (argb, y_inverted): (bool, bool),
         buffer: (u32, u32),
         offset: (u32, u32),
         radius: u32,
@@ -1341,6 +1341,9 @@ impl GpuPainter {
         if alpha_multiplier != u32::MAX {
             flags |= 32;
             push.params[3] = (f64::from(alpha_multiplier) / f64::from(u32::MAX)) as f32;
+        }
+        if y_inverted {
+            flags |= 64;
         }
         push.radii = [0.0, 0.0, radius, radius];
         push.color = color4(fallback);
@@ -1471,6 +1474,9 @@ impl GpuPainter {
         if radius > 0.0 {
             flags |= 8;
         }
+        if card.buffer.y_inverted {
+            flags |= 64;
+        }
         if let Some(color) = card.color.filter(|color| !color.is_srgb()) {
             flags |= 16;
             self.set_surface_color(&mut push, color);
@@ -1555,7 +1561,12 @@ impl GpuPainter {
                 };
                 if let Some(image) = &import.image {
                     let content = mix(content, mask_content);
-                    self.draw(Pipe::Glass, &[blurred, image], push, content);
+                    let mut push = *push;
+                    if import.buffer.y_inverted {
+                        // The alpha mask of a bottom-first buffer.
+                        push.params[0] = 2.0;
+                    }
+                    self.draw(Pipe::Glass, &[blurred, image], &push, content);
                 }
                 self.imports.insert(buffer, import);
             }
@@ -2298,6 +2309,95 @@ mod tests {
             assert!(far < 0.005, "frame {frame}: {:.2}% far", far * 100.0);
         }
         assert_eq!(gpu_backend.gpu.imports.len(), 1);
+    }
+
+    /// A y-inverted dma-buf holds its rows bottom first and is drawn
+    /// upright, like the same pixels through SHM.
+    #[test]
+    fn y_inverted_dmabufs_draw_upright() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let Some(&modifier) = device.scanout_modifiers(Format::Argb8888).first() else {
+            eprintln!("skipping: no shareable layout");
+            return;
+        };
+        let (w, h) = (320, 240);
+        let window = Rect {
+            x: 40,
+            y: 50,
+            width: 200,
+            height: 120,
+        };
+        let (client_image, dmabuf) = device
+            .create_scanout(window.width, window.height, Format::Argb8888, modifier)
+            .unwrap();
+        let upright: Vec<u32> = (0..window.width * window.height)
+            .map(|i| {
+                let (x, y) = (i % window.width, i / window.width);
+                0xff00_0000 | (x & 255) << 16 | ((y * 2) & 255) << 8 | 0x40
+            })
+            .collect();
+        let bottom_first: Vec<u32> = upright
+            .chunks_exact(window.width as usize)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        let mut frame = device.begin_frame().unwrap();
+        frame
+            .upload(
+                &client_image,
+                0,
+                0,
+                window.width,
+                window.height,
+                &bottom_first,
+                window.width as usize,
+            )
+            .unwrap();
+        if let Some(fence) = frame.submit().unwrap() {
+            let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
+            crystal_sys::poll::wait(&mut fds, None).unwrap();
+        }
+        let buffer = Arc::new(ClientBuffer::new(dmabuf).y_inverted(true));
+        let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+        gpu.add_offscreen_target().unwrap();
+        let mut gpu_backend = OffscreenBackend::new(gpu);
+        let mut software_backend = HeadlessBackend::new(w, h).unwrap();
+        let mut on_gpu = DesktopState::new(w, h);
+        let mut on_cpu = DesktopState::new(w, h);
+        let wallpaper = layer(
+            1,
+            LayerKind::Wallpaper,
+            Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            vec![0xff20_3040; (w * h) as usize],
+            false,
+            vec![],
+        );
+        let shm = layer(4, LayerKind::Application, window, upright, true, vec![]);
+        let mut shared = shm.clone();
+        shared.pixels = Arc::from([]);
+        shared.dmabuf = Some(Arc::clone(&buffer));
+        on_cpu.set_layers(vec![wallpaper.clone(), shm]);
+        on_gpu.set_layers(vec![wallpaper, shared]);
+        on_cpu.render(&mut software_backend).unwrap();
+        on_gpu.render(&mut gpu_backend).unwrap();
+        let (mean, far, _) = compare(
+            software_backend.framebuffer(),
+            &gpu_backend.gpu.read_target(0).unwrap(),
+        );
+        assert!(mean < 1.0, "mean difference {mean}");
+        assert!(far < 0.005, "{:.2}% far", far * 100.0);
     }
 
     /// A dma-buf window shown in the switcher or overview is sampled live on

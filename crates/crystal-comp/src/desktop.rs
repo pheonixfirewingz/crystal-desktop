@@ -465,6 +465,9 @@ impl SurfaceLayer {
 #[derive(Debug)]
 pub struct ClientBuffer {
     pub dmabuf: crystal_sys::gpu::Dmabuf,
+    /// `zwp_linux_buffer_params_v1.flags.y_invert`: the first row is the
+    /// bottom one. Drawn flipped; never scanned out.
+    pub y_inverted: bool,
     /// Optional explicit-sync acquire fence (`wp_linux_drm_syncobj_surface_v1`)
     /// exported as a `sync_file` on commit for the GPU renderer to wait on.
     acquire_fence: std::sync::Mutex<Option<crystal_sys::fd::OwnedFd>>,
@@ -474,8 +477,16 @@ impl ClientBuffer {
     pub fn new(dmabuf: crystal_sys::gpu::Dmabuf) -> Self {
         Self {
             dmabuf,
+            y_inverted: false,
             acquire_fence: std::sync::Mutex::new(None),
         }
+    }
+
+    /// A buffer whose first row is the bottom one.
+    #[must_use]
+    pub fn y_inverted(mut self, inverted: bool) -> Self {
+        self.y_inverted = inverted;
+        self
     }
 
     pub fn set_acquire_fence(&self, fence: Option<crystal_sys::fd::OwnedFd>) {
@@ -1876,7 +1887,7 @@ impl DesktopState {
         {
             return None;
         }
-        let buffer = top.dmabuf.as_ref()?;
+        let buffer = top.dmabuf.as_ref().filter(|buffer| !buffer.y_inverted)?;
         (buffer.dmabuf.width == w && buffer.dmabuf.height == h).then(|| Arc::clone(buffer))
     }
 
