@@ -114,6 +114,36 @@ const OPAL_ONLY_PACKAGES: &[(&str, &str)] = &[
 /// The one workspace crate allowed [`OPAL_ONLY_PACKAGES`].
 const OPAL_CRATE: &str = "crystal-opal";
 
+/// Registry packages only `crystal-sys`, Crystal's boundary to external
+/// code, may depend on: the RustCrypto crates behind the keyring's
+/// encrypted transfer session (`crystal_sys::secret_session`), with every
+/// package they pull in. Other crates reach them only through crystal-sys's
+/// own API, so the audit checks dependency edges: no package but crystal-sys
+/// and these may depend on one. `libc` and `version_check` are Opal's too;
+/// Opal's packages may depend on those two.
+const SYS_ONLY_PACKAGES: &[(&str, &str)] = &[
+    ("aes", "0.8.4"),
+    ("block-buffer", "0.10.4"),
+    ("block-padding", "0.3.3"),
+    ("cbc", "0.1.2"),
+    ("cipher", "0.4.4"),
+    ("cpufeatures", "0.2.17"),
+    ("crypto-bigint", "0.5.5"),
+    ("crypto-common", "0.1.7"),
+    ("digest", "0.10.7"),
+    ("generic-array", "0.14.7"),
+    ("hkdf", "0.12.4"),
+    ("hmac", "0.12.1"),
+    ("inout", "0.1.4"),
+    ("libc", "0.2.191"),
+    ("sha2", "0.10.9"),
+    ("subtle", "2.6.1"),
+    ("typenum", "1.20.1"),
+    ("version_check", "0.9.5"),
+];
+/// The one workspace crate allowed [`SYS_ONLY_PACKAGES`].
+const SYS_CRATE: &str = "crystal-sys";
+
 struct Case {
     name: &'static str,
     arguments: &'static [&'static str],
@@ -749,7 +779,8 @@ fn workspace_members(root: &Path) -> io::Result<std::collections::BTreeSet<Strin
 
 /// Checks `lock` (a `Cargo.lock`): every package is a workspace member
 /// (no source) or comes from crates.io, the crates.io set is exactly the
-/// allowlist, and only Opal reaches the Opal-only packages. A git source,
+/// allowlist, only Opal reaches the Opal-only packages, and only
+/// crystal-sys depends on the crystal-sys-only ones. A git source,
 /// another registry, or a path package that is not a workspace member (a
 /// vendored crate) fails.
 fn audit_cargo_lock(lock: &str, members: &std::collections::BTreeSet<String>) -> io::Result<()> {
@@ -822,10 +853,13 @@ fn audit_cargo_lock(lock: &str, members: &std::collections::BTreeSet<String>) ->
         .map(|pkg| (pkg.name.as_str(), pkg.version.as_str()))
         .collect();
     let shared: BTreeSet<(&str, &str)> = ALLOWED_REGISTRY_PACKAGES.iter().copied().collect();
+    let opal_only: BTreeSet<(&str, &str)> = OPAL_ONLY_PACKAGES.iter().copied().collect();
+    let sys_only: BTreeSet<(&str, &str)> = SYS_ONLY_PACKAGES.iter().copied().collect();
     let expected: BTreeSet<(&str, &str)> = shared
         .iter()
+        .chain(&opal_only)
+        .chain(&sys_only)
         .copied()
-        .chain(OPAL_ONLY_PACKAGES.iter().copied())
         .collect();
     if actual != expected {
         let added = actual.difference(&expected).copied().collect::<Vec<_>>();
@@ -852,6 +886,34 @@ fn audit_cargo_lock(lock: &str, members: &std::collections::BTreeSet<String>) ->
             None => candidates.first().copied(),
         }
     };
+    // crystal-sys-only packages: every crate reaches them through
+    // crystal-sys, so check who depends on them directly.
+    let owns = |pkg: &LockPackage, crate_name: &str, list: &BTreeSet<(&str, &str)>| {
+        if pkg.registry {
+            list.contains(&(pkg.name.as_str(), pkg.version.as_str()))
+        } else {
+            pkg.name == crate_name
+        }
+    };
+    for pkg in &packages {
+        for dependency in &pkg.dependencies {
+            let target = resolve(dependency)
+                .ok_or_else(|| invalid(format!("Cargo.lock names unknown {dependency}")))?;
+            let target_pkg = &packages[target];
+            let target_key = (target_pkg.name.as_str(), target_pkg.version.as_str());
+            if !target_pkg.registry || !sys_only.contains(&target_key) {
+                continue;
+            }
+            let allowed = owns(pkg, SYS_CRATE, &sys_only)
+                || (opal_only.contains(&target_key) && owns(pkg, OPAL_CRATE, &opal_only));
+            if !allowed {
+                return Err(invalid(format!(
+                    "{} depends on crystal-sys-only package {} {}",
+                    pkg.name, target_pkg.name, target_pkg.version
+                )));
+            }
+        }
+    }
     let mut stack: Vec<usize> = packages
         .iter()
         .enumerate()
@@ -870,8 +932,10 @@ fn audit_cargo_lock(lock: &str, members: &std::collections::BTreeSet<String>) ->
                     packages[index].name
                 )));
             }
+            let target_key = (target_pkg.name.as_str(), target_pkg.version.as_str());
             if target_pkg.registry
-                && !shared.contains(&(target_pkg.name.as_str(), target_pkg.version.as_str()))
+                && !shared.contains(&target_key)
+                && !sys_only.contains(&target_key)
             {
                 return Err(invalid(format!(
                     "{} reaches Opal-only package {} {}",
@@ -983,6 +1047,58 @@ mod tests {
             .to_string();
         assert!(
             error.contains("crystal-beryl reaches Opal-only package resvg"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn only_crystal_sys_depends_on_its_crypto_packages() {
+        let lock = fs::read_to_string(root().join("Cargo.lock")).unwrap();
+        let members = members();
+        let shared: std::collections::BTreeSet<_> = ALLOWED_REGISTRY_PACKAGES.iter().collect();
+        assert!(
+            SYS_ONLY_PACKAGES.iter().all(|pkg| !shared.contains(pkg)),
+            "a shared package needs no exception"
+        );
+        let add_dependency = |lock: &str, package: &str, dependency: &str| {
+            let header = format!("name = \"{package}\"\nversion = ");
+            let start = lock.find(&header).unwrap();
+            let list = start + lock[start..].find("dependencies = [\n").unwrap();
+            let at = list + "dependencies = [\n".len();
+            format!("{} \"{dependency}\",\n{}", &lock[..at], &lock[at..])
+        };
+        // A workspace crate naming a crypto crate itself.
+        let direct = add_dependency(&lock, "xdg-desktop-portal-crystal", "sha2");
+        let error = audit_cargo_lock(&direct, &members).unwrap_err().to_string();
+        assert!(
+            error.contains("xdg-desktop-portal-crystal depends on crystal-sys-only package sha2"),
+            "{error}"
+        );
+        // Opal, too: its exception covers only its own formats.
+        let opal = add_dependency(&lock, "crystal-opal", "aes");
+        let error = audit_cargo_lock(&opal, &members).unwrap_err().to_string();
+        assert!(
+            error.contains("crystal-opal depends on crystal-sys-only package aes"),
+            "{error}"
+        );
+        // A shared package pulling one in.
+        let shared_edge = add_dependency(&lock, "flate2", "subtle");
+        let error = audit_cargo_lock(&shared_edge, &members)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("flate2 depends on crystal-sys-only package subtle"),
+            "{error}"
+        );
+        // The overlap with Opal stays open to Opal's packages, not others.
+        let opal_libc = add_dependency(&lock, "crystal-opal", "libc");
+        audit_cargo_lock(&opal_libc, &members).unwrap();
+        let beryl_libc = add_dependency(&lock, "crystal-beryl", "libc");
+        let error = audit_cargo_lock(&beryl_libc, &members)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("crystal-beryl depends on crystal-sys-only package libc"),
             "{error}"
         );
     }

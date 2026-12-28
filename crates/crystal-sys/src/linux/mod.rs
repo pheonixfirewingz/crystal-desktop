@@ -2866,6 +2866,7 @@ pub mod crash;
 pub mod power;
 pub mod rfkill;
 pub mod route;
+pub mod secret_session;
 pub mod session;
 pub mod speech;
 pub mod system;
