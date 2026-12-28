@@ -118,7 +118,7 @@ cabochon framing a landscape, with a glint), in `#a855f7`; its app ID is `crysta
   is ready (briefly two pictures in memory, to avoid a blank flash).
 - Copying encodes the PNG on its own short-lived thread.
 - Acceptance: the idle run opens Opal on a 1920×1080 picture; budget 20 MB
-  resident excluding window buffers (15.8 MB measured, 8.3 MB of it the
+  resident excluding window buffers in a release build (15.8 MB measured, 8.3 MB of it the
   picture).
 
 ## Integration

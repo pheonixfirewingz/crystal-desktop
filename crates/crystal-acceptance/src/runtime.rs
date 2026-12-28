@@ -46,6 +46,10 @@ fn check_memory_budgets(after: &BTreeMap<u32, Process>, failures: &mut Vec<Strin
             "compositor and shell RSS {desktop} exceeds {ceiling} bytes"
         ));
     }
+    // The app budgets are for release builds (spec, "Memory"): a debug
+    // build carries several MB more of its own code, so in debug they are
+    // only reported.
+    let enforce_app_budgets = !cfg!(debug_assertions);
     for (name, budget) in [
         ("crystal-onyx", 12),
         ("crystal-lattice", 16),
@@ -58,7 +62,13 @@ fn check_memory_budgets(after: &BTreeMap<u32, Process>, failures: &mut Vec<Strin
         for (pid, process) in after.iter().filter(|(_, process)| process.name == name) {
             found = true;
             let rss = process.rss.saturating_sub(window_rss(*pid)?);
-            if rss > budget * MB {
+            if rss > budget * MB && !enforce_app_budgets {
+                println!(
+                    "{name} [{pid}] RSS excluding shared window buffers {rss} is over the \
+                     release budget of {} bytes (debug build, not enforced)",
+                    budget * MB
+                );
+            } else if rss > budget * MB {
                 failures.push(format!(
                     "{name} [{pid}] RSS excluding shared window buffers {rss} exceeds {} bytes",
                     budget * MB

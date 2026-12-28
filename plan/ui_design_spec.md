@@ -1652,6 +1652,12 @@ The gap between the estimate and the ceiling is headroom for real-world
 overhead (allocator slack, the shell's per-window state, transient blur
 scratch). Exceeding the ceiling is a bug, like an idle wakeup.
 
+Each app has its own budget, resident memory excluding its shared window
+buffers: Onyx 12 MB, Lattice 16 MB, Refract 12 MB, Beryl 10 MB, Opal
+20 MB. Budgets are for **release builds**: a debug build carries several
+MB more of its own code, so `crystal-acceptance` enforces the app budgets
+only when built with optimisations, and in debug just reports them.
+
 For scale, Windows XP's minimum was 128 MB of RAM for the entire system.
 
 ## Cursor
