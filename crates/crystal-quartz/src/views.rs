@@ -37,30 +37,30 @@ pub(crate) fn render(app: &Quartz, viewport_width: f32, compact: bool) -> Node<M
     if let Some(run_field) = &app.run_dialog {
         run_task_dialog(run_field, app.status_message.as_deref(), viewport_width)
     } else if narrow_shell {
-        Node::column(Column::new(vec![
+        Node::column(vec![
             top_bar(app, content_width),
             Node::divider(Divider::horizontal()),
             compact_tabs(app),
             Node::divider(Divider::horizontal()),
             page_content(app, content_width).grow(1.0),
             status_footer(app, content_width),
-        ]))
+        ])
         .fill_width()
         .fill_height()
         .glass(WidgetGlass::Page)
     } else {
-        Node::row(Row::new(vec![
+        Node::row(vec![
             sidebar(app, sidebar_width(viewport_width)),
-            Node::column(Column::new(vec![
+            Node::column(vec![
                 top_bar(app, content_width),
                 Node::divider(Divider::horizontal()),
                 page_content(app, content_width).grow(1.0),
                 status_footer(app, content_width),
-            ]))
+            ])
             .grow(1.0)
             .fill_height()
             .glass(WidgetGlass::Page),
-        ]))
+        ])
         .fill_width()
         .fill_height()
     }
@@ -85,59 +85,57 @@ fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
         })
         .collect();
 
-    let header = Node::row(
-        Row::new(vec![
-            Node::icon(
-                Icon::new(IconName::Microchip)
-                    .with_size(18.0)
-                    .with_box_size(24.0)
-                    .with_color(TEAL_ICON),
+    let header = Row::new(vec![
+        Node::icon(
+            Icon::new(IconName::Microchip)
+                .with_size(18.0)
+                .with_box_size(24.0)
+                .with_color(TEAL_ICON),
+        ),
+        Node::column(vec![
+            Node::label(
+                Label::new("Quartz").with_style(
+                    TextStyle::body()
+                        .with_size(15.0)
+                        .with_weight(FontWeight::Bold),
+                ),
             ),
-            Node::column(Column::new(vec![
-                Node::label(
-                    Label::new("Quartz").with_style(
-                        TextStyle::body()
-                            .with_size(15.0)
-                            .with_weight(FontWeight::Bold),
-                    ),
-                ),
-                Node::label(
-                    Label::new("Task Manager")
-                        .secondary()
-                        .with_style(TextStyle::caption()),
-                ),
-            ])),
-        ])
-        .with_gap(8.0)
-        .with_align(Align::Center),
-    )
+            Node::label(
+                Label::new("Task Manager")
+                    .secondary()
+                    .with_style(TextStyle::caption()),
+            ),
+        ]),
+    ])
+    .with_gap(8.0)
+    .with_align(Align::Center)
+    .node()
     .padding(Insets::new(12.0, 10.0, 10.0, 10.0));
 
     let crystal_note = Node::panel_box(
         PanelBox::new(
-            Node::column(
-                Column::new(vec![
-                    Node::label(
-                        Label::new("Quartz Oscillator")
-                            .with_style(
-                                TextStyle::note()
-                                    .with_weight(FontWeight::Semibold)
-                                    .with_ellipsis(true),
-                            )
-                            .with_color(TEAL_ICON),
-                    ),
-                    Node::label(
-                        Label::new(format!(
-                            "Up {} · {} procs",
-                            format_uptime(app.telemetry.summary.uptime_secs),
-                            app.telemetry.processes.len()
-                        ))
-                        .secondary()
-                        .with_style(TextStyle::caption().with_tabular(true).with_ellipsis(true)),
-                    ),
-                ])
-                .with_gap(2.0),
-            )
+            Column::new(vec![
+                Node::label(
+                    Label::new("Quartz Oscillator")
+                        .with_style(
+                            TextStyle::note()
+                                .with_weight(FontWeight::Semibold)
+                                .with_ellipsis(true),
+                        )
+                        .with_color(TEAL_ICON),
+                ),
+                Node::label(
+                    Label::new(format!(
+                        "Up {} · {} procs",
+                        format_uptime(app.telemetry.summary.uptime_secs),
+                        app.telemetry.processes.len()
+                    ))
+                    .secondary()
+                    .with_style(TextStyle::caption().with_tabular(true).with_ellipsis(true)),
+                ),
+            ])
+            .with_gap(2.0)
+            .node()
             .padding(Insets::all(10.0)),
         )
         .with_glass(WidgetGlass::Panel)
@@ -148,10 +146,12 @@ fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
     let mut content = vec![header];
     content.extend(nav_items);
 
-    let content = Node::column(Column::new(content).with_gap(3.0))
+    let content = Column::new(content)
+        .with_gap(3.0)
+        .node()
         .padding(Insets::xy(8.0, 4.0))
         .fill_width();
-    let footer = Node::column(Column::new(vec![crystal_note]))
+    let footer = Node::column(vec![crystal_note])
         .padding(Insets::all(8.0))
         .fill_width();
     sidebar_with_footer(content, Some(footer), width)
@@ -170,7 +170,10 @@ fn compact_tabs(app: &Quartz) -> Node<Msg> {
         })
         .collect();
     Node::scroll(Scroll::horizontal(
-        Node::row(Row::new(chips).with_gap(6.0).with_align(Align::Center))
+        Row::new(chips)
+            .with_gap(6.0)
+            .with_align(Align::Center)
+            .node()
             .padding(Insets::xy(10.0, 6.0)),
     ))
     .height_px(44.0)
@@ -240,7 +243,7 @@ fn top_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
         ));
     }
 
-    let mut row_items = vec![title, Node::row(Row::new(vec![])).grow(1.0)];
+    let mut row_items = vec![title, Node::row(vec![]).grow(1.0)];
     if matches!(
         app.page,
         Page::Processes | Page::Details | Page::Startup | Page::Services | Page::AppHistory
@@ -249,7 +252,10 @@ fn top_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
     }
     row_items.extend(actions);
 
-    Node::row(Row::new(row_items).with_gap(6.0).with_align(Align::Center))
+    Row::new(row_items)
+        .with_gap(6.0)
+        .with_align(Align::Center)
+        .node()
         .padding(Insets::xy(12.0, 8.0))
         .height_px(48.0)
         .fill_width()
@@ -323,13 +329,16 @@ fn status_footer(app: &Quartz, content_width: f32) -> Node<Msg> {
         ));
     }
 
-    Node::column(Column::new(vec![
+    Node::column(vec![
         Node::divider(Divider::horizontal()),
-        Node::row(Row::new(row_items).with_gap(12.0).with_align(Align::Center))
+        Row::new(row_items)
+            .with_gap(12.0)
+            .with_align(Align::Center)
+            .node()
             .padding(Insets::xy(14.0, 5.0))
             .height_px(28.0)
             .fill_width(),
-    ]))
+    ])
     .fill_width()
 }
 
@@ -461,17 +470,16 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         let banner = section_banner(&format!("{} ({count})", kind.label()));
         // The first section carries the button for the whole list.
         rows.push(if rows.is_empty() && !app.expanded_groups.is_empty() {
-            Node::row(
-                Row::new(vec![
-                    banner.grow(1.0),
-                    Node::button(
-                        Button::new("Collapse all")
-                            .ghost()
-                            .on_click(Msg::CollapseAllGroups),
-                    ),
-                ])
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                banner.grow(1.0),
+                Node::button(
+                    Button::new("Collapse all")
+                        .ghost()
+                        .on_click(Msg::CollapseAllGroups),
+                ),
+            ])
+            .with_align(Align::Center)
+            .node()
             .fill_width()
         } else {
             banner
@@ -493,19 +501,21 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
 
     let action_strip = selected_process_bar(app, content_width);
 
-    Node::column(Column::new(vec![
+    Node::column(vec![
         summary_strip,
         header,
         Node::divider(Divider::horizontal()),
         Node::scroll(Scroll::vertical(
-            Node::column(Column::new(rows).with_gap(2.0))
+            Column::new(rows)
+                .with_gap(2.0)
+                .node()
                 .padding(Insets::xy(10.0, 6.0))
                 .fill_width(),
         ))
         .grow(1.0)
         .fill_width(),
         action_strip,
-    ]))
+    ])
     .fill_width()
     .fill_height()
 }
@@ -513,32 +523,27 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
 fn summary_metric(label: &str, headline: String, detail: String, fraction: f32) -> Node<Msg> {
     Node::panel_box(
         PanelBox::new(
-            Node::column(
-                Column::new(vec![
-                    Node::row(
-                        Row::new(vec![
-                            Node::label(
-                                Label::new(label).secondary().with_style(TextStyle::note()),
-                            )
-                            .grow(1.0),
-                            Node::label(
-                                Label::new(headline)
-                                    .with_style(TextStyle::label().with_tabular(true)),
-                            ),
-                        ])
-                        .with_align(Align::Center),
-                    )
-                    .fill_width(),
-                    usage_bar(fraction.clamp(0.0, 1.0)),
+            Column::new(vec![
+                Row::new(vec![
+                    Node::label(Label::new(label).secondary().with_style(TextStyle::note()))
+                        .grow(1.0),
                     Node::label(
-                        Label::new(detail).secondary().with_style(
-                            TextStyle::caption().with_tabular(true).with_ellipsis(true),
-                        ),
-                    )
-                    .fill_width(),
+                        Label::new(headline).with_style(TextStyle::label().with_tabular(true)),
+                    ),
                 ])
-                .with_gap(4.0),
-            )
+                .with_align(Align::Center)
+                .node()
+                .fill_width(),
+                usage_bar(fraction.clamp(0.0, 1.0)),
+                Node::label(
+                    Label::new(detail)
+                        .secondary()
+                        .with_style(TextStyle::caption().with_tabular(true).with_ellipsis(true)),
+                )
+                .fill_width(),
+            ])
+            .with_gap(4.0)
+            .node()
             .padding(Insets::xy(10.0, 7.0)),
         )
         .with_glass(WidgetGlass::Panel)
@@ -668,7 +673,10 @@ fn table_header(
         ));
     }
 
-    Node::row(Row::new(cols).with_gap(6.0).with_align(Align::Center))
+    Row::new(cols)
+        .with_gap(6.0)
+        .with_align(Align::Center)
+        .node()
         .padding(Insets::xy(16.0, 4.0))
         .fill_width()
 }
@@ -708,7 +716,7 @@ fn process_group_row(
         .height_px(26.0)
         .on_click(Msg::ToggleGroup(g.name.clone()))
     } else {
-        Node::row(Row::new(vec![])).width_px(24.0)
+        Node::row(vec![]).width_px(24.0)
     };
 
     let leading = if g.app_key == "crystal" {
@@ -796,9 +804,12 @@ fn process_group_row(
     }
 
     let mut row = Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(cells).with_gap(6.0).with_align(Align::Center),
-        ))
+        PanelBox::new(
+            Row::new(cells)
+                .with_gap(6.0)
+                .with_align(Align::Center)
+                .node(),
+        )
         .pressable(if selected {
             PressStyle::Accent
         } else {
@@ -832,7 +843,7 @@ fn subprocess_row(
 
     let title = subprocess_label(p, group_name);
     let mut cells = vec![
-        Node::row(Row::new(vec![])).width_px(26.0),
+        Node::row(vec![]).width_px(26.0),
         Node::label(
             Label::new("└")
                 .with_color(fg2)
@@ -882,9 +893,12 @@ fn subprocess_row(
     }
 
     Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(cells).with_gap(6.0).with_align(Align::Center),
-        ))
+        PanelBox::new(
+            Row::new(cells)
+                .with_gap(6.0)
+                .with_align(Align::Center)
+                .node(),
+        )
         .pressable(if selected {
             PressStyle::Accent
         } else {
@@ -900,10 +914,10 @@ fn subprocess_row(
 
 fn selected_process_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
     let Some(pid) = app.selected_pid else {
-        return Node::column(Column::new(vec![]));
+        return Node::column(vec![]);
     };
     let Some(proc_row) = app.telemetry.processes.iter().find(|p| p.pid == pid) else {
-        return Node::column(Column::new(vec![]));
+        return Node::column(vec![]);
     };
     let is_stopped = proc_row.state == ProcessState::Stopped;
     let mut items = vec![
@@ -947,12 +961,15 @@ fn selected_process_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
         ));
     }
 
-    Node::column(Column::new(vec![
+    Node::column(vec![
         Node::divider(Divider::horizontal()),
-        Node::row(Row::new(items).with_gap(8.0).with_align(Align::Center))
+        Row::new(items)
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node()
             .padding(Insets::xy(14.0, 6.0))
             .fill_width(),
-    ]))
+    ])
     .fill_width()
 }
 
@@ -1083,14 +1100,13 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
 
     if content_width < 660.0 {
         Node::scroll(Scroll::vertical(
-            Node::column(
-                Column::new(vec![
-                    Node::grid(Grid::auto_fill(190.0, rail_items).with_gap(6.0)).fill_width(),
-                    Node::divider(Divider::horizontal()),
-                    detail,
-                ])
-                .with_gap(12.0),
-            )
+            Column::new(vec![
+                Node::grid(Grid::auto_fill(190.0, rail_items).with_gap(6.0)).fill_width(),
+                Node::divider(Divider::horizontal()),
+                detail,
+            ])
+            .with_gap(12.0)
+            .node()
             .padding(Insets::all(12.0))
             .fill_width(),
         ))
@@ -1098,9 +1114,11 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         .fill_height()
     } else {
         let rail_w = if content_width >= 820.0 { 244.0 } else { 216.0 };
-        Node::row(Row::new(vec![
+        Node::row(vec![
             Node::scroll(Scroll::vertical(
-                Node::column(Column::new(rail_items).with_gap(6.0))
+                Column::new(rail_items)
+                    .with_gap(6.0)
+                    .node()
                     .padding(Insets::all(10.0))
                     .fill_width(),
             ))
@@ -1112,7 +1130,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             ))
             .grow(1.0)
             .fill_height(),
-        ]))
+        ])
         .fill_width()
         .fill_height()
     }
@@ -1129,46 +1147,45 @@ fn perf_tile(
     let (fg, fg2) = selection_colors(selected);
     Node::panel_box(
         PanelBox::new(
-            Node::row(
-                Row::new(vec![
-                    graph.node().width_px(54.0).height_px(36.0),
-                    Node::column(
-                        Column::new(vec![
-                            Node::row(
-                                Row::new(vec![
-                                    Node::label(
-                                        Label::new(title).with_color(fg).with_style(
-                                            TextStyle::body()
-                                                .with_size(12.5)
-                                                .with_weight(FontWeight::Semibold)
-                                                .with_ellipsis(true),
-                                        ),
-                                    )
-                                    .grow(1.0),
-                                    Node::label(
-                                        Label::new(headline).with_color(fg).with_style(
-                                            TextStyle::small()
-                                                .with_weight(FontWeight::Semibold)
-                                                .with_tabular(true),
-                                        ),
-                                    ),
-                                ])
-                                .with_gap(4.0)
-                                .with_align(Align::Center),
-                            )
-                            .fill_width(),
-                            Node::label(Label::new(subtitle).with_color(fg2).with_style(
-                                TextStyle::caption().with_tabular(true).with_ellipsis(true),
-                            ))
-                            .fill_width(),
-                        ])
-                        .with_gap(2.0),
+            Row::new(vec![
+                graph.node().width_px(54.0).height_px(36.0),
+                Column::new(vec![
+                    Row::new(vec![
+                        Node::label(
+                            Label::new(title).with_color(fg).with_style(
+                                TextStyle::body()
+                                    .with_size(12.5)
+                                    .with_weight(FontWeight::Semibold)
+                                    .with_ellipsis(true),
+                            ),
+                        )
+                        .grow(1.0),
+                        Node::label(
+                            Label::new(headline).with_color(fg).with_style(
+                                TextStyle::small()
+                                    .with_weight(FontWeight::Semibold)
+                                    .with_tabular(true),
+                            ),
+                        ),
+                    ])
+                    .with_gap(4.0)
+                    .with_align(Align::Center)
+                    .node()
+                    .fill_width(),
+                    Node::label(
+                        Label::new(subtitle).with_color(fg2).with_style(
+                            TextStyle::caption().with_tabular(true).with_ellipsis(true),
+                        ),
                     )
-                    .grow(1.0),
+                    .fill_width(),
                 ])
-                .with_gap(8.0)
-                .with_align(Align::Center),
-            )
+                .with_gap(2.0)
+                .node()
+                .grow(1.0),
+            ])
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
         )
         .pressable(if selected {
@@ -1185,31 +1202,30 @@ fn perf_tile(
 
 fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
     let t = &app.telemetry;
-    let header = Node::row(
-        Row::new(vec![
-            Node::column(Column::new(vec![
-                Node::label(Label::new("CPU").with_style(TextStyle::heading())),
-                Node::label(
-                    Label::new(&t.summary.cpu_model)
-                        .secondary()
-                        .with_style(TextStyle::body().with_size(12.5).with_ellipsis(true)),
-                ),
-            ]))
-            .grow(1.0),
-            Node::chip(
-                Chip::new(if app.logical_processors {
-                    "Overall"
-                } else {
-                    "Logical CPUs"
-                })
-                .with_icon(IconName::TableCellsLarge)
-                .selected(app.logical_processors)
-                .on_click(Msg::ToggleLogicalProcessors),
+    let header = Row::new(vec![
+        Node::column(vec![
+            Node::label(Label::new("CPU").with_style(TextStyle::heading())),
+            Node::label(
+                Label::new(&t.summary.cpu_model)
+                    .secondary()
+                    .with_style(TextStyle::body().with_size(12.5).with_ellipsis(true)),
             ),
         ])
-        .with_align(Align::Center)
-        .with_gap(10.0),
-    )
+        .grow(1.0),
+        Node::chip(
+            Chip::new(if app.logical_processors {
+                "Overall"
+            } else {
+                "Logical CPUs"
+            })
+            .with_icon(IconName::TableCellsLarge)
+            .selected(app.logical_processors)
+            .on_click(Msg::ToggleLogicalProcessors),
+        ),
+    ])
+    .with_align(Align::Center)
+    .with_gap(10.0)
+    .node()
     .fill_width();
 
     let graph_section = if app.logical_processors && !t.core_histories.is_empty() {
@@ -1224,68 +1240,66 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
             .enumerate()
             .map(|(i, hist)| {
                 let pct = t.core_percents.get(i).copied().unwrap_or(0.0);
-                Node::column(
-                    Column::new(vec![
-                        Node::row(Row::new(vec![
-                            Node::label(
-                                Label::new(format!("CPU {i}"))
-                                    .secondary()
-                                    .with_style(TextStyle::caption()),
-                            )
-                            .grow(1.0),
-                            Node::label(
-                                Label::new(format!("{pct:.0}%")).with_style(
-                                    TextStyle::caption()
-                                        .with_weight(FontWeight::Semibold)
-                                        .with_tabular(true),
-                                ),
+                Column::new(vec![
+                    Node::row(vec![
+                        Node::label(
+                            Label::new(format!("CPU {i}"))
+                                .secondary()
+                                .with_style(TextStyle::caption()),
+                        )
+                        .grow(1.0),
+                        Node::label(
+                            Label::new(format!("{pct:.0}%")).with_style(
+                                TextStyle::caption()
+                                    .with_weight(FontWeight::Semibold)
+                                    .with_tabular(true),
                             ),
-                        ]))
-                        .fill_width(),
-                        LineGraph::new(hist.to_vec(), HISTORY_LEN, ColorToken::Accent)
-                            .with_height(64.0)
-                            .node()
-                            .fill_width(),
+                        ),
                     ])
-                    .with_gap(3.0),
-                )
+                    .fill_width(),
+                    LineGraph::new(hist.to_vec(), HISTORY_LEN, ColorToken::Accent)
+                        .with_height(64.0)
+                        .node()
+                        .fill_width(),
+                ])
+                .with_gap(3.0)
+                .node()
             })
             .collect();
         Node::grid(Grid::fixed(cols, cards).with_gap(8.0)).fill_width()
     } else {
-        Node::column(
-            Column::new(vec![
-                Node::row(Row::new(vec![
-                    Node::label(
-                        Label::new("% Utilization")
-                            .secondary()
-                            .with_style(TextStyle::note()),
-                    )
-                    .grow(1.0),
-                    Node::label(
-                        Label::new("100%")
-                            .secondary()
-                            .with_style(TextStyle::note().with_tabular(true)),
-                    ),
-                ]))
-                .fill_width(),
-                LineGraph::new(t.cpu_history.to_vec(), HISTORY_LEN, ColorToken::Accent)
-                    .with_height(200.0)
-                    .node()
-                    .fill_width(),
-                Node::row(Row::new(vec![
-                    Node::label(
-                        Label::new("60 seconds")
-                            .secondary()
-                            .with_style(TextStyle::caption()),
-                    )
-                    .grow(1.0),
-                    Node::label(Label::new("0").secondary().with_style(TextStyle::caption())),
-                ]))
-                .fill_width(),
+        Column::new(vec![
+            Node::row(vec![
+                Node::label(
+                    Label::new("% Utilization")
+                        .secondary()
+                        .with_style(TextStyle::note()),
+                )
+                .grow(1.0),
+                Node::label(
+                    Label::new("100%")
+                        .secondary()
+                        .with_style(TextStyle::note().with_tabular(true)),
+                ),
             ])
-            .with_gap(4.0),
-        )
+            .fill_width(),
+            LineGraph::new(t.cpu_history.to_vec(), HISTORY_LEN, ColorToken::Accent)
+                .with_height(200.0)
+                .node()
+                .fill_width(),
+            Node::row(vec![
+                Node::label(
+                    Label::new("60 seconds")
+                        .secondary()
+                        .with_style(TextStyle::caption()),
+                )
+                .grow(1.0),
+                Node::label(Label::new("0").secondary().with_style(TextStyle::caption())),
+            ])
+            .fill_width(),
+        ])
+        .with_gap(4.0)
+        .node()
         .fill_width()
     };
 
@@ -1313,26 +1327,28 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
         ("Context switches", format_count(t.summary.context_switches)),
     ]);
 
-    Node::column(Column::new(vec![header, graph_section, stats]).with_gap(14.0)).fill_width()
+    Column::new(vec![header, graph_section, stats])
+        .with_gap(14.0)
+        .node()
+        .fill_width()
 }
 
 fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     let mem = app.telemetry.memory;
     let pct = memory_percent_u32(mem);
-    let header = Node::row(
-        Row::new(vec![
-            Node::label(Label::new("Memory").with_style(TextStyle::heading())).grow(1.0),
-            Node::label(
-                Label::new(format_kib(mem.total_kib)).with_style(
-                    TextStyle::body()
-                        .with_size(16.0)
-                        .with_weight(FontWeight::Semibold)
-                        .with_tabular(true),
-                ),
+    let header = Row::new(vec![
+        Node::label(Label::new("Memory").with_style(TextStyle::heading())).grow(1.0),
+        Node::label(
+            Label::new(format_kib(mem.total_kib)).with_style(
+                TextStyle::body()
+                    .with_size(16.0)
+                    .with_weight(FontWeight::Semibold)
+                    .with_tabular(true),
             ),
-        ])
-        .with_align(Align::Center),
-    )
+        ),
+    ])
+    .with_align(Align::Center)
+    .node()
     .fill_width();
 
     let graph = LineGraph::new(
@@ -1347,49 +1363,48 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     // Stacked layout so the breakdown never clips even at narrow/odd widths.
     let composition = Node::panel_box(
         PanelBox::new(
-            Node::column(
-                Column::new(vec![
-                    Node::row(Row::new(vec![
-                        Node::label(
-                            Label::new("Memory composition")
-                                .with_style(TextStyle::caption().with_weight(FontWeight::Semibold)),
-                        )
-                        .grow(1.0),
-                        Node::label(
-                            Label::new(format!("{pct}% used"))
-                                .secondary()
-                                .with_style(TextStyle::note().with_tabular(true)),
-                        ),
-                    ]))
-                    .fill_width(),
-                    usage_bar(if mem.total_kib > 0 {
-                        mem.used_kib as f32 / mem.total_kib as f32
-                    } else {
-                        0.0
-                    }),
+            Column::new(vec![
+                Node::row(vec![
                     Node::label(
-                        Label::new(match app.telemetry.gpu_in_ram_kib {
-                            Some(gpu) => format!(
-                                "In use {} · GPU {} · Cached {} · Available {}",
-                                format_kib(mem.used_kib),
-                                format_kib(gpu),
-                                format_kib(mem.cached_kib),
-                                format_kib(mem.available_kib)
-                            ),
-                            None => format!(
-                                "In use {} · Cached {} · Available {}",
-                                format_kib(mem.used_kib),
-                                format_kib(mem.cached_kib),
-                                format_kib(mem.available_kib)
-                            ),
-                        })
-                        .secondary()
-                        .with_style(TextStyle::note().with_tabular(true).with_ellipsis(true)),
+                        Label::new("Memory composition")
+                            .with_style(TextStyle::caption().with_weight(FontWeight::Semibold)),
                     )
-                    .fill_width(),
+                    .grow(1.0),
+                    Node::label(
+                        Label::new(format!("{pct}% used"))
+                            .secondary()
+                            .with_style(TextStyle::note().with_tabular(true)),
+                    ),
                 ])
-                .with_gap(6.0),
-            )
+                .fill_width(),
+                usage_bar(if mem.total_kib > 0 {
+                    mem.used_kib as f32 / mem.total_kib as f32
+                } else {
+                    0.0
+                }),
+                Node::label(
+                    Label::new(match app.telemetry.gpu_in_ram_kib {
+                        Some(gpu) => format!(
+                            "In use {} · GPU {} · Cached {} · Available {}",
+                            format_kib(mem.used_kib),
+                            format_kib(gpu),
+                            format_kib(mem.cached_kib),
+                            format_kib(mem.available_kib)
+                        ),
+                        None => format!(
+                            "In use {} · Cached {} · Available {}",
+                            format_kib(mem.used_kib),
+                            format_kib(mem.cached_kib),
+                            format_kib(mem.available_kib)
+                        ),
+                    })
+                    .secondary()
+                    .with_style(TextStyle::note().with_tabular(true).with_ellipsis(true)),
+                )
+                .fill_width(),
+            ])
+            .with_gap(6.0)
+            .node()
             .padding(Insets::all(12.0)),
         )
         .with_glass(WidgetGlass::Panel)
@@ -1421,25 +1436,27 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     }
     let stats = stat_grid(stats);
 
-    Node::column(Column::new(vec![header, graph, composition, stats]).with_gap(14.0)).fill_width()
+    Column::new(vec![header, graph, composition, stats])
+        .with_gap(14.0)
+        .node()
+        .fill_width()
 }
 
 fn perf_disk_detail(idx: usize, disk: &DiskTelemetry) -> Node<Msg> {
-    let header = Node::row(
-        Row::new(vec![
-            Node::label(
-                Label::new(format!("Disk {idx} ({})", disk.name))
-                    .with_style(TextStyle::heading().with_ellipsis(true)),
-            )
-            .grow(1.0),
-            Node::label(
-                Label::new(format!("Active {:.0}%", disk.active_percent))
-                    .secondary()
-                    .with_style(TextStyle::body().with_tabular(true)),
-            ),
-        ])
-        .with_align(Align::Center),
-    )
+    let header = Row::new(vec![
+        Node::label(
+            Label::new(format!("Disk {idx} ({})", disk.name))
+                .with_style(TextStyle::heading().with_ellipsis(true)),
+        )
+        .grow(1.0),
+        Node::label(
+            Label::new(format!("Active {:.0}%", disk.active_percent))
+                .secondary()
+                .with_style(TextStyle::body().with_tabular(true)),
+        ),
+    ])
+    .with_align(Align::Center)
+    .node()
     .fill_width();
 
     let graph = LineGraph::new(disk.read_history.to_vec(), HISTORY_LEN, ColorToken::Ok)
@@ -1457,30 +1474,30 @@ fn perf_disk_detail(idx: usize, disk: &DiskTelemetry) -> Node<Msg> {
         ("Device", format!("/dev/{}", disk.name)),
     ]);
 
-    Node::column(Column::new(vec![header, graph, stats]).with_gap(14.0)).fill_width()
+    Column::new(vec![header, graph, stats])
+        .with_gap(14.0)
+        .node()
+        .fill_width()
 }
 
 fn perf_net_detail(net: &NetTelemetry) -> Node<Msg> {
     let kind = if net.is_ethernet { "Ethernet" } else { "Wi-Fi" };
-    let header = Node::row(
-        Row::new(vec![
-            Node::label(
-                Label::new(format!("{kind} — {}", net.name))
-                    .with_style(TextStyle::heading().with_ellipsis(true)),
-            )
-            .grow(1.0),
-            Node::label(
-                Label::new(if net.up { "Connected" } else { "Disconnected" }).with_color(
-                    if net.up {
-                        ColorToken::Ok
-                    } else {
-                        ColorToken::Text2
-                    },
-                ),
-            ),
-        ])
-        .with_align(Align::Center),
-    )
+    let header = Row::new(vec![
+        Node::label(
+            Label::new(format!("{kind} — {}", net.name))
+                .with_style(TextStyle::heading().with_ellipsis(true)),
+        )
+        .grow(1.0),
+        Node::label(
+            Label::new(if net.up { "Connected" } else { "Disconnected" }).with_color(if net.up {
+                ColorToken::Ok
+            } else {
+                ColorToken::Text2
+            }),
+        ),
+    ])
+    .with_align(Align::Center)
+    .node()
     .fill_width();
 
     let graph = LineGraph::new(net.rx_history.to_vec(), HISTORY_LEN, TEAL_ICON)
@@ -1504,62 +1521,62 @@ fn perf_net_detail(net: &NetTelemetry) -> Node<Msg> {
         ("IP addresses", addrs),
     ]);
 
-    Node::column(Column::new(vec![header, graph, stats]).with_gap(14.0)).fill_width()
+    Column::new(vec![header, graph, stats])
+        .with_gap(14.0)
+        .node()
+        .fill_width()
 }
 
 fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
-    let header = Node::column(
-        Column::new(vec![
-            Node::row(
-                Row::new(vec![
-                    Node::label(Label::new(format!("GPU {idx}")).with_style(TextStyle::heading()))
-                        .grow(1.0),
-                    Node::label(
-                        Label::new(format!("{:.0}%", gpu.utilization_percent)).with_style(
-                            TextStyle::body()
-                                .with_size(16.0)
-                                .with_weight(FontWeight::Semibold)
-                                .with_tabular(true),
-                        ),
-                    ),
-                ])
-                .with_align(Align::Center),
-            )
-            .fill_width(),
+    let header = Column::new(vec![
+        Row::new(vec![
+            Node::label(Label::new(format!("GPU {idx}")).with_style(TextStyle::heading()))
+                .grow(1.0),
             Node::label(
-                Label::new(&gpu.name)
-                    .secondary()
-                    .with_style(TextStyle::body().with_size(12.5).with_ellipsis(true)),
-            )
-            .fill_width(),
+                Label::new(format!("{:.0}%", gpu.utilization_percent)).with_style(
+                    TextStyle::body()
+                        .with_size(16.0)
+                        .with_weight(FontWeight::Semibold)
+                        .with_tabular(true),
+                ),
+            ),
         ])
-        .with_gap(2.0),
-    )
+        .with_align(Align::Center)
+        .node()
+        .fill_width(),
+        Node::label(
+            Label::new(&gpu.name)
+                .secondary()
+                .with_style(TextStyle::body().with_size(12.5).with_ellipsis(true)),
+        )
+        .fill_width(),
+    ])
+    .with_gap(2.0)
+    .node()
     .fill_width();
 
-    let util_graph = Node::column(
-        Column::new(vec![
-            Node::row(Row::new(vec![
-                Node::label(
-                    Label::new("3D / Compute Utilization")
-                        .secondary()
-                        .with_style(TextStyle::note()),
-                )
-                .grow(1.0),
-                Node::label(
-                    Label::new("100%")
-                        .secondary()
-                        .with_style(TextStyle::note().with_tabular(true)),
-                ),
-            ]))
-            .fill_width(),
-            LineGraph::new(gpu.util_history.to_vec(), HISTORY_LEN, TEAL_ICON)
-                .with_height(185.0)
-                .node()
-                .fill_width(),
+    let util_graph = Column::new(vec![
+        Node::row(vec![
+            Node::label(
+                Label::new("3D / Compute Utilization")
+                    .secondary()
+                    .with_style(TextStyle::note()),
+            )
+            .grow(1.0),
+            Node::label(
+                Label::new("100%")
+                    .secondary()
+                    .with_style(TextStyle::note().with_tabular(true)),
+            ),
         ])
-        .with_gap(4.0),
-    )
+        .fill_width(),
+        LineGraph::new(gpu.util_history.to_vec(), HISTORY_LEN, TEAL_ICON)
+            .with_height(185.0)
+            .node()
+            .fill_width(),
+    ])
+    .with_gap(4.0)
+    .node()
     .fill_width();
 
     let mut sections = vec![header, util_graph];
@@ -1568,29 +1585,28 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
         && total > 0
     {
         sections.push(
-            Node::column(
-                Column::new(vec![
-                    Node::row(Row::new(vec![
-                        Node::label(
-                            Label::new("Dedicated GPU memory")
-                                .secondary()
-                                .with_style(TextStyle::note()),
-                        )
-                        .grow(1.0),
-                        Node::label(
-                            Label::new(format_kib_pair(used / 1024, total / 1024))
-                                .secondary()
-                                .with_style(TextStyle::note().with_tabular(true)),
-                        ),
-                    ]))
-                    .fill_width(),
-                    LineGraph::new(gpu.vram_history.to_vec(), HISTORY_LEN, VIOLET_ICON)
-                        .with_height(96.0)
-                        .node()
-                        .fill_width(),
+            Column::new(vec![
+                Node::row(vec![
+                    Node::label(
+                        Label::new("Dedicated GPU memory")
+                            .secondary()
+                            .with_style(TextStyle::note()),
+                    )
+                    .grow(1.0),
+                    Node::label(
+                        Label::new(format_kib_pair(used / 1024, total / 1024))
+                            .secondary()
+                            .with_style(TextStyle::note().with_tabular(true)),
+                    ),
                 ])
-                .with_gap(4.0),
-            )
+                .fill_width(),
+                LineGraph::new(gpu.vram_history.to_vec(), HISTORY_LEN, VIOLET_ICON)
+                    .with_height(96.0)
+                    .node()
+                    .fill_width(),
+            ])
+            .with_gap(4.0)
+            .node()
             .fill_width(),
         );
     }
@@ -1643,7 +1659,7 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
     ]);
     sections.push(stats);
 
-    Node::column(Column::new(sections).with_gap(14.0)).fill_width()
+    Column::new(sections).with_gap(14.0).node().fill_width()
 }
 
 fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
@@ -1652,73 +1668,69 @@ fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
         Some(pct) => format!("{} · Battery {pct}%", pwr.status),
         None => pwr.status.clone(),
     };
-    let header = Node::column(
-        Column::new(vec![
-            Node::row(
-                Row::new(vec![
-                    Node::label(Label::new("Power & Energy").with_style(TextStyle::heading()))
-                        .grow(1.0),
-                    Node::label(
-                        Label::new(headline).with_style(
-                            TextStyle::body()
-                                .with_size(16.0)
-                                .with_weight(FontWeight::Semibold)
-                                .with_tabular(true),
-                        ),
-                    ),
-                ])
-                .with_align(Align::Center),
-            )
-            .fill_width(),
+    let header = Column::new(vec![
+        Row::new(vec![
+            Node::label(Label::new("Power & Energy").with_style(TextStyle::heading())).grow(1.0),
             Node::label(
-                Label::new(subtitle)
-                    .secondary()
-                    .with_style(TextStyle::body().with_size(12.5)),
-            )
-            .fill_width(),
+                Label::new(headline).with_style(
+                    TextStyle::body()
+                        .with_size(16.0)
+                        .with_weight(FontWeight::Semibold)
+                        .with_tabular(true),
+                ),
+            ),
         ])
-        .with_gap(2.0),
-    )
+        .with_align(Align::Center)
+        .node()
+        .fill_width(),
+        Node::label(
+            Label::new(subtitle)
+                .secondary()
+                .with_style(TextStyle::body().with_size(12.5)),
+        )
+        .fill_width(),
+    ])
+    .with_gap(2.0)
+    .node()
     .fill_width();
 
     let scale_w = pwr.peak_watts.max(45.0);
-    let graph = Node::column(
-        Column::new(vec![
-            Node::row(Row::new(vec![
-                Node::label(
-                    Label::new("Power draw (Watts)")
-                        .secondary()
-                        .with_style(TextStyle::note()),
-                )
-                .grow(1.0),
-                Node::label(
-                    Label::new(format!("{scale_w:.0} W"))
-                        .secondary()
-                        .with_style(TextStyle::note().with_tabular(true)),
-                ),
-            ]))
-            .fill_width(),
-            LineGraph::new(pwr.history.to_vec(), HISTORY_LEN, ColorToken::Warn)
-                .with_height(190.0)
-                .node()
-                .fill_width(),
-            Node::row(Row::new(vec![
-                Node::label(
-                    Label::new("60 seconds")
-                        .secondary()
-                        .with_style(TextStyle::caption()),
-                )
-                .grow(1.0),
-                Node::label(
-                    Label::new("0 W")
-                        .secondary()
-                        .with_style(TextStyle::caption()),
-                ),
-            ]))
-            .fill_width(),
+    let graph = Column::new(vec![
+        Node::row(vec![
+            Node::label(
+                Label::new("Power draw (Watts)")
+                    .secondary()
+                    .with_style(TextStyle::note()),
+            )
+            .grow(1.0),
+            Node::label(
+                Label::new(format!("{scale_w:.0} W"))
+                    .secondary()
+                    .with_style(TextStyle::note().with_tabular(true)),
+            ),
         ])
-        .with_gap(4.0),
-    )
+        .fill_width(),
+        LineGraph::new(pwr.history.to_vec(), HISTORY_LEN, ColorToken::Warn)
+            .with_height(190.0)
+            .node()
+            .fill_width(),
+        Node::row(vec![
+            Node::label(
+                Label::new("60 seconds")
+                    .secondary()
+                    .with_style(TextStyle::caption()),
+            )
+            .grow(1.0),
+            Node::label(
+                Label::new("0 W")
+                    .secondary()
+                    .with_style(TextStyle::caption()),
+            ),
+        ])
+        .fill_width(),
+    ])
+    .with_gap(4.0)
+    .node()
     .fill_width();
 
     let mut sections = vec![header, graph];
@@ -1731,30 +1743,29 @@ fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
         sections.push(
             Node::panel_box(
                 PanelBox::new(
-                    Node::column(
-                        Column::new(vec![
-                            Node::row(Row::new(vec![
-                                Node::label(Label::new("Battery charge").with_style(
-                                    TextStyle::caption().with_weight(FontWeight::Semibold),
-                                ))
-                                .grow(1.0),
-                                Node::label(
-                                    Label::new(format!("{pct}%"))
-                                        .secondary()
-                                        .with_style(TextStyle::note().with_tabular(true)),
-                                ),
-                            ]))
-                            .fill_width(),
-                            usage_bar(f32::from(pct) / 100.0),
+                    Column::new(vec![
+                        Node::row(vec![
+                            Node::label(Label::new("Battery charge").with_style(
+                                TextStyle::caption().with_weight(FontWeight::Semibold),
+                            ))
+                            .grow(1.0),
                             Node::label(
-                                Label::new(energy_caption)
+                                Label::new(format!("{pct}%"))
                                     .secondary()
                                     .with_style(TextStyle::note().with_tabular(true)),
-                            )
-                            .fill_width(),
+                            ),
                         ])
-                        .with_gap(6.0),
-                    )
+                        .fill_width(),
+                        usage_bar(f32::from(pct) / 100.0),
+                        Node::label(
+                            Label::new(energy_caption)
+                                .secondary()
+                                .with_style(TextStyle::note().with_tabular(true)),
+                        )
+                        .fill_width(),
+                    ])
+                    .with_gap(6.0)
+                    .node()
                     .padding(Insets::all(12.0)),
                 )
                 .with_glass(WidgetGlass::Panel)
@@ -1825,7 +1836,7 @@ fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
     }
     sections.push(stat_grid(stat_items));
 
-    Node::column(Column::new(sections).with_gap(14.0)).fill_width()
+    Column::new(sections).with_gap(14.0).node().fill_width()
 }
 
 fn stat_grid(items: Vec<(&str, String)>) -> Node<Msg> {
@@ -1834,21 +1845,20 @@ fn stat_grid(items: Vec<(&str, String)>) -> Node<Msg> {
         .map(|(k, v)| {
             Node::panel_box(
                 PanelBox::new(
-                    Node::column(
-                        Column::new(vec![
-                            Node::label(Label::new(k).secondary().with_style(TextStyle::note())),
-                            Node::label(
-                                Label::new(v).with_style(
-                                    TextStyle::body()
-                                        .with_size(14.0)
-                                        .with_weight(FontWeight::Semibold)
-                                        .with_tabular(true)
-                                        .with_ellipsis(true),
-                                ),
+                    Column::new(vec![
+                        Node::label(Label::new(k).secondary().with_style(TextStyle::note())),
+                        Node::label(
+                            Label::new(v).with_style(
+                                TextStyle::body()
+                                    .with_size(14.0)
+                                    .with_weight(FontWeight::Semibold)
+                                    .with_tabular(true)
+                                    .with_ellipsis(true),
                             ),
-                        ])
-                        .with_gap(3.0),
-                    )
+                        ),
+                    ])
+                    .with_gap(3.0)
+                    .node()
                     .padding(Insets::xy(12.0, 9.0)),
                 )
                 .with_glass(WidgetGlass::Panel)
@@ -1879,24 +1889,23 @@ fn app_history_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let top = Node::row(
-        Row::new(vec![
-            Node::label(
-                Label::new("Resource usage accumulated during this Quartz session")
-                    .secondary()
-                    .with_style(TextStyle::small().with_ellipsis(true)),
-            )
-            .grow(1.0),
-            Node::button(
-                Button::new("Clear history")
-                    .ghost()
-                    .with_icon(IconName::TrashCan)
-                    .on_click(Msg::ClearAppHistory),
-            ),
-        ])
-        .with_align(Align::Center)
-        .with_gap(8.0),
-    )
+    let top = Row::new(vec![
+        Node::label(
+            Label::new("Resource usage accumulated during this Quartz session")
+                .secondary()
+                .with_style(TextStyle::small().with_ellipsis(true)),
+        )
+        .grow(1.0),
+        Node::button(
+            Button::new("Clear history")
+                .ghost()
+                .with_icon(IconName::TrashCan)
+                .on_click(Msg::ClearAppHistory),
+        ),
+    ])
+    .with_align(Align::Center)
+    .with_gap(8.0)
+    .node()
     .padding(Insets::xy(14.0, 8.0))
     .fill_width();
 
@@ -1909,7 +1918,9 @@ fn app_history_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         hcols.push(header_label("Disk read", Some(90.0), TextAlign::End));
         hcols.push(header_label("Disk write", Some(90.0), TextAlign::End));
     }
-    let header = Node::row(Row::new(hcols).with_gap(8.0))
+    let header = Row::new(hcols)
+        .with_gap(8.0)
+        .node()
         .padding(Insets::xy(16.0, 4.0))
         .fill_width();
 
@@ -1947,23 +1958,26 @@ fn app_history_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                         90.0,
                     ));
                 }
-                Node::row(Row::new(cells).with_gap(8.0).with_align(Align::Center))
+                Row::new(cells)
+                    .with_gap(8.0)
+                    .with_align(Align::Center)
+                    .node()
                     .padding(Insets::xy(16.0, 6.0))
                     .fill_width()
             })
             .collect()
     };
 
-    Node::column(Column::new(vec![
+    Node::column(vec![
         top,
         header,
         Node::divider(Divider::horizontal()),
         Node::scroll(Scroll::vertical(
-            Node::column(Column::new(rows).with_gap(2.0)).fill_width(),
+            Column::new(rows).with_gap(2.0).node().fill_width(),
         ))
         .grow(1.0)
         .fill_width(),
-    ]))
+    ])
     .fill_width()
     .fill_height()
 }
@@ -1991,23 +2005,22 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 _ => ColorToken::Text2,
             };
             let mut cells = vec![
-                Node::column(
-                    Column::new(vec![
-                        Node::label(
-                            Label::new(&entry.name).with_style(
-                                TextStyle::body()
-                                    .with_weight(FontWeight::Medium)
-                                    .with_ellipsis(true),
-                            ),
+                Column::new(vec![
+                    Node::label(
+                        Label::new(&entry.name).with_style(
+                            TextStyle::body()
+                                .with_weight(FontWeight::Medium)
+                                .with_ellipsis(true),
                         ),
-                        Node::label(
-                            Label::new(&entry.command)
-                                .secondary()
-                                .with_style(TextStyle::caption().with_ellipsis(true)),
-                        ),
-                    ])
-                    .with_gap(1.0),
-                )
+                    ),
+                    Node::label(
+                        Label::new(&entry.command)
+                            .secondary()
+                            .with_style(TextStyle::caption().with_ellipsis(true)),
+                    ),
+                ])
+                .with_gap(1.0)
+                .node()
                 .grow(1.0),
             ];
             if show_scope {
@@ -2021,7 +2034,7 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 );
             }
             cells.push(
-                Node::row(Row::new(vec![match &entry.status {
+                Node::row(vec![match &entry.status {
                     StartupStatus::Required => Node::label(
                         Label::new("Required")
                             .secondary()
@@ -2034,7 +2047,7 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                                 .with_checked(*enabled),
                         )
                     }
-                }]))
+                }])
                 .width_px(72.0),
             );
             cells.push(
@@ -2045,7 +2058,10 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 )
                 .width_px(64.0),
             );
-            Node::row(Row::new(cells).with_gap(8.0).with_align(Align::Center))
+            Row::new(cells)
+                .with_gap(8.0)
+                .with_align(Align::Center)
+                .node()
                 .padding(Insets::xy(14.0, 8.0))
                 .fill_width()
         })
@@ -2058,7 +2074,9 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
     hcols.push(header_label("Status", Some(72.0), TextAlign::Start));
     hcols.push(header_label("Impact", Some(64.0), TextAlign::Start));
 
-    let header = Node::row(Row::new(hcols).with_gap(8.0))
+    let header = Row::new(hcols)
+        .with_gap(8.0)
+        .node()
         .padding(Insets::xy(20.0, 8.0))
         .fill_width();
 
@@ -2068,17 +2086,17 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         vec![group(rows)]
     };
 
-    Node::column(Column::new(vec![
+    Node::column(vec![
         header,
         Node::divider(Divider::horizontal()),
         Node::scroll(Scroll::vertical(
-            Node::column(Column::new(content))
+            Node::column(content)
                 .padding(Insets::all(12.0))
                 .fill_width(),
         ))
         .grow(1.0)
         .fill_width(),
-    ]))
+    ])
     .fill_width()
     .fill_height()
 }
@@ -2159,9 +2177,12 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 }
 
                 Node::panel_box(
-                    PanelBox::new(Node::row(
-                        Row::new(cells).with_gap(6.0).with_align(Align::Center),
-                    ))
+                    PanelBox::new(
+                        Row::new(cells)
+                            .with_gap(6.0)
+                            .with_align(Align::Center)
+                            .node(),
+                    )
                     .pressable(if selected {
                         PressStyle::Accent
                     } else {
@@ -2177,18 +2198,20 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             .collect()
     };
 
-    Node::column(Column::new(vec![
+    Node::column(vec![
         header,
         Node::divider(Divider::horizontal()),
         Node::scroll(Scroll::vertical(
-            Node::column(Column::new(list).with_gap(1.0))
+            Column::new(list)
+                .with_gap(1.0)
+                .node()
                 .padding(Insets::xy(10.0, 4.0))
                 .fill_width(),
         ))
         .grow(1.0)
         .fill_width(),
         selected_process_bar(app, content_width),
-    ]))
+    ])
     .fill_width()
     .fill_height()
 }
@@ -2215,7 +2238,9 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
     if show_desc {
         hcols.push(header_label("Description", None, TextAlign::Start));
     }
-    let header = Node::row(Row::new(hcols).with_gap(8.0))
+    let header = Row::new(hcols)
+        .with_gap(8.0)
+        .node()
         .padding(Insets::xy(16.0, 6.0))
         .fill_width();
 
@@ -2285,7 +2310,10 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                         .grow(1.0),
                     );
                 }
-                Node::row(Row::new(cells).with_gap(8.0).with_align(Align::Center))
+                Row::new(cells)
+                    .with_gap(8.0)
+                    .with_align(Align::Center)
+                    .node()
                     .padding(Insets::xy(16.0, 5.0))
                     .fill_width()
             })
@@ -2302,15 +2330,15 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         );
     }
 
-    Node::column(Column::new(vec![
+    Node::column(vec![
         header,
         Node::divider(Divider::horizontal()),
         Node::scroll(Scroll::vertical(
-            Node::column(Column::new(rows).with_gap(1.0)).fill_width(),
+            Column::new(rows).with_gap(1.0).node().fill_width(),
         ))
         .grow(1.0)
         .fill_width(),
-    ]))
+    ])
     .fill_width()
     .fill_height()
 }
@@ -2321,24 +2349,23 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
 
 fn run_task_dialog(field: &TextField, error: Option<&str>, viewport_width: f32) -> Node<Msg> {
     let mut children = vec![
-        Node::row(
-            Row::new(vec![
-                Node::icon(
-                    Icon::new(IconName::Terminal)
+        Row::new(vec![
+            Node::icon(
+                Icon::new(IconName::Terminal)
+                    .with_size(16.0)
+                    .with_color(ColorToken::Accent),
+            ),
+            Node::label(
+                Label::new("Create new task").with_style(
+                    TextStyle::body()
                         .with_size(16.0)
-                        .with_color(ColorToken::Accent),
+                        .with_weight(FontWeight::Semibold),
                 ),
-                Node::label(
-                    Label::new("Create new task").with_style(
-                        TextStyle::body()
-                            .with_size(16.0)
-                            .with_weight(FontWeight::Semibold),
-                    ),
-                ),
-            ])
-            .with_gap(8.0)
-            .with_align(Align::Center),
-        ),
+            ),
+        ])
+        .with_gap(8.0)
+        .with_align(Align::Center)
+        .node(),
         Node::label(
             Label::new("Type the name of a program or command and Quartz will launch it.")
                 .secondary()
@@ -2358,33 +2385,34 @@ fn run_task_dialog(field: &TextField, error: Option<&str>, viewport_width: f32) 
     }
 
     children.push(
-        Node::row(
-            Row::new(vec![
-                Node::button(Button::new("Cancel").on_click(Msg::CloseRunDialog)),
-                Node::button(Button::new("Run").primary().on_click(Msg::SubmitRunDialog)),
-            ])
-            .with_gap(8.0)
-            .with_justify(Justify::End),
-        )
+        Row::new(vec![
+            Node::button(Button::new("Cancel").on_click(Msg::CloseRunDialog)),
+            Node::button(Button::new("Run").primary().on_click(Msg::SubmitRunDialog)),
+        ])
+        .with_gap(8.0)
+        .with_justify(Justify::End)
+        .node()
         .fill_width(),
     );
 
     let dialog_w = (viewport_width - 32.0).clamp(280.0, 460.0);
 
-    Node::column(
-        Column::new(vec![
-            Node::panel_box(
-                PanelBox::new(
-                    Node::column(Column::new(children).with_gap(12.0)).padding(Insets::all(20.0)),
-                )
-                .with_glass(WidgetGlass::Panel)
-                .with_radii(Radii::uniform(14.0)),
+    Column::new(vec![
+        Node::panel_box(
+            PanelBox::new(
+                Column::new(children)
+                    .with_gap(12.0)
+                    .node()
+                    .padding(Insets::all(20.0)),
             )
-            .width_px(dialog_w),
-        ])
-        .with_align(Align::Center)
-        .with_justify(Justify::Center),
-    )
+            .with_glass(WidgetGlass::Panel)
+            .with_radii(Radii::uniform(14.0)),
+        )
+        .width_px(dialog_w),
+    ])
+    .with_align(Align::Center)
+    .with_justify(Justify::Center)
+    .node()
     .fill_width()
     .fill_height()
     .glass(WidgetGlass::Page)
