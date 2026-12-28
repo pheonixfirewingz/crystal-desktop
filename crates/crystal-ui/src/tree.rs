@@ -1898,7 +1898,7 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        self.interaction_field(id, |i| i.swipe.clone())
+        self.interaction_field(id, |i| i.swipe)
     }
 
     /// The innermost node with a hover handler that contains the widget
