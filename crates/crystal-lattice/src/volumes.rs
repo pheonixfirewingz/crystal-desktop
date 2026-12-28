@@ -1480,7 +1480,27 @@ fn rclone_mount(
         .iter()
         .any(|(point, kind)| *point == mount && kind == "fuse.rclone");
     if output.status.success() && mounted {
-        return Ok(JobResult::Opened(mount));
+        // Some backends (WebDAV) check the password only on the first
+        // read, so a wrong one still mounts. Read the root once; if that
+        // fails, take the mount down so no later attempt reuses it.
+        let readable = std::fs::read_dir(&mount).and_then(|mut entries| entries.next().transpose());
+        if readable.is_ok() {
+            return Ok(JobResult::Opened(mount));
+        }
+        let _ = fusermount(&mount);
+        let _ = std::fs::remove_dir(&mount);
+        return Ok(JobResult::NeedsPassword(
+            Job::Connect {
+                address: address.to_owned(),
+                password: SecretString::default(),
+                host_keys: None,
+            },
+            Some(if password.is_empty() {
+                format!("{} would not show the share's files", server.host)
+            } else {
+                "That password is not right".to_owned()
+            }),
+        ));
     }
     let _ = std::fs::remove_dir(&mount);
     let reason = rclone_reason(&String::from_utf8_lossy(&output.stderr));
