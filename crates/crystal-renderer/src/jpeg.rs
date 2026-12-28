@@ -7,7 +7,10 @@
 //! Memory: a single-scan baseline file is decoded one MCU row at a time,
 //! so besides the output only one row of blocks is held. Progressive and
 //! multi-scan files keep their coefficients (two bytes per sample) until
-//! the last scan.
+//! the last scan. Reduced (DCT-scaled) they keep only the low frequencies
+//! the smaller output can show, plus one bit per other coefficient saying
+//! whether it is non-zero, which progressive refinement needs to parse:
+//! at 1/8 a quarter to a twelfth of the full-size store.
 
 use crate::image::ArgbImage;
 use std::io;
@@ -42,10 +45,11 @@ pub fn decode_jpeg(data: &[u8], max_pixels: usize) -> io::Result<JpegImage> {
 
 /// Like [`decode_jpeg`], but the picture comes out `1 / reduce` of its
 /// size on each side (rounded up), each pixel the average of the
-/// `reduce`×`reduce` pixels it stands for. `reduce` is 1, 2, 4 or 8 (other
-/// values are taken as the next lower one). `max_pixels` still bounds the
-/// full size, because progressive files keep full-size coefficients; the
-/// output, and for baseline files everything else, shrinks by `reduce²`.
+/// `reduce`×`reduce` pixels it stands for (of the picture's frequencies
+/// the output can show, for progressive and multi-scan files). `reduce` is
+/// 1, 2, 4 or 8 (other values are taken as the next lower one).
+/// `max_pixels` still bounds the full size. The output, and the
+/// coefficients a progressive file keeps, shrink by about `reduce²`.
 pub fn decode_jpeg_reduced(data: &[u8], max_pixels: usize, reduce: u32) -> io::Result<JpegImage> {
     let reduce = match reduce {
         8.. => 8,
@@ -268,9 +272,99 @@ struct Component {
     dc_pred: i32,
     /// For each output column, the column of this component's samples.
     x_map: Vec<u32>,
-    /// Coefficients in natural order, 64 per block. Holds either every
-    /// block row (progressive, multi-scan) or one MCU row (streaming).
+    /// Coefficients in natural order, `keep²` per block (the top-left
+    /// `keep`×`keep` of the 8×8). Holds either every block row
+    /// (progressive, multi-scan) or one MCU row (streaming, `keep` 8).
     coefs: Vec<i16>,
+    /// Frequencies kept per side: 8, or fewer in a reduced
+    /// progressive or multi-scan decode.
+    keep: usize,
+    /// With `keep` below 8, a bit per natural position of each block:
+    /// set when that dropped coefficient is non-zero.
+    nonzero: Vec<u64>,
+}
+
+impl Component {
+    /// Block `index` of a reduced store as 64 natural-order coefficients,
+    /// the dropped ones 0. `false` when out of range.
+    fn load(&self, index: usize, out: &mut [i16; 64]) -> bool {
+        let keep = self.keep;
+        let Some(kept) = self
+            .coefs
+            .get(index * keep * keep..(index + 1) * keep * keep)
+        else {
+            return false;
+        };
+        out.fill(0);
+        for (row, line) in kept.chunks_exact(keep).enumerate() {
+            out[row * 8..row * 8 + keep].copy_from_slice(line);
+        }
+        true
+    }
+}
+
+/// One block's coefficients as a scan decodes them, by natural position.
+trait Coefficients {
+    fn get(&self, position: usize) -> i16;
+    fn set(&mut self, position: usize, value: i16);
+}
+
+/// All 64 coefficients.
+struct FullBlock<'a>(&'a mut [i16]);
+
+impl Coefficients for FullBlock<'_> {
+    fn get(&self, position: usize) -> i16 {
+        self.0[position]
+    }
+
+    fn set(&mut self, position: usize, value: i16) {
+        self.0[position] = value;
+    }
+}
+
+/// The top-left `keep`×`keep` coefficients, and of the rest only whether
+/// each is non-zero (all progressive refinement needs to parse; a dropped
+/// non-zero coefficient reads as 1).
+struct ReducedBlock<'a> {
+    kept: &'a mut [i16],
+    keep: usize,
+    nonzero: &'a mut u64,
+}
+
+impl Coefficients for ReducedBlock<'_> {
+    fn get(&self, position: usize) -> i16 {
+        let (row, column) = (position / 8, position % 8);
+        if row < self.keep && column < self.keep {
+            self.kept[row * self.keep + column]
+        } else {
+            i16::from(*self.nonzero >> position & 1 == 1)
+        }
+    }
+
+    fn set(&mut self, position: usize, value: i16) {
+        let (row, column) = (position / 8, position % 8);
+        if row < self.keep && column < self.keep {
+            self.kept[row * self.keep + column] = value;
+        } else if value != 0 {
+            *self.nonzero |= 1 << position;
+        } else {
+            *self.nonzero &= !(1 << position);
+        }
+    }
+}
+
+/// The frequencies per side a component needs when its output is
+/// `reduce` times smaller: one output pixel spans
+/// `reduce · h / h_max` of its samples across (and likewise down), so
+/// `8 / span` of a block's frequencies show.
+fn kept_frequencies(
+    reduce: usize,
+    (h, h_max): (usize, usize),
+    (v, v_max): (usize, usize),
+) -> usize {
+    let across = (8 * h_max).div_ceil(reduce * h);
+    let down = (8 * v_max).div_ceil(reduce * v);
+    across.max(down).clamp(1, 8)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -546,6 +640,7 @@ impl<'a> Decoder<'a> {
                 h,
                 v,
                 quant,
+                keep: 8,
                 ..Component::default()
             });
         }
@@ -659,13 +754,25 @@ impl<'a> Decoder<'a> {
         // Allocate coefficient storage on the first scan.
         if self.scans == 0 {
             frame.streaming = !frame.progressive && count == frame.components.len();
+            let h_max = frame.components.iter().map(|c| c.h).max().unwrap_or(1);
             for component in &mut frame.components {
                 let rows = if frame.streaming {
                     component.v
                 } else {
                     component.padded_h
                 };
-                component.coefs = vec![0; component.padded_w * rows * 64];
+                if !frame.streaming && frame.reduce > 1 {
+                    component.keep = kept_frequencies(
+                        frame.reduce,
+                        (component.h, h_max),
+                        (component.v, frame.v_max),
+                    );
+                }
+                let blocks = component.padded_w * rows;
+                component.coefs = vec![0; blocks * component.keep * component.keep];
+                if component.keep < 8 {
+                    component.nonzero = vec![0; blocks];
+                }
             }
         }
         self.scans += 1;
@@ -774,16 +881,62 @@ impl<'a> Decoder<'a> {
         ah: u32,
         al: u32,
     ) -> io::Result<()> {
+        let progressive = frame.progressive;
         let streaming = frame.streaming;
         let component = &mut frame.components[index];
         let row = if streaming { by % component.v } else { by };
-        let offset = (row * component.padded_w + bx) * 64;
-        let Some(block) = component.coefs.get_mut(offset..offset + 64) else {
+        let block_index = row * component.padded_w + bx;
+        let tables = (component.dc_table, component.ac_table);
+        if component.keep == 8 {
+            let offset = block_index * 64;
+            let Some(block) = component.coefs.get_mut(offset..offset + 64) else {
+                return Err(invalid("JPEG block lies outside its component"));
+            };
+            return self.decode_coefficients(
+                tables,
+                progressive,
+                &mut component.dc_pred,
+                &mut FullBlock(block),
+                bits,
+                (ss, se, ah, al),
+            );
+        }
+        let keep = component.keep;
+        let (Some(kept), Some(nonzero)) = (
+            component
+                .coefs
+                .get_mut(block_index * keep * keep..(block_index + 1) * keep * keep),
+            component.nonzero.get_mut(block_index),
+        ) else {
             return Err(invalid("JPEG block lies outside its component"));
         };
-        let dc_table = component.dc_table;
-        let ac_table = component.ac_table;
-        if !frame.progressive {
+        self.decode_coefficients(
+            tables,
+            progressive,
+            &mut component.dc_pred,
+            &mut ReducedBlock {
+                kept,
+                keep,
+                nonzero,
+            },
+            bits,
+            (ss, se, ah, al),
+        )
+    }
+
+    /// Decodes one block's part of a scan into `block` (64 coefficients in
+    /// natural order), `(ss, se, ah, al)` being the scan's spectral range
+    /// and successive approximation.
+    fn decode_coefficients(
+        &mut self,
+        (dc_table, ac_table): (usize, usize),
+        progressive: bool,
+        dc_pred: &mut i32,
+        block: &mut impl Coefficients,
+        bits: &mut Bits<'_>,
+        (ss, se, ah, al): (usize, usize, u32, u32),
+    ) -> io::Result<()> {
+        if !progressive {
             let dc = self.dc[dc_table]
                 .as_ref()
                 .ok_or_else(|| invalid("JPEG uses a missing DC table"))?;
@@ -791,8 +944,8 @@ impl<'a> Decoder<'a> {
                 .as_ref()
                 .ok_or_else(|| invalid("JPEG uses a missing AC table"))?;
             let size = bits.decode(dc)?;
-            component.dc_pred = component.dc_pred.wrapping_add(bits.extend(u32::from(size)));
-            block[0] = component.dc_pred as i16;
+            *dc_pred = dc_pred.wrapping_add(bits.extend(u32::from(size)));
+            block.set(0, *dc_pred as i16);
             let mut k = 1;
             while k < 64 {
                 let rs = bits.decode(ac)?;
@@ -808,7 +961,7 @@ impl<'a> Decoder<'a> {
                 if k > 63 {
                     break;
                 }
-                block[ZIGZAG[k]] = bits.extend(size) as i16;
+                block.set(ZIGZAG[k], bits.extend(size) as i16);
                 k += 1;
             }
             return Ok(());
@@ -820,10 +973,10 @@ impl<'a> Decoder<'a> {
                     .as_ref()
                     .ok_or_else(|| invalid("JPEG uses a missing DC table"))?;
                 let size = bits.decode(dc)?;
-                component.dc_pred = component.dc_pred.wrapping_add(bits.extend(u32::from(size)));
-                block[0] = (component.dc_pred.wrapping_shl(al)) as i16;
+                *dc_pred = dc_pred.wrapping_add(bits.extend(u32::from(size)));
+                block.set(0, dc_pred.wrapping_shl(al) as i16);
             } else if bits.bit() {
-                block[0] |= 1 << al;
+                block.set(0, block.get(0) | 1 << al);
             }
             return Ok(());
         }
@@ -855,7 +1008,7 @@ impl<'a> Decoder<'a> {
                 if k > 63 {
                     break;
                 }
-                block[ZIGZAG[k]] = (bits.extend(size) * (1 << al)) as i16;
+                block.set(ZIGZAG[k], (bits.extend(size) * (1 << al)) as i16);
                 k += 1;
             }
             return Ok(());
@@ -880,14 +1033,11 @@ impl<'a> Decoder<'a> {
                     break;
                 }
                 while k <= se {
-                    let coef = &mut block[ZIGZAG[k]];
-                    if *coef != 0 {
-                        if bits.bit() && *coef & p1 == 0 {
-                            *coef = if *coef >= 0 {
-                                coef.wrapping_add(p1)
-                            } else {
-                                coef.wrapping_add(m1)
-                            };
+                    let coef = block.get(ZIGZAG[k]);
+                    if coef != 0 {
+                        if bits.bit() && coef & p1 == 0 {
+                            let step = if coef >= 0 { p1 } else { m1 };
+                            block.set(ZIGZAG[k], coef.wrapping_add(step));
                         }
                     } else {
                         if run == 0 {
@@ -898,20 +1048,17 @@ impl<'a> Decoder<'a> {
                     k += 1;
                 }
                 if value != 0 && k <= 63 {
-                    block[ZIGZAG[k]] = value;
+                    block.set(ZIGZAG[k], value);
                 }
                 k += 1;
             }
         }
         if self.eob_run > 0 {
             while k <= se {
-                let coef = &mut block[ZIGZAG[k]];
-                if *coef != 0 && bits.bit() && *coef & p1 == 0 {
-                    *coef = if *coef >= 0 {
-                        coef.wrapping_add(p1)
-                    } else {
-                        coef.wrapping_add(m1)
-                    };
+                let coef = block.get(ZIGZAG[k]);
+                if coef != 0 && bits.bit() && coef & p1 == 0 {
+                    let step = if coef >= 0 { p1 } else { m1 };
+                    block.set(ZIGZAG[k], coef.wrapping_add(step));
                 }
                 k += 1;
             }
@@ -969,9 +1116,19 @@ fn emit_row(
                 row * component.v + by
             };
             for bx in 0..component.padded_w {
-                let offset = (stored * component.padded_w + bx) * 64;
-                let Some(block) = component.coefs.get(offset..offset + 64) else {
-                    continue;
+                let index = stored * component.padded_w + bx;
+                let mut expanded = [0i16; 64];
+                let block = if component.keep == 8 {
+                    let Some(block) = component.coefs.get(index * 64..(index + 1) * 64) else {
+                        continue;
+                    };
+                    block
+                } else {
+                    // The dropped frequencies are left out of the picture.
+                    if !component.load(index, &mut expanded) {
+                        continue;
+                    }
+                    &expanded[..]
                 };
                 idct_block(block, q, &mut plane[by * 8 * stride + bx * 8..], stride);
             }
@@ -1250,10 +1407,16 @@ mod tests {
 
     #[test]
     fn reduced_decodes_average_the_full_picture() {
-        for data in [
-            &include_bytes!("../testdata/gradient-baseline.jpg")[..],
-            &include_bytes!("../testdata/gradient-progressive.jpg")[..],
+        // A progressive file keeps only the frequencies the output shows,
+        // so it is the average of a slightly smoothed picture.
+        for (data, tolerance) in [
+            (&include_bytes!("../testdata/gradient-baseline.jpg")[..], 1),
+            (
+                &include_bytes!("../testdata/gradient-progressive.jpg")[..],
+                10,
+            ),
         ] {
+            let (mut total_diff, mut samples) = (0u32, 0u32);
             assert_eq!(jpeg_size(data), Some((37, 21)));
             let full = decode_jpeg(data, 1 << 20).unwrap().image;
             for reduce in [2, 4, 8] {
@@ -1280,11 +1443,75 @@ mod tests {
                         let got = [pixel >> 16 & 0xff, pixel >> 8 & 0xff, pixel & 0xff];
                         for c in 0..3 {
                             let want = (sum[c] + count / 2) / count;
-                            assert!(got[c].abs_diff(want) <= 1, "{reduce}: {got:?} {want}");
+                            let diff = got[c].abs_diff(want);
+                            assert!(diff <= tolerance, "{reduce}: {got:?} {want}");
+                            total_diff += diff;
+                            samples += 1;
                         }
                     }
                 }
             }
+            assert!(total_diff <= samples, "mean error above 1");
+        }
+    }
+
+    #[test]
+    fn reduced_progressive_files_keep_fewer_coefficients() {
+        // 4:2:0 (h_max = v_max = 2): luma spans `reduce` samples per output
+        // pixel, chroma half as many.
+        assert_eq!(kept_frequencies(2, (2, 2), (2, 2)), 4);
+        assert_eq!(kept_frequencies(2, (1, 2), (1, 2)), 8);
+        assert_eq!(kept_frequencies(8, (2, 2), (2, 2)), 1);
+        assert_eq!(kept_frequencies(8, (1, 2), (1, 2)), 2);
+        // 4:2:2 keeps what the less subsampled direction needs.
+        assert_eq!(kept_frequencies(4, (1, 2), (1, 1)), 4);
+
+        let data = include_bytes!("../testdata/gradient-progressive.jpg");
+        let mut decoder = Decoder::new(data, 1 << 20, 8);
+        let mut stored = None;
+        // Stop after the first scan and look at what is stored.
+        decoder.pos = 2;
+        while stored.is_none() {
+            let offset = decoder.data[decoder.pos..]
+                .iter()
+                .position(|&b| b == 0xff)
+                .unwrap();
+            decoder.pos += offset + 1;
+            let marker = decoder.u8().unwrap();
+            match marker {
+                0xc2 => {
+                    let segment = decoder.segment().unwrap();
+                    decoder.start_frame(segment, true).unwrap();
+                }
+                0xc4 => {
+                    let segment = decoder.segment().unwrap();
+                    decoder.define_huffman(segment).unwrap();
+                }
+                0xdb => {
+                    let segment = decoder.segment().unwrap();
+                    decoder.define_quant(segment).unwrap();
+                }
+                0xda => {
+                    let segment = decoder.segment().unwrap();
+                    decoder.scan(segment).unwrap();
+                    let frame = decoder.frame.as_ref().unwrap();
+                    stored = Some(
+                        frame
+                            .components
+                            .iter()
+                            .map(|c| (c.keep, c.coefs.len(), c.padded_w * c.padded_h))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                0xd8 | 0x00 => {}
+                _ => {
+                    decoder.segment().unwrap();
+                }
+            }
+        }
+        for (keep, len, blocks) in stored.unwrap() {
+            assert!(keep < 8);
+            assert_eq!(len, blocks * keep * keep);
         }
     }
 
