@@ -424,19 +424,15 @@ fn resolve_choices(choices: &[String], installed: &[AppEntry]) -> Vec<AppOption>
         if id.is_empty() || !seen.insert(id.to_ascii_lowercase()) {
             continue;
         }
-        let option = match app_for_window(installed, id) {
-            Some(entry) => AppOption {
-                id: id.to_owned(),
-                name: entry.name.clone(),
-                subtitle: entry.kind.clone(),
-            },
-            None => AppOption {
-                id: id.to_owned(),
-                name: fallback_name(id),
-                subtitle: id.to_owned(),
-            },
+        // A choice that is not installed could not be opened: leave it out.
+        let Some(entry) = app_for_window(installed, id) else {
+            continue;
         };
-        out.push(option);
+        out.push(AppOption {
+            id: id.to_owned(),
+            name: entry.name.clone(),
+            subtitle: entry.kind.clone(),
+        });
     }
     out
 }
@@ -452,31 +448,32 @@ fn installed_options(installed: &[AppEntry]) -> Vec<AppOption> {
         .collect()
 }
 
-fn fallback_name(id: &str) -> String {
-    let leaf = id.rsplit('.').next().unwrap_or(id);
-    let mut chars = leaf.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => id.to_owned(),
-    }
-}
-
 fn format_subtitle(
     filename: Option<&str>,
     uri: Option<&str>,
     content_type: Option<&str>,
 ) -> String {
     if let Some(name) = filename.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("Choose an application to open “{name}”.");
+        return format!("Choose an application to open “{}”.", clip(name));
     }
     if let Some(uri) = uri.map(str::trim).filter(|s| !s.is_empty()) {
-        let short: String = uri.chars().take(64).collect();
-        return format!("Choose an application to open {short}.");
+        return format!("Choose an application to open {}.", clip(uri));
     }
     if let Some(mime) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
         return format!("Choose an application for {mime}.");
     }
     "Choose an application.".into()
+}
+
+/// At most 64 characters of `text`, an ellipsis marking a cut.
+fn clip(text: &str) -> String {
+    const MAX: usize = 64;
+    if text.chars().count() <= MAX {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(MAX - 1).collect();
+    short.push('…');
+    short
 }
 
 #[cfg(test)]
@@ -602,6 +599,28 @@ mod tests {
         assert_eq!(
             dialog.update(AppChooserMsg::Confirm),
             AppChooserOutcome::Done(Some("org.mozilla.firefox".into()))
+        );
+    }
+
+    #[test]
+    fn lists_only_installed_choices_and_clips_names() {
+        let apps = sample_apps();
+        let long = format!("{}.png", "x".repeat(200));
+        let req = AppChooserRequest {
+            handle: "/h".into(),
+            app_id: String::new(),
+            choices: vec!["org.example.Missing".into(), "crystal.opal".into()],
+            last_choice: None,
+            content_type: None,
+            uri: None,
+            filename: Some(long),
+        };
+        let mut dialog = AppChooserDialog::new(req, &apps);
+        assert!(dialog.subtitle.chars().count() < 100);
+        assert!(dialog.subtitle.contains('…'));
+        assert_eq!(
+            dialog.update(AppChooserMsg::Confirm),
+            AppChooserOutcome::Done(Some("crystal.opal".into()))
         );
     }
 

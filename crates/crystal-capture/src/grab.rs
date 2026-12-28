@@ -6,6 +6,7 @@
 //! grab, stream, or window list has a connection of its own made that way.
 
 use crystal_sys::fd::AsFd;
+use crystal_sys::poll::{PollFd, Waker};
 use crystal_wayland::{Arguments, Connection, Reader};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Mutex, PoisonError};
@@ -222,6 +223,9 @@ pub fn frame() -> io::Result<Frame> {
 }
 
 const FLAG_CHANGED_ONLY: u32 = 1;
+/// With `FLAG_CHANGED_ONLY`: the compositor holds the request until it
+/// draws a new frame.
+const FLAG_NEXT_CHANGE: u32 = 2;
 const STATUS_OK: u32 = 0;
 const STATUS_UNCHANGED: u32 = 2;
 
@@ -250,41 +254,97 @@ impl Grabber {
         changed_only: bool,
         bytes: &mut Vec<u8>,
     ) -> io::Result<Option<(u32, u32)>> {
+        let flags = if changed_only { FLAG_CHANGED_ONLY } else { 0 };
+        let id = self.request(flags)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let message = receive(&mut self.session.connection, deadline)?;
+            if let Some(done) = self.done(&message, id, bytes)? {
+                return Ok(done);
+            }
+        }
+    }
+
+    /// The next frame the compositor draws (as [`Grabber::next`]), waiting
+    /// as long as the screen stays still: the compositor holds the request
+    /// until then, so a still screen wakes neither process. `Ok(None)` when
+    /// `stop` is rung first.
+    pub fn next_change(
+        &mut self,
+        bytes: &mut Vec<u8>,
+        stop: &Waker,
+    ) -> io::Result<Option<(u32, u32)>> {
+        let mut id = self.request(FLAG_CHANGED_ONLY | FLAG_NEXT_CHANGE)?;
+        loop {
+            if !self.session.connection.has_buffered_message() {
+                let stopped = {
+                    let mut fds = [
+                        PollFd::readable(self.session.connection.as_fd()),
+                        PollFd::readable(stop.as_fd()),
+                    ];
+                    crystal_sys::poll::wait(&mut fds, None)?;
+                    fds[1].is_ready()
+                };
+                if stopped {
+                    return Ok(None);
+                }
+            }
+            let Some(message) = self.session.connection.try_receive()? else {
+                continue;
+            };
+            match self.done(&message, id, bytes)? {
+                Some(Some(size)) => return Ok(Some(size)),
+                // Too many requests were held: ask again.
+                Some(None) => id = self.request(FLAG_CHANGED_ONLY | FLAG_NEXT_CHANGE)?,
+                None => {}
+            }
+        }
+    }
+
+    /// Sends a capture request; returns its id.
+    fn request(&mut self, flags: u32) -> io::Result<u32> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let flags = if changed_only { FLAG_CHANGED_ONLY } else { 0 };
         self.session.connection.send_fd(
             CAPTURE,
             REQ_CAPTURE,
             Arguments::new().uint(id).uint(flags),
             self.file.as_fd(),
         )?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let message = receive(&mut self.session.connection, deadline)?;
-            if message.sender_id != CAPTURE || message.opcode != EVT_DONE {
-                continue;
+        Ok(id)
+    }
+
+    /// For the `done` of request `id`: `Some(None)` unchanged, or
+    /// `Some(Some(size))` with the frame read into `bytes`. `None` for any
+    /// other message.
+    fn done(
+        &mut self,
+        message: &crystal_wayland::Message,
+        id: u32,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<Option<Option<(u32, u32)>>> {
+        if message.sender_id != CAPTURE || message.opcode != EVT_DONE {
+            return Ok(None);
+        }
+        let mut reader = Reader::new(&message.body);
+        let (done, width, height, status) = (
+            reader.uint()?,
+            reader.uint()?,
+            reader.uint()?,
+            reader.uint()?,
+        );
+        if done != id {
+            return Ok(None);
+        }
+        match status {
+            STATUS_UNCHANGED => Ok(Some(None)),
+            STATUS_OK => {
+                read_bytes(&mut self.file, width, height, bytes)?;
+                Ok(Some(Some((width, height))))
             }
-            let mut reader = Reader::new(&message.body);
-            let (done, width, height, status) = (
-                reader.uint()?,
-                reader.uint()?,
-                reader.uint()?,
-                reader.uint()?,
-            );
-            if done != id {
-                continue;
-            }
-            return match status {
-                STATUS_UNCHANGED => Ok(None),
-                STATUS_OK => {
-                    read_bytes(&mut self.file, width, height, bytes)?;
-                    Ok(Some((width, height)))
-                }
-                _ => Err(io::Error::other(
-                    "the compositor could not capture the screen",
-                )),
-            };
+            _ => Err(io::Error::other(
+                "the compositor could not capture the screen",
+            )),
         }
     }
 }
