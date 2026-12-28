@@ -65,6 +65,14 @@ const OUTPUT: u32 = 25;
 const TEXT_INPUT_MANAGER: u32 = 26;
 const TEXT_INPUT: u32 = 27;
 const FIRST_DYNAMIC_ID: u32 = 32;
+/// App sources [`WaylandRuntime::wait`] watches beside the Wayland socket,
+/// a paste and a drop; each has one bit of the ready mask.
+pub const MAX_EXTRA_SOURCES: usize = crystal_sys::poll::MAX_FDS - 3;
+const _: () = assert!(MAX_EXTRA_SOURCES <= u32::BITS as usize);
+/// Ids from here up belong to objects the server creates.
+const SERVER_ID_START: u32 = 0xff00_0000;
+/// Released ids kept for reuse; beyond this, fresh ids are used.
+const MAX_FREE_IDS: usize = 256;
 
 /// Largest clipboard paste or drag-and-drop payload read into memory.
 const MAX_TRANSFER_BYTES: usize = 4 << 20;
@@ -372,7 +380,7 @@ pub struct WaitResult {
 impl WaitResult {
     #[inline]
     pub fn is_extra_ready(self, index: usize) -> bool {
-        index < 32 && (self.extra_ready_mask & (1u32 << index)) != 0
+        index < MAX_EXTRA_SOURCES && (self.extra_ready_mask & (1u32 << index)) != 0
     }
 }
 
@@ -422,6 +430,8 @@ struct RuntimeSurface {
 pub struct WaylandRuntime {
     connection: Connection,
     next_id: u32,
+    /// Ids the server released (`wl_display.delete_id`), reused first.
+    free_ids: Vec<u32>,
     surfaces: HashMap<SurfaceId, RuntimeSurface>,
     wl_surface_to_id: HashMap<u32, SurfaceId>,
     xdg_surface_to_id: HashMap<u32, SurfaceId>,
@@ -703,6 +713,7 @@ impl WaylandRuntime {
         Ok(Self {
             connection,
             next_id: FIRST_DYNAMIC_ID,
+            free_ids: Vec::new(),
             surfaces: HashMap::new(),
             wl_surface_to_id: HashMap::new(),
             xdg_surface_to_id: HashMap::new(),
@@ -1558,9 +1569,12 @@ impl WaylandRuntime {
                 extra_ready_mask: 0,
             });
         }
-        let max_extra = crystal_sys::poll::MAX_FDS.saturating_sub(3);
-        let extra = if extra.len() > max_extra {
-            &extra[..max_extra]
+        let extra = if extra.len() > MAX_EXTRA_SOURCES {
+            eprintln!(
+                "crystal-ui: {} poll sources, only {MAX_EXTRA_SOURCES} are watched",
+                extra.len()
+            );
+            &extra[..MAX_EXTRA_SOURCES]
         } else {
             extra
         };
@@ -1594,7 +1608,7 @@ impl WaylandRuntime {
             || drop_idx.is_some_and(|idx| fds[idx].is_ready());
         let mut mask = 0u32;
         for (i, pfd) in fds[extra_start..].iter().enumerate() {
-            if pfd.is_ready() && i < 32 {
+            if pfd.is_ready() {
                 mask |= 1u32 << i;
             }
         }
@@ -1968,6 +1982,10 @@ impl WaylandRuntime {
         }
 
         match (message.sender_id, message.opcode) {
+            (DISPLAY, 1) => {
+                let id = Reader::new(&message.body).uint()?;
+                self.release_id(id);
+            }
             (OUTPUT, 3) if !self.fractional_scale_manager => {
                 let factor = Reader::new(&message.body).int()?.max(1) as u32;
                 let scale = crate::geom::Scale::from_integer(factor);
@@ -2271,6 +2289,12 @@ impl WaylandRuntime {
                             writer.as_fd(),
                         )?;
                         drop(writer);
+                        // A drop still being read is abandoned, not leaked:
+                        // its offer is destroyed before the new one replaces it.
+                        if let Some(old) = self.pending_drop.take() {
+                            self.data_offers.remove(&old.offer);
+                            let _ = self.connection.send(old.offer, 2, Arguments::new());
+                        }
                         self.pending_drop = Some(PendingDrop {
                             offer: active.id,
                             surface: active.surface,
@@ -2532,10 +2556,37 @@ impl WaylandRuntime {
         Ok(None)
     }
 
+    /// A client object id: one the server released, else the next new one.
+    /// New ids never reach the server's range (`0xff000000` and up).
     fn allocate_id(&mut self) -> u32 {
+        if let Some(id) = self.free_ids.pop() {
+            return id;
+        }
         let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(FIRST_DYNAMIC_ID);
+        self.next_id = if id + 1 >= SERVER_ID_START {
+            FIRST_DYNAMIC_ID
+        } else {
+            id + 1
+        };
         id
+    }
+
+    /// `wl_display.delete_id`: the server forgot `id`, so it may be reused.
+    fn release_id(&mut self, id: u32) {
+        if !(FIRST_DYNAMIC_ID..SERVER_ID_START).contains(&id) {
+            return;
+        }
+        self.connection.unregister_interface(id);
+        // Nothing may route a reused id's events to the object it was.
+        self.buffer_to_slot.remove(&id);
+        self.gpu_buffers.remove(&id);
+        self.ephemeral_buffers.remove(&id);
+        self.callbacks.remove(&id);
+        self.data_offers.remove(&id);
+        self.data_sources.remove(&id);
+        if self.free_ids.len() < MAX_FREE_IDS {
+            self.free_ids.push(id);
+        }
     }
 }
 

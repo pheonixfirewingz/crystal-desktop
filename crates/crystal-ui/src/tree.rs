@@ -80,6 +80,14 @@ impl DirtyFlags {
     pub const SUBTREE_LAYOUT: Self = Self(1 << 1);
     pub const PAINT: Self = Self(1 << 2);
     pub const SUBTREE_PAINT: Self = Self(1 << 3);
+    /// Re-arrange only: sizes still hold (a scroll moved the content), so
+    /// measurements stay cached.
+    pub const ARRANGE: Self = Self(1 << 4);
+    /// Some descendant needs [`Self::ARRANGE`].
+    pub const SUBTREE_ARRANGE: Self = Self(1 << 5);
+    /// Anything that makes layout run.
+    pub const ANY_LAYOUT: Self =
+        Self(Self::LAYOUT.0 | Self::SUBTREE_LAYOUT.0 | Self::ARRANGE.0 | Self::SUBTREE_ARRANGE.0);
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -640,13 +648,22 @@ pub struct RetainedNode<Msg> {
 impl<Msg: Clone> RetainedNode<Msg> {
     /// The node's pointer messages: its own entries over its leaf's.
     pub fn interaction(&self) -> Interaction<Msg> {
+        self.with_interaction(Interaction::clone)
+    }
+
+    /// Runs `f` on the node's pointer messages without cloning them, except
+    /// for the few leaf widgets that carry their own (buttons, chips,
+    /// sliders, scrollbars), whose entries are merged first.
+    pub fn with_interaction<R>(&self, f: impl FnOnce(&Interaction<Msg>) -> R) -> R {
         let leaf = match &self.kind {
-            NodeKind::Leaf(leaf) => leaf.interaction(),
-            NodeKind::Container(_) => Interaction::default(),
+            NodeKind::Leaf(leaf) if leaf.has_interaction() => Some(leaf.interaction()),
+            _ => None,
         };
-        match &self.interaction {
-            Some(own) => own.over(leaf),
-            None => leaf,
+        match (&self.interaction, leaf) {
+            (Some(own), None) => f(own),
+            (None, None) => f(&Interaction::default()),
+            (Some(own), Some(leaf)) => f(&own.over(leaf)),
+            (None, Some(leaf)) => f(&leaf),
         }
     }
 }
@@ -829,10 +846,9 @@ impl<Msg> Tree<Msg> {
     }
 
     pub fn has_layout_dirty(&self) -> bool {
-        self.root.and_then(|r| self.node(r)).is_some_and(|n| {
-            n.dirty
-                .intersects(DirtyFlags::LAYOUT | DirtyFlags::SUBTREE_LAYOUT)
-        })
+        self.root
+            .and_then(|r| self.node(r))
+            .is_some_and(|n| n.dirty.intersects(DirtyFlags::ANY_LAYOUT))
     }
 
     pub fn has_paint_dirty(&self) -> bool {
@@ -1013,9 +1029,20 @@ impl<Msg> Tree<Msg> {
         secret: bool,
         used_indices: &mut HashSet<usize>,
     ) -> usize {
-        let id = decl
+        let mut id = decl
             .id
             .unwrap_or_else(|| WidgetId::structural(parent_id, child_index, decl.kind.tag()));
+        // A key already taken in this pass would alias two nodes' state: the
+        // second gets its own id under the first, and debug builds say so.
+        if self
+            .id_to_index
+            .get(&id)
+            .is_some_and(|idx| used_indices.contains(idx))
+        {
+            #[cfg(debug_assertions)]
+            eprintln!("crystal-ui: duplicate widget key {id:?} under {parent_id:?}");
+            id = WidgetId::structural(id, child_index, decl.kind.tag());
+        }
         let secret = secret
             || decl
                 .semantics
@@ -1328,7 +1355,7 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         let node = self.node(self.index_of(id)?)?;
-        Some(node.interaction().scroll_position?(
+        Some(node.with_interaction(|i| i.scroll_position)?(
             node.state.scroll_offset,
         ))
     }
@@ -1372,9 +1399,32 @@ impl<Msg> Tree<Msg> {
             }
         };
         if changed {
-            self.mark_layout_dirty(idx);
+            self.mark_arrange_dirty(idx);
         }
         changed
+    }
+
+    /// Marks `idx` for re-arranging and repaint, keeping every cached
+    /// measurement (its size and its ancestors' do not change).
+    pub fn mark_arrange_dirty(&mut self, idx: usize) {
+        let Some(node) = self.node_mut(idx) else {
+            return;
+        };
+        node.dirty.insert(DirtyFlags::ARRANGE | DirtyFlags::PAINT);
+        let bounds = node.paint_bounds();
+        let mut cursor = node.parent;
+        while let Some(parent_idx) = cursor {
+            let Some(parent) = self.node_mut(parent_idx) else {
+                break;
+            };
+            parent
+                .dirty
+                .insert(DirtyFlags::SUBTREE_ARRANGE | DirtyFlags::SUBTREE_PAINT);
+            cursor = parent.parent;
+        }
+        if !bounds.is_empty() {
+            self.pending_damage.push(bounds);
+        }
     }
 
     /// The innermost overflowing `Scroll` container whose scrollbar strip
@@ -1677,64 +1727,71 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        self.interaction_of(id)
-            .is_some_and(|i| i.long_press.is_some() || i.long_press_at.is_some())
+        self.interaction_field(id, |i| {
+            Some(i.long_press.is_some() || i.long_press_at.is_some())
+        })
+        .unwrap_or(false)
     }
 
-    fn interaction_of(&self, id: WidgetId) -> Option<Interaction<Msg>>
+    /// `f` of `id`'s pointer messages, cloning only what `f` returns.
+    fn interaction_field<T>(
+        &self,
+        id: WidgetId,
+        f: impl FnOnce(&Interaction<Msg>) -> Option<T>,
+    ) -> Option<T>
     where
         Msg: Clone,
     {
-        Some(self.node(self.index_of(id)?)?.interaction())
+        self.node(self.index_of(id)?)?.with_interaction(f)
     }
 
     pub fn click_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
-        self.interaction_of(id)?.click
+        self.interaction_field(id, |i| i.click.clone())
     }
 
     pub fn double_click_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
-        self.interaction_of(id)?.double_click
+        self.interaction_field(id, |i| i.double_click.clone())
     }
 
     pub fn long_press_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
-        self.interaction_of(id)?.long_press
+        self.interaction_field(id, |i| i.long_press.clone())
     }
 
     pub fn long_press_at_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
     where
         Msg: Clone,
     {
-        Some(self.interaction_of(id)?.long_press_at?(point))
+        Some(self.interaction_field(id, |i| i.long_press_at)?(point))
     }
 
     pub fn secondary_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
-        self.interaction_of(id)?.secondary
+        self.interaction_field(id, |i| i.secondary.clone())
     }
 
     pub fn secondary_at_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
     where
         Msg: Clone,
     {
-        Some(self.interaction_of(id)?.secondary_at?(point))
+        Some(self.interaction_field(id, |i| i.secondary_at)?(point))
     }
 
     pub fn middle_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
-        self.interaction_of(id)?.middle
+        self.interaction_field(id, |i| i.middle.clone())
     }
 
     pub fn middle_at_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
@@ -1742,7 +1799,7 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         let node = self.node(self.index_of(id)?)?;
-        let f = node.interaction().middle_at?;
+        let f = node.with_interaction(|i| i.middle_at)?;
         let rect = node.cached_rect;
         Some(f(Point::new(point.x - rect.x, point.y - rect.y)))
     }
@@ -1752,11 +1809,14 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        self.interaction_of(id).is_some_and(|interaction| {
-            interaction.drag.is_some()
-                || interaction.pointer_drag.is_some()
-                || interaction.editor_pointer.is_some()
+        self.interaction_field(id, |interaction| {
+            Some(
+                interaction.drag.is_some()
+                    || interaction.pointer_drag.is_some()
+                    || interaction.editor_pointer.is_some(),
+            )
         })
+        .unwrap_or(false)
     }
 
     /// The drag message for the pointer at `point` over `id`.
@@ -1765,7 +1825,7 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         let node = self.node(self.index_of(id)?)?;
-        let drag = node.interaction().drag?;
+        let drag = node.with_interaction(|i| i.drag)?;
         let (axis, inset) = match &node.kind {
             NodeKind::Leaf(leaf) => (leaf.drag_axis(), leaf.drag_inset()),
             NodeKind::Container(_) => (Axis::Horizontal, 0.0),
@@ -1788,7 +1848,7 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        self.interaction_of(id)?.press
+        self.interaction_field(id, |i| i.press.clone())
     }
 
     pub fn pointer_down_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
@@ -1796,10 +1856,11 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         let node = self.node(self.index_of(id)?)?;
-        let interaction = node.interaction();
+        let (pointer_down, editor_pointer) =
+            node.with_interaction(|i| (i.pointer_down, i.editor_pointer));
         let rect = node.cached_rect;
         let local = Point::new(point.x - rect.x, point.y - rect.y);
-        match (interaction.pointer_down, interaction.editor_pointer) {
+        match (pointer_down, editor_pointer) {
             (Some(f), _) => Some(f(local)),
             (None, Some(f)) => Some(f(crate::widgets::EditorPointer::Press(local))),
             (None, None) => None,
@@ -1811,10 +1872,11 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         let node = self.node(self.index_of(id)?)?;
-        let interaction = node.interaction();
+        let (pointer_drag, editor_pointer) =
+            node.with_interaction(|i| (i.pointer_drag, i.editor_pointer));
         let rect = node.cached_rect;
         let local = Point::new(point.x - rect.x, point.y - rect.y);
-        match (interaction.pointer_drag, interaction.editor_pointer) {
+        match (pointer_drag, editor_pointer) {
             (Some(f), _) => Some(f(local)),
             (None, Some(f)) => Some(f(crate::widgets::EditorPointer::Drag(local))),
             (None, None) => None,
@@ -1826,7 +1888,7 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         let node = self.node(self.index_of(id)?)?;
-        let f = node.interaction().pointer_up?;
+        let f = node.with_interaction(|i| i.pointer_up)?;
         let rect = node.cached_rect;
         Some(f(Point::new(point.x - rect.x, point.y - rect.y)))
     }
@@ -1836,7 +1898,7 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        self.interaction_of(id)?.swipe
+        self.interaction_field(id, |i| i.swipe.clone())
     }
 
     /// The innermost node with a hover handler that contains the widget
@@ -1862,7 +1924,7 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        let (on_enter, on_leave) = self.interaction_of(id)?.hover?;
+        let (on_enter, on_leave) = self.interaction_field(id, |i| i.hover.clone())?;
         Some(if enter { on_enter } else { on_leave })
     }
 
@@ -1870,7 +1932,7 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        self.interaction_of(id)?.drag_end
+        self.interaction_field(id, |i| i.drag_end.clone())
     }
 
     /// The wheel message of the innermost node under `point` (or its nearest
@@ -2087,6 +2149,27 @@ mod tests {
         let node_a = tree.node(tree.index_of(a_id).unwrap()).unwrap();
         assert!(node_a.state.focused);
         assert!(node_a.state.focus_visible);
+    }
+
+    #[test]
+    fn duplicate_keys_do_not_alias_state() {
+        let mut tree: Tree<()> = Tree::new();
+        let view = || {
+            Node::row(Row::new(vec![
+                Node::button(Button::new("A")).key("same"),
+                Node::button(Button::new("B")).key("same"),
+            ]))
+        };
+        tree.reconcile(view());
+        let first = tree.index_of(WidgetId::from_str("same")).unwrap();
+        tree.set_focus_state(WidgetId::from_str("same"), true, true);
+        tree.reconcile(view());
+        assert_eq!(tree.index_of(WidgetId::from_str("same")), Some(first));
+        let root = tree.node(tree.root.unwrap()).unwrap();
+        assert_eq!(root.children.len(), 2);
+        assert_ne!(root.children[0], root.children[1]);
+        assert!(tree.node(first).unwrap().state.focused);
+        assert!(!tree.node(root.children[1]).unwrap().state.focused);
     }
 
     #[test]

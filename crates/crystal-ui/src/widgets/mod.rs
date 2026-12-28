@@ -266,6 +266,18 @@ impl<Msg> LeafWidget<Msg> {
         }
     }
 
+    /// Whether [`Self::interaction`] can return anything.
+    pub(crate) fn has_interaction(&self) -> bool {
+        matches!(
+            self,
+            Self::Button(_)
+                | Self::IconButton(_)
+                | Self::Chip(_)
+                | Self::Slider(_)
+                | Self::Scrollbar(_)
+        )
+    }
+
     pub(crate) fn interaction(&self) -> Interaction<Msg>
     where
         Msg: Clone,

@@ -948,9 +948,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
         let Some(node) = tree.node(idx) else {
             return;
         };
-        let dirty = node
-            .dirty
-            .intersects(DirtyFlags::LAYOUT | DirtyFlags::SUBTREE_LAYOUT);
+        let dirty = node.dirty.intersects(DirtyFlags::ANY_LAYOUT);
         let rect_changed = node.cached_rect != rect;
         if !dirty && !rect_changed {
             return;
@@ -972,8 +970,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
         let changed = node.cached_rect != rect;
         node.prev_rect = Some(node.cached_rect);
         node.cached_rect = rect;
-        node.dirty
-            .remove(DirtyFlags::LAYOUT | DirtyFlags::SUBTREE_LAYOUT);
+        node.dirty.remove(DirtyFlags::ANY_LAYOUT);
         changed
     };
     if rect_changed {
