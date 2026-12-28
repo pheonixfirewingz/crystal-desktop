@@ -443,7 +443,7 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 .key(format!("grp:{}", g.name)),
         );
         if expanded {
-            let mut members: Vec<&ProcessRow> = g.members.iter().collect();
+            let mut members: Vec<&ProcessRow> = g.members.iter().map(|m| &**m).collect();
             crate::telemetry::sort_process_refs(&mut members, app.sort_column, app.sort_ascending);
             for member in members.into_iter().take(64) {
                 rows.push(
@@ -476,8 +476,15 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         } else {
             banner
         });
-        for g in groups.iter().filter(|g| g.kind == kind).take(150) {
+        for g in groups
+            .iter()
+            .filter(|g| g.kind == kind)
+            .take(MAX_GROUPS_SHOWN)
+        {
             push_group(&mut rows, g);
+        }
+        if count > MAX_GROUPS_SHOWN {
+            rows.push(more_hint(count - MAX_GROUPS_SHOWN));
         }
     }
     if rows.is_empty() {
@@ -2089,6 +2096,7 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         .telemetry
         .processes
         .iter()
+        .map(|p| &**p)
         .filter(|p| {
             query.is_empty()
                 || contains_query(&p.name, &query)
@@ -2189,6 +2197,9 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
 // 6. SERVICES TAB
 // ---------------------------------------------------------------------------
 
+/// Services listed at most (both scopes together).
+const MAX_SERVICES_SHOWN: usize = 2 * crate::telemetry::MAX_SERVICES_PER_SCOPE;
+
 fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
     let show_desc = content_width >= 540.0;
     let query = app.search_query();
@@ -2219,7 +2230,8 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         })
         .collect();
 
-    let rows: Vec<Node<Msg>> = if filtered.is_empty() {
+    let total = filtered.len();
+    let mut rows: Vec<Node<Msg>> = if filtered.is_empty() {
         vec![empty_hint(if app.telemetry.services_loaded {
             "No services match the current filter."
         } else {
@@ -2228,7 +2240,7 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
     } else {
         filtered
             .into_iter()
-            .take(200)
+            .take(MAX_SERVICES_SHOWN)
             .map(|svc| {
                 let status_text = format!("{} ({})", svc.active, svc.sub);
                 let color = match svc.active.as_str() {
@@ -2279,6 +2291,16 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             })
             .collect()
     };
+    if total > MAX_SERVICES_SHOWN {
+        rows.push(more_hint(total - MAX_SERVICES_SHOWN));
+    }
+    if let Some(note) = &app.telemetry.services_note {
+        rows.push(
+            Node::label(Label::new(note).secondary().with_style(TextStyle::note()))
+                .padding(Insets::xy(16.0, 6.0))
+                .fill_width(),
+        );
+    }
 
     Node::column(Column::new(vec![
         header,
@@ -2428,6 +2450,20 @@ fn header_label(text: &str, width: Option<f32>, align: TextAlign) -> Node<Msg> {
         Some(w) => node.width_px(w),
         None => node.grow(1.0),
     }
+}
+
+/// Process groups listed per kind at most.
+const MAX_GROUPS_SHOWN: usize = 150;
+
+/// The row after a list cut short: how many more there are.
+fn more_hint(more: usize) -> Node<Msg> {
+    Node::label(
+        Label::new(format!("{more} more not shown. Search to find them."))
+            .secondary()
+            .with_style(TextStyle::note()),
+    )
+    .padding(Insets::new(6.0, 8.0, 6.0, 8.0))
+    .fill_width()
 }
 
 fn empty_hint(text: &str) -> Node<Msg> {
