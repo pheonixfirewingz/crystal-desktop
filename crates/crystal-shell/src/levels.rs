@@ -7,10 +7,17 @@
 //! while it works are merged: only the newest of each kind is applied.
 //! Slider drags are also thinned to one change per
 //! [`PREVIEW_INTERVAL`]; the release sends the final value.
+//!
+//! The microphone mute key needs the mixer read first, so the worker also
+//! does that and answers with the new state on a channel whose eventfd
+//! waker is in the shell's poll set.
 
+use crystal_sys::fd::{AsFd, BorrowedFd};
+use crystal_sys::poll::Waker;
 use crystal_ui::dbus::{Bus, BusKind};
 use crystal_ui::pulse::SinkState;
 use std::io;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -23,6 +30,16 @@ pub enum Change {
     Volume(SinkState, u8),
     Muted(SinkState, bool),
     Brightness(u8),
+    /// The microphone mute key: flip the default source's mute.
+    ToggleMicrophone,
+}
+
+/// What the worker reports back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The default source's mute after a [`Change::ToggleMicrophone`], or
+    /// `None` when there is no microphone.
+    Microphone(Option<bool>),
 }
 
 /// The newest change of each kind.
@@ -31,6 +48,8 @@ struct Merged {
     volume: Option<(SinkState, u8)>,
     muted: Option<(SinkState, bool)>,
     brightness: Option<u8>,
+    /// Microphone key presses queued; an even count leaves the mute as it is.
+    microphone_toggles: u32,
 }
 
 impl Merged {
@@ -39,6 +58,9 @@ impl Merged {
             Change::Volume(sink, percent) => self.volume = Some((sink, percent)),
             Change::Muted(sink, muted) => self.muted = Some((sink, muted)),
             Change::Brightness(percent) => self.brightness = Some(percent),
+            Change::ToggleMicrophone => {
+                self.microphone_toggles = self.microphone_toggles.saturating_add(1);
+            }
         }
     }
 }
@@ -47,7 +69,7 @@ impl Merged {
 pub struct Levels {
     /// `false` in deterministic runs: nothing is applied.
     enabled: bool,
-    worker: Option<Sender<Change>>,
+    worker: Option<Worker>,
     last_preview: Option<Instant>,
     /// A drag value held back by the throttle, sent at release.
     held: Option<Change>,
@@ -69,21 +91,33 @@ impl Levels {
             return;
         }
         if let Some(worker) = &self.worker
-            && worker.send(change.clone()).is_ok()
+            && worker.changes.send(change.clone()).is_ok()
         {
             return;
         }
-        let (sender, receiver) = channel();
-        let started = std::thread::Builder::new()
-            .name("levels".into())
-            .spawn(move || run(&receiver));
-        match started {
-            Ok(_) => {
-                let _ = sender.send(change);
-                self.worker = Some(sender);
+        self.worker = None;
+        match Worker::start() {
+            Ok(worker) => {
+                let _ = worker.changes.send(change);
+                self.worker = Some(worker);
             }
             Err(error) => eprintln!("crystal-shell: cannot start the levels thread: {error}"),
         }
+    }
+
+    /// The worker's answer waker, for the poll set; `None` until the
+    /// first change starts the worker.
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        self.worker.as_ref().map(|worker| worker.waker.as_fd())
+    }
+
+    /// Answers the worker sent since the last call.
+    pub fn answers(&mut self) -> Vec<Answer> {
+        let Some(worker) = &self.worker else {
+            return Vec::new();
+        };
+        worker.waker.drain();
+        worker.answers.try_iter().collect()
     }
 
     /// A slider moved to `change`: sent unless one was sent within
@@ -110,13 +144,41 @@ impl Levels {
     }
 }
 
-fn run(receiver: &Receiver<Change>) {
+struct Worker {
+    changes: Sender<Change>,
+    answers: Receiver<Answer>,
+    waker: Arc<Waker>,
+}
+
+impl Worker {
+    fn start() -> io::Result<Self> {
+        let waker = Arc::new(Waker::new()?);
+        let (changes, receiver) = channel();
+        let (reply, answers) = channel();
+        let thread_waker = Arc::clone(&waker);
+        std::thread::Builder::new()
+            .name("levels".into())
+            .spawn(move || run(&receiver, &reply, &thread_waker))?;
+        Ok(Self {
+            changes,
+            answers,
+            waker,
+        })
+    }
+}
+
+fn run(receiver: &Receiver<Change>, reply: &Sender<Answer>, waker: &Waker) {
     let mut system_bus = None;
     while let Ok(first) = receiver.recv() {
         let mut merged = Merged::default();
         merged.add(first);
         merged.extend_from(receiver);
-        apply(merged, &mut system_bus);
+        if let Some(answer) = apply(merged, &mut system_bus) {
+            if reply.send(answer).is_err() {
+                return;
+            }
+            waker.wake();
+        }
     }
 }
 
@@ -128,7 +190,7 @@ impl Merged {
     }
 }
 
-fn apply(merged: Merged, system_bus: &mut Option<Bus>) {
+fn apply(merged: Merged, system_bus: &mut Option<Bus>) -> Option<Answer> {
     if let Some((sink, percent)) = merged.volume
         && let Err(error) = crystal_ui::pulse::set_volume(&sink, u32::from(percent))
     {
@@ -143,6 +205,26 @@ fn apply(merged: Merged, system_bus: &mut Option<Bus>) {
         && let Err(error) = set_brightness(system_bus, percent)
     {
         eprintln!("crystal-shell: cannot set brightness: {error}");
+    }
+    (merged.microphone_toggles > 0)
+        .then(|| Answer::Microphone(toggle_microphone(merged.microphone_toggles % 2 == 1)))
+}
+
+/// Reads the default source and, when `flip`, inverts its mute. Returns
+/// the mute it has afterwards, or `None` without a microphone.
+fn toggle_microphone(flip: bool) -> Option<bool> {
+    let mixer = crystal_ui::pulse::Mixer::read().ok()?;
+    let source = mixer.source()?;
+    if !flip {
+        return Some(source.muted);
+    }
+    let muted = !source.muted;
+    match crystal_ui::pulse::set_source_muted(source, muted) {
+        Ok(()) => Some(muted),
+        Err(error) => {
+            eprintln!("crystal-shell: failed to change microphone mute: {error}");
+            Some(source.muted)
+        }
     }
 }
 
@@ -184,6 +266,9 @@ mod tests {
         sender.send(Change::Brightness(40)).unwrap();
         sender.send(Change::Muted(sink(), true)).unwrap();
         sender.send(Change::Brightness(60)).unwrap();
+        for _ in 0..3 {
+            sender.send(Change::ToggleMicrophone).unwrap();
+        }
         let mut merged = Merged::default();
         merged.extend_from(&receiver);
         assert_eq!(
@@ -192,6 +277,7 @@ mod tests {
                 volume: Some((sink(), 50)),
                 muted: Some((sink(), true)),
                 brightness: Some(60),
+                microphone_toggles: 3,
             }
         );
     }

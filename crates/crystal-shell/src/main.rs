@@ -174,6 +174,8 @@ const SOURCE_TODAY: u32 = 17;
 const SOURCE_PORTAL_DIALOG: u32 = 18;
 /// The end-session inhibitor check finished.
 const SOURCE_END_CHECK: u32 = 19;
+/// The levels worker's answers (the microphone mute key).
+const SOURCE_LEVELS: u32 = 20;
 const SOURCE_CHILD: u32 = 100;
 /// The shell's own notice that a wallpaper could not be shown. D-Bus ids
 /// count up from 1 and portal ids start at 0x8000_0000.
@@ -1578,15 +1580,40 @@ impl Shell {
         }
         let (kind, level, muted) = match key {
             osd::KEY_MUTE | osd::KEY_VOLUME_DOWN | osd::KEY_VOLUME_UP => self.volume_key(key),
-            osd::KEY_MIC_MUTE => self.microphone_key(),
+            osd::KEY_MIC_MUTE => {
+                if !self.deterministic {
+                    // The OSD shows when the worker answers.
+                    self.levels.send(levels::Change::ToggleMicrophone);
+                    return;
+                }
+                (osd::Kind::Microphone, 0, true)
+            }
             osd::KEY_BRIGHTNESS_DOWN | osd::KEY_BRIGHTNESS_UP => {
                 self.brightness_key(key == osd::KEY_BRIGHTNESS_UP)
             }
             _ => return,
         };
+        self.show_level_osd(kind, level, muted, cx);
+    }
+
+    fn show_level_osd(&mut self, kind: osd::Kind, level: u8, muted: bool, cx: &mut UpdateCx) {
         self.show_osd(osd::Osd::new(kind, level, muted, Instant::now()), cx);
         self.invalidate_chrome(cx);
         cx.invalidate_surface(QUICK, Redraw::View);
+    }
+
+    /// The levels worker answered: the microphone key's result.
+    fn on_levels_answers(&mut self, cx: &mut UpdateCx) {
+        for answer in self.levels.answers() {
+            match answer {
+                levels::Answer::Microphone(Some(muted)) => {
+                    self.show_level_osd(osd::Kind::Microphone, 0, muted, cx);
+                }
+                levels::Answer::Microphone(None) => {
+                    self.show_level_osd(osd::Kind::NoMicrophone, 0, true, cx);
+                }
+            }
+        }
     }
 
     fn volume_key(&mut self, key: u32) -> (osd::Kind, u8, bool) {
@@ -1626,24 +1653,6 @@ impl Shell {
             self.unsaved_volume = Some(level);
         }
         (osd::Kind::Volume, level.min(100), muted)
-    }
-
-    fn microphone_key(&mut self) -> (osd::Kind, u8, bool) {
-        if self.deterministic {
-            return (osd::Kind::Microphone, 0, true);
-        }
-        let mixer = crystal_ui::pulse::Mixer::read().ok();
-        let Some(source) = mixer.as_ref().and_then(crystal_ui::pulse::Mixer::source) else {
-            return (osd::Kind::NoMicrophone, 0, true);
-        };
-        let muted = !source.muted;
-        match crystal_ui::pulse::set_source_muted(source, muted) {
-            Ok(()) => (osd::Kind::Microphone, 0, muted),
-            Err(error) => {
-                eprintln!("crystal-shell: failed to change microphone mute: {error}");
-                (osd::Kind::Microphone, 0, source.muted)
-            }
-        }
     }
 
     fn brightness_key(&mut self, up: bool) -> (osd::Kind, u8, bool) {
@@ -4823,6 +4832,9 @@ impl App for Shell {
             sources.push(Source::new(SOURCE_LOCATION, fd));
         }
         sources.push(Source::new(SOURCE_NOTIFY, self.notification_waker.as_fd()));
+        if let Some(fd) = self.levels.fd() {
+            sources.push(Source::new(SOURCE_LEVELS, fd));
+        }
         if let Some(media) = &self.media {
             sources.push(Source::new(SOURCE_MEDIA, media.fd()));
         }
@@ -5052,6 +5064,10 @@ impl App for Shell {
                 if let Some(service) = &mut self.notification_service {
                     service.reap();
                 }
+                Redraw::None
+            }
+            SOURCE_LEVELS => {
+                self.on_levels_answers(cx);
                 Redraw::None
             }
             SOURCE_TODAY => {
