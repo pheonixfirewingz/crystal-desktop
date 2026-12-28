@@ -31,13 +31,13 @@ impl Opal {
         // adaptive backdrop, under the window's frost.
         let body = self.body().fill_width().grow(1.0).glass(WidgetGlass::Read);
         let main = if self.fullscreen {
-            Node::column(Column::new(vec![body]))
+            Node::column(vec![body])
         } else {
-            Node::column(Column::new(vec![
+            Node::column(vec![
                 self.toolbar(cx.breakpoint()),
                 Node::divider(Divider::horizontal()).fill_width(),
                 body,
-            ]))
+            ])
         }
         .fill_width()
         .fill_height();
@@ -126,7 +126,9 @@ impl Opal {
             );
         }
         items.push(
-            Node::column(Column::new(title).with_gap(1.0))
+            Column::new(title)
+                .with_gap(1.0)
+                .node()
                 .padding(Insets::xy(6.0, 0.0))
                 .grow(1.0),
         );
@@ -198,7 +200,10 @@ impl Opal {
         ));
         Node::panel_box(
             PanelBox::new(
-                Node::row(Row::new(items).with_gap(2.0).with_align(Align::Center))
+                Row::new(items)
+                    .with_gap(2.0)
+                    .with_align(Align::Center)
+                    .node()
                     .fill_width()
                     .fill_height(),
             )
@@ -225,31 +230,29 @@ impl Opal {
         let content = if self.loading.is_some() {
             Node::label(Label::new("Opening…").secondary())
         } else if let Some(error) = &self.error {
-            Node::column(
-                Column::new(vec![
-                    empty_state(IconName::Image, error),
-                    Node::button(Button::new("Open another picture").on_click(Message::Open)),
-                ])
-                .with_gap(12.0)
-                .with_align(Align::Center),
-            )
+            Column::new(vec![
+                empty_state(IconName::Image, error),
+                Node::button(Button::new("Open another picture").on_click(Message::Open)),
+            ])
+            .with_gap(12.0)
+            .with_align(Align::Center)
+            .node()
         } else {
-            Node::column(
-                Column::new(vec![
-                    empty_state_with_hint(
-                        IconName::Image,
-                        "No picture open",
-                        Some("Open a picture, or drop one here."),
-                    ),
-                    Node::button(
-                        Button::new("Open picture…")
-                            .primary()
-                            .on_click(Message::Open),
-                    ),
-                ])
-                .with_gap(12.0)
-                .with_align(Align::Center),
-            )
+            Column::new(vec![
+                empty_state_with_hint(
+                    IconName::Image,
+                    "No picture open",
+                    Some("Open a picture, or drop one here."),
+                ),
+                Node::button(
+                    Button::new("Open picture…")
+                        .primary()
+                        .on_click(Message::Open),
+                ),
+            ])
+            .with_gap(12.0)
+            .with_align(Align::Center)
+            .node()
         };
         Node::stack(Stack::new(vec![content]).with_align(Align::Center, Align::Center))
             .fill_width()
