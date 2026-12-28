@@ -13,9 +13,15 @@
 //! a cancel waker, and exits when the request ends: on its own, when the
 //! frontend closes the request (the prompt is dismissed), or at
 //! [`PROMPT_DEADLINE`].
+//!
+//! Keys cross the bus encrypted: the worker opens a
+//! `dh-ietf1024-sha256-aes128-cbc-pkcs7` session
+//! ([`crystal_sys::secret_session`]) and falls back to `plain` only when the
+//! keyring answers `NotSupported`.
 
 use crystal_sys::fd::{AsFd, OwnedFd};
 use crystal_sys::poll::{PollFd, Waker};
+use crystal_sys::secret_session::{ALGORITHM, KeyPair, SessionKey};
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -83,23 +89,76 @@ pub fn retrieve(app_id: &str, fd: OwnedFd, cancel: &Waker) -> Outcome {
 /// The key, or `None` when the user dismissed an unlock prompt.
 fn fetch_key(app_id: &str, cancel: &Waker) -> io::Result<Option<Vec<u8>>> {
     let mut bus = Bus::open(BusKind::Session)?;
+    let session = open_session(&mut bus)?;
+    let result = key_in_session(&mut bus, &session, app_id, cancel);
+    let _ = bus.call_no_reply(SECRETS, &session.path, SESSION, "Close", &[]);
+    result
+}
+
+/// An open transfer session: its object path and, unless the keyring only
+/// offered `plain`, the key secrets are encrypted with (zeroed when
+/// dropped).
+struct Session {
+    path: String,
+    key: Option<SessionKey>,
+}
+
+/// Opens an encrypted session, or a `plain` one when the keyring refuses
+/// the algorithm.
+fn open_session(bus: &mut Bus) -> io::Result<Session> {
+    let pair = KeyPair::generate()?;
     let reply = bus.call_wait(
         SECRETS,
         SERVICE_PATH,
         SERVICE,
         "OpenSession",
-        &[Value::str("plain"), Value::variant(Value::str(""))],
+        &[
+            Value::str(ALGORITHM),
+            Value::variant(Value::bytes(pair.public_key())),
+        ],
         CALL_TIMEOUT,
-    )?;
-    let session = path_arg(&reply, 1)?;
-    let result = key_in_session(&mut bus, &session, app_id, cancel);
-    let _ = bus.call_no_reply(SECRETS, &session, SESSION, "Close", &[]);
-    result
+    );
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            drop(pair);
+            let reply = bus.call_wait(
+                SECRETS,
+                SERVICE_PATH,
+                SERVICE,
+                "OpenSession",
+                &[Value::str("plain"), Value::variant(Value::str(""))],
+                CALL_TIMEOUT,
+            )?;
+            return Ok(Session {
+                path: path_arg(&reply, 1)?,
+                key: None,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let path = path_arg(&reply, 1)?;
+    let derived = reply
+        .args
+        .first()
+        .and_then(Value::as_byte_slice)
+        .ok_or_else(|| io::Error::other("the keyring sent no session key"))
+        .and_then(|peer| pair.derive(peer));
+    match derived {
+        Ok(key) => Ok(Session {
+            path,
+            key: Some(key),
+        }),
+        Err(error) => {
+            let _ = bus.call_no_reply(SECRETS, &path, SESSION, "Close", &[]);
+            Err(error)
+        }
+    }
 }
 
 fn key_in_session(
     bus: &mut Bus,
-    session: &str,
+    session: &Session,
     app_id: &str,
     cancel: &Waker,
 ) -> io::Result<Option<Vec<u8>>> {
@@ -128,33 +187,37 @@ fn key_in_session(
     )?;
     if let Some(item) = reply.args.first().and_then(|a| a.items().first()) {
         let item = item.as_str().unwrap_or_default().to_owned();
-        let reply = bus.call_wait(
+        let mut reply = bus.call_wait(
             SECRETS,
             SERVICE_PATH,
             SERVICE,
             "GetSecrets",
-            &[object_list([item.clone()]), Value::path(session)],
+            &[object_list([item.clone()]), Value::path(&session.path)],
             CALL_TIMEOUT,
         )?;
-        return secret_of(&reply, &item)
-            .map(Some)
-            .ok_or_else(|| io::Error::other("the keyring returned no secret"));
+        return secret_of(&mut reply, &item, session).map(Some);
     }
 
     let mut key = vec![0; KEY_LEN];
     crystal_sys::random::fill(&mut key)?;
-    let reply = bus.call_wait(
+    let mut args = match secret_struct(session, &key) {
+        Ok(secret) => [item_properties(app_id), secret, Value::Bool(true)],
+        Err(error) => {
+            crystal_sys::secret::zeroize(&mut key);
+            return Err(error);
+        }
+    };
+    // The encoded call is wiped once sent; a plain session's copy in
+    // `args` is wiped here.
+    let reply = bus.call_wait_secret(
         SECRETS,
         &collection,
         COLLECTION,
         "CreateItem",
-        &[
-            item_properties(app_id),
-            secret_struct(session, &key),
-            Value::Bool(true),
-        ],
+        &args,
         CALL_TIMEOUT,
     );
+    wipe_secret_value(&mut args[1]);
     let created = match reply {
         Ok(reply) => run_prompt(bus, &path_arg(&reply, 1)?, cancel).map(|done| done.is_some()),
         Err(error) => Err(error),
@@ -294,26 +357,66 @@ fn item_properties(app_id: &str) -> Value {
     ])
 }
 
-/// A `(oayays)` secret for a `plain` session.
-fn secret_struct(session: &str, key: &[u8]) -> Value {
-    Value::Struct(vec![
-        Value::path(session),
-        Value::bytes(&[]),
-        Value::bytes(key),
+/// A `(oayays)` secret holding `key`: its IV and ciphertext in an
+/// encrypted session, the key itself in a `plain` one.
+fn secret_struct(session: &Session, key: &[u8]) -> io::Result<Value> {
+    let (parameters, value) = match &session.key {
+        Some(session_key) => {
+            let sealed = session_key.encrypt(key)?;
+            (sealed.iv.to_vec(), sealed.ciphertext)
+        }
+        None => (Vec::new(), key.to_vec()),
+    };
+    Ok(Value::Struct(vec![
+        Value::path(&session.path),
+        Value::Bytes(parameters),
+        Value::Bytes(value),
         Value::str("application/octet-stream"),
-    ])
+    ]))
 }
 
-/// The value bytes for `item` from a `GetSecrets` reply (`a{o(oayays)}`).
-fn secret_of(reply: &Message, item: &str) -> Option<Vec<u8>> {
-    reply
-        .args
-        .first()?
-        .entries()
-        .iter()
+/// Zeroes the value bytes of a `(oayays)` secret.
+fn wipe_secret_value(secret: &mut Value) {
+    if let Value::Struct(fields) = secret
+        && let Some(Value::Bytes(bytes)) = fields.get_mut(2)
+    {
+        crystal_sys::secret::zeroize(bytes);
+    }
+}
+
+/// The secret for `item` from a `GetSecrets` reply (`a{o(oayays)}`),
+/// decrypted in an encrypted session. A `plain` reply's copy of it is
+/// wiped.
+fn secret_of(reply: &mut Message, item: &str, session: &Session) -> io::Result<Vec<u8>> {
+    let missing = || io::Error::other("the keyring returned no secret");
+    let Some(Value::Dict { entries, .. }) = reply.args.first_mut() else {
+        return Err(missing());
+    };
+    let secret = entries
+        .iter_mut()
         .find(|(path, _)| path.as_str() == Some(item))
-        .and_then(|(_, secret)| secret.fields().get(2)?.as_bytes())
-        .filter(|bytes| !bytes.is_empty())
+        .map(|(_, secret)| secret)
+        .ok_or_else(missing)?;
+    let fields = secret.fields();
+    let bytes = match &session.key {
+        Some(session_key) => {
+            let iv = fields.get(1).and_then(Value::as_byte_slice);
+            let ciphertext = fields.get(2).and_then(Value::as_byte_slice);
+            let (Some(iv), Some(ciphertext)) = (iv, ciphertext) else {
+                return Err(missing());
+            };
+            session_key.decrypt(iv, ciphertext)?
+        }
+        None => {
+            let bytes = fields.get(2).and_then(Value::as_bytes);
+            wipe_secret_value(secret);
+            bytes.ok_or_else(missing)?
+        }
+    };
+    if bytes.is_empty() {
+        return Err(missing());
+    }
+    Ok(bytes)
 }
 
 fn object_list(paths: impl IntoIterator<Item = String>) -> Value {
@@ -374,36 +477,119 @@ mod tests {
             ]
         );
         assert_eq!(
-            secret_struct("/s/1", &[1, 2]).signature(),
+            secret_struct(&plain(), &[1, 2]).unwrap().signature(),
             "(oayays)",
             "plain-session secret"
         );
     }
 
-    #[test]
-    fn secrets_are_read_for_the_requested_item_only() {
-        let entry = |item: &str, bytes: &[u8]| {
-            (
-                Value::path(item),
-                Value::Struct(vec![
-                    Value::path("/s/1"),
-                    Value::bytes(&[]),
-                    Value::bytes(bytes),
-                    Value::str("application/octet-stream"),
-                ]),
-            )
-        };
-        let reply = Message {
+    fn plain() -> Session {
+        Session {
+            path: "/s/1".into(),
+            key: None,
+        }
+    }
+
+    fn reply_with(entries: Vec<(Value, Value)>) -> Message {
+        Message {
             kind: Some(Kind::Return),
             args: vec![Value::Dict {
                 key: "o".into(),
                 value: "(oayays)".into(),
-                entries: vec![entry("/i/other", &[9]), entry("/i/app", &[1, 2, 3])],
+                entries,
             }],
             ..Message::default()
+        }
+    }
+
+    fn secret(parameters: &[u8], value: &[u8]) -> Value {
+        Value::Struct(vec![
+            Value::path("/s/1"),
+            Value::bytes(parameters),
+            Value::bytes(value),
+            Value::str("application/octet-stream"),
+        ])
+    }
+
+    #[test]
+    fn plain_secrets_are_read_for_the_requested_item_only_then_wiped() {
+        let mut reply = reply_with(vec![
+            (Value::path("/i/other"), secret(&[], &[9])),
+            (Value::path("/i/app"), secret(&[], &[1, 2, 3])),
+        ]);
+        assert_eq!(
+            secret_of(&mut reply, "/i/app", &plain()).unwrap(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            reply.args[0].entries()[1].1.fields()[2].as_byte_slice(),
+            Some(&[0, 0, 0][..]),
+            "the reply's copy is wiped"
+        );
+        assert!(secret_of(&mut reply, "/i/missing", &plain()).is_err());
+    }
+
+    /// Both ends of an encrypted session as the portal and a keyring run
+    /// it: the portal's `CreateItem` secret opens with the keyring's key,
+    /// and a `GetSecrets` reply sealed by the keyring opens with the
+    /// portal's.
+    #[test]
+    fn encrypted_sessions_carry_secrets_both_ways() {
+        let portal = KeyPair::generate().unwrap();
+        let keyring = KeyPair::generate().unwrap();
+        let portal_public = portal.public_key().to_vec();
+        let session = Session {
+            path: "/s/1".into(),
+            key: Some(portal.derive(keyring.public_key()).unwrap()),
         };
-        assert_eq!(secret_of(&reply, "/i/app"), Some(vec![1, 2, 3]));
-        assert_eq!(secret_of(&reply, "/i/missing"), None);
+        let keyring_key = keyring.derive(&portal_public).unwrap();
+
+        let key = [0x5a; KEY_LEN];
+        let mut created = secret_struct(&session, &key).unwrap();
+        assert_eq!(created.signature(), "(oayays)");
+        let fields = created.fields();
+        let (iv, ciphertext) = (
+            fields[1].as_byte_slice().unwrap(),
+            fields[2].as_byte_slice().unwrap(),
+        );
+        assert_eq!(iv.len(), 16);
+        assert_eq!(ciphertext.len(), KEY_LEN + 16, "PKCS#7 adds a block");
+        assert_ne!(ciphertext[..KEY_LEN], key, "the key never travels in clear");
+        assert_eq!(keyring_key.decrypt(iv, ciphertext).unwrap(), key);
+        wipe_secret_value(&mut created);
+        assert!(
+            created.fields()[2]
+                .as_byte_slice()
+                .unwrap()
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        let sealed = keyring_key.encrypt(b"stored key").unwrap();
+        let mut reply = reply_with(vec![(
+            Value::path("/i/app"),
+            secret(&sealed.iv, &sealed.ciphertext),
+        )]);
+        assert_eq!(
+            secret_of(&mut reply, "/i/app", &session).unwrap(),
+            b"stored key"
+        );
+        // A secret sealed under another session's key does not open.
+        let stranger = KeyPair::generate().unwrap();
+        let other = KeyPair::generate()
+            .unwrap()
+            .derive(stranger.public_key())
+            .unwrap();
+        let foreign = other.encrypt(b"stored key").unwrap();
+        let mut reply = reply_with(vec![(
+            Value::path("/i/app"),
+            secret(&foreign.iv, &foreign.ciphertext),
+        )]);
+        // (Its padding may still check out by chance: compare the text.)
+        assert_ne!(
+            secret_of(&mut reply, "/i/app", &session).ok().as_deref(),
+            Some(&b"stored key"[..])
+        );
     }
 
     #[test]

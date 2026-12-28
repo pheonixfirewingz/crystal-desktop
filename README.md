@@ -15,7 +15,9 @@ display. Everything is built in-house without libwayland, wlroots, Smithay, a
 GUI toolkit, or an async runtime — the only third-party dependencies are `png`,
 `ttf-parser`, and `serde_json`. The one exception is Opal, the image viewer,
 which uses `image-webp`, `jxl-oxide`, and `resvg` for WebP, JPEG XL, and SVG
-(its JPEG and BMP decoders are Crystal's own).
+(its JPEG and BMP decoders are Crystal's own). `crystal-sys`, the OS
+boundary, also uses RustCrypto crates for the keyring's encrypted
+session, behind its own API.
 
 Out of the box you get the compositor, shell (taskbar, Start, Quick Settings,
 and notifications), a login manager, and the core apps: Onyx (terminal),

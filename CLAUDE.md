@@ -41,7 +41,12 @@ The higher priority wins a trade-off. Say so in the change description.
   `jxl-oxide`, and `resvg` (with their dependencies, listed in
   `OPAL_ONLY_PACKAGES`) for formats not reasonable to write in-house. The
   audit fails if any other crate reaches them. JPEG and BMP stay in-house
-  (`crystal-renderer`).
+  (`crystal-renderer`). The other exception is `crystal-sys`, the boundary
+  to external code: RustCrypto crates (`crypto-bigint`, `sha2`,
+  `hkdf`, `aes`, `cbc`, with their dependencies, listed in
+  `SYS_ONLY_PACKAGES`) for the keyring's encrypted transfer session
+  (`crystal_sys::secret_session`). The audit fails if any other crate
+  depends on them; other crates use only crystal-sys's API.
 
 ## Crates
 

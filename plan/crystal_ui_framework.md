@@ -6,7 +6,9 @@ widget crate to borrow: `crystal-ui` is written from scratch in this
 workspace, on top of its own `client` module (Wayland client) and
 `crystal-renderer` (software canvas). The third-party crate allowlist in
 `crates/crystal-acceptance` stays closed; only the Opal app has its own
-list, for picture decoders (`opal_design_spec.md`).
+list, for picture decoders (`opal_design_spec.md`), and `crystal-sys` its
+own, for the keyring session's cryptography (`SYS_ONLY_PACKAGES`), which
+apps reach only through `crystal_sys::secret_session`.
 
 The framework is built **as the apps need it**: widgets an app requires
 go into `crystal-ui`, never inside the app.

@@ -5,7 +5,9 @@
 //! passing, anonymous shared memory and shared mappings, pipes, PTY-backed
 //! child processes, readiness waiting, wakeups, signals, directory change
 //! notification, credentials, local wall-clock time, and the direct-hardware
-//! session (DRM/KMS scan-out, evdev input, and virtual-terminal control).
+//! session (DRM/KMS scan-out, evdev input, and virtual-terminal control),
+//! and the keyring's encrypted transfer session (on the only registry
+//! crates outside Opal, which no other crate may name).
 //! Portable `std` facilities (`std::fs`, `std::thread`, `std::time::Instant`,
 //! `std::process::Command`) remain usable directly.
 //!
@@ -1021,6 +1023,38 @@ pub mod secret {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+}
+
+/// The Secret Service's encrypted transfer session,
+/// `dh-ietf1024-sha256-aes128-cbc-pkcs7`: a Diffie-Hellman exchange in the
+/// 1024-bit MODP group (RFC 2409 group 2), HKDF-SHA256 with no salt and no
+/// info to a 16-byte key, then AES-128-CBC with PKCS#7 padding and a random
+/// IV per secret. Keyring clients open it with `OpenSession` so secrets
+/// never cross the bus in the clear.
+///
+/// The cryptography comes from RustCrypto crates this crate alone depends on
+/// (crystal-acceptance's `SYS_ONLY_PACKAGES`); callers see only these
+/// types. Private exponents and session keys are zeroed when dropped, and
+/// so are the shared secret and the cipher and hash states once used.
+pub mod secret_session {
+    pub use crate::platform::secret_session::{KeyPair, SessionKey};
+
+    /// The algorithm name `OpenSession` takes.
+    pub const ALGORITHM: &str = "dh-ietf1024-sha256-aes128-cbc-pkcs7";
+    /// Bytes in a public key as this side sends it (the prime's length).
+    pub const PUBLIC_KEY_LEN: usize = 128;
+    /// Bytes in the AES-128 session key.
+    pub const KEY_LEN: usize = 16;
+    /// Bytes in an AES block, and so in an IV.
+    pub const BLOCK_LEN: usize = 16;
+
+    /// One encrypted secret: the `parameters` and `value` of a Secret
+    /// Service `(oayays)` secret.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Encrypted {
+        pub iv: [u8; BLOCK_LEN],
+        pub ciphertext: Vec<u8>,
     }
 }
 
@@ -3923,6 +3957,14 @@ mod parity {
             let _: fn() -> io::Result<UnixStream> = b::speech::connect_dispatcher;
             let _: fn() -> io::Result<Child> = b::speech::start_dispatcher;
             let _: fn(i32, Option<&str>) -> io::Result<Child> = b::speech::start_synthesizer;
+            let _: fn() -> io::Result<b::secret_session::KeyPair> = b::secret_session::KeyPair::generate;
+            let _: fn(&b::secret_session::KeyPair) -> &[u8] = b::secret_session::KeyPair::public_key;
+            let _: fn(b::secret_session::KeyPair, &[u8]) -> io::Result<b::secret_session::SessionKey> =
+                b::secret_session::KeyPair::derive;
+            let _: fn(&b::secret_session::SessionKey, &[u8]) -> io::Result<crate::secret_session::Encrypted> =
+                b::secret_session::SessionKey::encrypt;
+            let _: fn(&b::secret_session::SessionKey, &[u8], &[u8]) -> io::Result<Vec<u8>> =
+                b::secret_session::SessionKey::decrypt;
             let _: fn() -> io::Result<b::uevent::UeventSocket> = b::uevent::UeventSocket::open;
             let _: fn(&str) -> io::Result<b::uevent::UeventSocket> =
                 b::uevent::UeventSocket::open_subsystem;

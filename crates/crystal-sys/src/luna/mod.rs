@@ -556,6 +556,35 @@ pub mod uevent {
     }
 }
 
+pub mod secret_session {
+    use std::io;
+    pub struct KeyPair {
+        _private: (),
+    }
+    impl KeyPair {
+        pub fn generate() -> io::Result<Self> {
+            luna_gap!("the keyring session's Diffie-Hellman exchange")
+        }
+        pub fn public_key(&self) -> &[u8] {
+            luna_gap!("the keyring session's Diffie-Hellman exchange")
+        }
+        pub fn derive(self, _peer_public: &[u8]) -> io::Result<SessionKey> {
+            luna_gap!("the keyring session's Diffie-Hellman exchange")
+        }
+    }
+    pub struct SessionKey {
+        _private: (),
+    }
+    impl SessionKey {
+        pub fn encrypt(&self, _plaintext: &[u8]) -> io::Result<crate::secret_session::Encrypted> {
+            luna_gap!("AES-128-CBC for the keyring session")
+        }
+        pub fn decrypt(&self, _iv: &[u8], _ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+            luna_gap!("AES-128-CBC for the keyring session")
+        }
+    }
+}
+
 pub mod speech {
     use crate::net::UnixStream;
     use std::io;
