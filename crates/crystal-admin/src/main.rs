@@ -457,7 +457,10 @@ fn block_device(device: &str) -> Result<PathBuf> {
         return Err(Error::Usage);
     }
     let real = std::fs::canonicalize(device)?;
-    if real.starts_with("/dev/") && !real.is_dir() && real.exists() {
+    // A regular file under `/dev/shm` must not reach `cryptsetup`.
+    let block = std::fs::metadata(&real)
+        .is_ok_and(|metadata| crystal_sys::fs::is_block_device(&metadata.file_type()));
+    if real.starts_with("/dev/") && block {
         Ok(real)
     } else {
         Err(Error::Usage)
@@ -507,6 +510,27 @@ mod tests {
         assert!(valid_full_name("Ada Lovelace"));
         assert!(!valid_full_name("Ada:0:0"));
         assert!(!valid_full_name("Ada\nroot"));
+    }
+
+    #[test]
+    fn only_block_devices_reach_cryptsetup() {
+        assert!(block_device("/etc/passwd").is_err());
+        assert!(block_device("/dev/null").is_err(), "a character device");
+        assert!(block_device("/dev/shm").is_err(), "a directory");
+        let file = format!("/dev/shm/crystal-admin-test-{}", std::process::id());
+        if std::fs::write(&file, b"").is_ok() {
+            assert!(block_device(&file).is_err(), "a regular file under /dev");
+            let _ = std::fs::remove_file(&file);
+        }
+        let disk = std::fs::read_dir("/sys/class/block")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| format!("/dev/{}", entry.file_name().to_string_lossy()))
+            .find(|path| std::path::Path::new(path).exists());
+        if let Some(disk) = disk {
+            assert!(block_device(&disk).is_ok(), "{disk}");
+        }
     }
 
     #[test]

@@ -66,6 +66,10 @@ pub mod fs {
         luna_gap!("object_kind::SOCKET reported through std::fs::FileType (BASIC_METADATA)")
     }
 
+    pub fn is_block_device(kind: &std::fs::FileType) -> bool {
+        luna_gap!("object_kind::BLOCK_DEVICE reported through std::fs::FileType (BASIC_METADATA)")
+    }
+
     pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
         luna_gap!("POSIX execute permission bits reported through std::fs::Metadata")
     }
@@ -360,6 +364,16 @@ pub mod process {
         luna_gap!("SIGNAL_CONTROL delivery to a target task by pid")
     }
 
+    pub fn signal_process_started(
+        pid: u32,
+        start_ticks: u64,
+        signal: crate::process::ProcessSignal,
+    ) -> io::Result<()> {
+        luna_gap!(
+            "SIGNAL_CONTROL through a task handle opened by pid and checked against its start time"
+        )
+    }
+
     pub fn efficiency_core_count() -> usize {
         luna_gap!("hybrid CPU topology query reporting efficiency cores")
     }
@@ -437,6 +451,27 @@ pub mod pty {
 
         pub fn wait(self) -> io::Result<i32> {
             luna_gap!("TASK_WAIT for the PTY session's child and its exit status")
+        }
+
+        pub fn hang_up(self) -> Option<PtyChild> {
+            luna_gap!("hang-up delivery to the PTY session, then a WAIT_SET-registrable child task")
+        }
+    }
+
+    /// Requires a WAIT_SET-registrable handle for an exiting child task.
+    pub struct PtyChild {
+        _private: (),
+    }
+
+    impl PtyChild {
+        pub fn reap(self) -> Option<Self> {
+            luna_gap!("TASK_WAIT without blocking for the hung-up PTY child")
+        }
+    }
+
+    impl std::os::fd::AsFd for PtyChild {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable handle for the hung-up PTY child")
         }
     }
 }

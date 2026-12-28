@@ -90,21 +90,28 @@ pub fn battery() -> Option<Battery> {
     battery_from_dir(Path::new("/sys/class/power_supply"))
 }
 
-/// The first `/sys/class/backlight` device: `(directory, brightness, max)`.
+/// The panel's `/sys/class/backlight` device: `(directory, brightness, max)`.
 fn backlight_device() -> Option<(std::path::PathBuf, u32, u32)> {
-    let entry = std::fs::read_dir("/sys/class/backlight")
-        .ok()?
-        .filter_map(Result::ok)
-        .next()?;
-    let read = |name: &str| -> Option<u32> {
-        std::fs::read_to_string(entry.path().join(name))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+    backlight_device_in(Path::new("/sys/class/backlight"))
+}
+
+/// The backlight in `dir` that systemd also picks: by `type`, `firmware`
+/// (ACPI video) before `platform` before `raw` (the GPU's own register),
+/// then by name, so the choice does not change between boots when a panel
+/// has two (`acpi_video0` and `intel_backlight`).
+fn backlight_device_in(dir: &Path) -> Option<(std::path::PathBuf, u32, u32)> {
+    let rank = |path: &PathBuf| match read_trimmed(path, "type").as_deref() {
+        Some("firmware") => 0,
+        Some("platform") => 1,
+        Some("raw") => 2,
+        _ => 3,
     };
+    // `sorted_entries` sorts by name and `min_by_key` keeps the first tie.
+    let path = sorted_entries(dir)?.into_iter().min_by_key(rank)?;
+    let read = |name: &str| -> Option<u32> { read_trimmed(&path, name)?.parse().ok() };
     let max = read("max_brightness")?.max(1);
-    Some((entry.path(), read("brightness")?.min(max), max))
+    let current = read("brightness")?.min(max);
+    Some((path, current, max))
 }
 
 /// Screen brightness in percent, when a backlight is present.
@@ -113,7 +120,7 @@ pub fn brightness() -> Option<u8> {
     Some((u64::from(current) * 100 / u64::from(max)) as u8)
 }
 
-/// The first backlight's name, level, and whether it is writable here.
+/// The panel backlight's name, level, and whether it is writable here.
 pub fn backlight() -> Option<crate::power::Backlight> {
     let (path, current, max) = backlight_device()?;
     let writable = std::fs::OpenOptions::new()
@@ -369,6 +376,37 @@ mod tests {
         for (file, value) in files {
             std::fs::write(dir.join(file), value).unwrap();
         }
+    }
+
+    #[test]
+    fn backlight_prefers_firmware_then_platform_then_raw() {
+        let dir = temp_power_dir("backlight");
+        let panel = |name: &str, kind: &str, level: &str| {
+            write_supply(
+                &dir,
+                name,
+                &[
+                    ("type", kind),
+                    ("brightness", level),
+                    ("max_brightness", "100\n"),
+                ],
+            );
+        };
+        panel("intel_backlight", "raw\n", "10\n");
+        panel("amdgpu_bl1", "raw\n", "20\n");
+        let picked = || {
+            let (path, current, _) = backlight_device_in(&dir).unwrap();
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                current,
+            )
+        };
+        assert_eq!(picked(), ("amdgpu_bl1".into(), 20), "raw ties go by name");
+        panel("dell_backlight", "platform\n", "30\n");
+        assert_eq!(picked(), ("dell_backlight".into(), 30));
+        panel("acpi_video0", "firmware\n", "40\n");
+        assert_eq!(picked(), ("acpi_video0".into(), 40));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

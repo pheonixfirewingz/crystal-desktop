@@ -132,6 +132,9 @@ pub struct ProcessRow {
     pub memory_kib: u64,
     /// GPU memory, its own metric (never part of `memory_kib`).
     pub gpu_kib: u64,
+    /// When the process started; End task checks it so a reused pid is
+    /// never signalled.
+    pub start_ticks: u64,
     pub disk_bps: u64,
     pub threads: u32,
     pub kind: ProcessKind,
@@ -638,6 +641,7 @@ impl TelemetryState {
                 cpu_percent,
                 memory_kib: p.memory_kib,
                 gpu_kib: p.gpu_kib,
+                start_ticks: p.start_ticks,
                 disk_bps,
                 threads: p.threads,
                 kind,
@@ -1423,6 +1427,7 @@ mod tests {
             cpu_percent: 0.0,
             memory_kib,
             gpu_kib: 0,
+            start_ticks: 0,
             disk_bps: 0,
             threads: 1,
             kind: ProcessKind::Background,
@@ -1495,6 +1500,7 @@ mod tests {
                 cpu_percent: 4.5,
                 memory_kib: 200_000,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 1024,
                 threads: 12,
                 kind: ProcessKind::App,
@@ -1511,6 +1517,7 @@ mod tests {
                 cpu_percent: 2.5,
                 memory_kib: 300_000,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 2048,
                 threads: 8,
                 kind: ProcessKind::App,
@@ -1527,6 +1534,7 @@ mod tests {
                 cpu_percent: 0.5,
                 memory_kib: 15_000,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 0,
                 threads: 2,
                 kind: ProcessKind::App,
@@ -1557,6 +1565,7 @@ mod tests {
                 cpu_percent: 0.1,
                 memory_kib: 10_000,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 0,
                 threads: 1,
                 kind: ProcessKind::App,
@@ -1573,6 +1582,7 @@ mod tests {
                 cpu_percent: 1.0,
                 memory_kib: 150_000,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 0,
                 threads: 10,
                 kind: ProcessKind::App,
@@ -1589,6 +1599,7 @@ mod tests {
                 cpu_percent: 3.0,
                 memory_kib: 80_000,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 0,
                 threads: 6,
                 kind: ProcessKind::App,
@@ -1605,6 +1616,7 @@ mod tests {
                 cpu_percent: 2.0,
                 memory_kib: 120_000,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 0,
                 threads: 8,
                 kind: ProcessKind::Background,
@@ -1621,6 +1633,7 @@ mod tests {
                 cpu_percent: 0.2,
                 memory_kib: 5_000,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 0,
                 threads: 2,
                 kind: ProcessKind::Background,
@@ -1653,6 +1666,7 @@ mod tests {
             cgroup: String::new(),
             appimage_mount: true,
             gpu_kib: 0,
+            start_ticks: 0,
         };
         let (name, key, kind) = classify_process(&fuse_info, &[], 1000);
         assert_eq!(
@@ -1671,6 +1685,7 @@ mod tests {
             cpu_percent: 0.0,
             memory_kib: 18_500,
             gpu_kib: 0,
+            start_ticks: 0,
             disk_bps: 0,
             threads: 1,
             kind,
@@ -1701,6 +1716,7 @@ mod tests {
                 cgroup: String::new(),
                 appimage_mount: false,
                 gpu_kib: 0,
+                start_ticks: 0,
             };
             let (display_name, app_key, kind) = classify_process(&info, &[], 1000);
             ProcessRow {
@@ -1715,6 +1731,7 @@ mod tests {
                 cpu_percent: 0.0,
                 memory_kib: info.memory_kib,
                 gpu_kib: 0,
+                start_ticks: 0,
                 disk_bps: 0,
                 threads: 1,
                 kind,

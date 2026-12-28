@@ -28,6 +28,7 @@ pub const F_SEAL_SEAL: i32 = 1;
 pub const F_SEAL_SHRINK: i32 = 2;
 pub const F_SEAL_GROW: i32 = 4;
 pub const F_SEAL_WRITE: i32 = 8;
+pub const ESRCH: i32 = 3;
 pub const EINVAL: i32 = 22;
 pub const ENOSYS: i32 = 38;
 pub const EOPNOTSUPP: i32 = 95;
@@ -74,6 +75,7 @@ pub const TIOCSPTLCK: usize = 0x4004_5431;
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
+pub const SIGKILL: i32 = 9;
 pub const SIGPIPE: i32 = 13;
 pub const SIG_DFL: usize = 0;
 pub const WNOHANG: i32 = 1;
@@ -173,6 +175,9 @@ const SYS_GETRANDOM: usize = 318;
 const SYS_MEMFD_CREATE: usize = 319;
 const SYS_PIDFD_OPEN: usize = 434;
 const SYS_PIDFD_SEND_SIGNAL: usize = 424;
+const SYS_CLOSE_RANGE: usize = 436;
+/// `close_range` marks the descriptors close-on-exec instead of closing them.
+pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
 #[repr(C)]
 pub struct Iovec {
@@ -924,15 +929,27 @@ pub const IOC_WRITE: usize = 1;
 pub const IOC_READ: usize = 2;
 
 /// Issues one ioctl whose argument is a pointer to `value`.
-pub fn ioctl_ptr<T>(fd: i32, request: usize, value: &mut T) -> io::Result<()> {
-    // SAFETY: `value` is a live, exclusively borrowed object of the type the
-    // request encodes; the kernel reads or writes at most its size.
+///
+/// # Safety
+///
+/// `request` must be one whose argument is a `T`: the kernel reads or writes
+/// at most `size_of::<T>()` bytes through the pointer. Any pointer or length
+/// the kernel follows inside `value` must address live memory of that
+/// length, writable when the request writes through it.
+pub unsafe fn ioctl_ptr<T>(fd: i32, request: usize, value: &mut T) -> io::Result<()> {
+    // SAFETY: the caller guarantees that `request` takes a `T` and that every
+    // pointer inside it is valid; `value` is live and exclusively borrowed.
     unsafe { ioctl_raw(fd, request, std::ptr::from_mut(value) as usize) }.map(|_| ())
 }
 
 /// Issues one ioctl whose argument is a plain integer.
-pub fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()> {
-    // SAFETY: the request takes an integer argument by value.
+///
+/// # Safety
+///
+/// `request` must take its argument by value (or ignore it), never as an
+/// address the kernel reads or writes.
+pub unsafe fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()> {
+    // SAFETY: the caller guarantees the request takes an integer by value.
     unsafe { ioctl_raw(fd, request, value) }.map(|_| ())
 }
 
@@ -940,6 +957,24 @@ pub fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()> {
 pub const fn cmsg_align(length: usize) -> usize {
     let align = std::mem::size_of::<usize>();
     (length + align - 1) & !(align - 1)
+}
+
+/// `close_range(first, last, flags)`.
+///
+/// # Safety
+///
+/// Without `CLOSE_RANGE_CLOEXEC` this closes descriptors that `OwnedFd`s
+/// elsewhere may still own; with it, it only changes their flags.
+pub unsafe fn close_range(first: u32, last: u32, flags: u32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_close_range`; it takes no pointer.
+    cvt_i32(unsafe {
+        syscall3(
+            SYS_CLOSE_RANGE,
+            first as usize,
+            last as usize,
+            flags as usize,
+        )
+    })
 }
 
 /// `pidfd_send_signal(pidfd, signal, NULL, 0)`.

@@ -66,8 +66,10 @@ pub fn peer_executable(stream: &UnixStream) -> Option<String> {
         )
     };
     if status.is_err() || raw < 0 {
-        // Before Linux 6.5 (ENOPROTOOPT): the connect-time pid only.
-        return peer_pid(stream).and_then(|pid| super::process::launch_origin(pid).executable);
+        // Before Linux 6.5 (ENOPROTOOPT) only the connect-time pid is
+        // known, which another process may have taken since: refuse rather
+        // than lend it the trust of a Crystal executable.
+        return None;
     }
     // SAFETY: a successful SO_PEERPIDFD returns a new descriptor we own.
     let pidfd = unsafe { OwnedFd::from_raw_fd(raw) };

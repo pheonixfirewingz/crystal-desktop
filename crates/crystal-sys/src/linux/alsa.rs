@@ -168,7 +168,9 @@ fn list_mixer_elems(fd: i32) -> io::Result<Vec<ElemId>> {
         pids: std::ptr::null_mut(),
         reserved: [0; 56],
     };
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &mut probe)?;
+    // SAFETY: `ELEM_LIST` reads and writes one `snd_ctl_elem_list`; with `space` 0 and `pids` null
+    // the kernel only fills the count.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &mut probe) }?;
     let total = (probe.count as usize).min(MAX_ELEMS);
     if total == 0 {
         return Ok(Vec::new());
@@ -182,7 +184,9 @@ fn list_mixer_elems(fd: i32) -> io::Result<Vec<ElemId>> {
         pids: ids.as_mut_ptr(),
         reserved: [0; 56],
     };
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &mut query)?;
+    // SAFETY: `query` is a `snd_ctl_elem_list` whose `pids` points to a vector of `space` ids; the
+    // kernel writes at most that many.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &mut query) }?;
     ids.truncate(query.used as usize);
     ids.retain(|id| id.iface == SNDRV_CTL_ELEM_IFACE_MIXER);
     Ok(ids)
@@ -202,12 +206,16 @@ fn pick_elem(elems: &[ElemId], preferred: &[&str], suffix: &str) -> Option<ElemI
 
 fn read_volume_percent(fd: i32, id: ElemId) -> Option<u32> {
     let mut info = ElemInfo::for_id(id);
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info).ok()?;
+    // SAFETY: `ELEM_INFO` reads and writes one `snd_ctl_elem_info` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info) }.ok()?;
     if info.elem_type != SNDRV_CTL_ELEM_TYPE_INTEGER || info.count == 0 || info.max <= info.min {
         return None;
     }
     let mut val = ElemValue::for_id(id);
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_READ, &mut val).ok()?;
+    // SAFETY: `ELEM_READ` reads and writes one `snd_ctl_elem_value` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_READ, &mut val) }.ok()?;
     let channels = (info.count as usize).min(128);
     let loudest = val.values[..channels]
         .iter()
@@ -222,19 +230,25 @@ fn read_volume_percent(fd: i32, id: ElemId) -> Option<u32> {
 
 fn read_muted(fd: i32, id: ElemId) -> Option<bool> {
     let mut info = ElemInfo::for_id(id);
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info).ok()?;
+    // SAFETY: `ELEM_INFO` reads and writes one `snd_ctl_elem_info` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info) }.ok()?;
     if info.elem_type != SNDRV_CTL_ELEM_TYPE_BOOLEAN || info.count == 0 {
         return None;
     }
     let mut val = ElemValue::for_id(id);
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_READ, &mut val).ok()?;
+    // SAFETY: `ELEM_READ` reads and writes one `snd_ctl_elem_value` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_READ, &mut val) }.ok()?;
     let channels = (info.count as usize).min(128);
     Some(val.values[..channels].iter().all(|&v| v == 0))
 }
 
 fn write_volume_percent(fd: i32, id: ElemId, percent: u32) -> io::Result<()> {
     let mut info = ElemInfo::for_id(id);
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info)?;
+    // SAFETY: `ELEM_INFO` reads and writes one `snd_ctl_elem_info` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info) }?;
     if info.elem_type != SNDRV_CTL_ELEM_TYPE_INTEGER || info.count == 0 || info.max <= info.min {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -249,12 +263,16 @@ fn write_volume_percent(fd: i32, id: ElemId, percent: u32) -> io::Result<()> {
     for slot in &mut val.values[..channels] {
         *slot = target;
     }
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &mut val)
+    // SAFETY: `ELEM_WRITE` reads and writes one `snd_ctl_elem_value` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &mut val) }
 }
 
 fn write_muted(fd: i32, id: ElemId, muted: bool) -> io::Result<()> {
     let mut info = ElemInfo::for_id(id);
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info)?;
+    // SAFETY: `ELEM_INFO` reads and writes one `snd_ctl_elem_info` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info) }?;
     if info.elem_type != SNDRV_CTL_ELEM_TYPE_BOOLEAN || info.count == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -267,7 +285,9 @@ fn write_muted(fd: i32, id: ElemId, muted: bool) -> io::Result<()> {
     for slot in &mut val.values[..channels] {
         *slot = switch;
     }
-    ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &mut val)
+    // SAFETY: `ELEM_WRITE` reads and writes one `snd_ctl_elem_value` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &mut val) }
 }
 
 const PLAYBACK_VOLUMES: &[&str] = &[
@@ -294,7 +314,9 @@ pub fn cards() -> io::Result<Vec<MixerCard>> {
         };
         let fd = file.as_raw_fd();
         let mut info = CardInfo::zeroed();
-        if ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_CARD_INFO, &mut info).is_err() {
+        // SAFETY: `CARD_INFO` writes one `snd_ctl_card_info` (size checked above), which holds no
+        // pointer.
+        if unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_CARD_INFO, &mut info) }.is_err() {
             continue;
         }
         let elems = list_mixer_elems(fd).unwrap_or_default();
@@ -390,11 +412,14 @@ impl ControlMonitor {
     pub fn open(card: u32) -> io::Result<Self> {
         let file = open_control(card, false)?;
         let mut subscribe: i32 = 1;
-        ffi::ioctl_ptr(
-            file.as_raw_fd(),
-            SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS,
-            &mut subscribe,
-        )?;
+        // SAFETY: `SUBSCRIBE_EVENTS` reads and writes one `int`.
+        unsafe {
+            ffi::ioctl_ptr(
+                file.as_raw_fd(),
+                SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS,
+                &mut subscribe,
+            )
+        }?;
         Ok(Self { file })
     }
 

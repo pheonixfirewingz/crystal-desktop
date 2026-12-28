@@ -101,6 +101,13 @@ struct Opener {
     exit_fd: crystal_sys::fd::OwnedFd,
 }
 
+/// A shell that was hung up (its tab closed or its terminal ended) but has
+/// not exited yet. Its descriptor is on the poll set until it does.
+struct Reaper {
+    id: u32,
+    child: crystal_sys::pty::PtyChild,
+}
+
 /// Validates an OSC 8 hyperlink URI before passing it to the opener.
 fn is_safe_hyperlink(uri: &str) -> bool {
     if uri.is_empty() || uri.chars().any(char::is_control) {
@@ -188,6 +195,7 @@ struct OnyxApp {
     /// The runner's motion policy, for the compact action sheet.
     motion: MotionPolicy,
     openers: Vec<Opener>,
+    reapers: Vec<Reaper>,
     clipboard_ask: Option<ClipboardAsk>,
 }
 
@@ -231,6 +239,7 @@ impl OnyxApp {
             // Until `on_config`: the session's `--no-animations` alone.
             motion: crystal_ui::config::motion_policy(None),
             openers: Vec::new(),
+            reapers: Vec::new(),
             clipboard_ask: None,
         })
     }
@@ -302,8 +311,7 @@ impl OnyxApp {
         // Keep tracked openers within `crystal-ui`'s extra-fd poll capacity so
         // every accepted child's exit notification is deliverable (one goes
         // to the runner's configuration watch).
-        let used = 1 + self.sessions.len() + self.openers.len();
-        if used >= crystal_sys::poll::MAX_FDS.saturating_sub(3) {
+        if self.poll_slots_used() >= crystal_sys::poll::MAX_FDS.saturating_sub(3) {
             return;
         }
         let opener = std::env::var("CRYSTAL_FILE_OPENER").unwrap_or_else(|_| "xdg-open".into());
@@ -326,6 +334,24 @@ impl OnyxApp {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+        }
+    }
+
+    /// Descriptors on the poll set: the runner's configuration watch, one
+    /// per tab, opener and hung-up shell.
+    fn poll_slots_used(&self) -> usize {
+        1 + self.sessions.len() + self.openers.len() + self.reapers.len()
+    }
+
+    /// Keeps a hung-up shell on the poll set until it exits. Past the poll
+    /// set's room, `crystal-sys` reaps it at a later PTY call instead.
+    fn keep_reaping(&mut self, child: Option<crystal_sys::pty::PtyChild>) {
+        let Some(child) = child else {
+            return;
+        };
+        if self.poll_slots_used() < crystal_sys::poll::MAX_FDS.saturating_sub(3) {
+            let id = self.alloc_source_id();
+            self.reapers.push(Reaper { id, child });
         }
     }
 
@@ -378,7 +404,8 @@ impl OnyxApp {
         {
             self.clipboard_ask = None;
         }
-        self.sessions.close(index);
+        let closed = self.sessions.close(index).and_then(Session::close);
+        self.keep_reaping(closed);
         self.selection = None;
         self.selecting = false;
         if was_two {
@@ -718,6 +745,9 @@ impl App for OnyxApp {
         for opener in &self.openers {
             set.push(Source::new(opener.id, opener.exit_fd.as_fd()));
         }
+        for reaper in &self.reapers {
+            set.push(Source::new(reaper.id, reaper.child.as_fd()));
+        }
         set
     }
 
@@ -725,6 +755,14 @@ impl App for OnyxApp {
         if let Some(pos) = self.openers.iter().position(|o| o.id == source_id) {
             let mut opener = self.openers.swap_remove(pos);
             let _ = opener.child.wait();
+            return Redraw::None;
+        }
+        if let Some(pos) = self.reapers.iter().position(|r| r.id == source_id) {
+            let reaper = self.reapers.swap_remove(pos);
+            // Readable means exited; keep it should the poll have woken early.
+            if let Some(child) = reaper.child.reap() {
+                self.reapers.push(Reaper { child, ..reaper });
+            }
             return Redraw::None;
         }
 
@@ -760,6 +798,8 @@ impl App for OnyxApp {
             }
         }
         let synchronized = session.terminal.synchronized;
+        let exited_child = session.take_exited_child();
+        self.keep_reaping(exited_child);
         let tab_bar_visible = self.sessions.len() > 1;
         let active = self.sessions.active();
         if idx == active && received && synchronized {

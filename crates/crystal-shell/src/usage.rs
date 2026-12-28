@@ -540,6 +540,7 @@ mod tests {
             cgroup: String::new(),
             appimage_mount,
             gpu_kib: 0,
+            start_ticks: 0,
         };
         let processes = [
             process(1, 1000, "t3code", false),

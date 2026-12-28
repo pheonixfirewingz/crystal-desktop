@@ -85,6 +85,11 @@ pub mod fs {
         crate::platform::fs::is_socket(kind)
     }
 
+    /// Reports whether a directory entry is a block device node.
+    pub fn is_block_device(kind: &std::fs::FileType) -> bool {
+        crate::platform::fs::is_block_device(kind)
+    }
+
     /// Reports whether any execute permission bit is set.
     pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
         crate::platform::fs::is_executable(metadata)
@@ -546,8 +551,10 @@ pub mod net {
     /// (`SO_PEERPIDFD`, Linux 6.5), the answer is checked against that
     /// descriptor after the path is read, so a peer that exited and whose
     /// pid was reused never lends another process's executable. Older
-    /// kernels fall back to the `SO_PEERCRED` pid. A peer that `exec`s
-    /// after connecting reports its new executable either way.
+    /// kernels give only the `SO_PEERCRED` pid, which can name a reused
+    /// process, so there the answer is always `None` (no peer counts as a
+    /// Crystal app). A peer that `exec`s after connecting reports its new
+    /// executable.
     pub fn peer_executable(stream: &UnixStream) -> Option<String> {
         crate::platform::net::peer_executable(stream)
     }
@@ -1308,9 +1315,26 @@ pub mod process {
         Continue,
     }
 
-    /// Delivers `signal` to process `pid` (must be positive).
+    /// Delivers `signal` to process `pid` (must be positive). Only for a
+    /// pid that cannot have been reused: an unreaped child of this
+    /// process. For a pid read from a process list, use
+    /// [`signal_process_started`].
     pub fn signal_process(pid: u32, signal: ProcessSignal) -> io::Result<()> {
         crate::platform::process::signal_process(pid, signal)
+    }
+
+    /// Delivers `signal` to process `pid` only if it is still the process
+    /// that started at `start_ticks` (see
+    /// [`crate::system::ProcessInfo::start_ticks`]). The process is pinned
+    /// with a pidfd before its start time is checked, so a pid reused since
+    /// the list was read is never signalled. Fails with `NotFound` when the
+    /// process has exited or the pid now names another one.
+    pub fn signal_process_started(
+        pid: u32,
+        start_ticks: u64,
+        signal: ProcessSignal,
+    ) -> io::Result<()> {
+        crate::platform::process::signal_process_started(pid, start_ticks, signal)
     }
 
     /// Number of efficiency cores reported on a hybrid CPU (0 on homogeneous CPUs).
@@ -2221,7 +2245,7 @@ pub mod vt {
 
 /// Pseudoterminal-backed child sessions.
 pub mod pty {
-    pub use crate::platform::pty::Pty;
+    pub use crate::platform::pty::{Pty, PtyChild};
 }
 
 /// Directory change notification.
@@ -2520,7 +2544,9 @@ pub mod power {
         pub writable: bool,
     }
 
-    /// The first display backlight.
+    /// The panel backlight: the same device brightness reads, the sysfs
+    /// write sets, and logind's `SetBrightness` is asked for (`firmware`
+    /// before `platform` before `raw`, then by name).
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Backlight {
         /// The device name (`intel_backlight`), as session managers name it.
@@ -2819,6 +2845,9 @@ pub mod system {
         /// the compositor shows) count half (see [`drm_client_gpu_kib`]).
         /// Only known for the current user's processes, otherwise 0.
         pub gpu_kib: u64,
+        /// See [`ProcessStat::start_ticks`]; pass it to
+        /// [`crate::process::signal_process_started`].
+        pub start_ticks: u64,
     }
 
     /// Cumulative block-device counters from `/proc/diskstats`.
@@ -3228,6 +3257,10 @@ pub mod system {
         pub cpu_ticks: u64,
         /// Threads in the process, at least one.
         pub threads: u32,
+        /// When the process started, in clock ticks since boot (field 22);
+        /// with the pid it names one process, even after the pid is reused.
+        /// Zero when the record has none.
+        pub start_ticks: u64,
     }
 
     /// Parses a `/proc/PID/stat` line. The name is in parentheses and may
@@ -3243,12 +3276,14 @@ pub mod system {
         let utime: u64 = fields.nth(9)?.parse().ok()?;
         let stime: u64 = fields.next()?.parse().ok()?;
         let threads: u32 = fields.nth(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let start_ticks: u64 = fields.nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         Some(ProcessStat {
             name,
             state: ProcessState::from_proc_char(state_ch),
             ppid,
             cpu_ticks: utime.saturating_add(stime),
             threads: threads.max(1),
+            start_ticks,
         })
     }
 
@@ -3487,7 +3522,7 @@ CommitLimit:    12000000 kB
             assert_eq!(full_memory.committed_kib, 5_000_000);
             assert_eq!(
                 parse_process_stat(
-                    "42 (Web Content) R 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7"
+                    "42 (Web Content) R 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7 0 98765 1"
                 ),
                 Some(ProcessStat {
                     name: "Web Content".into(),
@@ -3495,6 +3530,7 @@ CommitLimit:    12000000 kB
                     ppid: 1,
                     cpu_ticks: 42,
                     threads: 7,
+                    start_ticks: 98765,
                 })
             );
             let disks = parse_disk_stats(
@@ -3725,6 +3761,7 @@ mod parity {
             let _: fn(&b::fs::MappedFile) -> &[u8] = b::fs::MappedFile::bytes;
             let _: fn(Vec<u8>) -> std::path::PathBuf = b::fs::path_from_bytes;
             let _: fn(&FileType) -> bool = b::fs::is_socket;
+            let _: fn(&FileType) -> bool = b::fs::is_block_device;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_root_owned_and_protected;
             let _: fn(&std::fs::Metadata) -> u64 = b::fs::device_id;
@@ -3781,6 +3818,10 @@ mod parity {
             let _: fn(&b::pty::Pty, u16, u16, u16, u16) -> io::Result<()> = b::pty::Pty::resize;
             let _: fn(b::pty::Pty) -> io::Result<i32> = b::pty::Pty::wait;
             let _: fn(&b::pty::Pty) -> io::Result<OwnedFd> = b::pty::Pty::exit_notifier;
+            let _: fn(b::pty::Pty) -> Option<b::pty::PtyChild> = b::pty::Pty::hang_up;
+            let _: fn(b::pty::PtyChild) -> Option<b::pty::PtyChild> = b::pty::PtyChild::reap;
+            fn pollable<T: std::os::fd::AsFd>() {}
+            pollable::<b::pty::PtyChild>();
             let _: fn() -> io::Result<b::watch::DirectoryWatcher> =
                 b::watch::DirectoryWatcher::empty;
             let _: fn(&b::watch::DirectoryWatcher, &Path) -> io::Result<()> =
@@ -3885,6 +3926,8 @@ mod parity {
             let _: fn() = b::process::trim_heap;
             let _: fn(u32, crate::process::ProcessSignal) -> io::Result<()> =
                 b::process::signal_process;
+            let _: fn(u32, u64, crate::process::ProcessSignal) -> io::Result<()> =
+                b::process::signal_process_started;
             let _: fn() -> usize = b::process::efficiency_core_count;
             let _: fn() -> io::Result<bool> = b::process::prefer_efficiency_cores;
             let _: fn(std::time::Duration) -> io::Result<()> = b::process::set_timer_slack;
