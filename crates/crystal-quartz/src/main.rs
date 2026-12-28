@@ -10,23 +10,102 @@
 mod telemetry;
 mod views;
 
-use crate::telemetry::{SampleScope, SortColumn, TelemetryState, UpdateSpeed};
+use crate::telemetry::{SampleScope, ServiceList, SortColumn, TelemetryState, UpdateSpeed};
 use crystal_sys::process::ProcessSignal;
 use crystal_ui::apps::{AppEntry, discover_apps};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::config::Settings;
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::icon::IconName;
+use crystal_ui::layout::Stack;
+use crystal_ui::task::Task;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{EditorPointer, TextField};
-use crystal_ui::{App, Redraw, RunOptions, UpdateCx, ViewCx, run_with_options};
+use crystal_ui::widgets::{EditorPointer, Prompt, TextField};
+use crystal_ui::{App, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options};
 use std::collections::HashSet;
 use std::io;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const APP_ID: &str = "crystal.quartz";
+/// The poll source of the services `Task`; launched programs take ids
+/// above it.
+const SERVICES_SOURCE: u32 = 1;
+/// Launched programs watched for exit at most; older ones are reaped on
+/// the next sample.
+const MAX_WATCHED_CHILDREN: usize = 16;
+
+/// A program started from the Run dialog, reaped as soon as it exits
+/// through its exit descriptor in the poll set.
+struct Launched {
+    id: u32,
+    child: Child,
+    exit_fd: Option<crystal_sys::fd::OwnedFd>,
+}
+
+/// Splits a Run dialog command into words as a shell would: blanks
+/// separate words, `'…'` keeps everything, `"…"` keeps all but `\"`,
+/// `\\`, `\$` and `` \` `` escapes, and `\` outside quotes keeps the next
+/// character. No expansion, pipes or redirection.
+fn split_command(raw: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                        None => return Err("A quote (') is not closed.".into()),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(c @ ('"' | '\\' | '$' | '`')) => word.push(c),
+                            Some(c) => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                            None => return Err("A quote (\") is not closed.".into()),
+                        },
+                        Some(c) => word.push(c),
+                        None => return Err("A quote (\") is not closed.".into()),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(c) = chars.next() {
+                    word.push(c);
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
 
 /// Linux evdev keycode for F5. Letter and digit shortcuts use
 /// `KeyEvent::shortcut`, so they follow the keyboard layout.
@@ -121,6 +200,9 @@ pub(crate) enum Msg {
     SubmitRunDialog,
     SearchPointer(EditorPointer),
     RunDialogPointer(EditorPointer),
+    ConfirmEndTask,
+    CancelEndTask,
+    PromptInside,
 }
 
 pub(crate) struct Quartz {
@@ -140,7 +222,12 @@ pub(crate) struct Quartz {
     status_expires: Option<Instant>,
     apps: Vec<AppEntry>,
     next_sample: Option<Instant>,
-    children: Vec<Child>,
+    children: Vec<Launched>,
+    next_source_id: u32,
+    /// Services being listed off the UI thread.
+    services_task: Option<Task<ServiceList>>,
+    /// Delete asked to end this process; waiting for the answer.
+    confirm_end: Option<u32>,
     window_focused: bool,
     /// Sampling stopped because the window was not on screen; the next
     /// shown frame wakes it (see `on_frame_shown`).
@@ -174,6 +261,9 @@ impl Quartz {
             apps,
             next_sample: speed.interval().map(|d| now + d),
             children: Vec::new(),
+            next_source_id: SERVICES_SOURCE + 1,
+            services_task: None,
+            confirm_end: None,
             window_focused: false,
             asleep: false,
             power_saver: false,
@@ -217,26 +307,66 @@ impl Quartz {
 
     fn reap_children(&mut self) {
         self.children
-            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            .retain_mut(|launched| matches!(launched.child.try_wait(), Ok(None)));
+    }
+
+    /// Lists services on a `Task`; the result arrives through
+    /// [`SERVICES_SOURCE`].
+    fn load_services(&mut self) {
+        if self.services_task.is_none() {
+            self.services_task = Task::spawn("quartz-services", telemetry::load_services).ok();
+        }
     }
 
     fn launch_command(&mut self, raw: &str, now: Instant) -> Result<(), String> {
-        let mut parts = raw.split_whitespace();
-        let Some(program) = parts.next() else {
+        let words = split_command(raw)?;
+        let Some((program, args)) = words.split_first() else {
             return Err("Enter a command to run.".into());
         };
-        let args: Vec<&str> = parts.collect();
         let mut command = Command::new(program);
-        command.args(&args);
+        command.args(args);
         match crystal_sys::process::spawn(&mut command) {
             Ok(child) => {
                 let pid = child.id();
-                self.children.push(child);
+                let watched = self.children.iter().filter(|c| c.exit_fd.is_some()).count();
+                let exit_fd = (watched < MAX_WATCHED_CHILDREN)
+                    .then(|| crystal_sys::process::exit_notifier(&child).ok())
+                    .flatten();
+                let id = self.next_source_id;
+                self.next_source_id = self.next_source_id.wrapping_add(1).max(SERVICES_SOURCE + 1);
+                self.children.push(Launched { id, child, exit_fd });
                 self.set_status(format!("Started {program} (PID {pid})"), now);
                 Ok(())
             }
             Err(err) => Err(format!("Could not start {program}: {err}")),
         }
+    }
+
+    fn end_task_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let pid = self.confirm_end?;
+        let name = self
+            .telemetry
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map_or_else(
+                || format!("PID {pid}"),
+                |p| format!("{} (PID {pid})", p.name),
+            );
+        Some(
+            Prompt {
+                title: "End this task?".into(),
+                message: Some(format!(
+                    "{name} is asked to quit. Unsaved work in it may be lost."
+                )),
+                icon: Some(IconName::Xmark),
+                field: None,
+                confirm: Some(("End task".into(), Msg::ConfirmEndTask)),
+                cancel: ("Cancel".into(), Msg::CancelEndTask),
+                inside: Msg::PromptInside,
+            }
+            .view(cx.viewport(), cx.breakpoint()),
+        )
     }
 }
 
@@ -244,7 +374,42 @@ impl App for Quartz {
     type Msg = Msg;
 
     fn view(&self, cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
-        views::render(self, cx.viewport().width, cx.is_compact())
+        let page = views::render(self, cx.viewport().width, cx.is_compact());
+        match self.end_task_prompt(cx) {
+            Some(prompt) => Node::stack(Stack::new(vec![page, prompt]))
+                .fill_width()
+                .fill_height(),
+            None => page,
+        }
+    }
+
+    fn sources(&self) -> SourceSet<'_> {
+        let mut set = SourceSet::new();
+        if let Some(task) = &self.services_task {
+            set.push(Source::new(SERVICES_SOURCE, task.as_fd()));
+        }
+        for launched in &self.children {
+            if let Some(fd) = &launched.exit_fd {
+                set.push(Source::new(launched.id, crystal_sys::fd::AsFd::as_fd(fd)));
+            }
+        }
+        set
+    }
+
+    fn on_source(&mut self, id: u32, _: &mut UpdateCx) -> Redraw {
+        if id == SERVICES_SOURCE {
+            let Some(list) = self.services_task.as_ref().and_then(Task::take) else {
+                return Redraw::None;
+            };
+            self.services_task = None;
+            self.telemetry.set_services(list);
+            return Redraw::View;
+        }
+        if let Some(at) = self.children.iter().position(|c| c.id == id) {
+            let mut launched = self.children.remove(at);
+            let _ = launched.child.wait();
+        }
+        Redraw::None
     }
 
     fn on_config(&mut self, config: &Settings, _: &mut UpdateCx) -> Redraw {
@@ -262,7 +427,7 @@ impl App for Quartz {
                     self.telemetry.refresh_startup_apps();
                 }
                 if page == Page::Services && !self.telemetry.services_loaded {
-                    self.telemetry.refresh_services();
+                    self.load_services();
                 } else if self.sample_scope() != prev_scope && self.speed != UpdateSpeed::Paused {
                     self.telemetry.sample(&self.apps, now, self.sample_scope());
                     self.schedule_next_sample(now);
@@ -368,7 +533,7 @@ impl App for Quartz {
                 self.reap_children();
                 self.telemetry.sample(&self.apps, now, self.sample_scope());
                 if self.page == Page::Services {
-                    self.telemetry.refresh_services();
+                    self.load_services();
                 } else if self.page == Page::Startup {
                     self.telemetry.refresh_startup_apps();
                 }
@@ -426,6 +591,18 @@ impl App for Quartz {
                 self.search.set_focus(true);
                 self.search.pointer(ev, cx.modifiers().shift)
             }
+            Msg::ConfirmEndTask => {
+                let Some(pid) = self.confirm_end.take() else {
+                    return Redraw::None;
+                };
+                self.selected_pid = Some(pid);
+                self.update(Msg::SignalSelected(ProcessSignal::Terminate), cx)
+            }
+            Msg::CancelEndTask => {
+                self.confirm_end = None;
+                Redraw::View
+            }
+            Msg::PromptInside => Redraw::None,
             Msg::RunDialogPointer(ev) => {
                 if let Some(field) = &self.run_dialog {
                     field.pointer(ev, cx.modifiers().shift)
@@ -461,6 +638,13 @@ impl App for Quartz {
         if !key.pressed || key.modifiers.alt || key.modifiers.super_key {
             return None;
         }
+        if self.confirm_end.is_some() {
+            return Some(match key.key {
+                Key::Enter => self.update(Msg::ConfirmEndTask, cx),
+                Key::Escape => self.update(Msg::CancelEndTask, cx),
+                _ => Redraw::None,
+            });
+        }
         if self.run_dialog.is_some() {
             return match key.key {
                 Key::Escape => Some(self.update(Msg::CloseRunDialog, cx)),
@@ -495,9 +679,10 @@ impl App for Quartz {
             return Some(res.redraw());
         }
 
-        // Delete ends selected task
+        // Delete asks to end the selected task.
         if key.key == Key::Delete && self.selected_pid.is_some() {
-            return Some(self.update(Msg::SignalSelected(ProcessSignal::Terminate), cx));
+            self.confirm_end = self.selected_pid;
+            return Some(Redraw::View);
         }
 
         // Number keys 1..=6 switch tabs when not typing in search
@@ -731,5 +916,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn run_dialog_splits_like_a_shell() {
+        assert_eq!(
+            split_command(r#"gimp "My Pictures/a b.png" it\'s 'x "y"' "q\"r\n""#).unwrap(),
+            ["gimp", "My Pictures/a b.png", "it's", "x \"y\"", "q\"r\\n"]
+        );
+        assert_eq!(split_command("  ").unwrap(), Vec::<String>::new());
+        assert_eq!(split_command("a ''").unwrap(), ["a", ""]);
+        assert!(split_command("echo 'open").is_err());
+    }
+
+    #[test]
+    fn delete_asks_before_ending_a_task() {
+        let mut app = Quartz::new();
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.selected_pid = Some(std::process::id());
+        app.confirm_end = app.selected_pid;
+        app.update(Msg::CancelEndTask, &mut cx);
+        assert_eq!(app.confirm_end, None);
+        app.confirm_end = app.selected_pid;
+        app.update(Msg::ConfirmEndTask, &mut cx);
+        assert_eq!(app.confirm_end, None);
+        // Quartz refuses to signal itself, so the test survives.
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Refusing to signal Quartz itself.")
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! PTY process session and evdev keyboard byte encoding for Onyx.
 
-use crate::terminal::Terminal;
+use crate::terminal::{SearchIndex, Terminal};
 use crystal_sys::fd::AsFd;
 use crystal_ui::event::Modifiers;
 use std::collections::VecDeque;
@@ -69,6 +69,10 @@ const PUMP_BUDGET: usize = 256 * 1024;
 /// Bound on queued outbound bytes waiting for a non-blocking PTY to drain.
 const MAX_PENDING_WRITE: usize = 1024 * 1024;
 
+/// Printed in a tab whose shell exited, so the tab does not just stop.
+pub const EXITED_NOTICE: &[u8] =
+    b"\x1b[0m\r\n[The shell exited. Close this tab or open a new one.]\r\n";
+
 /// One terminal tab's PTY and VT state.
 pub struct Session {
     pub id: u32,
@@ -77,6 +81,9 @@ pub struct Session {
     /// Whether programs in this tab may set the clipboard (OSC 52):
     /// `None` until the user answers the first request.
     pub clipboard_allowed: Option<bool>,
+    /// Scrollback matches of the find bar's query, kept between output
+    /// batches.
+    pub search: SearchIndex,
     pending_write: VecDeque<u8>,
     /// The shell after its terminal closed, until it has exited.
     exited_child: Option<crystal_sys::pty::PtyChild>,
@@ -104,6 +111,7 @@ impl Session {
             )?),
             terminal: Terminal::new(columns, rows),
             clipboard_allowed: None,
+            search: SearchIndex::default(),
             pending_write: VecDeque::new(),
             exited_child: None,
         })
@@ -134,29 +142,32 @@ impl Session {
 
     /// Writes `data` to the non-blocking PTY, queueing any remainder up to
     /// [`MAX_PENDING_WRITE`] so large pastes are not truncated on `WouldBlock`.
-    pub fn write_bytes(&mut self, mut data: &[u8]) {
+    /// Returns how many bytes did not fit and were dropped.
+    pub fn write_bytes(&mut self, mut data: &[u8]) -> usize {
         if self.pty.is_none() || data.is_empty() {
-            return;
+            return 0;
         }
         if self.pending_write.is_empty()
             && let Some(pty) = self.pty.as_ref()
         {
             while !data.is_empty() {
                 match pty.master().write(data) {
-                    Ok(0) => return,
+                    Ok(0) => return 0,
                     Ok(n) => data = &data[n..],
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => return,
+                    Err(_) => return 0,
                 }
             }
         }
-        if !data.is_empty() {
-            let room = MAX_PENDING_WRITE.saturating_sub(self.pending_write.len());
-            let take = data.len().min(room);
-            self.pending_write.extend(&data[..take]);
-            self.flush_writes();
+        if data.is_empty() {
+            return 0;
         }
+        let room = MAX_PENDING_WRITE.saturating_sub(self.pending_write.len());
+        let take = data.len().min(room);
+        self.pending_write.extend(&data[..take]);
+        self.flush_writes();
+        data.len() - take
     }
 
     /// Drains as many queued outbound bytes into the PTY as will fit without
@@ -226,6 +237,12 @@ impl Session {
         if exited {
             self.exited_child = self.pty.take().and_then(Pty::hang_up);
             self.pending_write.clear();
+            // Say so in the tab, on the main screen, below what is there.
+            if self.terminal.on_alt_screen() {
+                self.terminal.feed(b"\x1b[?1049l");
+            }
+            self.terminal.feed(EXITED_NOTICE);
+            received = true;
         }
         received
     }

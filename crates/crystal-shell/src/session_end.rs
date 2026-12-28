@@ -5,8 +5,8 @@
 //! Two sources: logind inhibitors in `block` mode that cover `shutdown`
 //! (package managers, burners, apps that ask logind), read once when the
 //! user asks; and apps that asked the portal not to be logged out (unsaved
-//! work), which the portal thread keeps. Nothing blocking: the action runs
-//! at once.
+//! work), which the portal thread keeps. The logind call runs on a task,
+//! off the UI thread; with no blocker the action then runs at once.
 
 use crate::{Msg, Power};
 use crystal_ui::dbus::{Bus, BusKind, Value};
@@ -72,17 +72,6 @@ pub fn blockers_from_inhibitors(items: &[Value]) -> Vec<Blocker> {
 }
 
 impl EndSession {
-    /// What stops `action`: shutdown inhibitors (not for logging out) and
-    /// apps with unsaved work.
-    pub fn blockers(action: Power, apps_with_work: Vec<Blocker>) -> Vec<Blocker> {
-        let mut blockers = apps_with_work;
-        if matches!(action, Power::Restart | Power::ShutDown) {
-            blockers.extend(logind_blockers());
-        }
-        blockers.dedup();
-        blockers
-    }
-
     fn verb(&self) -> &'static str {
         match self.action {
             Power::Restart => "Restart",

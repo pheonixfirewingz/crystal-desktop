@@ -644,7 +644,7 @@ impl Lattice {
             .find(|item| inside(point, item.at, item.size))
             .map(|item| item.path)
             .filter(|path| {
-                !paths.contains(path) && (*path == self.trash || files::is_directory(path))
+                !paths.contains(path) && (*path == self.trash || crate::listing::is_directory(path))
             });
         if let Some(folder) = into {
             desk.wayland_drag = None;
@@ -721,7 +721,7 @@ impl Lattice {
                 }
                 continue;
             }
-            if !files::is_directory(&desktop_dir) {
+            if !crate::listing::is_directory(&desktop_dir) {
                 fs::create_dir_all(&desktop_dir)?;
                 self.arm_watch();
             }

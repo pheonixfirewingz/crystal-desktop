@@ -502,8 +502,7 @@ pub(crate) fn move_to_trash_at(path: &Path, data_home: &Path, tick: Tick<'_>) ->
         }
         suffix += 1;
     };
-    let absolute =
-        fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?.join(path.file_name().unwrap());
+    let absolute = fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?.join(&name);
     // On another disk the path is relative to its top, so it still
     // restores when the disk is mounted somewhere else.
     let recorded = top

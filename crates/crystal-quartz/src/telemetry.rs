@@ -11,6 +11,7 @@ use crystal_ui::apps::AppEntry;
 use crystal_ui::autostart::{self, AutostartEntry, AutostartSource};
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Number of samples retained in every live Performance graph (60 seconds at Normal speed).
@@ -154,7 +155,8 @@ pub struct ProcessGroup {
     pub disk_bps: u64,
     pub threads: u32,
     pub count: usize,
-    pub members: Vec<ProcessRow>,
+    /// Shared with [`TelemetryState::processes`], not copied.
+    pub members: Vec<Arc<ProcessRow>>,
 }
 
 /// Returns a clean, Windows Task Manager-style label for a subprocess inside an
@@ -399,7 +401,7 @@ pub struct TelemetryState {
     pub memory_history: SampleHistory,
     /// GPU buffers held in system RAM (integrated GPUs only), last known.
     pub gpu_in_ram_kib: Option<u64>,
-    pub processes: Vec<ProcessRow>,
+    pub processes: Vec<Arc<ProcessRow>>,
     pub groups: Vec<ProcessGroup>,
     pub total_threads: u32,
     pub total_disk_bps: u64,
@@ -413,6 +415,8 @@ pub struct TelemetryState {
     pub startup_apps: Vec<StartupEntry>,
     pub services: Vec<ServiceEntry>,
     pub services_loaded: bool,
+    /// Why the list is incomplete, if it is.
+    pub services_note: Option<String>,
     last_sample_at: Option<Instant>,
     last_cpu: Option<CpuTimes>,
     last_cores: Vec<CpuTimes>,
@@ -449,6 +453,7 @@ impl TelemetryState {
             startup_apps: discover_startup_apps(),
             services: Vec::new(),
             services_loaded: false,
+            services_note: None,
             last_sample_at: None,
             last_cpu: None,
             last_cores: Vec::new(),
@@ -629,7 +634,7 @@ impl TelemetryState {
                 );
             }
 
-            rows.push(ProcessRow {
+            rows.push(Arc::new(ProcessRow {
                 pid: p.pid,
                 ppid: p.ppid,
                 uid: p.uid,
@@ -645,12 +650,12 @@ impl TelemetryState {
                 disk_bps,
                 threads: p.threads,
                 kind,
-            });
+            }));
         }
 
         self.last_proc_ticks = next_prev;
         self.total_threads = threads_sum;
-        self.groups = group_processes(&rows);
+        self.groups = group_shared(&rows);
         let cgroups: HashMap<u32, &str> = raw.iter().map(|p| (p.pid, p.cgroup.as_str())).collect();
         apply_cgroup_totals(&mut self.groups, &cgroups, |cgroup| {
             crystal_sys::system::cgroup_usage(cgroup).ok()
@@ -838,49 +843,120 @@ impl TelemetryState {
         self.startup_apps = discover_startup_apps();
     }
 
-    /// Loads systemd services on demand (never polled on a timer).
-    pub fn refresh_services(&mut self) {
-        let mut entries = Vec::new();
-        for (scope, args) in [
-            (
-                "User",
-                &[
-                    "--user",
-                    "list-units",
-                    "--type=service",
-                    "--all",
-                    "--no-pager",
-                    "--no-legend",
-                    "--plain",
-                ][..],
-            ),
-            (
-                "System",
-                &[
-                    "list-units",
-                    "--type=service",
-                    "--all",
-                    "--no-pager",
-                    "--no-legend",
-                    "--plain",
-                ][..],
-            ),
-        ] {
-            if let Ok(output) = Command::new("systemctl").args(args).output()
-                && output.status.success()
-            {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines().take(200) {
-                    if let Some(entry) = parse_systemctl_line(line, scope) {
-                        entries.push(entry);
-                    }
-                }
-            }
-        }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        self.services = entries;
+    /// Takes services loaded by [`load_services`].
+    pub fn set_services(&mut self, list: ServiceList) {
+        self.services = list.entries;
+        self.services_note = list.note;
         self.services_loaded = true;
     }
+}
+
+/// Services per scope (user, system) listed at most.
+pub const MAX_SERVICES_PER_SCOPE: usize = 200;
+/// How long one `systemctl list-units` may take.
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most `systemctl` output read.
+const MAX_SYSTEMCTL_OUTPUT: usize = 4 << 20;
+
+/// The services `systemctl` lists, and a note when some were left out or
+/// could not be read.
+#[derive(Debug, Default)]
+pub struct ServiceList {
+    pub entries: Vec<ServiceEntry>,
+    pub note: Option<String>,
+}
+
+/// Lists systemd services (user, then system), each `systemctl` call
+/// limited to [`SYSTEMCTL_TIMEOUT`]. Blocks: run it on a `Task`, never on
+/// the UI thread.
+pub fn load_services() -> ServiceList {
+    let mut list = ServiceList::default();
+    let mut notes = Vec::new();
+    for (scope, user) in [("User", true), ("System", false)] {
+        let mut args = vec![
+            "list-units",
+            "--type=service",
+            "--all",
+            "--no-pager",
+            "--no-legend",
+            "--plain",
+        ];
+        if user {
+            args.insert(0, "--user");
+        }
+        let Some(output) = output_within("systemctl", &args, SYSTEMCTL_TIMEOUT) else {
+            notes.push(format!("{scope} services could not be read."));
+            continue;
+        };
+        let text = String::from_utf8_lossy(&output);
+        let mut count = 0usize;
+        for entry in text
+            .lines()
+            .filter_map(|line| parse_systemctl_line(line, scope))
+        {
+            count += 1;
+            if count <= MAX_SERVICES_PER_SCOPE {
+                list.entries.push(entry);
+            }
+        }
+        if count > MAX_SERVICES_PER_SCOPE {
+            notes.push(format!(
+                "Showing {MAX_SERVICES_PER_SCOPE} of {count} {} services.",
+                scope.to_lowercase()
+            ));
+        }
+    }
+    list.entries.sort_by(|a, b| a.name.cmp(&b.name));
+    list.note = (!notes.is_empty()).then(|| notes.join(" "));
+    list
+}
+
+/// Runs `program` and returns its standard output if it succeeds within
+/// `limit`; a program still running then is killed and reaped.
+fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    use crystal_sys::fd::AsFd;
+    use crystal_sys::poll::{self, PollFd};
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crystal_sys::process::spawn(&mut command).ok()?;
+    let mut stdout = child.stdout.take()?;
+    let deadline = Instant::now() + limit;
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let finished = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break false;
+        }
+        let mut fds = [PollFd::readable(stdout.as_fd())];
+        match poll::wait(&mut fds, Some(left)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+        match stdout.read(&mut buffer) {
+            Ok(0) => break true,
+            Ok(read) if output.len() + read <= MAX_SYSTEMCTL_OUTPUT => {
+                output.extend_from_slice(&buffer[..read]);
+            }
+            Ok(_) => break false,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break false,
+        }
+    };
+    drop(stdout);
+    if !finished {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    (finished && status.success()).then_some(output)
 }
 
 /// Whether a lower-cased command line is an AppImage's background FUSE mount
@@ -1050,7 +1126,15 @@ fn apply_cgroup_totals(
 /// up to the nearest non-session root ancestor, then merging same-named groups
 /// (e.g. T3 Code + its Electron renderer/GPU/utility/antigravity/resource-monitor
 /// children all compact under one `T3 Code (N)` dropdown).
+#[cfg(test)]
 pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
+    let rows: Vec<Arc<ProcessRow>> = rows.iter().cloned().map(Arc::new).collect();
+    group_shared(&rows)
+}
+
+/// [`group_processes`] over shared rows: each group's members share the
+/// rows rather than copying them.
+pub fn group_shared(rows: &[Arc<ProcessRow>]) -> Vec<ProcessGroup> {
     let by_pid: HashMap<u32, usize> = rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
 
     // For each row, walk `ppid` up to find its highest non-boundary ancestor.
@@ -1121,7 +1205,7 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
         entry.disk_bps = entry.disk_bps.saturating_add(row.disk_bps);
         entry.threads = entry.threads.saturating_add(row.threads);
         entry.count += 1;
-        entry.members.push(row.clone());
+        entry.members.push(Arc::clone(row));
     }
     map.into_values().collect()
 }
@@ -1853,5 +1937,17 @@ mod tests {
             }
         );
         assert_eq!(row.impact, "Low");
+    }
+
+    #[test]
+    fn output_within_returns_output_and_stops_a_hung_program() {
+        assert_eq!(
+            output_within("sh", &["-c", "echo hi"], Duration::from_secs(10)).as_deref(),
+            Some(&b"hi\n"[..])
+        );
+        let started = Instant::now();
+        assert!(output_within("sh", &["-c", "sleep 30"], Duration::from_millis(200)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(output_within("sh", &["-c", "exit 3"], Duration::from_secs(10)).is_none());
     }
 }

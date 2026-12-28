@@ -16,7 +16,7 @@ use library::{
     SessionTab, default_note_path, delete_note, filename, format_date, highest_scratch_backup,
     home_dir, load_scratch, load_session, lock_session, notes_dir, now_unix_secs, open_note,
     remove_scratch, rename_note, reserve_scratch, save_scratch, save_session, scan_notes,
-    session_dir_path, state_file_path,
+    state_paths, update_note,
 };
 use std::io;
 use std::ops::Range;
@@ -327,11 +327,12 @@ pub(crate) struct Beryl {
 
 impl Beryl {
     fn new(explicit_path: Option<PathBuf>) -> io::Result<Self> {
+        let (state, session) = state_paths();
         let paths = Paths {
             notes_dir: notes_dir(),
             default_note: default_note_path(),
-            state: state_file_path(),
-            session: session_dir_path(),
+            state,
+            session,
         };
         Self::with_paths(explicit_path, paths)
     }
@@ -910,7 +911,10 @@ impl Beryl {
                 did_save = true;
             }
             if did_save {
-                self.refresh_notes();
+                let tab = &self.tabs[index];
+                let (notes, state) = (&mut self.notes, &self.state);
+                tab.editor
+                    .with_text(|text| update_note(notes, &dest, text, state));
             }
             if explicit
                 && let Err(error) = crystal_ui::dbus::send_notification(APP_ID, "Note saved", &name)

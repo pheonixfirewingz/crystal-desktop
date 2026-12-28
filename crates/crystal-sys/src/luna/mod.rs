@@ -110,6 +110,11 @@ pub mod fs {
         luna_gap!("creating a file with given POSIX permission bits")
     }
 
+    pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let _ = path;
+        luna_gap!("opening a file without blocking and checking it is a regular file")
+    }
+
     pub fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
         luna_gap!("flushing one filesystem to its disk (syncfs)")
     }
@@ -118,7 +123,7 @@ pub mod fs {
         luna_gap!("change a file's owner")
     }
 
-    pub fn open_regular(path: &std::path::Path, max: u64) -> std::io::Result<std::fs::File> {
+    pub fn open_untrusted_file(path: &std::path::Path, max: u64) -> std::io::Result<std::fs::File> {
         luna_gap!(
             "opening a regular file without following a final symbolic link or blocking on a FIFO"
         )
@@ -513,6 +518,11 @@ pub mod watch {
 
         pub fn changed(&mut self) -> io::Result<bool> {
             luna_gap!("draining directory change notifications without blocking")
+        }
+
+        pub fn changed_named(&mut self, name: &std::ffi::OsStr) -> io::Result<bool> {
+            let _ = name;
+            luna_gap!("draining directory change notifications for one file name")
         }
     }
 }

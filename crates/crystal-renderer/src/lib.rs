@@ -13,6 +13,7 @@ mod font;
 mod glass;
 mod image;
 mod jpeg;
+pub use jpeg::{JpegImage, decode_jpeg_reduced, jpeg_size};
 mod lru;
 pub mod motion;
 mod path;

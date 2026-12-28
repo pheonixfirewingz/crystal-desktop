@@ -21,7 +21,10 @@ Beryl is a Notepad++-style tabbed text and notes editor.
 
 - Started without a file, Beryl restores the previous session: open files
   and unsaved scratchpad buffers, stored under
-  `$XDG_CONFIG_HOME/crystal/beryl-session/`. Without one it opens
+  `$XDG_STATE_HOME/crystal/beryl-session/` (with the pinned and recent
+  lists in `beryl.json` beside it, kept out of the configuration
+  directory so saving them wakes no other process; older copies in
+  `$XDG_CONFIG_HOME/crystal/` move there once). Without one it opens
   `~/notes.txt` if present, or else an unsaved `new 1` scratchpad tab, ready
   to type, with no file on disk.
 - Closing or deleting the last tab opens a fresh `new 1` scratchpad tab.

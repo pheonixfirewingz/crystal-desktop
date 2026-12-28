@@ -572,6 +572,9 @@ pub enum Job {
     Connect {
         address: String,
         password: SecretString,
+        /// An SFTP server's host keys the user agreed to trust: they go in
+        /// `~/.ssh/known_hosts` before connecting.
+        host_keys: Option<String>,
     },
     Disconnect(Share),
 }
@@ -583,6 +586,13 @@ pub enum JobResult {
     Done(String),
     /// The share or volume wants a password; ask and retry.
     NeedsPassword(Job, Option<String>),
+    /// An SFTP server this computer has never seen: show its key
+    /// fingerprints and ask before trusting it. `job` carries the keys.
+    TrustHost {
+        job: Job,
+        host: String,
+        fingerprints: Vec<String>,
+    },
     Failed(String),
 }
 
@@ -726,7 +736,11 @@ fn execute_job(job: &Job) -> Result<JobResult, String> {
             let _ = std::fs::remove_dir(mount);
             Ok(JobResult::Done("The phone can be unplugged.".into()))
         }
-        Job::Connect { address, password } => connect(address, password.as_str()),
+        Job::Connect {
+            address,
+            password,
+            host_keys,
+        } => connect(address, password.as_str(), host_keys.as_deref()),
         Job::Disconnect(share) => {
             match &share.gio_uri {
                 Some(uri) => {
@@ -773,15 +787,153 @@ fn fusermount(mount: &Path) -> Result<(), String> {
     }
 }
 
+/// How long `ssh-keyscan` waits for a server's keys.
+const KEYSCAN_TIMEOUT_SECONDS: &str = "5";
+
+/// The name an SFTP server goes by in `known_hosts`.
+fn known_hosts_name(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    }
+}
+
+fn user_known_hosts() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".ssh/known_hosts"))
+}
+
+/// Whether OpenSSH already knows a key for `name`, in the user's or the
+/// system's `known_hosts`.
+fn host_known(ssh_keygen: &Path, name: &str) -> bool {
+    let files = [
+        user_known_hosts().ok(),
+        Some(PathBuf::from("/etc/ssh/ssh_known_hosts")),
+    ];
+    files.into_iter().flatten().any(|file| {
+        file.is_file()
+            && std::process::Command::new(ssh_keygen)
+                .arg("-F")
+                .arg(name)
+                .arg("-f")
+                .arg(&file)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+    })
+}
+
+/// The `known_hosts` lines `ssh-keyscan` prints for a server.
+fn host_key_lines(scan: &str) -> String {
+    let mut keys = String::new();
+    for line in scan.lines() {
+        let line = line.trim();
+        if !line.is_empty() && !line.starts_with('#') {
+            keys.push_str(line);
+            keys.push('\n');
+        }
+    }
+    keys
+}
+
+/// `ssh-keygen -l` output as "ED25519 SHA256:…" lines.
+fn fingerprint_lines(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            // `256 SHA256:abc… host (ED25519)`
+            let mut words = line.split_whitespace();
+            let fingerprint = words.nth(1)?;
+            let kind = line.rsplit_once('(')?.1.trim_end_matches(')');
+            Some(format!("{kind} {fingerprint}"))
+        })
+        .collect()
+}
+
+/// Asks the server for its host keys and fingerprints them.
+fn scan_host(ssh_keygen: &Path, host: &str, port: u16) -> Result<(String, Vec<String>), String> {
+    use std::io::Write;
+    let keyscan = which("ssh-keyscan").ok_or("ssh-keyscan (OpenSSH) is not installed")?;
+    let scan = std::process::Command::new(keyscan)
+        .args([
+            "-T",
+            KEYSCAN_TIMEOUT_SECONDS,
+            "-p",
+            &port.to_string(),
+            "--",
+            host,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let keys = host_key_lines(&String::from_utf8_lossy(&scan.stdout));
+    if keys.is_empty() {
+        return Err(format!("Could not reach {host}"));
+    }
+    let mut command = std::process::Command::new(ssh_keygen);
+    command
+        .args(["-l", "-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = crystal_sys::process::spawn(&mut command).map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A failed write shows as no fingerprints below.
+        let _ = stdin.write_all(keys.as_bytes());
+    }
+    let listing = child.wait_with_output().map_err(|e| e.to_string())?;
+    let fingerprints = fingerprint_lines(&String::from_utf8_lossy(&listing.stdout));
+    if fingerprints.is_empty() {
+        return Err(format!("{host} sent no host key OpenSSH can read"));
+    }
+    Ok((keys, fingerprints))
+}
+
+/// Adds trusted host keys to `~/.ssh/known_hosts`, making the folder (0700)
+/// and file (0600) when they are missing.
+fn remember_host_keys(keys: &str) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let path = user_known_hosts()?;
+    let ssh = path.parent().ok_or("invalid path")?;
+    if !ssh.is_dir() {
+        crystal_sys::fs::create_private_dir(ssh).map_err(|e| e.to_string())?;
+    }
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            crystal_sys::fs::create_private_file(&path).map_err(|e| e.to_string())?
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    // Keep the last entry whole when the file lacks a final newline.
+    let mut last = *b"\n";
+    if file.seek(SeekFrom::End(-1)).is_ok() {
+        let _ = file.read_exact(&mut last);
+    }
+    let separator = if last[0] == b'\n' { "" } else { "\n" };
+    file.write_all(format!("{separator}{keys}").as_bytes())
+        .map_err(|e| e.to_string())
+}
+
 /// Mounts a share, answering password prompts with `password` (empty means
-/// none was given yet: a prompt then asks the user).
-fn connect(address: &str, password: &str) -> Result<JobResult, String> {
+/// none was given yet: a prompt then asks the user). An SFTP server whose
+/// host key is unknown is not connected to until the user trusts the key
+/// fingerprints: `host_keys` are the keys they agreed to.
+fn connect(address: &str, password: &str, host_keys: Option<&str>) -> Result<JobResult, String> {
     let server = Server::parse(address)?;
     let ask_again = |error: Option<&str>| {
         Ok(JobResult::NeedsPassword(
             Job::Connect {
                 address: address.to_owned(),
                 password: SecretString::default(),
+                host_keys: None,
             },
             error.map(str::to_owned),
         ))
@@ -808,6 +960,24 @@ fn connect(address: &str, password: &str) -> Result<JobResult, String> {
     if server.scheme == "sftp"
         && let Some(sshfs) = which("sshfs")
     {
+        let ssh_keygen = which("ssh-keygen").ok_or("ssh-keygen (OpenSSH) is not installed")?;
+        let port = server.port.unwrap_or(22);
+        match host_keys {
+            Some(keys) => remember_host_keys(keys)?,
+            None if !host_known(&ssh_keygen, &known_hosts_name(&server.host, port)) => {
+                let (keys, fingerprints) = scan_host(&ssh_keygen, &server.host, port)?;
+                return Ok(JobResult::TrustHost {
+                    job: Job::Connect {
+                        address: address.to_owned(),
+                        password: SecretString::new(password.to_owned()),
+                        host_keys: Some(keys),
+                    },
+                    host: server.host.clone(),
+                    fingerprints,
+                });
+            }
+            None => {}
+        }
         let mount = mount_root().join(server.mount_name());
         std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
         let remote = format!(
@@ -819,13 +989,14 @@ fn connect(address: &str, password: &str) -> Result<JobResult, String> {
             server.host,
             server.path
         );
-        let port = server.port.unwrap_or(22).to_string();
+        let port = port.to_string();
         let target = mount.to_str().ok_or("invalid path")?;
         let talk = crystal_ui::task::converse(
             &sshfs,
             &[
                 "-o",
-                "StrictHostKeyChecking=accept-new,reconnect,idmap=user",
+                // The key is in known_hosts by now; a different one is refused.
+                "StrictHostKeyChecking=yes,reconnect,idmap=user",
                 "-p",
                 &port,
                 "--",
@@ -834,6 +1005,7 @@ fn connect(address: &str, password: &str) -> Result<JobResult, String> {
             ],
             &[
                 "permission denied",
+                "host key verification failed",
                 "could not resolve",
                 "connection refused",
                 "timed out",
@@ -1028,6 +1200,7 @@ fn rclone_mount(
             Job::Connect {
                 address: address.to_owned(),
                 password: SecretString::default(),
+                host_keys: None,
             },
             (!password.is_empty()).then(|| "That password is not right".to_owned()),
         )),
@@ -1040,12 +1213,19 @@ pub const BUS_SOURCE: u32 = u32::MAX - 10;
 pub const UEVENT_SOURCE: u32 = u32::MAX - 11;
 pub const JOB_SOURCE: u32 = u32::MAX - 12;
 
+/// Jobs waiting behind the running one.
+const MAX_QUEUED_JOBS: usize = 4;
+
 /// The sidebar's devices and shares and the work on them.
 pub(crate) struct Volumes {
     bus: Option<Bus>,
     pending: Option<u32>,
+    /// A UDisks signal came while `pending` was out: ask once more when
+    /// it answers, however many signals came.
+    stale: bool,
     uevents: Option<UeventSocket>,
     job: Option<Task<JobResult>>,
+    queue: std::collections::VecDeque<Job>,
     pub(crate) drives: Vec<Drive>,
     pub(crate) phones: Vec<Phone>,
     pub(crate) shares: Vec<Share>,
@@ -1056,8 +1236,10 @@ impl Volumes {
         let mut this = Self {
             bus: None,
             pending: None,
+            stale: false,
             uevents: UeventSocket::open_subsystem("usb").ok(),
             job: None,
+            queue: std::collections::VecDeque::new(),
             drives: Vec::new(),
             phones: Vec::new(),
             shares: Vec::new(),
@@ -1075,8 +1257,10 @@ impl Volumes {
 
     fn request(&mut self) {
         if self.pending.is_some() {
+            self.stale = true;
             return;
         }
+        self.stale = false;
         if let Some(bus) = &mut self.bus {
             self.pending = bus
                 .call(
@@ -1119,11 +1303,18 @@ impl Volumes {
         sources
     }
 
-    pub fn start(&mut self, job: Job) {
+    /// Runs `job`, or queues it behind the running one. Returns false when
+    /// the queue is full and the job was dropped.
+    pub fn start(&mut self, job: Job) -> bool {
         if self.job.is_some() {
-            return;
+            if self.queue.len() >= MAX_QUEUED_JOBS {
+                return false;
+            }
+            self.queue.push_back(job);
+            return true;
         }
         self.job = Task::spawn("lattice-volumes", move || run_job(job)).ok();
+        self.job.is_some()
     }
 
     /// Handles a ready source; returns whether the sidebar changed and a
@@ -1146,6 +1337,7 @@ impl Volumes {
                 for message in messages {
                     if message.reply_serial.is_some() && message.reply_serial == self.pending {
                         self.pending = None;
+                        stale |= self.stale;
                         if let Some(objects) = message.args.first() {
                             let drives = parse_drives(objects);
                             changed |= drives != self.drives;
@@ -1184,6 +1376,9 @@ impl Volumes {
                     return (false, None);
                 };
                 self.job = None;
+                if let Some(next) = self.queue.pop_front() {
+                    self.start(next);
+                }
                 self.rescan_local();
                 self.request();
                 (true, Some(result))
@@ -1196,6 +1391,54 @@ impl Volumes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_keys_and_fingerprints_parse_from_openssh_output() {
+        assert_eq!(known_hosts_name("example.org", 22), "example.org");
+        assert_eq!(known_hosts_name("example.org", 2222), "[example.org]:2222");
+        let scan = "# example.org:22 SSH-2.0-OpenSSH_9.9\n\
+                    example.org ssh-ed25519 AAAAC3Nza\n\
+                    \n\
+                    example.org ecdsa-sha2-nistp256 AAAAE2Vj\n";
+        assert_eq!(
+            host_key_lines(scan),
+            "example.org ssh-ed25519 AAAAC3Nza\nexample.org ecdsa-sha2-nistp256 AAAAE2Vj\n"
+        );
+        let listing = "256 SHA256:abcDEF example.org (ED25519)\n\
+                       256 SHA256:xyz example.org (ECDSA)\n\
+                       garbage\n";
+        assert_eq!(
+            fingerprint_lines(listing),
+            ["ED25519 SHA256:abcDEF", "ECDSA SHA256:xyz"]
+        );
+    }
+
+    #[test]
+    fn jobs_queue_behind_the_running_one_up_to_a_limit() {
+        let mut volumes = Volumes {
+            bus: None,
+            pending: None,
+            stale: false,
+            uevents: None,
+            job: None,
+            queue: std::collections::VecDeque::new(),
+            drives: Vec::new(),
+            phones: Vec::new(),
+            shares: Vec::new(),
+        };
+        // Each fails at once without touching anything: not an address.
+        let job = || Job::Connect {
+            address: "not an address".into(),
+            password: SecretString::default(),
+            host_keys: None,
+        };
+        assert!(volumes.start(job()));
+        for _ in 0..MAX_QUEUED_JOBS {
+            assert!(volumes.start(job()));
+        }
+        assert!(!volumes.start(job()), "a full queue refuses the job");
+        assert_eq!(volumes.queue.len(), MAX_QUEUED_JOBS);
+    }
 
     fn props(entries: Vec<(&str, Value)>) -> Value {
         Value::properties(entries)

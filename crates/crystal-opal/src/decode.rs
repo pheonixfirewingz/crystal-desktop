@@ -27,6 +27,28 @@ pub struct Decoded {
     pub format: PictureFormat,
     /// For SVG, its own size in CSS pixels (the raster is larger).
     pub vector_size: Option<(f32, f32)>,
+    /// A large JPEG decoded at 1/`reduced` of its size on each side (see
+    /// [`reduction_for`]); 1 for a full-size picture.
+    pub reduced: u32,
+    /// The picture's own width and height (before turning), whatever
+    /// size it was decoded at.
+    pub full_size: (u32, u32),
+}
+
+/// The DCT reduction (1, 2, 4 or 8) for a `width`×`height` JPEG shown in a
+/// physical `area`: the largest at which fitting the picture still shrinks
+/// it to half or less, so a window up to twice as large still shows real
+/// pixels. Zooming in past them loads the full picture.
+pub fn reduction_for((width, height): (u32, u32), (area_w, area_h): (u32, u32)) -> u32 {
+    let shrinks_enough = |d: u32| {
+        let (w, h) = (width.div_ceil(d), height.div_ceil(d));
+        // fit = min(area_w / w, area_h / h) <= 1/2
+        u64::from(area_w) * 2 <= u64::from(w) || u64::from(area_h) * 2 <= u64::from(h)
+    };
+    [8, 4, 2]
+        .into_iter()
+        .find(|&d| shrinks_enough(d))
+        .unwrap_or(1)
 }
 
 fn unsupported(message: impl Into<String>) -> io::Error {
@@ -48,8 +70,18 @@ pub fn is_picture_path(path: &Path) -> bool {
         })
 }
 
-pub fn decode_file(path: &Path) -> io::Result<Decoded> {
-    let file = std::fs::File::open(path)?;
+/// Reads and decodes `path`. With `area` (the physical size it is shown
+/// in), a large JPEG is decoded reduced (see [`reduction_for`]).
+pub fn decode_file(path: &Path, area: Option<(u32, u32)>) -> io::Result<Decoded> {
+    // A FIFO or device named like a picture would block the decode
+    // worker forever; only regular files are read.
+    let file = crystal_sys::fs::open_regular(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            unsupported("This is not a picture file.")
+        } else {
+            error
+        }
+    })?;
     if file.metadata()?.len() > MAX_FILE_BYTES {
         return Err(unsupported("The file is larger than 256 MB."));
     }
@@ -59,15 +91,31 @@ pub fn decode_file(path: &Path) -> io::Result<Decoded> {
         return Err(unsupported("The file is larger than 256 MB."));
     }
     let extension = path.extension().and_then(|ext| ext.to_str());
-    decode_bytes(&data, extension)
+    decode_bytes(&data, extension, area)
 }
 
-pub fn decode_bytes(data: &[u8], extension: Option<&str>) -> io::Result<Decoded> {
+pub fn decode_bytes(
+    data: &[u8],
+    extension: Option<&str>,
+    area: Option<(u32, u32)>,
+) -> io::Result<Decoded> {
     let head = &data[..data.len().min(512)];
     let format = PictureFormat::sniff(head, extension)
         .ok_or_else(|| unsupported("This is not a picture Opal can read."))?;
     let mut vector_size = None;
+    let mut reduced = 1;
+    let mut full_size = None;
     let picture = match format {
+        PictureFormat::Jpeg if area.is_some() => {
+            let size = crystal_renderer::jpeg_size(data);
+            reduced = match (size, area) {
+                (Some(size), Some(area)) => reduction_for(size, area),
+                _ => 1,
+            };
+            full_size = size;
+            let jpeg = crystal_renderer::decode_jpeg_reduced(data, MAX_PIXELS, reduced)?;
+            Picture::still(jpeg.image, Orientation::from_exif(jpeg.orientation))
+        }
         PictureFormat::Png | PictureFormat::Jpeg | PictureFormat::Bmp => {
             crystal_renderer::decode_picture(data, MAX_PIXELS)?
         }
@@ -79,10 +127,19 @@ pub fn decode_bytes(data: &[u8], extension: Option<&str>) -> io::Result<Decoded>
             upright(image)
         }
     };
+    let full_size = full_size
+        .filter(|_| reduced > 1)
+        .or_else(|| {
+            let frame = picture.frames.first()?;
+            Some((frame.image.width, frame.image.height))
+        })
+        .unwrap_or_default();
     Ok(Decoded {
         picture,
         format,
         vector_size,
+        reduced,
+        full_size,
     })
 }
 
@@ -354,8 +411,16 @@ fn fonts() -> Arc<resvg::usvg::fontdb::Database> {
 
 fn decode_svg(data: &[u8]) -> io::Result<(ArgbImage, (f32, f32))> {
     use resvg::{tiny_skia, usvg};
+    // usvg's default resolver reads any path an `<image href>` names,
+    // absolute ones too, whatever `resources_dir` says. Refuse them all:
+    // an SVG must not make Opal read other files (or a FIFO, or
+    // `/dev/zero`). Embedded `data:` images still resolve.
     let mut options = usvg::Options {
         resources_dir: None,
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
         ..usvg::Options::default()
     };
     // Only pay for the font scan when the drawing has text (or is gzipped,
@@ -413,7 +478,7 @@ mod tests {
             <rect width="10" height="10" fill="#ff0000"/>
             <rect x="10" width="10" height="10" fill="#0000ff" fill-opacity="0.5"/>
         </svg>"##;
-        let decoded = decode_bytes(svg, Some("svg")).unwrap();
+        let decoded = decode_bytes(svg, Some("svg"), None).unwrap();
         assert_eq!(decoded.format, PictureFormat::Svg);
         assert_eq!(decoded.vector_size, Some((20.0, 10.0)));
         let image = decoded.picture.image();
@@ -426,7 +491,7 @@ mod tests {
 
     #[test]
     fn refuses_what_is_not_a_picture() {
-        let error = decode_bytes(b"plain text", Some("png")).unwrap_err();
+        let error = decode_bytes(b"plain text", Some("png"), None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(is_picture_path(Path::new("/a/B.JPG")));
         assert!(!is_picture_path(Path::new("/a/notes.txt")));
@@ -459,10 +524,54 @@ mod tests {
         ];
         for (bytes, ext) in cases {
             assert!(
-                decode_bytes(bytes, *ext).is_err(),
+                decode_bytes(bytes, *ext, None).is_err(),
                 "expected error for {ext:?} ({} bytes)",
                 bytes.len()
             );
         }
+    }
+
+    #[test]
+    fn an_svg_cannot_load_another_file() {
+        let dir = std::env::temp_dir().join(format!("crystal-opal-href-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = dir.join("inner.svg");
+        std::fs::write(
+            &inner,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##,
+        )
+        .unwrap();
+        let outer = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="{}" width="10" height="10"/></svg>"#,
+            inner.display()
+        );
+        let decoded = decode_bytes(outer.as_bytes(), Some("svg"), None).unwrap();
+        assert!(decoded.picture.image().pixels.iter().all(|&p| p == 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_fifo_named_like_a_picture() {
+        let dir = std::env::temp_dir().join(format!("crystal-opal-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("trap.png");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|status| status.success()) {
+            let error = decode_file(&fifo, None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reduces_only_pictures_much_larger_than_the_area() {
+        let area = (1920, 1080);
+        assert_eq!(reduction_for((4000, 3000), area), 1);
+        assert_eq!(reduction_for((8192, 6144), area), 2);
+        assert_eq!(reduction_for((16384, 12288), area), 4);
+        assert_eq!(reduction_for((65535, 1000), area), 8);
+        assert_eq!(reduction_for((100, 100), area), 1);
     }
 }

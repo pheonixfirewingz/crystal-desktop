@@ -62,8 +62,10 @@ impl Opal {
             let (width, height) = if let Some((width, height)) = shown.vector_size {
                 (width.round() as u32, height.round() as u32)
             } else {
-                let (w, h) = shown.view.shown_size();
-                (w as u32, h as u32)
+                shown
+                    .view
+                    .orientation
+                    .size(shown.full_size.0, shown.full_size.1)
             };
             parts.push(format!("{width} × {height}"));
             parts.push(shown.format.name().to_owned());

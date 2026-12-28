@@ -216,6 +216,8 @@ const CASES: &[Case] = &[
             "printf 'Crystal acceptance\\n'",
         ],
     },
+    // Beryl with a file opened by path, unlike the desktop cases' default
+    // note: the explicit-file title and a longer, wrapped note.
     Case {
         name: "beryl",
         arguments: &["--debug-app", "@crystal-beryl"],
@@ -301,9 +303,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("nested acceptance requires WAYLAND_DISPLAY".into());
     }
     if !options.no_build {
+        // Build the profile this runner was built in: `binary()` takes the
+        // programs from beside it, so a release run must build release.
+        let profile = std::env::current_exe()?
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(|name| if name == "debug" { "dev" } else { name }.to_owned())
+            .ok_or("cannot tell the acceptance runner's build profile")?;
         let status = Command::new("cargo")
             .args([
                 "build",
+                "--profile",
+                &profile,
                 "-p",
                 "crystal-comp",
                 "-p",
@@ -361,6 +373,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         home.join("notes.txt"),
         "Crystal acceptance\n\nA note in Beryl.\n",
     )?;
+    fs::write(home.join(BERYL_FIXTURE), BERYL_FIXTURE_TEXT)?;
     create_lattice_fixture(&home)?;
     let mut results = Vec::new();
     if run_idle {
@@ -520,6 +533,11 @@ fn run_cases(
                         .arg("--debug-app-arg")
                         .arg(temporary.join("home/lattice-fixture"));
                 }
+                if case.name == "beryl" {
+                    command
+                        .arg("--debug-app-arg")
+                        .arg(temporary.join("home").join(BERYL_FIXTURE));
+                }
                 let log = temporary.join("contrast.log");
                 command
                     .env("CRYSTAL_TEST_CONTRAST", "1")
@@ -541,9 +559,14 @@ fn run_cases(
                     encoder.set_color(png::ColorType::Rgb);
                     encoder.write_header()?.write_image_data(pixels)?;
                 } else {
-                    let file = fs::File::open(&golden).map_err(|error| {
-                        io::Error::new(error.kind(), format!("{}: {error}", golden.display()))
-                    })?;
+                    // A missing golden is one more failure, not the end of the run.
+                    let file = match fs::File::open(&golden) {
+                        Ok(file) => file,
+                        Err(error) => {
+                            failures.push(format!("{name}: {}: {error}", golden.display()));
+                            continue;
+                        }
+                    };
                     let mut reader = png::Decoder::new(io::BufReader::new(file)).read_info()?;
                     let mut expected = vec![0; pixels.len()];
                     let info = reader.next_frame(&mut expected)?;
@@ -607,6 +630,14 @@ fn check_contrast(
     }
     Ok(())
 }
+
+/// The file the `beryl` case opens, in the session's home.
+const BERYL_FIXTURE: &str = "Packing list.txt";
+const BERYL_FIXTURE_TEXT: &str = "Packing list\n\n\
+- Passport and tickets\n\
+- Charger, cable and adapter\n\
+- A book for the train, and something warm for the evening by the sea\n\n\
+Check the forecast the night before.\n";
 
 fn create_lattice_fixture(temporary: &Path) -> io::Result<PathBuf> {
     let root = temporary.join("lattice-fixture");

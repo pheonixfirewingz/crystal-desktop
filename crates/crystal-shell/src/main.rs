@@ -172,13 +172,15 @@ const SOURCE_MEDIA: u32 = 16;
 const SOURCE_TODAY: u32 = 17;
 /// The portal file chooser's folder or preview reader finished.
 const SOURCE_PORTAL_DIALOG: u32 = 18;
+/// The end-session inhibitor check finished.
+const SOURCE_END_CHECK: u32 = 19;
 const SOURCE_CHILD: u32 = 100;
 /// The shell's own notice that a wallpaper could not be shown. D-Bus ids
 /// count up from 1 and portal ids start at 0x8000_0000.
 const WALLPAPER_NOTICE_ID: u32 = 0x7fff_ff00;
 /// Children whose exit wakes the shell; more are reaped on the minute.
-/// Kept at 12 so the shell's fixed sources (17) plus watched children stay
-/// within 29 descriptors (`MAX_FDS` is larger).
+/// Kept at 12 so the shell's fixed sources (19) plus watched children stay
+/// well within `MAX_FDS - 3`.
 const MAX_WATCHED_CHILDREN: usize = 12;
 
 /// Window layout mode (`crystal_shell_v1`).
@@ -499,6 +501,13 @@ pub struct Shell {
     /// The end-session dialog, while something blocks logging out,
     /// restarting, or shutting down.
     end_session: Option<session_end::EndSession>,
+    /// Restart or shutdown waiting for logind's inhibitors, read off the
+    /// UI thread, with the apps' own blockers already known.
+    end_check: Option<(
+        Power,
+        Vec<session_end::Blocker>,
+        crystal_ui::task::Task<Vec<session_end::Blocker>>,
+    )>,
     /// The Today view's calendar, agenda, weather, and timer.
     pub today: Option<calendar::Today>,
     /// The day the alarm last rang (days since the epoch).
@@ -3497,19 +3506,38 @@ impl Shell {
                     why: inhibitor.reason,
                 })
                 .collect();
-            let blockers = if self.deterministic {
-                apps
-            } else {
-                session_end::EndSession::blockers(action, apps)
-            };
-            if !blockers.is_empty() {
-                self.close_all(cx);
-                self.end_session = Some(session_end::EndSession { action, blockers });
-                self.sync_modal(cx);
+            // logind's inhibitors take a system-bus call: ask on a task
+            // and decide when it answers.
+            if !self.deterministic
+                && matches!(action, Power::Restart | Power::ShutDown)
+                && let Ok(task) =
+                    crystal_ui::task::Task::spawn("shell-inhibitors", session_end::logind_blockers)
+            {
+                self.end_check = Some((action, apps, task));
                 return;
             }
+            self.end_session_or_now(action, apps, cx);
+            return;
         }
         self.power_now(action, cx);
+    }
+
+    /// Shows the end-session dialog when anything blocks `action`, else
+    /// runs it.
+    fn end_session_or_now(
+        &mut self,
+        action: Power,
+        mut blockers: Vec<session_end::Blocker>,
+        cx: &mut UpdateCx,
+    ) {
+        blockers.dedup();
+        if blockers.is_empty() {
+            self.power_now(action, cx);
+            return;
+        }
+        self.close_all(cx);
+        self.end_session = Some(session_end::EndSession { action, blockers });
+        self.sync_modal(cx);
     }
 
     fn on_end_session(&mut self, msg: session_end::EndMsg, cx: &mut UpdateCx) {
@@ -4829,6 +4857,9 @@ impl App for Shell {
         if let Some(files) = &self.start.files {
             sources.push(Source::new(SOURCE_SEARCH, files.as_fd()));
         }
+        if let Some((_, _, task)) = &self.end_check {
+            sources.push(Source::new(SOURCE_END_CHECK, task.as_fd()));
+        }
         for (index, (_, notifier)) in self.children.iter().enumerate() {
             if let Some(notifier) = notifier {
                 sources.push(Source::new(SOURCE_CHILD + index as u32, notifier.as_fd()));
@@ -4852,6 +4883,17 @@ impl App for Shell {
 
     fn on_source(&mut self, source_id: u32, cx: &mut UpdateCx) -> Redraw {
         match source_id {
+            SOURCE_END_CHECK => {
+                let Some(logind) = self.end_check.as_ref().and_then(|(_, _, task)| task.take())
+                else {
+                    return Redraw::None;
+                };
+                if let Some((action, mut blockers, _)) = self.end_check.take() {
+                    blockers.extend(logind);
+                    self.end_session_or_now(action, blockers, cx);
+                }
+                Redraw::None
+            }
             SOURCE_SEARCH => {
                 if self.start.files.as_mut().is_some_and(search::Search::ready)
                     && self.panel() == Some(Panel::Start)
@@ -5286,6 +5328,7 @@ fn main() -> Result<()> {
     let shell = Shell {
         portal,
         end_session: None,
+        end_check: None,
         today: calendar::Today::new().ok(),
         alarm_rang: None,
         media: (!deterministic)

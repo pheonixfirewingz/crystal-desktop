@@ -138,6 +138,13 @@ pub mod fs {
         crate::platform::fs::create_private_file(path)
     }
 
+    /// Opens `path` for reading only if it is a regular file. The open does
+    /// not block, so a FIFO or device with a matching name cannot hang the
+    /// caller; anything but a regular file is refused (`InvalidInput`).
+    pub fn open_regular(path: &std::path::Path) -> std::io::Result<File> {
+        crate::platform::fs::open_regular(path)
+    }
+
     /// Writes everything pending on the filesystem that holds `file` to its
     /// disk, and reports errors. For a tree of new files this is one disk
     /// flush where [`File::sync_all`] needs one per file.
@@ -205,8 +212,8 @@ pub mod fs {
     /// `max` bytes, checked on the open file. The last component may not
     /// be a symbolic link, and a FIFO or device fails at once instead of
     /// blocking. For paths another process names (a notification image).
-    pub fn open_regular(path: &std::path::Path, max: u64) -> std::io::Result<File> {
-        crate::platform::fs::open_regular(path, max)
+    pub fn open_untrusted_file(path: &std::path::Path, max: u64) -> std::io::Result<File> {
+        crate::platform::fs::open_untrusted_file(path, max)
     }
 
     /// Resolves an open file descriptor to its canonical filesystem path.
@@ -3785,6 +3792,7 @@ mod parity {
             let _: fn(&Path, u32) -> io::Result<()> = b::fs::set_mode;
             let _: fn(&Path) -> io::Result<()> = b::fs::create_private_dir;
             let _: fn(&Path) -> io::Result<File> = b::fs::create_private_file;
+            let _: fn(&Path) -> io::Result<File> = b::fs::open_regular;
             let _: fn(&File) -> io::Result<()> = b::fs::sync_filesystem;
             let _: fn(&Path, u32, u32) -> io::Result<()> = b::fs::chown;
             let _: fn(&Path, &crate::session::User, u64, &mut b::fs::StuckReads) -> io::Result<Vec<u8>> =
@@ -3793,7 +3801,7 @@ mod parity {
             let _: for<'a> fn(&'a b::fs::StuckReads) -> Vec<BorrowedFd<'a>> = b::fs::StuckReads::fds;
             let _: fn(&mut b::fs::StuckReads) = b::fs::StuckReads::reap;
             let _: fn(&Path, &Path) -> io::Result<()> = b::fs::symlink;
-            let _: fn(&Path, u64) -> io::Result<File> = b::fs::open_regular;
+            let _: fn(&Path, u64) -> io::Result<File> = b::fs::open_untrusted_file;
             let _: fn(crate::fd::BorrowedFd<'_>) -> io::Result<std::path::PathBuf> = b::fs::fd_path;
             let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;
             let _: usize = b::net::MAX_RECV_FDS;
@@ -3845,6 +3853,8 @@ mod parity {
                 b::watch::DirectoryWatcher::new;
             let _: fn(&mut b::watch::DirectoryWatcher) -> io::Result<bool> =
                 b::watch::DirectoryWatcher::changed;
+            let _: fn(&mut b::watch::DirectoryWatcher, &std::ffi::OsStr) -> io::Result<bool> =
+                b::watch::DirectoryWatcher::changed_named;
             let _: fn() -> io::Result<Vec<crate::route::Link>> = b::route::links;
             let _: fn() -> io::Result<String> = b::route::hostname;
             let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::open;

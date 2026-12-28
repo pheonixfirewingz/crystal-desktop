@@ -25,7 +25,10 @@ Onyx is the official terminal emulator for the Crystal Desktop environment.
 ## Behavior
 - Each tab owns a Linux pseudoterminal running the configured shell, its own terminal state, and bounded scrollback. Window resizes reach the PTY through `TIOCSWINSZ`.
 - Onyx polls its PTYs in the app's one poll set, with no reader threads, and redraws at most once per compositor frame.
-- Dragging selects cells. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste through the Wayland clipboard; `Ctrl+Shift+F` opens incremental search with highlighted matches.
+- Dragging selects cells. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste through the Wayland clipboard; `Ctrl+Shift+F` opens incremental search with highlighted matches. Search ignores case (Unicode, so `É` finds `é`) and keeps the newest 10,000 matches. While it is open, new output searches only the lines it added and the screen.
+- At most 1 MiB of input waits for a program that is not reading. A paste that does not fit is cut, and a note says how much was left out.
+- `Ctrl`+click opens an OSC 8 link (`http`, `https`, `mailto` and `file` only). When the link's visible text is not its target, Onyx first asks "Open this link?", showing both.
+- When a tab's shell exits, the tab says so on its last line and stays until it is closed.
 - Programs may set the clipboard with OSC 52 only once the user allows it. Anything printed can send one (`cat` of a download, `ssh` output, a commit message), and the next paste would run it, so the first request in each tab asks "Let this tab set the clipboard?", showing the start of the text: **Allow for this tab** (Enter) or **Don't allow** (Escape). Keys answer the question and never reach the program. The answer holds until the tab closes. Clipboard reads (`?`) are never answered.
 - `Ctrl+Shift+T` opens a tab (at most 16), `Ctrl+Shift+W` closes one, and `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle. `Ctrl+PageUp` and `Ctrl+PageDown` stay with the programs in the terminal.
 - The right-click menu is the shared context menu (an action sheet on phones), drawn inside the window.

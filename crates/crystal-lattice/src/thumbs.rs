@@ -597,6 +597,27 @@ struct Shared {
     finished: bool,
 }
 
+/// Creates `dir` (inside the thumbnail `cache`) and every directory
+/// between them with mode 0700, as the thumbnail spec asks: thumbnails
+/// show private pictures and documents. Existing ones are tightened.
+fn private_dirs(cache: &Path, dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    for ancestor in dir.ancestors() {
+        let _ = crystal_sys::fs::set_mode(ancestor, 0o700);
+        if ancestor == cache {
+            break;
+        }
+    }
+}
+
+/// Writes a new file only its owner can read (0600).
+fn write_private(path: &Path, bytes: &[u8]) -> Option<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut file = crystal_sys::fs::create_private_file(path).ok()?;
+    file.write_all(bytes).ok()
+}
+
 /// Makes or finds one thumbnail; `None` when there is none to show.
 fn thumbnail(
     path: &Path,
@@ -638,7 +659,7 @@ fn thumbnail(
         ("Thumb::URI", uri.as_str()),
         ("Thumb::MTime", modified.as_str()),
     ];
-    let _ = std::fs::create_dir_all(cache.join("normal"));
+    private_dirs(cache, &cache.join("normal"));
     let staging = cache
         .join("normal")
         .join(format!(".crystal-{}-{name}", std::process::id()));
@@ -660,7 +681,7 @@ fn thumbnail(
                 image.pixels
             };
             let png = crystal_renderer::encode_png(width, height, &pixels).ok()?;
-            std::fs::write(&staging, with_text(&png, &texts)?).ok()
+            write_private(&staging, &with_text(&png, &texts)?)
         })
     } else {
         external
@@ -668,7 +689,7 @@ fn thumbnail(
             .and_then(|png| {
                 // Ours come first, so they win over any the thumbnailer
                 // wrote about its sandboxed copy.
-                std::fs::write(&staging, with_text(&png, &texts)?).ok()
+                write_private(&staging, &with_text(&png, &texts)?)
             })
     };
     if made.is_some() && std::fs::rename(&staging, &normal).is_ok() {
@@ -679,11 +700,16 @@ fn thumbnail(
     // its thumbnail.
     if !cancel.load(Ordering::Relaxed) && !external.skipped {
         // A 1×1 PNG records the failure for this version of the file.
-        let _ = std::fs::create_dir_all(cache.join("fail/crystal"));
+        private_dirs(cache, &cache.join("fail/crystal"));
         if let Ok(png) = crystal_renderer::encode_png(1, 1, &[0])
             && let Some(png) = with_text(&png, &texts)
         {
-            let _ = std::fs::write(&failed, png);
+            let staging = failed.with_file_name(format!(".crystal-{}-{name}", std::process::id()));
+            if write_private(&staging, &png).is_none()
+                || std::fs::rename(&staging, &failed).is_err()
+            {
+                let _ = std::fs::remove_file(&staging);
+            }
         }
     }
     None
@@ -1075,5 +1101,20 @@ mod tests {
         trigger.join().unwrap();
         assert!(!ok);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn thumbnails_are_private() {
+        let root = std::env::temp_dir().join(format!("lattice-thumb-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("thumbnails");
+        private_dirs(&cache, &cache.join("fail/crystal"));
+        write_private(&cache.join("fail/crystal/x.png"), b"x").unwrap();
+        let mode = |p: &Path| crystal_sys::fs::mode_bits(&std::fs::metadata(p).unwrap()) & 0o777;
+        assert_eq!(mode(&cache), 0o700);
+        assert_eq!(mode(&cache.join("fail")), 0o700);
+        assert_eq!(mode(&cache.join("fail/crystal")), 0o700);
+        assert_eq!(mode(&cache.join("fail/crystal/x.png")), 0o600);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

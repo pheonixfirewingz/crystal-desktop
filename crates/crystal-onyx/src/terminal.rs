@@ -346,6 +346,9 @@ pub struct Terminal {
     utf8: Vec<u8>,
     next_version: u64,
     total_scrolled: u64,
+    /// Bumped whenever scrollback lines change or are renumbered (erase,
+    /// reflow, alternate screen), so a [`SearchIndex`] rescans them.
+    scrollback_epoch: u64,
 }
 
 impl Terminal {
@@ -397,6 +400,7 @@ impl Terminal {
             utf8: Vec::with_capacity(4),
             next_version,
             total_scrolled: 0,
+            scrollback_epoch: 0,
         }
     }
 
@@ -407,6 +411,29 @@ impl Terminal {
             return None;
         }
         self.hyperlinks.get((id - 1) as usize).map(Arc::as_ref)
+    }
+
+    /// The visible text of the OSC 8 link under `(abs_line, col)`: the run
+    /// of cells on that line carrying the same link.
+    pub fn hyperlink_text_at_abs(&self, abs_line: u64, col: usize) -> Option<String> {
+        let id = self.cell_at_abs(abs_line, col)?.hyperlink;
+        if id == 0 {
+            return None;
+        }
+        let same = |c: usize| {
+            self.cell_at_abs(abs_line, c)
+                .filter(|cell| cell.hyperlink == id)
+        };
+        let mut start = col;
+        while start > 0 && same(start - 1).is_some() {
+            start -= 1;
+        }
+        let text: String = (start..self.columns)
+            .map_while(same)
+            .map(|cell| cell.character)
+            .filter(|&c| c != WIDE_SPACER)
+            .collect();
+        Some(text.trim().to_owned())
     }
 
     fn cell_at_abs(&self, abs_line: u64, col: usize) -> Option<Cell> {
@@ -1131,6 +1158,7 @@ impl Terminal {
     /// RIS (`ESC c`): back to power-on state; scrollback is kept.
     fn reset(&mut self) {
         self.alt_saved = None;
+        self.scrollback_epoch += 1;
         self.style = Cell::default();
         self.reset_region();
         self.autowrap = true;
@@ -1257,6 +1285,7 @@ impl Terminal {
                     }
                     // xterm's "erase saved lines": the screen stays.
                     3 => {
+                        self.scrollback_epoch += 1;
                         self.scrollback.clear();
                         self.scroll_from_bottom = 0;
                     }
@@ -1393,6 +1422,7 @@ impl Terminal {
                                     })
                                     .collect(),
                             );
+                            self.scrollback_epoch += 1;
                             self.alt_saved = Some(SavedScreen {
                                 lines: saved_lines,
                                 size: (self.columns, self.rows),
@@ -1422,6 +1452,7 @@ impl Terminal {
                         2026 => self.synchronized = false,
                         1049 | 1047 | 47 => {
                             if let Some(saved) = self.alt_saved.take() {
+                                self.scrollback_epoch += 1;
                                 // A resize meanwhile applies to the saved
                                 // screen now, as if it had been visible.
                                 let (columns, rows) = (self.columns, self.rows);
@@ -1591,6 +1622,7 @@ impl Terminal {
         if (columns, rows) == (self.columns, self.rows) {
             return;
         }
+        self.scrollback_epoch += 1;
         if self.alt_saved.is_none() && columns != self.columns {
             self.reflow_resize(columns, rows);
             return;
@@ -2028,42 +2060,129 @@ impl Terminal {
         Some(out.trim_end().to_owned())
     }
 
+    /// Every match of `query` (case folded), oldest first, at most
+    /// [`MAX_SEARCH_MATCHES`] (the newest ones).
+    #[cfg(test)]
     pub fn find_matches(&self, query: &str) -> Vec<SearchMatch> {
+        self.search(&mut SearchIndex::default(), query)
+    }
+
+    /// Like [`find_matches`](Self::find_matches), but scrollback lines
+    /// already searched for the same query are taken from `index`, so
+    /// output arriving while the find bar is open searches only the lines
+    /// it added and the screen.
+    pub fn search(&self, index: &mut SearchIndex, query: &str) -> Vec<SearchMatch> {
         if query.is_empty() {
+            *index = SearchIndex::default();
             return Vec::new();
         }
-        let needle = query.to_ascii_lowercase();
-        let needle_chars: Vec<char> = needle.chars().collect();
-        let mut matches = Vec::new();
+        let needle: Vec<char> = query.chars().map(fold_case).collect();
         let oldest = self.oldest_abs_line();
-        let end_abs = self.total_scrolled + self.rows as u64;
+        if index.needle != needle || index.epoch != self.scrollback_epoch {
+            *index = SearchIndex {
+                needle,
+                epoch: self.scrollback_epoch,
+                scanned_to: oldest,
+                history: VecDeque::new(),
+            };
+        }
+        while index.history.front().is_some_and(|m| m.abs_line < oldest) {
+            index.history.pop_front();
+        }
+        // Scrollback lines no longer change, so each is searched once.
         let mut line_buf = String::with_capacity(self.columns);
         let mut chars: Vec<char> = Vec::with_capacity(self.columns);
-        for abs in oldest..end_abs {
-            if !self.line_cells_char(abs, &mut line_buf) {
-                continue;
-            }
-            chars.clear();
-            chars.extend(line_buf.chars().map(|c| c.to_ascii_lowercase()));
-            if chars.len() < needle_chars.len() {
-                continue;
-            }
-            let mut col = 0usize;
-            while col + needle_chars.len() <= chars.len() {
-                if chars[col..col + needle_chars.len()] == needle_chars[..] {
-                    matches.push(SearchMatch {
-                        abs_line: abs,
-                        start_col: col,
-                        end_col: col + needle_chars.len(),
-                    });
-                    col += needle_chars.len();
-                } else {
-                    col += 1;
-                }
+        let scrollback_end = if self.alt_saved.is_some() {
+            index.scanned_to
+        } else {
+            self.total_scrolled
+        };
+        let mut history = std::mem::take(&mut index.history);
+        for abs in index.scanned_to.max(oldest)..scrollback_end {
+            self.match_line(abs, &index.needle, &mut line_buf, &mut chars, &mut history);
+            trim_front(&mut history, MAX_SEARCH_MATCHES);
+        }
+        index.scanned_to = index.scanned_to.max(scrollback_end);
+        index.history = history;
+        let mut screen = VecDeque::new();
+        for abs in self.total_scrolled..self.total_scrolled + self.rows as u64 {
+            self.match_line(abs, &index.needle, &mut line_buf, &mut chars, &mut screen);
+        }
+        let keep = MAX_SEARCH_MATCHES.saturating_sub(screen.len());
+        let skip = index.history.len().saturating_sub(keep);
+        index
+            .history
+            .iter()
+            .skip(skip)
+            .chain(screen.iter().take(MAX_SEARCH_MATCHES))
+            .copied()
+            .collect()
+    }
+
+    fn match_line(
+        &self,
+        abs: u64,
+        needle: &[char],
+        line_buf: &mut String,
+        chars: &mut Vec<char>,
+        out: &mut VecDeque<SearchMatch>,
+    ) {
+        if !self.line_cells_char(abs, line_buf) {
+            return;
+        }
+        chars.clear();
+        chars.extend(line_buf.chars().map(fold_case));
+        let mut col = 0usize;
+        while col + needle.len() <= chars.len() {
+            if chars[col..col + needle.len()] == needle[..] {
+                out.push_back(SearchMatch {
+                    abs_line: abs,
+                    start_col: col,
+                    end_col: col + needle.len(),
+                });
+                col += needle.len();
+            } else {
+                col += 1;
             }
         }
-        matches
     }
+}
+
+/// The most search matches kept, as in the text editor.
+pub const MAX_SEARCH_MATCHES: usize = 10_000;
+
+fn trim_front(matches: &mut VecDeque<SearchMatch>, max: usize) {
+    let excess = matches.len().saturating_sub(max);
+    matches.drain(..excess);
+}
+
+/// Scrollback matches found so far for one query (see
+/// [`Terminal::search`]).
+#[derive(Default)]
+pub struct SearchIndex {
+    needle: Vec<char>,
+    epoch: u64,
+    /// Scrollback lines before this one have been searched.
+    scanned_to: u64,
+    history: VecDeque<SearchMatch>,
+}
+
+/// Folds `c` for case-insensitive search: its lowercase form when that is
+/// one character (so `É` finds `é`), else `c`, keeping one char a cell.
+pub fn fold_case(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(lower), None) => lower,
+        _ => c,
+    }
+}
+
+/// `query` folded with [`fold_case`].
+pub fn fold_query(query: &str) -> String {
+    query.chars().map(fold_case).collect()
 }
 
 fn resize_rows(
@@ -2412,6 +2531,44 @@ mod tests {
                 .iter()
                 .all(|row| row.cells.iter().all(|c| *c == Cell::default()))
         );
+    }
+
+    #[test]
+    fn search_reuses_scrollback_matches_folds_unicode_and_caps() {
+        let mut terminal = Terminal::new(12, 2);
+        let mut index = SearchIndex::default();
+        terminal.feed("Été\r\nété\r\n".as_bytes());
+        assert_eq!(terminal.search(&mut index, "ÉTÉ").len(), 2);
+        let scanned = index.scanned_to;
+        assert_eq!(scanned, terminal.total_scrolled);
+        terminal.feed("x été\r\n".as_bytes());
+        let hits = terminal.search(&mut index, "ÉTÉ");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits, terminal.find_matches("été"));
+        // Erasing scrollback forgets what was found there; the screen's
+        // \u{201c}x été\u{201d} stays.
+        terminal.feed(b"\x1b[3J");
+        assert_eq!(terminal.search(&mut index, "été").len(), 1);
+        // A flood keeps only the newest matches.
+        let mut flood = Terminal::new(4, 2);
+        for _ in 0..(MAX_SEARCH_MATCHES / 4 + 10) {
+            flood.feed(b"aaaa\r\n");
+        }
+        let mut index = SearchIndex::default();
+        let hits = flood.search(&mut index, "a");
+        assert_eq!(hits.len(), MAX_SEARCH_MATCHES);
+        assert_eq!(hits.last().unwrap().abs_line, flood.total_scrolled);
+    }
+
+    #[test]
+    fn hyperlink_text_is_the_linked_run() {
+        let mut terminal = Terminal::new(30, 2);
+        terminal.feed(b"see \x1b]8;;https://a.example\x1b\\docs\x1b]8;;\x1b\\ now");
+        assert_eq!(
+            terminal.hyperlink_text_at_abs(0, 5).as_deref(),
+            Some("docs")
+        );
+        assert_eq!(terminal.hyperlink_text_at_abs(0, 1), None);
     }
 
     #[test]

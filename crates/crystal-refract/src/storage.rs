@@ -2,7 +2,9 @@
 //! (Trash and user cache) for Refract's Storage page.
 //!
 //! Filesystem capacity (`statvfs`) and mounted volumes (`/proc/mounts`) are
-//! read synchronously when the page opens. Directory walks run on a single
+//! read on a helper thread when the page opens, each mount's `statvfs`
+//! limited to [`STATVFS_TIMEOUT`] so a hung NFS, sshfs or rclone mount is
+//! left out instead of freezing Settings. Directory walks run on a single
 //! cancellable worker thread, cache their result for two hours in
 //! `$XDG_STATE_HOME/crystal/storage-scan.cache`, and wake the UI through
 //! `crystal_sys::poll::Waker`, so the page avoids repeated disk walks and makes
@@ -17,7 +19,7 @@ use crystal_ui::userdirs::{self, UserDir};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -82,6 +84,84 @@ struct WorkerOutput {
     status: Option<String>,
 }
 
+/// How long one mount's `statvfs` may take before the mount is left out.
+const STATVFS_TIMEOUT: Duration = Duration::from_secs(2);
+/// `statvfs` calls left running on hung mounts at most; while this many
+/// are stuck, further mounts are left out without asking.
+const MAX_STUCK_STATVFS: usize = 8;
+static STUCK_STATVFS: AtomicUsize = AtomicUsize::new(0);
+
+/// `statvfs` of `path`, or `None` when it fails or takes longer than
+/// `limit` (the call then finishes, or stays stuck, on its own thread).
+fn statvfs_within(path: &Path, limit: Duration) -> Option<FsSpace> {
+    if STUCK_STATVFS.load(Ordering::Relaxed) >= MAX_STUCK_STATVFS {
+        return None;
+    }
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let path = path.to_path_buf();
+    STUCK_STATVFS.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name("refract-statvfs".into())
+        .spawn(move || {
+            let space = fs::statvfs(&path).ok();
+            STUCK_STATVFS.fetch_sub(1, Ordering::Relaxed);
+            let _ = sender.send(space);
+        });
+    if spawned.is_err() {
+        STUCK_STATVFS.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    receiver.recv_timeout(limit).ok().flatten()
+}
+
+/// Capacity of the primary filesystem and of every mounted volume.
+#[derive(Debug, Default)]
+struct VolumesRead {
+    primary: Option<FsSpace>,
+    primary_mount: String,
+    volumes: Vec<Volume>,
+}
+
+/// Reads [`VolumesRead`]. Blocks for up to [`STATVFS_TIMEOUT`] a mount:
+/// run it on a helper thread.
+fn read_volumes_blocking() -> VolumesRead {
+    let home = home_dir();
+    let probe = home.as_deref().unwrap_or_else(|| Path::new("/"));
+    let primary = statvfs_within(probe, STATVFS_TIMEOUT)
+        .or_else(|| statvfs_within(Path::new("/"), STATVFS_TIMEOUT));
+    let mounts = std::fs::read_to_string("/proc/mounts")
+        .map(|text| parse_mounts(&text))
+        .unwrap_or_default();
+    let volumes: Vec<Volume> = mounts
+        .into_iter()
+        .filter_map(|(device, mount_point, fs_type)| {
+            let space = statvfs_within(Path::new(&mount_point), STATVFS_TIMEOUT)?;
+            (space.total_bytes > 0).then_some(Volume {
+                mount_point,
+                device,
+                fs_type,
+                space,
+            })
+        })
+        .collect();
+    // Pick the longest matching mount point for `$HOME` (or `/`).
+    let probe_str = probe.to_string_lossy();
+    let primary_mount = volumes
+        .iter()
+        .filter(|v| {
+            v.mount_point == "/"
+                || probe_str == v.mount_point
+                || probe_str.starts_with(&format!("{}/", v.mount_point))
+        })
+        .max_by_key(|v| v.mount_point.len())
+        .map_or_else(|| "/".into(), |v| v.mount_point.clone());
+    VolumesRead {
+        primary,
+        primary_mount,
+        volumes,
+    }
+}
+
 /// Live storage state held only while the Storage page is open.
 pub struct Storage {
     /// Capacity of the primary filesystem (backing `$HOME`, or `/` as fallback).
@@ -100,6 +180,9 @@ pub struct Storage {
     waker: Arc<Waker>,
     cancel: Arc<AtomicBool>,
     result: Arc<Mutex<Option<WorkerOutput>>>,
+    /// Volumes read on a helper thread, by request generation.
+    volumes_read: Arc<Mutex<Option<(u64, VolumesRead)>>>,
+    volumes_generation: u64,
 }
 
 impl Storage {
@@ -115,6 +198,8 @@ impl Storage {
             waker,
             cancel: Arc::new(AtomicBool::new(false)),
             result: Arc::new(Mutex::new(None)),
+            volumes_read: Arc::new(Mutex::new(None)),
+            volumes_generation: 0,
         };
         storage.read_volumes();
         let now = now_unix_secs();
@@ -170,41 +255,21 @@ impl Storage {
         Some(now_unix_secs().saturating_sub(scanned_at))
     }
 
+    /// Reads capacity and volumes on a helper thread; they arrive through
+    /// [`Self::poll_ready`].
     fn read_volumes(&mut self) {
-        let home = home_dir();
-        let probe = home.as_deref().unwrap_or_else(|| Path::new("/"));
-        self.primary = fs::statvfs(probe)
-            .ok()
-            .or_else(|| fs::statvfs(Path::new("/")).ok());
-
-        let mounts = std::fs::read_to_string("/proc/mounts")
-            .map(|text| parse_mounts(&text))
-            .unwrap_or_default();
-        self.volumes = mounts
-            .into_iter()
-            .filter_map(|(device, mount_point, fs_type)| {
-                let space = fs::statvfs(Path::new(&mount_point)).ok()?;
-                (space.total_bytes > 0).then_some(Volume {
-                    mount_point,
-                    device,
-                    fs_type,
-                    space,
-                })
-            })
-            .collect();
-
-        // Pick the longest matching mount point for `$HOME` (or `/`).
-        let probe_str = probe.to_string_lossy();
-        self.primary_mount = self
-            .volumes
-            .iter()
-            .filter(|v| {
-                v.mount_point == "/"
-                    || probe_str == v.mount_point
-                    || probe_str.starts_with(&format!("{}/", v.mount_point))
-            })
-            .max_by_key(|v| v.mount_point.len())
-            .map_or_else(|| "/".into(), |v| v.mount_point.clone());
+        self.volumes_generation += 1;
+        let generation = self.volumes_generation;
+        let (slot, waker) = (Arc::clone(&self.volumes_read), Arc::clone(&self.waker));
+        let _ = std::thread::Builder::new()
+            .name("refract-volumes".into())
+            .spawn(move || {
+                let read = read_volumes_blocking();
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some((generation, read));
+                }
+                waker.wake();
+            });
     }
 
     fn spawn_job(&mut self, action: Option<CleanupAction>) {
@@ -252,6 +317,15 @@ impl Storage {
     /// `(changed, optional_status_message)`.
     pub fn poll_ready(&mut self) -> (bool, Option<String>) {
         let _ = self.waker.drain();
+        let mut volumes_changed = false;
+        if let Some((generation, read)) = self.volumes_read.lock().ok().and_then(|mut s| s.take())
+            && generation == self.volumes_generation
+        {
+            self.primary = read.primary;
+            self.primary_mount = read.primary_mount;
+            self.volumes = read.volumes;
+            volumes_changed = true;
+        }
         let next = self.result.lock().ok().and_then(|mut slot| slot.take());
         if let Some(output) = next {
             if let Some(path) = cache_path() {
@@ -263,7 +337,7 @@ impl Storage {
             self.next_refresh = Some(Instant::now() + Duration::from_secs(CACHE_TTL_SECS));
             (true, output.status)
         } else {
-            (false, None)
+            (volumes_changed, None)
         }
     }
 }
@@ -941,5 +1015,22 @@ tmpfs /run tmpfs rw,nosuid,nodev 0 0
         assert!(!stale_file.exists());
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn statvfs_within_reads_a_live_mount_and_volumes_arrive_through_the_waker() {
+        assert!(statvfs_within(Path::new("/"), STATVFS_TIMEOUT).is_some_and(|s| s.total_bytes > 0));
+        let mut storage = Storage::open().unwrap();
+        storage.cancel.store(true, Ordering::Relaxed);
+        for _ in 0..500 {
+            let mut fds = [crystal_sys::poll::PollFd::readable(storage.as_fd())];
+            let _ = crystal_sys::poll::wait(&mut fds, Some(Duration::from_millis(20)));
+            storage.poll_ready();
+            if !storage.volumes.is_empty() {
+                break;
+            }
+        }
+        assert!(storage.primary.is_some());
+        assert!(!storage.volumes.is_empty());
     }
 }

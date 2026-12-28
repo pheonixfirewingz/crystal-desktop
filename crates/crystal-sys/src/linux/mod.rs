@@ -263,6 +263,23 @@ pub mod fs {
             .open(path)
     }
 
+    pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK makes opening a FIFO with no writer return at once;
+        // it has no effect on reads from a regular file.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::ffi::O_NONBLOCK | super::ffi::O_NOCTTY)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+
     pub fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         super::ffi::syncfs(file.as_raw_fd())
@@ -501,7 +518,7 @@ pub mod fs {
         Ok(resolved)
     }
 
-    pub fn open_regular(path: &std::path::Path, max: u64) -> std::io::Result<std::fs::File> {
+    pub fn open_untrusted_file(path: &std::path::Path, max: u64) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         // O_NONBLOCK: opening a FIFO or a device must not wait for a peer.
         // O_NOFOLLOW: the last component may not be a symbolic link.
@@ -1757,6 +1774,81 @@ pub mod watch {
                     Err(error) => return Err(error),
                 }
             }
+        }
+
+        /// Drains pending events and reports whether any named `name`, or
+        /// concerned the directory itself (or overflowed the queue), so a
+        /// change to another file in the directory is not reported.
+        pub fn changed_named(&mut self, name: &std::ffi::OsStr) -> io::Result<bool> {
+            let name = name.as_encoded_bytes();
+            let mut buffer = [0u8; 4096];
+            let mut any = false;
+            loop {
+                let read = match self.file.read(&mut buffer) {
+                    Ok(0) => return Ok(any),
+                    Ok(read) => read,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(any),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                };
+                any |= events_name(&buffer[..read], name);
+            }
+        }
+    }
+
+    /// Whether the `struct inotify_event` records in `events` include one
+    /// for `name`, for the directory itself, or a queue overflow.
+    fn events_name(mut events: &[u8], name: &[u8]) -> bool {
+        const HEADER: usize = 16;
+        let mut found = false;
+        while events.len() >= HEADER {
+            let field = |at: usize| {
+                u32::from_ne_bytes([events[at], events[at + 1], events[at + 2], events[at + 3]])
+            };
+            let (mask, len) = (field(4), field(12) as usize);
+            let Some(raw) = events.get(HEADER..HEADER + len) else {
+                return true;
+            };
+            let event_name = raw.split(|&byte| byte == 0).next().unwrap_or_default();
+            found |= mask & ffi::IN_Q_OVERFLOW != 0 || len == 0 || event_name == name;
+            events = &events[HEADER + len..];
+        }
+        found
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn events_name_matches_only_the_named_file() {
+            let event = |mask: u32, name: &[u8]| {
+                let len = name.len().div_ceil(16) * 16;
+                let mut bytes = Vec::new();
+                for field in [1, mask, 0, len as u32] {
+                    bytes.extend_from_slice(&field.to_ne_bytes());
+                }
+                bytes.extend_from_slice(name);
+                bytes.resize(16 + len, 0);
+                bytes
+            };
+            let other = event(super::ffi::IN_CLOSE_WRITE, b"beryl.json");
+            let config = event(super::ffi::IN_MOVED_TO, b"config.json");
+            assert!(!super::events_name(&other, b"config.json"));
+            assert!(super::events_name(
+                &[other.clone(), config].concat(),
+                b"config.json"
+            ));
+            assert!(super::events_name(
+                &event(super::ffi::IN_DELETE_SELF, b""),
+                b"config.json"
+            ));
+            assert!(super::events_name(
+                &event(super::ffi::IN_Q_OVERFLOW, b""),
+                b"config.json"
+            ));
+            assert!(!super::events_name(
+                &event(0, b"config.json.bak"),
+                b"config.json"
+            ));
         }
     }
 }

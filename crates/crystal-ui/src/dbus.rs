@@ -638,13 +638,12 @@ impl ImageAccess {
             return Self::Nothing;
         };
         let info = format!("/proc/{pid}/root/.flatpak-info");
-        let info = crystal_sys::fs::open_regular(std::path::Path::new(&info), 64 * 1024).and_then(
-            |file| {
+        let info = crystal_sys::fs::open_untrusted_file(std::path::Path::new(&info), 64 * 1024)
+            .and_then(|file| {
                 let mut text = String::new();
                 (&file).take(64 * 1024).read_to_string(&mut text)?;
                 Ok(text)
-            },
-        );
+            });
         match info {
             Ok(info) => match flatpak_app_id(&info) {
                 Some(app) => Self::flatpak(&app),
@@ -724,7 +723,7 @@ fn image_from_path(path: &str, access: &ImageAccess) -> Option<Arc<crate::widget
     {
         return None;
     }
-    let file = crystal_sys::fs::open_regular(&path, MAX_IMAGE_FILE).ok()?;
+    let file = crystal_sys::fs::open_untrusted_file(&path, MAX_IMAGE_FILE).ok()?;
     let resolved = crystal_sys::fs::fd_path(file.as_fd()).ok()?;
     if !access.allows(&resolved) {
         return None;
