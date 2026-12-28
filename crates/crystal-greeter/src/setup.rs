@@ -1036,7 +1036,7 @@ impl Setup {
             })
             .collect();
         let mut scroll = Node::scroll(
-            Scroll::vertical(Node::column(Column::new(items).with_gap(ROW_GAP)).fill_width())
+            Scroll::vertical(Column::new(items).with_gap(ROW_GAP).node().fill_width())
                 .with_reveal(reveal),
         )
         .fill_width();
@@ -1179,28 +1179,30 @@ impl Setup {
                         .collect();
                     rows.push(Node::label(Label::new("Picture").secondary()));
                     rows.push(
-                        Node::row(Row::new(faces).with_gap(6.0).with_justify(Justify::Center))
+                        Row::new(faces)
+                            .with_gap(6.0)
+                            .with_justify(Justify::Center)
+                            .node()
                             .fill_width(),
                     );
                 }
             }
             Step::Privacy => {
                 let toggle = |label: &str, on: bool, key: &'static str| {
-                    Node::row(
-                        Row::new(vec![
-                            Node::label(Label::new(label).wrap(Some(3))).grow(1.0),
-                            Node::button(
-                                if on {
-                                    Button::new("On").primary()
-                                } else {
-                                    Button::new("Off")
-                                }
-                                .on_click(Msg::SetupPrivacy(key)),
-                            ),
-                        ])
-                        .with_gap(10.0)
-                        .with_align(Align::Center),
-                    )
+                    Row::new(vec![
+                        Node::label(Label::new(label).wrap(Some(3))).grow(1.0),
+                        Node::button(
+                            if on {
+                                Button::new("On").primary()
+                            } else {
+                                Button::new("Off")
+                            }
+                            .on_click(Msg::SetupPrivacy(key)),
+                        ),
+                    ])
+                    .with_gap(10.0)
+                    .with_align(Align::Center)
+                    .node()
                     .fill_width()
                 };
                 rows.push(toggle(
@@ -1243,13 +1245,12 @@ impl Setup {
                 Button::new(next).primary().on_click(Msg::SetupNext),
             ));
             rows.push(
-                Node::row(
-                    Row::new(buttons)
-                        .with_gap(10.0)
-                        .with_align(Align::Center)
-                        .with_justify(Justify::End),
-                )
-                .fill_width(),
+                Row::new(buttons)
+                    .with_gap(10.0)
+                    .with_align(Align::Center)
+                    .with_justify(Justify::End)
+                    .node()
+                    .fill_width(),
             );
         }
         let head = Node::icon(
@@ -1259,9 +1260,12 @@ impl Setup {
         );
         rows.insert(0, head);
         Node::panel_box(
-            PanelBox::new(Node::column(
-                Column::new(rows).with_gap(12.0).with_align(Align::Center),
-            ))
+            PanelBox::new(
+                Column::new(rows)
+                    .with_gap(12.0)
+                    .with_align(Align::Center)
+                    .node(),
+            )
             .with_glass(WidgetGlass::Glass { floating: true })
             .with_radii(Radii::uniform(20.0))
             .with_padding(Insets::all(24.0)),
