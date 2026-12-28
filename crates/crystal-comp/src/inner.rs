@@ -4217,6 +4217,9 @@ enum Object {
     XdgPositioner(PositionerState),
     XdgSurface {
         surface: u32,
+        /// The `xdg_wm_base` that created it, which `get_popup` and
+        /// `xdg_popup.reposition` raise their errors on.
+        wm_base: u32,
         version: u32,
         configure_serial: Option<u32>,
         acked: bool,

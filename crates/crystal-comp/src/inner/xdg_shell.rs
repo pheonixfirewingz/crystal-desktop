@@ -3,8 +3,8 @@
 use super::dispatch::{release_popup_grab, sync_transient, unmap_surface};
 use super::{
     ClientContext, Contact, MoveDrag, Object, PositionerState, RoutedInput, SurfaceRole,
-    begin_resize, configure_window, content_rect, ensure_new_id, error, next_serial, popup_bounds,
-    popup_geometry, protocol_error, protocol_error_code, queue_input, read_new_id,
+    begin_resize, configure_window, content_rect, ensure_new_id, error, next_serial, object_error,
+    popup_bounds, popup_geometry, protocol_error, protocol_error_code, queue_input, read_new_id,
     set_keyboard_focus, sync_wm_to_surfaces_and_configure, unpack_size, update_pointer_focus,
     xdg_role_surface,
 };
@@ -17,6 +17,22 @@ use std::io;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+/// An `xdg_wm_base` error raised on `wm_base`, the one that created the
+/// failing xdg_surface; generic once that object is gone, since its code
+/// means nothing on another interface.
+fn wm_base_error(
+    objects: &HashMap<u32, Object>,
+    wm_base: u32,
+    code: u32,
+    message: &str,
+) -> io::Error {
+    if matches!(objects.get(&wm_base), Some(Object::XdgWmBase { .. })) {
+        object_error(wm_base, code, message)
+    } else {
+        protocol_error(message)
+    }
+}
+
 pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
@@ -24,10 +40,8 @@ pub(super) fn dispatch(
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     let mut prepared_popup = if message.opcode == 2
-        && matches!(
-            objects.get(&message.sender_id),
-            Some(Object::XdgSurface { .. })
-        ) {
+        && let Some(&Object::XdgSurface { wm_base, .. }) = objects.get(&message.sender_id)
+    {
         let mut reader = Reader::new(&message.body);
         let id = reader.uint()?;
         let parent = reader.uint()?;
@@ -40,12 +54,22 @@ pub(super) fn dispatch(
                 positioner.clone()
             }
             Some(Object::XdgPositioner(_)) => {
-                return Err(protocol_error("incomplete xdg_positioner"));
+                return Err(wm_base_error(
+                    objects,
+                    wm_base,
+                    error::WM_BASE_INVALID_POSITIONER,
+                    "incomplete xdg_positioner",
+                ));
             }
             _ => return Err(protocol_error("popup positioner is invalid")),
         };
         if parent != 0 && !matches!(objects.get(&parent), Some(Object::XdgSurface { .. })) {
-            return Err(protocol_error("popup parent is not an xdg_surface"));
+            return Err(wm_base_error(
+                objects,
+                wm_base,
+                error::WM_BASE_INVALID_POPUP_PARENT,
+                "popup parent is not an xdg_surface",
+            ));
         }
         let bounds = popup_bounds(objects, context, (parent != 0).then_some(parent));
         let geometry = popup_geometry(&positioner, bounds);
@@ -54,10 +78,12 @@ pub(super) fn dispatch(
         None
     };
     let mut prepared_reposition = if message.opcode == 2
-        && matches!(
-            objects.get(&message.sender_id),
-            Some(Object::XdgPopup { .. })
-        ) {
+        && let Some(&Object::XdgPopup {
+            xdg_surface,
+            parent,
+            ..
+        }) = objects.get(&message.sender_id)
+    {
         let mut reader = Reader::new(&message.body);
         let positioner_id = reader.uint()?;
         let token = reader.uint()?;
@@ -67,11 +93,19 @@ pub(super) fn dispatch(
             {
                 value.clone()
             }
+            Some(Object::XdgPositioner(_)) => {
+                let wm_base = match objects.get(&xdg_surface) {
+                    Some(&Object::XdgSurface { wm_base, .. }) => wm_base,
+                    _ => 0,
+                };
+                return Err(wm_base_error(
+                    objects,
+                    wm_base,
+                    error::WM_BASE_INVALID_POSITIONER,
+                    "incomplete xdg_positioner",
+                ));
+            }
             _ => return Err(protocol_error("popup repositioner is invalid")),
-        };
-        let parent = match objects.get(&message.sender_id) {
-            Some(Object::XdgPopup { parent, .. }) => *parent,
-            _ => None,
         };
         let geometry = popup_geometry(&positioner, popup_bounds(objects, context, parent));
         Some((positioner, token, geometry))
@@ -112,6 +146,7 @@ pub(super) fn dispatch(
                     id,
                     Object::XdgSurface {
                         surface,
+                        wm_base: message.sender_id,
                         version: wm_version,
                         configure_serial: None,
                         acked: false,
@@ -125,6 +160,7 @@ pub(super) fn dispatch(
         },
         Object::XdgSurface {
             surface: _,
+            wm_base: _,
             version,
             configure_serial,
             acked,

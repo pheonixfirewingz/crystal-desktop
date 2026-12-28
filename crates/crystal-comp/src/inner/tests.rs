@@ -1685,6 +1685,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
             7,
             Object::XdgSurface {
                 surface: 6,
+                wm_base: 3,
                 version: 6,
                 configure_serial: None,
                 acked: true,
