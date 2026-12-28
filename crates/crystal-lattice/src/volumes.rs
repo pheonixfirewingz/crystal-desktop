@@ -32,7 +32,7 @@ use crystal_ui::dbus::{Bus, BusKind, Message, Value};
 use crystal_ui::task::{Reply, Task};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const UDISKS: &str = "org.freedesktop.UDisks2";
 const UDISKS_PATH: &str = "/org/freedesktop/UDisks2";
@@ -822,20 +822,150 @@ fn user_known_hosts() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".ssh/known_hosts"))
 }
 
-/// Whether OpenSSH already knows a key for `name`, in the user's or the
-/// system's `known_hosts`.
-fn host_known(ssh_keygen: &Path, name: &str) -> bool {
-    let files = [
-        user_known_hosts().ok(),
-        Some(PathBuf::from("/etc/ssh/ssh_known_hosts")),
-    ];
-    files.into_iter().flatten().any(|file| {
+/// How long `ssh -G` may take to print the configuration (a `Match exec`
+/// in it runs a command).
+const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most of `ssh -G`'s output read.
+const MAX_SSH_CONFIG: usize = 64 * 1024;
+
+/// What OpenSSH's configuration says about connecting to a server.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SshTarget {
+    /// The host ssh connects to (`HostName`) and its port.
+    host: String,
+    port: u16,
+    /// `HostKeyAlias`: the name its keys go under instead.
+    alias: Option<String>,
+    /// `UserKnownHostsFile`s (new keys go in the first) and
+    /// `GlobalKnownHostsFile`s.
+    user_files: Vec<PathBuf>,
+    global_files: Vec<PathBuf>,
+}
+
+impl SshTarget {
+    /// OpenSSH's defaults, when its configuration cannot be read.
+    fn fallback(host: &str, port: u16) -> Self {
+        Self {
+            host: host.to_owned(),
+            port,
+            alias: None,
+            user_files: user_known_hosts().into_iter().collect(),
+            global_files: vec![PathBuf::from("/etc/ssh/ssh_known_hosts")],
+        }
+    }
+
+    /// Reads `ssh -G` output, which has expanded `~` and `%` tokens.
+    fn parse(config: &str, host: &str, port: u16) -> Self {
+        let mut target = Self {
+            host: host.to_owned(),
+            port,
+            ..Self::default()
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let files = |value: &str| -> Vec<PathBuf> {
+            value
+                .split_whitespace()
+                .filter(|file| !file.eq_ignore_ascii_case("none"))
+                .map(|file| match (file.strip_prefix("~/"), &home) {
+                    (Some(rest), Some(home)) => home.join(rest),
+                    _ => PathBuf::from(file),
+                })
+                .collect()
+        };
+        for line in config.lines() {
+            let Some((key, value)) = line.trim().split_once(' ') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.to_ascii_lowercase().as_str() {
+                "hostname" if !value.is_empty() => target.host = value.to_owned(),
+                "port" => target.port = value.parse().unwrap_or(port),
+                "hostkeyalias" if !value.is_empty() && value != "none" => {
+                    target.alias = Some(value.to_owned());
+                }
+                "userknownhostsfile" => target.user_files = files(value),
+                "globalknownhostsfile" => target.global_files = files(value),
+                _ => {}
+            }
+        }
+        target
+    }
+
+    /// The name the server's keys go under in `known_hosts`.
+    fn known_name(&self) -> String {
+        self.alias
+            .clone()
+            .unwrap_or_else(|| known_hosts_name(&self.host, self.port))
+    }
+}
+
+/// Asks `ssh -G` how it would connect to `host`, waiting at most
+/// [`SSH_CONFIG_TIMEOUT`]; the child is always reaped.
+fn ssh_target(host: &str, port: u16, user: Option<&str>) -> SshTarget {
+    use crystal_sys::fd::AsFd;
+    use std::io::Read;
+    let Some(ssh) = which("ssh") else {
+        return SshTarget::fallback(host, port);
+    };
+    let mut command = std::process::Command::new(ssh);
+    command.arg("-G").arg("-p").arg(port.to_string());
+    if let Some(user) = user {
+        command.arg("-l").arg(user);
+    }
+    command
+        .arg("--")
+        .arg(host)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = crystal_sys::process::spawn(&mut command) else {
+        return SshTarget::fallback(host, port);
+    };
+    let mut output = Vec::new();
+    let deadline = Instant::now() + SSH_CONFIG_TIMEOUT;
+    let mut complete = false;
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut chunk = [0u8; 4096];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || output.len() >= MAX_SSH_CONFIG {
+                break;
+            }
+            let mut fds = [crystal_sys::poll::PollFd::readable(stdout.as_fd())];
+            if crystal_sys::poll::wait(&mut fds, Some(remaining)).unwrap_or(0) == 0 {
+                continue;
+            }
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    complete = true;
+                    break;
+                }
+                Ok(read) => output.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+    if !complete {
+        let _ = child.kill();
+    }
+    let success = child.wait().is_ok_and(|status| status.success());
+    if !complete || !success {
+        return SshTarget::fallback(host, port);
+    }
+    SshTarget::parse(&String::from_utf8_lossy(&output), host, port)
+}
+
+/// Whether OpenSSH already knows a key for `name` in one of `files`
+/// (the configured user and global `known_hosts`).
+fn host_known(ssh_keygen: &Path, name: &str, files: &[PathBuf]) -> bool {
+    files.iter().any(|file| {
         file.is_file()
             && std::process::Command::new(ssh_keygen)
                 .arg("-F")
                 .arg(name)
                 .arg("-f")
-                .arg(&file)
+                .arg(file)
                 .stdin(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .output()
@@ -910,11 +1040,25 @@ fn scan_host(ssh_keygen: &Path, host: &str, port: u16) -> Result<(String, Vec<St
     Ok((keys, fingerprints))
 }
 
-/// Adds trusted host keys to `~/.ssh/known_hosts`, making the folder (0700)
-/// and file (0600) when they are missing.
-fn remember_host_keys(keys: &str) -> Result<(), String> {
+/// The keys `ssh-keyscan` printed, under `name` (a `HostKeyAlias`)
+/// instead of the scanned host.
+fn keys_named(keys: &str, name: &str) -> String {
+    let mut named = String::new();
+    for line in keys.lines() {
+        if let Some((_, key)) = line.split_once(char::is_whitespace) {
+            named.push_str(name);
+            named.push(' ');
+            named.push_str(key.trim_start());
+            named.push('\n');
+        }
+    }
+    named
+}
+
+/// Adds trusted host keys to `path` (the first `UserKnownHostsFile`),
+/// making `~/.ssh` (0700) and the file (0600) when they are missing.
+fn remember_host_keys(keys: &str, path: &Path) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom, Write};
-    let path = user_known_hosts()?;
     let ssh = path.parent().ok_or("invalid path")?;
     if !ssh.is_dir() {
         crystal_sys::fs::create_private_dir(ssh).map_err(|e| e.to_string())?;
@@ -922,11 +1066,11 @@ fn remember_host_keys(keys: &str) -> Result<(), String> {
     let mut file = match std::fs::OpenOptions::new()
         .read(true)
         .append(true)
-        .open(&path)
+        .open(path)
     {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            crystal_sys::fs::create_private_file(&path).map_err(|e| e.to_string())?
+            crystal_sys::fs::create_private_file(path).map_err(|e| e.to_string())?
         }
         Err(error) => return Err(error.to_string()),
     };
@@ -980,10 +1124,27 @@ fn connect(address: &str, password: &str, host_keys: Option<&str>) -> Result<Job
     {
         let ssh_keygen = which("ssh-keygen").ok_or("ssh-keygen (OpenSSH) is not installed")?;
         let port = server.port.unwrap_or(22);
+        // The known_hosts files and names ssh (under sshfs) will check.
+        let target = ssh_target(&server.host, port, server.user.as_deref());
+        let files: Vec<PathBuf> = target
+            .user_files
+            .iter()
+            .chain(&target.global_files)
+            .cloned()
+            .collect();
         match host_keys {
-            Some(keys) => remember_host_keys(keys)?,
-            None if !host_known(&ssh_keygen, &known_hosts_name(&server.host, port)) => {
-                let (keys, fingerprints) = scan_host(&ssh_keygen, &server.host, port)?;
+            Some(keys) => {
+                let path = target
+                    .user_files
+                    .first()
+                    .ok_or("ssh is set up with no UserKnownHostsFile to add the key to")?;
+                match &target.alias {
+                    Some(alias) => remember_host_keys(&keys_named(keys, alias), path)?,
+                    None => remember_host_keys(keys, path)?,
+                }
+            }
+            None if !host_known(&ssh_keygen, &target.known_name(), &files) => {
+                let (keys, fingerprints) = scan_host(&ssh_keygen, &target.host, target.port)?;
                 return Ok(JobResult::TrustHost {
                     job: Job::Connect {
                         address: address.to_owned(),
@@ -1652,6 +1813,36 @@ mod tests {
         assert_eq!(mounts[0].1, "fuse.sshfs");
         assert_eq!(size_label(32_000_000_000), "32 GB");
         assert_eq!(size_label(1_500_000), "1.5 MB");
+    }
+
+    #[test]
+    fn reads_the_known_hosts_files_and_names_ssh_uses() {
+        let config = "user ada\nhostname nas.lan\nport 2222\n\
+            globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2\n\
+            userknownhostsfile /home/ada/.ssh/work_hosts none\n";
+        let target = SshTarget::parse(config, "nas", 22);
+        assert_eq!(target.host, "nas.lan");
+        assert_eq!(target.port, 2222);
+        assert_eq!(
+            target.user_files,
+            [PathBuf::from("/home/ada/.ssh/work_hosts")]
+        );
+        assert_eq!(target.global_files.len(), 2);
+        assert_eq!(target.known_name(), "[nas.lan]:2222");
+        let aliased = SshTarget::parse("hostkeyalias storage\n", "nas", 22);
+        assert_eq!(aliased.known_name(), "storage");
+        assert_eq!(aliased.host, "nas");
+        assert_eq!(
+            keys_named("[nas.lan]:2222 ssh-ed25519 AAAA\n", "storage"),
+            "storage ssh-ed25519 AAAA\n"
+        );
+        // Without a readable configuration, OpenSSH's defaults.
+        let fallback = SshTarget::fallback("nas", 22);
+        assert_eq!(fallback.known_name(), "nas");
+        assert_eq!(
+            fallback.global_files,
+            [PathBuf::from("/etc/ssh/ssh_known_hosts")]
+        );
     }
 
     #[test]
