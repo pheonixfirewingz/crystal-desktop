@@ -14,6 +14,7 @@ mod hardware;
 mod live;
 mod page_tasks;
 mod pages;
+mod personal_pages;
 mod power;
 mod printing;
 mod privacy;
