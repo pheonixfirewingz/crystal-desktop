@@ -71,16 +71,47 @@ fn command_for_desktop_id(desktop_id: &str) -> Option<Command> {
     None
 }
 
+/// Browsers looked up by id before any directory is read.
+const KNOWN_BROWSERS: &[&str] = &[
+    "firefox",
+    "org.mozilla.firefox",
+    "chromium",
+    "org.chromium.Chromium",
+    "google-chrome",
+    "com.google.Chrome",
+    "brave-browser",
+    "com.brave.Browser",
+    "org.gnome.Epiphany",
+    "librewolf",
+    "io.gitlab.librewolf-community",
+    "vivaldi-stable",
+    "microsoft-edge",
+];
+/// Entries read in all, across every directory, when no known browser is
+/// installed: this runs on the compositor thread (Super+B).
+const MAX_SCANNED_ENTRIES: usize = 256;
+
 fn first_web_browser_desktop_command() -> Option<Command> {
+    if let Some(cmd) = KNOWN_BROWSERS
+        .iter()
+        .find_map(|id| command_for_desktop_id(id))
+    {
+        return Some(cmd);
+    }
+    let mut budget = MAX_SCANNED_ENTRIES;
     for dir in desktop_app_dirs() {
         let Ok(entries) = crystal_sys::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten().take(512) {
+        for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
+            if budget == 0 {
+                return None;
+            }
+            budget -= 1;
             let Ok(contents) = crystal_sys::fs::read_to_string(&path) else {
                 continue;
             };

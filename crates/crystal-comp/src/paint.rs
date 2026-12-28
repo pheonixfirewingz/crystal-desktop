@@ -343,7 +343,27 @@ impl Painter<'_> {
         match self {
             Self::Software(canvas) => canvas.glass_tint(rect, radii, colors),
             Self::Gpu(_) => {
-                let key = hash(&(rect.width, rect.height, format!("{radii:?}{colors:?}")));
+                // Hashed field by field: no string per call, every frame.
+                let radii_bits = [
+                    radii.top_left,
+                    radii.top_right,
+                    radii.bottom_right,
+                    radii.bottom_left,
+                ]
+                .map(f32::to_bits);
+                let key = hash(&(
+                    rect.width,
+                    rect.height,
+                    radii_bits,
+                    [
+                        colors.glass_hi,
+                        colors.glass,
+                        colors.rim,
+                        colors.edge,
+                        colors.shade,
+                    ],
+                    colors.shadow,
+                ));
                 // The tint's floating shadow reaches past the rect.
                 let margin = if colors.shadow.is_some() { 48 } else { 0 };
                 let area = Rect {

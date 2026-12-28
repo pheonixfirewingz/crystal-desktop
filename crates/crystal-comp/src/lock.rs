@@ -495,6 +495,43 @@ impl LockScreen {
     }
 
     /// Snapshot for `DesktopState`.
+    /// What [`Self::view`] shows, hashed without building it: the loop
+    /// rebuilds the view (and its strings) only when this changes.
+    pub fn view_key(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if !self.active {
+            return None;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        crystal_sys::time::local_time()
+            .map(|t| (t.hour, t.minute))
+            .hash(&mut hasher);
+        self.username.hash(&mut hasher);
+        self.avatar
+            .as_ref()
+            .map(|avatar| {
+                (
+                    avatar.size,
+                    Arc::as_ptr(&avatar.pixels).cast::<u32>() as usize,
+                )
+            })
+            .hash(&mut hasher);
+        self.password
+            .iter()
+            .filter(|&&byte| byte & 0xc0 != 0x80)
+            .count()
+            .hash(&mut hasher);
+        (
+            self.checking,
+            &self.error,
+            &self.hint,
+            &self.info,
+            &self.media,
+        )
+            .hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
     pub fn view(&self) -> Option<LockView> {
         if !self.active {
             return None;

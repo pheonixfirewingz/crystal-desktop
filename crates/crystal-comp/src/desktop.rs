@@ -612,6 +612,8 @@ pub struct DesktopState {
     snap_preview: Option<Rect>,
     snap_popup: Option<crate::wm::SnapLayoutPopup>,
     osd_pill: Option<(OsdKind, String)>,
+    /// The pill text's measured width in physical pixels.
+    osd_text_width: u32,
     /// Dims everything below the shell's popovers (notification centre).
     scrim: bool,
     power_saver: bool,
@@ -767,6 +769,7 @@ impl DesktopState {
             transition_veil: 0,
             bell_flash: false,
             osd_pill: None,
+            osd_text_width: 0,
             scrim: false,
             power_saver: false,
             video_rate: VideoRate::default(),
@@ -831,6 +834,7 @@ impl DesktopState {
             self.blur_cache.clear();
             self.glass_cache_dirty = true;
             self.ensure_glass_cache_and_theme();
+            self.measure_osd_text();
             self.invalidate_full();
         }
     }
@@ -841,6 +845,7 @@ impl DesktopState {
             self.blur_cache.clear();
             self.glass_cache_dirty = true;
             self.ensure_glass_cache_and_theme();
+            self.measure_osd_text();
             self.invalidate_full();
         }
     }
@@ -868,6 +873,7 @@ impl DesktopState {
             self.blur_cache.clear();
             self.glass_cache_dirty = true;
             self.ensure_glass_cache_and_theme();
+            self.measure_osd_text();
             self.invalidate_full();
         }
     }
@@ -1356,20 +1362,33 @@ impl DesktopState {
     }
     pub fn set_osd_pill(&mut self, pill: Option<(OsdKind, String)>) {
         if self.osd_pill != pill {
-            if let Some((_, ref old_text)) = self.osd_pill {
+            if self.osd_pill.is_some() {
                 self.pending_damage
-                    .push(osd_pill_damage(self.osd_pill_rect(old_text)));
-            }
-            if let Some((_, ref new_text)) = pill {
-                self.pending_damage
-                    .push(osd_pill_damage(self.osd_pill_rect(new_text)));
+                    .push(osd_pill_damage(self.osd_pill_rect()));
             }
             self.osd_pill = pill;
+            self.measure_osd_text();
+            if self.osd_pill.is_some() {
+                self.pending_damage
+                    .push(osd_pill_damage(self.osd_pill_rect()));
+            }
         }
     }
-    fn osd_pill_rect(&self, text: &str) -> Rect {
-        let text_w = (text.chars().count() as u32).saturating_mul(8).max(40);
-        let width = self.scale_u32(20 + 20 + 10 + text_w + 20);
+    /// Measures the pill text with the font it is drawn in, so wide text
+    /// stays inside the pill.
+    fn measure_osd_text(&mut self) {
+        let size = self.scale_u32(14).max(1) as u16;
+        let guess = self.osd_pill.as_ref().map_or(0, |(_, text)| {
+            self.scale_u32((text.chars().count() as u32).saturating_mul(8))
+        });
+        self.osd_text_width = match (&self.osd_pill, self.font.as_mut()) {
+            (Some((_, text)), Some(font)) => font.measure(text, size).max(0) as u32,
+            _ => guess,
+        };
+    }
+    fn osd_pill_rect(&self) -> Rect {
+        let text_w = self.osd_text_width.max(self.scale_u32(40));
+        let width = self.scale_u32(20 + 20 + 10 + 20) + text_w;
         let height = self.scale_u32(48);
         let x = (self.output_size.0 as i32 - width as i32) / 2;
         let y = (self.output_size.1 as i32 * 2 / 5) - (height as i32 / 2);
@@ -1473,7 +1492,7 @@ impl DesktopState {
         let switcher_labels = self.switcher_labels();
         let lock_labels = self.lock_screen_labels();
         let osd_label = self.osd_pill.as_ref().map(|(_, text)| {
-            let pill = self.osd_pill_rect(text);
+            let pill = self.osd_pill_rect();
             (
                 pill.x + self.scale_i32(50),
                 pill.y + self.scale_i32(17),
@@ -2057,8 +2076,8 @@ impl DesktopState {
                 }
             }
         }
-        if let Some((_, ref text)) = self.osd_pill {
-            let pill = self.osd_pill_rect(text);
+        if self.osd_pill.is_some() {
+            let pill = self.osd_pill_rect();
             if !cache_valid
                 || has_non_wallpaper_underneath(
                     &self.layers,
@@ -2565,8 +2584,8 @@ impl DesktopState {
                 painter.rounded_border(zone_rect, 4, 1, border);
             }
         }
-        if let Some((kind, ref text)) = self.osd_pill {
-            let pill = self.osd_pill_rect(text);
+        if let Some((kind, _)) = self.osd_pill {
+            let pill = self.osd_pill_rect();
             if osd_pill_damage(pill).intersect(clip).is_some() {
                 let radii = CornerRadii::uniform(Theme::POPOVER_RADIUS as f32);
                 if blur {
@@ -4374,7 +4393,9 @@ impl HeadlessBackend {
 
 pub fn write_ppm(path: &Path, pixels: &[u32], width: u32, height: u32) -> io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
+    // Buffered: one write per pixel was about a million system calls a
+    // capture.
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
     write!(file, "P6\n{width} {height}\n255\n")?;
     for pixel in pixels {
         file.write_all(&[
@@ -4383,7 +4404,7 @@ pub fn write_ppm(path: &Path, pixels: &[u32], width: u32, height: u32) -> io::Re
             (pixel & 255) as u8,
         ])?;
     }
-    Ok(())
+    file.flush()
 }
 impl Backend for HeadlessBackend {
     fn size(&self) -> (u32, u32) {
