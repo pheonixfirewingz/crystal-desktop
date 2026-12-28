@@ -215,6 +215,26 @@ impl GlyphInfo {
 
 /// Shapes a single-font, single-script, single-direction run of glyphs using
 /// OpenType GSUB, GPOS, and GDEF tables, returning glyphs in visual LTR order.
+/// Lookup applications one `shape_run` may make: a factor of its length,
+/// with a floor, like HarfBuzz's `max_ops`. Nested contextual lookups in a
+/// hostile font cannot fan out past it; once spent, the remaining lookups
+/// leave glyphs as they are.
+const MAX_OPS_FACTOR: u32 = 64;
+const MAX_OPS_MIN: u32 = 16 * 1024;
+
+thread_local! {
+    static OPS_LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Spends one lookup application; false once the run's budget is gone.
+fn spend_op() -> bool {
+    OPS_LEFT.with(|left| {
+        let n = left.get();
+        left.set(n.saturating_sub(1));
+        n > 0
+    })
+}
+
 pub fn shape_run(
     face: &Face<'_>,
     inputs: &[ShapeInput],
@@ -228,6 +248,12 @@ pub fn shape_run(
 
     let mut buf: Vec<GlyphInfo> = inputs.iter().copied().map(GlyphInfo::from_input).collect();
     let max_glyphs = (buf.len().saturating_mul(8)).max(64);
+    OPS_LEFT.set(
+        u32::try_from(buf.len())
+            .unwrap_or(u32::MAX)
+            .saturating_mul(MAX_OPS_FACTOR)
+            .max(MAX_OPS_MIN),
+    );
     let mut next_lig_id = 1u16;
 
     // 1. Script-specific pre-shaping (masks, decomposition, syllable reordering).
@@ -693,6 +719,9 @@ fn apply_gsub_at(
     max_glyphs: usize,
     depth: u8,
 ) -> Option<usize> {
+    if !spend_op() {
+        return None;
+    }
     let flags = lookup.flags;
     let filter_set = lookup.mark_filtering_set;
     for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
@@ -963,7 +992,7 @@ fn apply_gpos_at(
     buf: &mut [GlyphInfo],
     depth: u8,
 ) -> (usize, bool) {
-    if depth > 8 {
+    if depth > 8 || !spend_op() {
         return (0, false);
     }
     let flags = lookup.flags;
@@ -1826,6 +1855,20 @@ pub(crate) fn is_default_ignorable(ch: char) -> bool {
             | 0xFEFF
             | 0xE0100..=0xE01EF
     )
+}
+
+#[cfg(test)]
+mod op_budget_tests {
+    use super::*;
+
+    #[test]
+    fn the_op_budget_runs_out_and_refills_per_run() {
+        OPS_LEFT.set(2);
+        assert!(spend_op());
+        assert!(spend_op());
+        assert!(!spend_op());
+        assert!(!spend_op());
+    }
 }
 
 #[cfg(test)]

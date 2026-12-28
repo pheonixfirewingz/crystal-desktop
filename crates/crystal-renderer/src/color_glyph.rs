@@ -345,6 +345,7 @@ fn rasterize_colr(
         current_path: Path::new(),
         transforms: vec![base_xf],
         clips: Vec::new(),
+        clip_overflow: 0,
         layers: vec![Layer {
             pixels: vec![0u32; (width as usize) * (height as usize)],
             mode: CompositeMode::SourceOver,
@@ -379,9 +380,16 @@ struct ColrPainter<'a, 'b> {
     uses_foreground: bool,
     current_path: Path,
     transforms: Vec<Affine>,
+    /// At most [`MAX_CLIPS`] masks (each `width × height`, up to 256 KB).
     clips: Vec<Vec<u8>>,
+    /// Clips pushed past [`MAX_CLIPS`]: while any are open, nothing paints.
+    clip_overflow: usize,
     layers: Vec<Layer>,
 }
+
+/// Nested COLR clips kept as masks, so a hostile paint graph costs at most
+/// `MAX_CLIPS` × 256 KB however deep it nests.
+const MAX_CLIPS: usize = 16;
 
 impl<'a> ColrPainter<'a, '_> {
     fn note_color(&mut self, color: RgbaColor) {
@@ -436,6 +444,9 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
     }
 
     fn paint(&mut self, paint: Paint<'a>) {
+        if self.clip_overflow > 0 {
+            return;
+        }
         let mask = self.combined_mask();
         let xf = self.current_xf();
         let inv_xf = xf.invert();
@@ -490,11 +501,19 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
     }
 
     fn push_clip(&mut self) {
+        if self.clips.len() >= MAX_CLIPS {
+            self.clip_overflow += 1;
+            return;
+        }
         let mask = self.rasterize_current_path();
         self.clips.push(mask);
     }
 
     fn push_clip_box(&mut self, clipbox: ClipBox) {
+        if self.clips.len() >= MAX_CLIPS {
+            self.clip_overflow += 1;
+            return;
+        }
         let xf = self.current_xf();
         let corners = [
             xf.apply(clipbox.x_min, clipbox.y_min),
@@ -538,6 +557,10 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
     }
 
     fn pop_clip(&mut self) {
+        if self.clip_overflow > 0 {
+            self.clip_overflow -= 1;
+            return;
+        }
         self.clips.pop();
     }
 
