@@ -1591,32 +1591,45 @@ impl WaylandRuntime {
         } else {
             extra
         };
-        let mut fds = Vec::with_capacity(3 + extra.len());
-        fds.push(PollFd::readable(self.connection.as_fd()));
-        let paste_idx = if let Some(paste) = &self.pending_paste {
-            let idx = fds.len();
-            fds.push(PollFd::readable(paste.reader.as_fd()));
-            Some(idx)
-        } else {
-            None
-        };
-        let drop_idx = if let Some(drop_read) = &self.pending_drop {
-            let idx = fds.len();
-            fds.push(PollFd::readable(drop_read.reader.as_fd()));
-            Some(idx)
-        } else {
-            None
-        };
-        let extra_start = fds.len();
-        for source in extra {
-            fds.push(if source.writable {
-                PollFd::readable_or_writable(source.fd)
-            } else {
-                PollFd::readable(source.fd)
-            });
+        // On the stack: an app waits here once per event, and its poll set
+        // is bounded by MAX_FDS (the unused slots are never polled).
+        let wayland = self.connection.as_fd();
+        let mut slots: [PollFd<'_>; crystal_sys::poll::MAX_FDS] =
+            std::array::from_fn(|_| PollFd::readable(wayland));
+        let mut len = 1;
+        fn push<'a>(slots: &mut [PollFd<'a>], len: &mut usize, fd: PollFd<'a>) -> usize {
+            slots[*len] = fd;
+            *len += 1;
+            *len - 1
         }
-        let sends_start = fds.len();
-        fds.extend(self.sends.fds().map(PollFd::writable));
+        let paste_idx = self
+            .pending_paste
+            .as_ref()
+            .map(|paste| push(&mut slots, &mut len, PollFd::readable(paste.reader.as_fd())));
+        let drop_idx = self.pending_drop.as_ref().map(|drop_read| {
+            push(
+                &mut slots,
+                &mut len,
+                PollFd::readable(drop_read.reader.as_fd()),
+            )
+        });
+        let extra_start = len;
+        for source in extra {
+            push(
+                &mut slots,
+                &mut len,
+                if source.writable {
+                    PollFd::readable_or_writable(source.fd)
+                } else {
+                    PollFd::readable(source.fd)
+                },
+            );
+        }
+        let sends_start = len;
+        for fd in self.sends.fds() {
+            push(&mut slots, &mut len, PollFd::writable(fd));
+        }
+        let fds = &mut slots[..len];
         let send_deadline = self.sends.deadline();
         let timeout = match send_deadline {
             Some(deadline) => {
@@ -1625,8 +1638,11 @@ impl WaylandRuntime {
             }
             None => timeout,
         };
-        let ready = crystal_sys::poll::wait(&mut fds, timeout)?;
-        let sends_ready: Vec<bool> = fds[sends_start..].iter().map(PollFd::is_ready).collect();
+        let ready = crystal_sys::poll::wait(fds, timeout)?;
+        let mut sends_ready = [false; crate::data_send::MAX_SENDS];
+        for (ready, pfd) in sends_ready.iter_mut().zip(&fds[sends_start..]) {
+            *ready = pfd.is_ready();
+        }
         let wayland_ready = fds[0].is_ready()
             || paste_idx.is_some_and(|idx| fds[idx].is_ready())
             || drop_idx.is_some_and(|idx| fds[idx].is_ready());
@@ -1636,7 +1652,6 @@ impl WaylandRuntime {
                 mask |= 1u32 << i;
             }
         }
-        drop(fds);
         if send_deadline.is_some() {
             self.sends.advance(&sends_ready, Instant::now());
         }
