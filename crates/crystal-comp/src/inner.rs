@@ -38,6 +38,7 @@ mod crystal_shell;
 mod data_device;
 mod decoration;
 mod dispatch;
+mod error;
 mod events;
 mod fifo;
 mod foreign;
@@ -1771,6 +1772,9 @@ impl InnerServer {
         if let Some(edges) = hub.resizing.map(|resize| resize.edges).or(hub.resize_hover) {
             return edges.cursor();
         }
+        if let Some(shape) = hub.tablets.cursor_shape() {
+            return shape;
+        }
         if let Some((client, shape)) = hub.client_cursor_shape
             && hub.pointer_focus.is_some_and(|(focus, _)| focus == client)
         {
@@ -2661,7 +2665,12 @@ impl InnerServer {
     }
 
     fn route_input(&self, event: InputEvent) {
-        let (release, event) = contact_drag_input(&mut self.input.locked(), event);
+        let (release, event) = {
+            let mut hub = self.input.locked();
+            let data_drag = hub.contact_drag.is_some()
+                && (self.clipboard.locked().drag.as_ref()).is_some_and(|drag| !drag.dropped);
+            contact_drag_input(&mut hub, event, data_drag)
+        };
         if release {
             self.route_event(InputEvent::PointerButton {
                 button: BTN_LEFT,
@@ -4164,6 +4173,8 @@ enum Object {
         damage: Option<Rect>,
         /// Bounding box of `damage` since the last commit, in surface-local logical pixels.
         surface_damage: Option<Rect>,
+        /// The version of the `wl_compositor` that made it.
+        version: u32,
     },
     Pool {
         /// Shared with the pool's buffers: one descriptor per pool.
@@ -4450,6 +4461,9 @@ enum Object {
     },
     CursorShapeDevice {
         version: u32,
+        /// The `zwp_tablet_tool_v2` it shapes the cursor for; `None` for
+        /// a `wl_pointer`.
+        tool: Option<u64>,
     },
     XdgActivation,
     XdgActivationToken {
@@ -5246,12 +5260,21 @@ fn serve_client_with_security(
                 };
                 dispatched = true;
                 if objects.len() >= MAX_OBJECTS {
-                    break Some(protocol_error("client object limit exceeded"));
+                    let message = "client object limit exceeded";
+                    send_display_error(
+                        &mut connection,
+                        (1, error::DISPLAY_NO_MEMORY, message.to_owned()),
+                    );
+                    break Some(protocol_error(message));
                 }
                 if !content_only_request(&objects, &message) {
                     context.wake_peers = true;
                 }
+                let sender = message.sender_id;
                 if let Err(error) = dispatch(&mut connection, &mut objects, message, &mut context) {
+                    if let Some(report) = display_error(&error, sender, &objects) {
+                        send_display_error(&mut connection, report);
+                    }
                     break Some(error);
                 }
                 // Flush state each request produced before the next request runs,
@@ -5841,8 +5864,102 @@ fn ensure_new_id(objects: &HashMap<u32, Object>, id: u32) -> io::Result<()> {
         Ok(())
     }
 }
+/// The `wl_display.error` a protocol error is reported with: `code` from the
+/// interface's `<enum name="error">`, on `object`, or on the failing
+/// request's object when `None`.
+#[derive(Debug)]
+struct ProtocolError {
+    object: Option<u32>,
+    code: u32,
+    message: String,
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// A protocol error without an interface code. It is reported on
+/// `wl_display` as `invalid_method`, naming the failing object in the
+/// message, as libwayland reports a malformed request.
 fn protocol_error(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// A protocol error with `code` from the failing request's interface.
+fn protocol_error_code(code: u32, message: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        ProtocolError {
+            object: None,
+            code,
+            message: message.to_owned(),
+        },
+    )
+}
+
+/// A protocol error with `code` from `object`'s interface, for an error
+/// raised on another object than the request's.
+fn object_error(object: u32, code: u32, message: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        ProtocolError {
+            object: Some(object),
+            code,
+            message: message.to_owned(),
+        },
+    )
+}
+
+/// The `(object, code, message)` of the `wl_display.error` for `error`,
+/// raised while dispatching a request from `sender`; `None` when `error` is
+/// not a protocol error (I/O, a peer that left).
+fn display_error(
+    error: &io::Error,
+    sender: u32,
+    objects: &HashMap<u32, Object>,
+) -> Option<(u32, u32, String)> {
+    if error.kind() != io::ErrorKind::InvalidData {
+        return None;
+    }
+    if let Some(coded) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ProtocolError>())
+    {
+        return Some((
+            coded.object.unwrap_or(sender),
+            coded.code,
+            coded.message.clone(),
+        ));
+    }
+    let Some(object) = objects.get(&sender) else {
+        return Some((
+            1,
+            error::DISPLAY_INVALID_OBJECT,
+            format!("invalid object {sender}: {error}"),
+        ));
+    };
+    Some((
+        1,
+        error::DISPLAY_INVALID_METHOD,
+        format!("{}@{sender}: {error}", object_interface(object)),
+    ))
+}
+
+/// Sends `wl_display.error` for a failed request, as far as the socket
+/// takes it: the connection closes next.
+fn send_display_error(connection: &mut Connection, (object, code, message): (u32, u32, String)) {
+    // The message is the reader's only clue; keep it within one frame.
+    let message: String = message.chars().take(1024).collect();
+    let _ = connection.send(
+        1,
+        0,
+        Arguments::new().object(object).uint(code).string(&message),
+    );
+    let _ = connection.flush();
 }
 
 fn peer_shutdown(error: &io::Error) -> bool {

@@ -1,7 +1,7 @@
 //! `ext_background_effect_manager_v1` and `ext_background_effect_surface_v1` requests.
 
 use super::surface::RegionRect;
-use super::{ClientContext, Object, ensure_new_id, protocol_error};
+use super::{ClientContext, Object, ensure_new_id, error, protocol_error, protocol_error_code};
 use crystal_renderer::{GlassRegion, Rect};
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
@@ -32,9 +32,7 @@ pub(super) fn dispatch(
                 if objects.values().any(
                     |object| matches!(object, Object::BackgroundEffect { surface: s } if *s == Some(surface)),
                 ) {
-                    return Err(protocol_error(
-                        "background_effect_exists: the surface has a background effect",
-                    ));
+                    return Err(protocol_error_code(error::BACKGROUND_EFFECT_EXISTS, "background_effect_exists: the surface has a background effect"));
                 }
                 objects.insert(
                     id,
@@ -60,7 +58,8 @@ pub(super) fn dispatch(
                 }
                 1 => {
                     if surface.is_none() {
-                        return Err(protocol_error(
+                        return Err(protocol_error_code(
+                            error::BACKGROUND_EFFECT_SURFACE_DESTROYED,
                             "surface_destroyed: the blur's surface is gone",
                         ));
                     }

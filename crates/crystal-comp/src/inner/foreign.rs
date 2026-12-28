@@ -8,7 +8,7 @@
 //! `destroyed` for imports that went away.
 
 use super::dispatch::{activation_token, sync_transient, xdg_toplevel_of};
-use super::{ClientContext, Object, SurfaceRole, protocol_error};
+use super::{ClientContext, Object, SurfaceRole, error, protocol_error, protocol_error_code};
 use crate::sync::Locked;
 use crate::wm::WindowId;
 use crystal_wayland::{Arguments, Connection, Reader};
@@ -67,7 +67,8 @@ pub(super) fn export(
     let surface = reader.uint()?;
     super::ensure_new_id(objects, id)?;
     if toplevel_of_surface(objects, surface).is_none() {
-        return Err(protocol_error(
+        return Err(protocol_error_code(
+            error::EXPORTER_INVALID_SURFACE,
             "invalid_surface: only toplevels can be exported",
         ));
     }
@@ -185,7 +186,8 @@ pub(super) fn set_parent_of(
 ) -> io::Result<()> {
     let surface = Reader::new(body).uint()?;
     let Some(toplevel) = toplevel_of_surface(objects, surface) else {
-        return Err(protocol_error(
+        return Err(protocol_error_code(
+            error::IMPORTED_INVALID_SURFACE,
             "invalid_surface: set_parent_of needs a toplevel",
         ));
     };
@@ -193,6 +195,18 @@ pub(super) fn set_parent_of(
         Some(Object::ForeignImported { window, .. }) => *window,
         _ => None,
     };
+    // A window may not become transient for its own child, here as with
+    // `xdg_toplevel.set_parent`. The parent may be another client's, so
+    // the request is ignored rather than an error.
+    if let Some(parent) = window
+        && context
+            .input
+            .locked()
+            .wm
+            .descends_from(parent, (context.client_id, surface))
+    {
+        return Ok(());
+    }
     if let Some(Object::XdgToplevel { foreign_parent, .. }) = objects.get_mut(&toplevel) {
         *foreign_parent = window.map(|window| (imported, window));
     }

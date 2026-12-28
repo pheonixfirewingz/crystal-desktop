@@ -1,7 +1,7 @@
 //! `wp_viewporter` and `wp_viewport` requests.
 
 use super::surface::NO_SURFACE;
-use super::{ClientContext, Object, ensure_new_id, protocol_error};
+use super::{ClientContext, Object, ensure_new_id, error, protocol_error, protocol_error_code};
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
 use std::io;
@@ -31,7 +31,7 @@ pub(super) fn dispatch(
                 if objects.values().any(|object| {
                     matches!(object, Object::Viewport { surface: existing, .. } if *existing == surface)
                 }) {
-                    return Err(protocol_error("surface already has a viewport"));
+                    return Err(protocol_error_code(error::VIEWPORTER_VIEWPORT_EXISTS, "surface already has a viewport"));
                 }
                 connection.register_interface(id, "wp_viewport");
                 objects.insert(
@@ -54,7 +54,10 @@ pub(super) fn dispatch(
                 objects.remove(&message.sender_id);
             }
             1 | 2 if *surface == NO_SURFACE => {
-                return Err(protocol_error("no_surface: the viewport's surface is gone"));
+                return Err(protocol_error_code(
+                    error::VIEWPORT_NO_SURFACE,
+                    "no_surface: the viewport's surface is gone",
+                ));
             }
             1 => {
                 // `wl_fixed` (24.8) values: all -1.0 unsets the source.
@@ -65,7 +68,10 @@ pub(super) fn dispatch(
                 if !unset
                     && (candidate.0 < 0 || candidate.1 < 0 || candidate.2 <= 0 || candidate.3 <= 0)
                 {
-                    return Err(protocol_error("invalid viewport source"));
+                    return Err(protocol_error_code(
+                        error::VIEWPORT_BAD_VALUE,
+                        "invalid viewport source",
+                    ));
                 }
                 *source = (!unset).then_some(candidate);
             }
@@ -74,7 +80,10 @@ pub(super) fn dispatch(
                 let candidate = (reader.int()?, reader.int()?);
                 let unset = candidate == (-1, -1);
                 if !unset && (candidate.0 <= 0 || candidate.1 <= 0) {
-                    return Err(protocol_error("invalid viewport destination"));
+                    return Err(protocol_error_code(
+                        error::VIEWPORT_BAD_VALUE,
+                        "invalid viewport destination",
+                    ));
                 }
                 *destination = (!unset).then_some(candidate);
             }

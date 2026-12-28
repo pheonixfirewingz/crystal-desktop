@@ -1670,6 +1670,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
                 pending_buffer_scale: 1,
                 damage: None,
                 surface_damage: None,
+                version: 6,
             },
         ),
         (
@@ -2843,6 +2844,7 @@ fn only_content_requests_skip_waking_peers() {
                 pending_buffer_scale: 1,
                 damage: None,
                 surface_damage: None,
+                version: 6,
             },
         ),
         (
@@ -3486,6 +3488,22 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .unwrap();
     let failed = client.receive().unwrap();
     assert_eq!((failed.sender_id, failed.opcode), (10, 1));
+    // A y-inverted buffer cannot be drawn: `create_immed` marks it failed
+    // rather than ending the client, and the buffer stays destroyable.
+    client.send(4, 1, Arguments::new().new_id(20)).unwrap();
+    plane(&mut client, 20, 0);
+    client
+        .send(
+            20,
+            3,
+            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(1),
+        )
+        .unwrap();
+    let failed = client.receive().unwrap();
+    assert_eq!((failed.sender_id, failed.opcode), (20, 1));
+    client.send(21, 0, Arguments::new()).unwrap();
+    let deleted = client.receive().unwrap();
+    assert_eq!((deleted.sender_id, deleted.opcode), (1, 1));
     {
         let surfaces = server.surfaces.locked();
         let surface = &surfaces[0];
@@ -5615,6 +5633,7 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
                 pending_buffer_scale: 1,
                 damage: None,
                 surface_damage: None,
+                version: 6,
             },
         ),
     ]);
@@ -7567,6 +7586,7 @@ fn destroying_a_surface_forgets_its_offset_and_shell_position() {
                 pending_buffer_scale: 1,
                 damage: None,
                 surface_damage: None,
+                version: 6,
             },
         ),
     ]);

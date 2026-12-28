@@ -8,11 +8,11 @@ use super::{
     ClientContext, ClipboardEvent, DmabufPlane, DmabufSupport, InputHub, MAX_DMABUF_EXTENT,
     MAX_TOPLEVEL_TAG, Object, PrimarySourceUse, RoutedInput, SecurityContext, SelectionDescriptor,
     SurfaceKind, SurfaceRole, SurfaceSnapshot, WindowIcon, color_management, content_rect,
-    dispatch_a11y_consumer, dispatch_a11y_provider, ensure_descriptor_room, ensure_new_id,
+    dispatch_a11y_consumer, dispatch_a11y_provider, ensure_descriptor_room, ensure_new_id, error,
     follow_anchors, frame_of, input_method, popup_focus, presentation_hints, protocol,
-    protocol_error, queue_input, read_new_id, retire_dmabuf, run_security_context_listener,
-    send_xdg_output, set_keyboard_focus, sync_wm_to_surfaces_and_configure, unpack_size, with_a11y,
-    xdg_role_surface,
+    protocol_error, protocol_error_code, queue_input, read_new_id, retire_dmabuf,
+    run_security_context_listener, send_xdg_output, set_keyboard_focus,
+    sync_wm_to_surfaces_and_configure, unpack_size, with_a11y, xdg_role_surface,
 };
 use crate::desktop::ClientBuffer;
 use crate::sync::Locked;
@@ -39,7 +39,7 @@ pub(super) fn dispatch(
             return dispatch_a11y_provider(connection, objects, message, context);
         }
         Some(Object::A11yConsumer) => {
-            return dispatch_a11y_consumer(connection, &message, context);
+            return dispatch_a11y_consumer(&message, context);
         }
         _ => {}
     }
@@ -103,16 +103,28 @@ pub(super) fn dispatch(
                 let parent = reader.uint()?;
                 ensure_new_id(objects, id)?;
                 if surface == parent {
-                    return Err(protocol_error("subsurface cannot parent itself"));
+                    return Err(protocol_error_code(
+                        error::SUBCOMPOSITOR_BAD_PARENT,
+                        "subsurface cannot parent itself",
+                    ));
                 }
                 if !matches!(objects.get(&parent), Some(Object::Surface { .. })) {
-                    return Err(protocol_error("subsurface parent is not a surface"));
+                    return Err(protocol_error_code(
+                        error::SUBCOMPOSITOR_BAD_PARENT,
+                        "subsurface parent is not a surface",
+                    ));
                 }
                 let Some(Object::Surface { role, .. }) = objects.get_mut(&surface) else {
-                    return Err(protocol_error("subsurface target is not a surface"));
+                    return Err(protocol_error_code(
+                        error::SUBCOMPOSITOR_BAD_SURFACE,
+                        "subsurface target is not a surface",
+                    ));
                 };
                 if role.is_some() {
-                    return Err(protocol_error("surface already has a role"));
+                    return Err(protocol_error_code(
+                        error::SUBCOMPOSITOR_BAD_SURFACE,
+                        "surface already has a role",
+                    ));
                 }
                 *role = Some(SurfaceRole::Subsurface(id));
                 connection.register_interface(id, "wl_subsurface");
@@ -158,7 +170,10 @@ pub(super) fn dispatch(
                 let (surface, parent) = (*surface, *parent);
                 let sibling = Reader::new(&message.body).uint()?;
                 if !matches!(objects.get(&sibling), Some(Object::Surface { .. })) {
-                    return Err(protocol_error("subsurface sibling is not a surface"));
+                    return Err(protocol_error_code(
+                        error::SUBSURFACE_BAD_SURFACE,
+                        "subsurface sibling is not a surface",
+                    ));
                 }
                 subsurface::restack_child(context, parent, surface, sibling, message.opcode == 2)?;
             }
@@ -186,9 +201,7 @@ pub(super) fn dispatch(
                 if objects.values().any(|object| {
                     matches!(object, Object::ColorRepresentation { surface: s } if *s == Some(surface))
                 }) {
-                    return Err(protocol_error(
-                        "surface_exists: the surface has a color representation",
-                    ));
+                    return Err(protocol_error_code(error::COLOR_REPRESENTATION_SURFACE_EXISTS, "surface_exists: the surface has a color representation"));
                 }
                 objects.insert(
                     id,
@@ -214,17 +227,33 @@ pub(super) fn dispatch(
                 0 => {
                     objects.remove(&message.sender_id);
                 }
-                _ if inert => return Err(protocol_error("inert: the surface is gone")),
+                _ if inert => {
+                    return Err(protocol_error_code(
+                        error::COLOR_REPRESENTATION_INERT,
+                        "inert: the surface is gone",
+                    ));
+                }
                 1 if reader.uint()? == 0 => {}
                 1 => {
-                    return Err(protocol_error(
+                    return Err(protocol_error_code(
+                        error::COLOR_REPRESENTATION_ALPHA_MODE,
                         "alpha_mode: only premultiplied electrical alpha",
                     ));
                 }
                 2 if (reader.uint()?, reader.uint()?) == (1, 1) => {}
-                2 => return Err(protocol_error("coefficients: only identity, full range")),
+                2 => {
+                    return Err(protocol_error_code(
+                        error::COLOR_REPRESENTATION_COEFFICIENTS,
+                        "coefficients: only identity, full range",
+                    ));
+                }
                 3 if (1..=6).contains(&reader.uint()?) => {}
-                3 => return Err(protocol_error("chroma_location: invalid chroma location")),
+                3 => {
+                    return Err(protocol_error_code(
+                        error::COLOR_REPRESENTATION_CHROMA_LOCATION,
+                        "chroma_location: invalid chroma location",
+                    ));
+                }
                 _ => {
                     return Err(protocol_error(
                         "invalid wp_color_representation_surface_v1 opcode",
@@ -240,8 +269,7 @@ pub(super) fn dispatch(
                 objects.remove(&message.sender_id);
             }
             // get_keyboard_timestamps, get_pointer_timestamps,
-            // get_touch_timestamps. Crystal has no touch device for clients
-            // yet: those stamp nothing.
+            // get_touch_timestamps.
             1..=3 => {
                 let mut reader = Reader::new(&message.body);
                 let id = reader.uint()?;
@@ -428,7 +456,12 @@ pub(super) fn dispatch(
             }
             // `ack_global_remove` (version 2): Crystal never removes a
             // global, so any acknowledgement names one that was not.
-            2 => return Err(protocol_error("invalid_ack_remove: no global was removed")),
+            2 => {
+                return Err(protocol_error_code(
+                    error::FIXES_INVALID_ACK_REMOVE,
+                    "invalid_ack_remove: no global was removed",
+                ));
+            }
             _ => return Err(protocol_error("invalid wl_fixes opcode")),
         },
         Object::Presentation => match message.opcode {
@@ -732,7 +765,7 @@ fn dispatch_extension(
             if objects.values().any(|obj| {
                 matches!(obj, Object::FractionalScale { surface: existing } if *existing == surface)
             }) {
-                return Err(protocol_error("surface already has a fractional scale"));
+                return Err(protocol_error_code(error::FRACTIONAL_SCALE_EXISTS, "surface already has a fractional scale"));
             }
             objects.insert(new_id, Object::FractionalScale { surface });
             connection.register_interface(new_id, "wp_fractional_scale_v1");
@@ -785,32 +818,56 @@ fn dispatch_extension(
             if !matches!(objects.get(&pointer), Some(Object::Pointer { .. })) {
                 return Err(protocol_error("cursor shape target is not a wl_pointer"));
             }
-            objects.insert(new_id, Object::CursorShapeDevice { version });
+            objects.insert(
+                new_id,
+                Object::CursorShapeDevice {
+                    version,
+                    tool: None,
+                },
+            );
             connection.register_interface(new_id, "wp_cursor_shape_device_v1");
         }
+        // get_tablet_tool_v2: the shape shows while the tool is over this
+        // client's window.
         (Some(Object::CursorShapeManager { version }), 2) => {
-            // get_tablet_tool_v2: no tablet tool exists, create an inert device.
             let version = *version;
             let new_id = reader.uint()?;
-            let _tablet_tool = reader.uint()?;
+            let tablet_tool = reader.uint()?;
             ensure_new_id(objects, new_id)?;
-            objects.insert(new_id, Object::CursorShapeDevice { version });
+            let Some(&Object::TabletTool { tool }) = objects.get(&tablet_tool) else {
+                return Err(protocol_error(
+                    "cursor shape target is not a zwp_tablet_tool_v2",
+                ));
+            };
+            objects.insert(
+                new_id,
+                Object::CursorShapeDevice {
+                    version,
+                    tool: Some(tool),
+                },
+            );
             connection.register_interface(new_id, "wp_cursor_shape_device_v1");
         }
         (Some(Object::CursorShapeDevice { .. }), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
         }
-        (Some(Object::CursorShapeDevice { version }), 1) => {
-            let max_shape = if *version >= 2 { 36 } else { 34 };
+        (Some(&Object::CursorShapeDevice { version, tool }), 1) => {
+            let max_shape = if version >= 2 { 36 } else { 34 };
             let _serial = reader.uint()?;
             let shape = reader.uint()?;
             if !(1..=max_shape).contains(&shape) {
-                return Err(protocol_error("invalid cursor shape"));
+                return Err(protocol_error_code(
+                    error::CURSOR_SHAPE_INVALID_SHAPE,
+                    "invalid cursor shape",
+                ));
             }
             let mapped = cursor_shape_from_protocol(shape);
             let mut hub = context.input.locked();
-            if hub
+            if let Some(tool) = tool {
+                hub.tablets
+                    .set_cursor_shape(context.client_id, tool, mapped);
+            } else if hub
                 .pointer_focus
                 .is_some_and(|(focus_client, _)| focus_client == context.client_id)
             {
@@ -899,7 +956,10 @@ fn dispatch_extension(
             }) = objects.get_mut(&id)
             {
                 if *committed {
-                    return Err(protocol_error("activation token already used"));
+                    return Err(protocol_error_code(
+                        error::ACTIVATION_TOKEN_ALREADY_USED,
+                        "activation token already used",
+                    ));
                 }
                 *slot = Some(serial);
             }
@@ -913,7 +973,10 @@ fn dispatch_extension(
             }) = objects.get_mut(&id)
             {
                 if *committed {
-                    return Err(protocol_error("activation token already used"));
+                    return Err(protocol_error_code(
+                        error::ACTIVATION_TOKEN_ALREADY_USED,
+                        "activation token already used",
+                    ));
                 }
                 *slot = Some(app_id);
             }
@@ -930,7 +993,10 @@ fn dispatch_extension(
             }) = objects.get_mut(&id)
             {
                 if *committed {
-                    return Err(protocol_error("activation token already used"));
+                    return Err(protocol_error_code(
+                        error::ACTIVATION_TOKEN_ALREADY_USED,
+                        "activation token already used",
+                    ));
                 }
                 *slot = Some(surface);
             }
@@ -938,7 +1004,10 @@ fn dispatch_extension(
         (Some(Object::XdgActivationToken { .. }), 3) => {
             if let Some(Object::XdgActivationToken { committed, .. }) = objects.get_mut(&id) {
                 if *committed {
-                    return Err(protocol_error("activation token already used"));
+                    return Err(protocol_error_code(
+                        error::ACTIVATION_TOKEN_ALREADY_USED,
+                        "activation token already used",
+                    ));
                 }
                 *committed = true;
             }
@@ -951,11 +1020,13 @@ fn dispatch_extension(
             let issued = activation_token();
             let mut hub = context.input.locked();
             // The shell launches and raises apps for the user. Anyone else
-            // names the input that asked for it, and must have the keyboard.
+            // names the input that asked for it (a click, key, touch, or pen
+            // tip), and must have the keyboard.
             let trusted = context.client_id == super::SHELL_CLIENT
                 || (serial.is_some()
                     && (serial == context.last_pointer_button_serial
-                        || serial == context.last_key_serial)
+                        || serial == context.last_key_serial
+                        || serial == context.last_contact_serial.map(|(down, _)| down))
                     && hub
                         .keyboard_focus
                         .is_some_and(|(client, _)| client == context.client_id));
@@ -1220,7 +1291,10 @@ fn dispatch_extension(
             }) = objects.get_mut(&id)
             {
                 if *committed {
-                    return Err(protocol_error("wp_security_context_v1 already committed"));
+                    return Err(protocol_error_code(
+                        error::SECURITY_CONTEXT_ALREADY_USED,
+                        "wp_security_context_v1 already committed",
+                    ));
                 }
                 let slot = match message.opcode {
                     1 => &mut sec.sandbox_engine,
@@ -1228,7 +1302,8 @@ fn dispatch_extension(
                     _ => &mut sec.instance_id,
                 };
                 if slot.is_some() {
-                    return Err(protocol_error(
+                    return Err(protocol_error_code(
+                        error::SECURITY_CONTEXT_ALREADY_SET,
                         "wp_security_context_v1 metadata already set",
                     ));
                 }
@@ -1244,7 +1319,10 @@ fn dispatch_extension(
             }) = objects.get_mut(&id)
             {
                 if *committed {
-                    return Err(protocol_error("wp_security_context_v1 already committed"));
+                    return Err(protocol_error_code(
+                        error::SECURITY_CONTEXT_ALREADY_USED,
+                        "wp_security_context_v1 already committed",
+                    ));
                 }
                 *committed = true;
                 (
@@ -1359,7 +1437,10 @@ fn dispatch_extension(
                 )
             });
             if already {
-                return Err(protocol_error("surface already has a pointer constraint"));
+                return Err(protocol_error_code(
+                    error::POINTER_CONSTRAINTS_ALREADY_CONSTRAINED,
+                    "surface already has a pointer constraint",
+                ));
             }
             let region = super::constraints::region_of(objects, region);
             let pending = super::constraints::ConstraintChange::default();
@@ -1455,7 +1536,7 @@ fn dispatch_extension(
             if objects.values().any(|obj| {
                 matches!(obj, Object::KeyboardShortcutsInhibitor { surface: s } if *s == surface)
             }) {
-                return Err(protocol_error("shortcuts already inhibited for surface"));
+                return Err(protocol_error_code(error::SHORTCUTS_ALREADY_INHIBITED, "shortcuts already inhibited for surface"));
             }
             objects.insert(new_id, Object::KeyboardShortcutsInhibitor { surface });
             connection.register_interface(new_id, "zwp_keyboard_shortcuts_inhibitor_v1");
@@ -1492,7 +1573,10 @@ fn dispatch_extension(
             if objects.values().any(
                 |obj| matches!(obj, Object::SyncobjSurface { surface: s, .. } if *s == surface),
             ) {
-                return Err(protocol_error("surface already has a syncobj surface"));
+                return Err(protocol_error_code(
+                    error::SYNCOBJ_SURFACE_EXISTS,
+                    "surface already has a syncobj surface",
+                ));
             }
             objects.insert(
                 new_id,
@@ -1519,9 +1603,12 @@ fn dispatch_extension(
                 .as_ref()
                 .and_then(|s| s.syncobj.clone())
                 .ok_or_else(|| protocol_error("DRM syncobj is not enabled"))?;
-            let timeline = device
-                .import_timeline(fd.as_fd())
-                .map_err(|_| protocol_error("invalid DRM syncobj timeline fd"))?;
+            let timeline = device.import_timeline(fd.as_fd()).map_err(|_| {
+                protocol_error_code(
+                    error::SYNCOBJ_INVALID_TIMELINE,
+                    "invalid DRM syncobj timeline fd",
+                )
+            })?;
             objects.insert(new_id, Object::SyncobjTimeline(Arc::new(timeline)));
             connection.register_interface(new_id, "wp_linux_drm_syncobj_timeline_v1");
         }
@@ -1531,7 +1618,8 @@ fn dispatch_extension(
         }
         (Some(Object::SyncobjSurface { surface, .. }), 1 | 2) => {
             if *surface == super::surface::NO_SURFACE {
-                return Err(protocol_error(
+                return Err(protocol_error_code(
+                    error::SYNCOBJ_NO_SURFACE,
                     "no_surface: the syncobj surface's surface is gone",
                 ));
             }
@@ -1634,7 +1722,10 @@ fn dispatch_dmabuf(
         // so the hint changes nothing, but its size is checked.
         (Some(Object::DmabufParams { version, .. }), 4) if *version >= 6 => {
             if reader.array()?.len() != std::mem::size_of::<u64>() {
-                return Err(protocol_error("invalid_dev_t_size: device is not a dev_t"));
+                return Err(protocol_error_code(
+                    error::DMABUF_FEEDBACK_INVALID_DEV_T_SIZE,
+                    "invalid_dev_t_size: device is not a dev_t",
+                ));
             }
         }
         (Some(Object::DmabufParams { planes, used, .. }), 1) => {
@@ -1647,14 +1738,23 @@ fn dispatch_dmabuf(
             let stride = reader.uint()?;
             let modifier = (u64::from(reader.uint()?) << 32) | u64::from(reader.uint()?);
             if *used {
-                return Err(protocol_error("dma-buf params already used"));
+                return Err(protocol_error_code(
+                    error::DMABUF_PARAMS_ALREADY_USED,
+                    "dma-buf params already used",
+                ));
             }
             // Crystal takes single-plane RGB formats only.
             if index != 0 {
-                return Err(protocol_error("dma-buf plane index out of bounds"));
+                return Err(protocol_error_code(
+                    error::DMABUF_PARAMS_PLANE_IDX,
+                    "dma-buf plane index out of bounds",
+                ));
             }
             if !planes.is_empty() {
-                return Err(protocol_error("dma-buf plane already set"));
+                return Err(protocol_error_code(
+                    error::DMABUF_PARAMS_PLANE_SET,
+                    "dma-buf plane already set",
+                ));
             }
             planes.push(DmabufPlane {
                 fd,
@@ -1675,12 +1775,15 @@ fn dispatch_dmabuf(
             let format = reader.uint()?;
             let flags = reader.uint()?;
             if std::mem::replace(used, true) {
-                return Err(protocol_error("dma-buf params already used"));
+                return Err(protocol_error_code(
+                    error::DMABUF_PARAMS_ALREADY_USED,
+                    "dma-buf params already used",
+                ));
             }
             let planes = std::mem::take(planes);
             let support = context.gpu.dmabuf.locked().clone();
             let made = support
-                .ok_or("dma-buf import is not enabled")
+                .ok_or(DmabufRefusal::Unsupported("dma-buf import is not enabled"))
                 .and_then(|support| client_dmabuf(&support, planes, width, height, format, flags));
             match (made, buffer) {
                 (Ok(dmabuf), Some(buffer)) => {
@@ -1695,7 +1798,25 @@ fn dispatch_dmabuf(
                     connection.register_interface(buffer, "wl_buffer");
                     connection.send(id, 0, Arguments::new().new_id(buffer))?;
                 }
-                (Err(reason), Some(_)) => return Err(protocol_error(reason)),
+                (Err(DmabufRefusal::Invalid(code, reason)), Some(_)) => {
+                    return Err(protocol_error_code(code, reason));
+                }
+                // Not the client's fault (a flag Crystal cannot draw, or an
+                // import the platform refused): `create_immed` yields a
+                // buffer marked failed rather than ending the client. It
+                // shows nothing, as a transparent single pixel.
+                (Err(DmabufRefusal::Unsupported(_)), Some(buffer)) => {
+                    ensure_new_id(objects, buffer)?;
+                    objects.insert(
+                        buffer,
+                        Object::SinglePixelBuffer {
+                            pixel: 0,
+                            argb: true,
+                        },
+                    );
+                    connection.register_interface(buffer, "wl_buffer");
+                    connection.send(id, 1, Arguments::new())?;
+                }
                 (Err(_), None) => connection.send(id, 1, Arguments::new())?,
             }
         }
@@ -1706,6 +1827,15 @@ fn dispatch_dmabuf(
 
 /// Checks a client's dma-buf description against what the renderer
 /// imports. The GPU checks the layout again when it imports the buffer.
+/// Why a dma-buf was not imported.
+#[derive(Debug, PartialEq)]
+enum DmabufRefusal {
+    /// A client bug, with its `zwp_linux_buffer_params_v1` error code.
+    Invalid(u32, &'static str),
+    /// Valid, but not drawable here (`failed`).
+    Unsupported(&'static str),
+}
+
 fn client_dmabuf(
     support: &DmabufSupport,
     mut planes: Vec<DmabufPlane>,
@@ -1713,32 +1843,52 @@ fn client_dmabuf(
     height: i32,
     fourcc: u32,
     flags: u32,
-) -> Result<ClientBuffer, &'static str> {
+) -> Result<ClientBuffer, DmabufRefusal> {
+    use DmabufRefusal::{Invalid, Unsupported};
     let Some(plane) = planes.pop().filter(|_| planes.is_empty()) else {
-        return Err("dma-buf needs exactly one plane");
+        // Only single-plane formats are advertised.
+        return Err(Invalid(
+            error::DMABUF_PARAMS_INCOMPLETE,
+            "dma-buf needs exactly one plane",
+        ));
     };
-    let format =
-        crystal_sys::gpu::Format::from_fourcc(fourcc).ok_or("unsupported dma-buf format")?;
+    let format = crystal_sys::gpu::Format::from_fourcc(fourcc).ok_or(Invalid(
+        error::DMABUF_PARAMS_INVALID_FORMAT,
+        "unsupported dma-buf format",
+    ))?;
     if !support.supports(fourcc, plane.modifier) {
-        return Err("unsupported dma-buf format and modifier");
+        return Err(Invalid(
+            error::DMABUF_PARAMS_INVALID_FORMAT,
+            "unsupported dma-buf format and modifier",
+        ));
     }
     if !(1..=MAX_DMABUF_EXTENT).contains(&width) || !(1..=MAX_DMABUF_EXTENT).contains(&height) {
-        return Err("invalid dma-buf size");
+        return Err(Invalid(
+            error::DMABUF_PARAMS_INVALID_DIMENSIONS,
+            "invalid dma-buf size",
+        ));
     }
-    // Y-invert, interlaced, and bottom-first buffers are not drawn.
+    // Y-invert, interlaced, and bottom-first buffers are not drawn: the GPU
+    // renderer shows client buffers as they are.
     if flags != 0 {
-        return Err("unsupported dma-buf flags");
+        return Err(Unsupported("unsupported dma-buf flags"));
     }
     let (width, height) = (width as u32, height as u32);
     if plane.stride < width * 4 {
-        return Err("dma-buf stride too small");
+        return Err(Invalid(
+            error::DMABUF_PARAMS_OUT_OF_BOUNDS,
+            "dma-buf stride too small",
+        ));
     }
     let mut file = File::from(plane.fd);
-    let size =
-        io::Seek::seek(&mut file, io::SeekFrom::End(0)).map_err(|_| "dma-buf has no size")?;
+    let size = io::Seek::seek(&mut file, io::SeekFrom::End(0))
+        .map_err(|_| Unsupported("dma-buf has no size"))?;
     let needed = u64::from(plane.offset) + u64::from(plane.stride) * u64::from(height);
     if size < needed {
-        return Err("dma-buf smaller than its layout");
+        return Err(Invalid(
+            error::DMABUF_PARAMS_OUT_OF_BOUNDS,
+            "dma-buf smaller than its layout",
+        ));
     }
     Ok(ClientBuffer::new(crystal_sys::gpu::Dmabuf {
         width,

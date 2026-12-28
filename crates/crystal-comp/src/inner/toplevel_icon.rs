@@ -2,7 +2,8 @@
 
 use super::{
     Buffer, ClientContext, MAX_TOPLEVEL_ICON_BUFFER, Object, TITLEBAR_ICON_PIXELS,
-    TOPLEVEL_ICON_PIXELS, WindowIcon, protocol_error, read_buffer_rows, read_new_id,
+    TOPLEVEL_ICON_PIXELS, WindowIcon, error, protocol_error, protocol_error_code, read_buffer_rows,
+    read_new_id,
 };
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
@@ -78,7 +79,10 @@ pub(super) fn dispatch(
             immutable,
         } => {
             if message.opcode != 0 && *immutable {
-                return Err(protocol_error("xdg_toplevel_icon_v1 is immutable"));
+                return Err(protocol_error_code(
+                    error::TOPLEVEL_ICON_IMMUTABLE,
+                    "xdg_toplevel_icon_v1 is immutable",
+                ));
             }
             match message.opcode {
                 0 => {
@@ -107,7 +111,12 @@ pub(super) fn dispatch(
                         {
                             shm.width
                         }
-                        _ => return Err(protocol_error("invalid toplevel icon buffer")),
+                        _ => {
+                            return Err(protocol_error_code(
+                                error::TOPLEVEL_ICON_INVALID_BUFFER,
+                                "invalid toplevel icon buffer",
+                            ));
+                        }
                     };
                     // A buffer of the same size and scale replaces the old one.
                     entries.retain(|&(old, old_scale)| {
@@ -141,7 +150,10 @@ fn load_toplevel_icon(
     let mut best: Option<&Buffer> = None;
     for (buffer, _) in buffers {
         let Some(Object::Buffer(buffer)) = objects.get(buffer) else {
-            return Err(protocol_error("toplevel icon buffer was destroyed"));
+            return Err(protocol_error_code(
+                error::TOPLEVEL_ICON_NO_BUFFER,
+                "toplevel icon buffer was destroyed",
+            ));
         };
         // The smallest buffer at least the wanted size, else the largest.
         let better = best.is_none_or(|current| {

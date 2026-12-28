@@ -14,7 +14,10 @@
 
 use super::{
     Arguments, ClientContext, Connection, Message, Object, Reader, ensure_new_id, protocol_error,
+    protocol_error_code,
 };
+
+// Codes below are the `<enum name="error">` entry each message names.
 use crate::desktop::{ColorPrimaries, SurfaceColor, Transfer};
 use crate::sync::Locked;
 use crystal_renderer::color::Primaries;
@@ -141,7 +144,8 @@ pub(super) struct Params {
 impl Params {
     fn finish(&self) -> io::Result<SurfaceColor> {
         let (Some(transfer), Some(primaries)) = (self.transfer, self.primaries) else {
-            return Err(protocol_error(
+            return Err(protocol_error_code(
+                0,
                 "wp_image_description_creator_params_v1: incomplete_set",
             ));
         };
@@ -362,7 +366,7 @@ pub(super) fn dispatch(
             if objects.values().any(|object| {
                 matches!(object, Object::ColorSurface { surface: existing } if *existing == surface)
             }) {
-                return Err(protocol_error("wp_color_manager_v1: surface_exists"));
+                return Err(protocol_error_code(1, "wp_color_manager_v1: surface_exists"));
             }
             objects.insert(new_id, Object::ColorSurface { surface });
             connection.register_interface(new_id, "wp_color_management_surface_v1");
@@ -376,7 +380,10 @@ pub(super) fn dispatch(
             connection.register_interface(new_id, "wp_color_management_surface_feedback_v1");
         }
         (Some(Object::ColorManager { .. }), 4 | 6) => {
-            return Err(protocol_error("wp_color_manager_v1: unsupported_feature"));
+            return Err(protocol_error_code(
+                0,
+                "wp_color_manager_v1: unsupported_feature",
+            ));
         }
         (Some(&Object::ColorManager { version }), 5) => {
             let new_id = reader.uint()?;
@@ -399,7 +406,10 @@ pub(super) fn dispatch(
         // create_windows_bt2100 (version 3).
         (Some(&Object::ColorManager { version }), 8) if version >= 3 => {
             if !offers_bt2100(context, version) {
-                return Err(protocol_error("wp_color_manager_v1: unsupported_feature"));
+                return Err(protocol_error_code(
+                    0,
+                    "wp_color_manager_v1: unsupported_feature",
+                ));
             }
             let new_id = reader.uint()?;
             let color = SurfaceColor {
@@ -444,7 +454,8 @@ pub(super) fn dispatch(
             let description = reader.uint()?;
             let intent = reader.uint()?;
             if intent != INTENT_PERCEPTUAL {
-                return Err(protocol_error(
+                return Err(protocol_error_code(
+                    0,
                     "wp_color_management_surface_v1: render_intent",
                 ));
             }
@@ -453,13 +464,17 @@ pub(super) fn dispatch(
                 ..
             }) = objects.get(&description)
             else {
-                return Err(protocol_error(
+                return Err(protocol_error_code(
+                    1,
                     "wp_color_management_surface_v1: image_description",
                 ));
             };
             let color = description.surface_color();
             if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
-                return Err(protocol_error("wp_color_management_surface_v1: inert"));
+                return Err(protocol_error_code(
+                    2,
+                    "wp_color_management_surface_v1: inert",
+                ));
             }
             context
                 .pending_surface_colors
@@ -468,7 +483,10 @@ pub(super) fn dispatch(
         (Some(Object::ColorSurface { surface }), 2) => {
             let surface = *surface;
             if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
-                return Err(protocol_error("wp_color_management_surface_v1: inert"));
+                return Err(protocol_error_code(
+                    2,
+                    "wp_color_management_surface_v1: inert",
+                ));
             }
             context.pending_surface_colors.insert(surface, None);
         }
@@ -477,7 +495,8 @@ pub(super) fn dispatch(
         (Some(Object::ColorFeedback { .. }), 0) => destroy(connection, objects),
         (Some(&Object::ColorFeedback { surface, version }), 1 | 2) => {
             if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
-                return Err(protocol_error(
+                return Err(protocol_error_code(
+                    0,
                     "wp_color_management_surface_feedback_v1: inert",
                 ));
             }
@@ -497,7 +516,8 @@ pub(super) fn dispatch(
             let Some(Object::ColorParams(params)) = objects.get_mut(&id) else {
                 unreachable!("matched above");
             };
-            let already = || protocol_error("wp_image_description_creator_params_v1: already_set");
+            let already =
+                || protocol_error_code(1, "wp_image_description_creator_params_v1: already_set");
             match opcode {
                 0 => {
                     let new_id = reader.uint()?;
@@ -521,14 +541,16 @@ pub(super) fn dispatch(
                         TF_EXT_LINEAR if converts(context) => Transfer::Linear,
                         TF_ST2084_PQ if converts(context) => Transfer::Pq,
                         _ => {
-                            return Err(protocol_error(
+                            return Err(protocol_error_code(
+                                3,
                                 "wp_image_description_creator_params_v1: invalid_tf",
                             ));
                         }
                     });
                 }
                 2 | 4 => {
-                    return Err(protocol_error(
+                    return Err(protocol_error_code(
+                        2,
                         "wp_image_description_creator_params_v1: unsupported_feature",
                     ));
                 }
@@ -542,7 +564,8 @@ pub(super) fn dispatch(
                         PRIMARIES_BT2020 if converts(context) => ColorPrimaries::Bt2020,
                         PRIMARIES_DISPLAY_P3 if converts(context) => ColorPrimaries::DisplayP3,
                         _ => {
-                            return Err(protocol_error(
+                            return Err(protocol_error_code(
+                                4,
                                 "wp_image_description_creator_params_v1: invalid_primaries_named",
                             ));
                         }
@@ -555,7 +578,8 @@ pub(super) fn dispatch(
                     }
                     // min is in 0.0001 cd/m², max and reference in cd/m².
                     if u64::from(max) * 10_000 <= u64::from(min) || reference == 0 {
-                        return Err(protocol_error(
+                        return Err(protocol_error_code(
+                            5,
                             "wp_image_description_creator_params_v1: invalid_luminance",
                         ));
                     }
@@ -575,7 +599,8 @@ pub(super) fn dispatch(
                         return Err(already());
                     }
                     if u64::from(max) * 10_000 <= u64::from(min) {
-                        return Err(protocol_error(
+                        return Err(protocol_error_code(
+                            5,
                             "wp_image_description_creator_params_v1: invalid_luminance",
                         ));
                     }
@@ -611,7 +636,10 @@ pub(super) fn dispatch(
             1,
         ) => {
             let Some(Description::Output(output)) = description else {
-                return Err(protocol_error("wp_image_description_v1: no_information"));
+                return Err(protocol_error_code(
+                    1,
+                    "wp_image_description_v1: no_information",
+                ));
             };
             let new_id = reader.uint()?;
             ensure_new_id(objects, new_id)?;

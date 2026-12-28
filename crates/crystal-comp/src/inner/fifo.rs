@@ -9,7 +9,7 @@
 //! timer. Only a commit-timing target arms one, for its real deadline.
 
 use super::subsurface::{self, SurfaceState};
-use super::{ClientContext, Object, protocol_error};
+use super::{ClientContext, Object, error, protocol_error, protocol_error_code};
 use crate::sync::Locked;
 use crystal_wayland::{Connection, Reader};
 use std::collections::{HashMap, VecDeque};
@@ -94,7 +94,8 @@ pub(super) fn barrier(
     wait: bool,
 ) -> io::Result<()> {
     let Some(surface) = surface else {
-        return Err(protocol_error(
+        return Err(protocol_error_code(
+            error::FIFO_SURFACE_DESTROYED,
             "surface_destroyed: the fifo's surface is gone",
         ));
     };
@@ -114,7 +115,8 @@ pub(super) fn set_timestamp(
     body: &[u8],
 ) -> io::Result<()> {
     let Some(surface) = surface else {
-        return Err(protocol_error(
+        return Err(protocol_error_code(
+            error::COMMIT_TIMER_SURFACE_DESTROYED,
             "surface_destroyed: the timer's surface is gone",
         ));
     };
@@ -122,11 +124,17 @@ pub(super) fn set_timestamp(
     let seconds = (u64::from(reader.uint()?) << 32) | u64::from(reader.uint()?);
     let nanos = reader.uint()?;
     if nanos >= 1_000_000_000 {
-        return Err(protocol_error("invalid_timestamp: tv_nsec out of range"));
+        return Err(protocol_error_code(
+            error::COMMIT_TIMER_INVALID_TIMESTAMP,
+            "invalid_timestamp: tv_nsec out of range",
+        ));
     }
     let pending = context.fifo.pending.entry(surface).or_default();
     if pending.not_before.is_some() {
-        return Err(protocol_error("timestamp_exists: one timestamp per commit"));
+        return Err(protocol_error_code(
+            error::COMMIT_TIMER_TIMESTAMP_EXISTS,
+            "timestamp_exists: one timestamp per commit",
+        ));
     }
     pending.not_before = Some(Duration::new(seconds, nanos));
     Ok(())
@@ -332,11 +340,14 @@ pub(super) fn ensure_unique(
         _ => false,
     });
     if taken {
-        return Err(protocol_error(if timer {
-            "commit_timer_exists: the surface already has a commit timer"
-        } else {
-            "already_exists: the surface already has a fifo"
-        }));
+        return Err(protocol_error_code(
+            error::FIFO_OR_TIMER_EXISTS,
+            if timer {
+                "commit_timer_exists: the surface already has a commit timer"
+            } else {
+                "already_exists: the surface already has a fifo"
+            },
+        ));
     }
     Ok(())
 }

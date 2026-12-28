@@ -1069,6 +1069,23 @@ impl WindowManager {
         self.focused = Some(self.modal_target(id));
     }
 
+    /// Whether `id` is `ancestor` or one of its transient children, at any
+    /// depth. A parent chain deeper than the walk counts as one, so no
+    /// loop can form through it.
+    pub fn descends_from(&self, id: WindowId, ancestor: WindowId) -> bool {
+        let mut cursor = id;
+        for _ in 0..=MAX_TRANSIENT_DEPTH {
+            if cursor == ancestor {
+                return true;
+            }
+            match self.window(cursor).and_then(|w| w.parent) {
+                Some(parent) => cursor = parent,
+                None => return false,
+            }
+        }
+        true
+    }
+
     /// Raises `id`, then its non-minimized dialogs above it in their
     /// current order, recursively.
     fn raise_family(&mut self, id: WindowId, depth: usize) {
@@ -1141,7 +1158,8 @@ impl WindowManager {
     /// Records that `id` is transient for `parent` (a dialog when
     /// `modal`). Transient windows float. Returns whether anything changed.
     pub fn set_transient(&mut self, id: WindowId, parent: Option<WindowId>, modal: bool) -> bool {
-        let parent = parent.filter(|&parent| parent != id && self.contains(parent));
+        let parent =
+            parent.filter(|&parent| self.contains(parent) && !self.descends_from(parent, id));
         let Some(win) = self.window_mut(id) else {
             return false;
         };
@@ -2382,8 +2400,11 @@ mod tests {
         }
         assert!(wm.set_transient((1, 2), Some((1, 1)), true));
         assert!(!wm.set_transient((1, 2), Some((1, 1)), true));
-        // A window cannot be its own parent; modal needs a parent.
+        // A window cannot be its own parent, nor its child's (whichever
+        // client or protocol asks); modal needs a parent.
         assert!(!wm.set_transient((2, 1), Some((2, 1)), true));
+        assert!(!wm.set_transient((1, 1), Some((1, 2)), false));
+        assert_eq!(wm.window((1, 1)).unwrap().parent, None);
         assert!(wm.window((1, 2)).unwrap().floating);
         assert!(!wm.is_window_tiled((1, 2)));
         // Focusing the parent raises it with its dialog on top and hands

@@ -8,8 +8,8 @@ use super::commit::{commit_surface, place_subsurfaces};
 use super::fifo;
 use super::input::subsurface_root;
 use super::{
-    ClientContext, InputRegion, Object, SurfaceRole, SurfaceSnapshot, discard_feedback,
-    protocol_error, unmap_surface,
+    ClientContext, InputRegion, Object, SurfaceRole, SurfaceSnapshot, discard_feedback, error,
+    protocol_error_code, unmap_surface,
 };
 use crate::desktop::{ContentType, SurfaceColor};
 use crate::sync::Locked;
@@ -458,7 +458,10 @@ pub(super) fn restack_child(
     above: bool,
 ) -> io::Result<()> {
     if sibling == child {
-        return Err(protocol_error("subsurface cannot be placed next to itself"));
+        return Err(protocol_error_code(
+            error::SUBSURFACE_BAD_SURFACE,
+            "subsurface cannot be placed next to itself",
+        ));
     }
     let current = context.subsurface_stacks.get(&parent);
     let stack = context
@@ -467,7 +470,8 @@ pub(super) fn restack_child(
         .or_insert_with(|| current.cloned().unwrap_or_else(|| vec![parent, child]));
     stack.retain(|&entry| entry != child);
     let Some(index) = stack.iter().position(|&entry| entry == sibling) else {
-        return Err(protocol_error(
+        return Err(protocol_error_code(
+            error::SUBSURFACE_BAD_SURFACE,
             "subsurface sibling is neither the parent nor a sibling",
         ));
     };
