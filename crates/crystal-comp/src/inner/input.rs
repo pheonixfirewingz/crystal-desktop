@@ -2,7 +2,7 @@
 
 use super::{
     Contact, InputHub, Object, ResizeDrag, RoutedInput, SHELL_CLIENT, SubsurfaceAnchor,
-    SurfaceKind, SurfaceRole, SurfaceSnapshot, frame_of, input_method, protocol,
+    SurfaceKind, SurfaceList, SurfaceRole, SurfaceSnapshot, frame_of, input_method, protocol,
 };
 use crate::desktop::InputEvent;
 use crate::overview::{self as views, AltTab, Overview, ViewAction, WindowSource};
@@ -87,6 +87,26 @@ pub(super) fn minimize_window(
         set_keyboard_focus(hub, next);
     }
     sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
+/// [`sync_surfaces_into_wm`] unless neither `surfaces`, the WM, nor the
+/// keyboard focus changed since the last sync through here (the sync would
+/// change nothing).
+pub(super) fn sync_surfaces_into_wm_if_changed(hub: &mut InputHub, surfaces: &SurfaceList) {
+    let key = (
+        surfaces.generation(),
+        hub.wm.generation(),
+        hub.keyboard_focus,
+    );
+    if hub.wm_synced == Some(key) {
+        return;
+    }
+    sync_surfaces_into_wm(hub, surfaces);
+    hub.wm_synced = Some((
+        surfaces.generation(),
+        hub.wm.generation(),
+        hub.keyboard_focus,
+    ));
 }
 
 pub(super) fn sync_surfaces_into_wm(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
