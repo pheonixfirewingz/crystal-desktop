@@ -32,7 +32,8 @@ memory rules come from `CLAUDE.md` and override everything here.
 
 ```
 crates/crystal-ui/
-  src/lib.rs         App trait, run loop, window
+  src/lib.rs         App trait, surfaces, run entry points
+  src/event_loop.rs  the run loop: one Runner per app, one method a phase
   src/config.rs      the session configuration the runner follows
   src/client.rs      Wayland client: one connection, many surfaces
   src/geom.rs        Rect, Size, Insets, logical/physical scale
