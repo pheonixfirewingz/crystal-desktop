@@ -38,6 +38,7 @@ fn test_shell(name: &str) -> Shell {
     Shell {
         portal: None,
         end_session: None,
+        end_check: None,
         today: None,
         alarm_rang: None,
         media: None,
