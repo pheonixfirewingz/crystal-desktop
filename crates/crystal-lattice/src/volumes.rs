@@ -16,11 +16,11 @@
 //!   SMB, WebDAV, and FTP. Without those, GIO (`gio mount`, GVFS) is the
 //!   fallback. Passwords are typed into sshfs's or GIO's own prompt on a
 //!   pseudoterminal; rclone gets its password obscured (`rclone obscure`,
-//!   read from standard input) in its environment, which only the user can
-//!   read. A password is never put on a command line. Lattice zeroes the
-//!   copies it can reach: the prompt reply, the sent D-Bus message, its
-//!   own strings. The environment copy cannot be: `Command` keeps it in a
-//!   private map dropped as it is, and rclone holds its own.
+//!   read from standard input) in a configuration file only the user can
+//!   read, deleted once the share is mounted. A password is never put on a
+//!   command line or in an environment. Lattice zeroes the copies it can
+//!   reach: the prompt reply, the sent D-Bus message, the configuration
+//!   text, its own strings.
 //!
 //! Only a Files window holds any of this; the desktop icons never do.
 
@@ -1318,6 +1318,98 @@ fn rclone_obscure(rclone: &Path, password: &str) -> Result<SecretString, String>
     }
 }
 
+/// The name of the remote an [`RcloneConfig`] defines.
+const RCLONE_REMOTE: &str = "crystal";
+
+/// Configuration files this old are from a Lattice that ended mid-mount
+/// (`rclone mount --daemon` gives up after a minute).
+const RCLONE_CONFIG_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// Where [`RcloneConfig`]s live: a directory only the user may enter, in
+/// the runtime directory (memory, cleared at logout).
+fn rclone_config_dir() -> PathBuf {
+    mount_root().with_file_name("rclone")
+}
+
+/// A one-mount rclone configuration: a remote of the share's backend with
+/// its obscured password, in a file only the user may read. `rclone mount
+/// --daemon` reads it, and so does the daemon it starts, which inherits
+/// only the command line and environment (both readable by the user's
+/// other processes for as long as the mount lasts). The file is deleted
+/// when this is dropped, once the mount is up; rclone keeps its copy in
+/// memory.
+struct RcloneConfig {
+    path: PathBuf,
+}
+
+impl RcloneConfig {
+    fn write(dir: &Path, backend: &str, obscured: &SecretString) -> io::Result<Self> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        match crystal_sys::fs::create_private_dir(dir) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        sweep_rclone_configs(dir);
+        let path = dir.join(format!(
+            "{}-{}.conf",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = crystal_sys::fs::create_private_file(&path)?;
+        // Deletes the file if writing fails.
+        let config = Self { path };
+        let parts = [
+            "[",
+            RCLONE_REMOTE,
+            "]\ntype = ",
+            backend,
+            "\npass = ",
+            obscured.as_str(),
+            "\n",
+        ];
+        // Sized up front, so no reallocation leaves a copy behind.
+        let mut text = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+        parts.iter().for_each(|part| text.push_str(part));
+        let text = SecretString::new(text);
+        file.write_all(text.as_bytes())?;
+        Ok(config)
+    }
+
+    /// An on-the-fly `remote` (`:backend,options:path`) as the configured
+    /// remote with the same options and path.
+    fn remote(remote: &str) -> String {
+        let rest = remote.strip_prefix(':').unwrap_or(remote);
+        let options = rest.find([',', ':']).map_or(":", |at| &rest[at..]);
+        format!("{RCLONE_REMOTE}{options}")
+    }
+}
+
+impl Drop for RcloneConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Deletes the configuration files a Lattice that ended mid-mount left.
+fn sweep_rclone_configs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten().take(64) {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > RCLONE_CONFIG_MAX_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Mounts an SMB, WebDAV, or FTP share with `rclone mount --daemon`, which
 /// returns once the mount is up. Files opened for writing are staged in
 /// rclone's disk cache, so programs that write in place work. rclone has no
@@ -1351,20 +1443,38 @@ fn rclone_mount(
             "0",
             "--vfs-cache-poll-interval",
             "15m",
-            "--",
-            &remote,
         ])
-        .arg(&mount)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    if !password.is_empty() {
-        let variable = format!("RCLONE_{}_PASS", backend.to_ascii_uppercase());
-        command.env(variable, rclone_obscure(rclone, password)?.as_str());
+    // The password goes in a configuration file (see [`RcloneConfig`]),
+    // never in rclone's environment or on its command line.
+    let config = if password.is_empty() {
+        None
+    } else {
+        let obscured = rclone_obscure(rclone, password)?;
+        Some(
+            RcloneConfig::write(&rclone_config_dir(), backend, &obscured)
+                .map_err(|e| format!("Could not pass the password to rclone: {e}"))?,
+        )
+    };
+    if let Some(config) = &config {
+        command.arg("--config").arg(&config.path);
     }
+    command
+        .arg("--")
+        .arg(if config.is_some() {
+            RcloneConfig::remote(&remote)
+        } else {
+            remote
+        })
+        .arg(&mount);
     let output = crystal_sys::process::spawn(&mut command)
         .and_then(std::process::Child::wait_with_output)
         .map_err(|e| e.to_string())?;
+    // `mount --daemon` returns once its daemon has mounted (or failed), so
+    // both have read the file.
+    drop(config);
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mounted = mounts_under(&mountinfo, &mount_root())
         .iter()
@@ -1781,6 +1891,51 @@ mod tests {
             "smb ada@nas media photos"
         );
         assert_eq!(Server::parse("ada@host").unwrap().mount_name(), "ada@host");
+    }
+
+    #[test]
+    fn rclone_passwords_go_in_a_private_file_deleted_after_the_mount() {
+        let dir = std::env::temp_dir().join(format!("crystal-rclone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stale = {
+            crystal_sys::fs::create_private_dir(&dir).unwrap();
+            let stale = dir.join("1-0.conf");
+            std::fs::write(&stale, "old").unwrap();
+            let old = std::time::SystemTime::now() - RCLONE_CONFIG_MAX_AGE * 2;
+            std::fs::File::options()
+                .write(true)
+                .open(&stale)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            stale
+        };
+        let secret = SecretString::new("obscured-text".into());
+        let config = RcloneConfig::write(&dir, "smb", &secret).unwrap();
+        assert!(!stale.exists(), "a file left by an ended mount is swept");
+        assert_eq!(
+            std::fs::read_to_string(&config.path).unwrap(),
+            "[crystal]\ntype = smb\npass = obscured-text\n"
+        );
+        let mode = crystal_sys::fs::mode_bits(&std::fs::metadata(&config.path).unwrap());
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            crystal_sys::fs::mode_bits(&std::fs::metadata(&dir).unwrap()) & 0o777,
+            0o700
+        );
+        let path = config.path.clone();
+        drop(config);
+        assert!(!path.exists());
+        assert_eq!(
+            RcloneConfig::remote(":smb,host=nas,user=ada:media/photos"),
+            "crystal,host=nas,user=ada:media/photos"
+        );
+        assert_eq!(
+            RcloneConfig::remote(":webdav,url='https://h/dav':"),
+            "crystal,url='https://h/dav':"
+        );
+        assert_eq!(RcloneConfig::remote(":ftp:pub"), "crystal:pub");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
