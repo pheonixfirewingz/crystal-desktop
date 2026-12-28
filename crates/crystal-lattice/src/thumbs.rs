@@ -3,8 +3,8 @@
 //!
 //! - A thumbnail is looked up in `$XDG_CACHE_HOME/thumbnails/normal` by the
 //!   MD5 of the file's URI, and used when its `Thumb::MTime` matches.
-//! - Missing ones are made on one background thread, at most
-//!   [`MAX_QUEUE`] per folder: PNGs are scaled here; everything else goes
+//! - Missing ones are made on one background thread, for the files on
+//!   screen first and then their neighbours: PNGs are scaled here; everything else goes
 //!   through the installed thumbnailers (`/usr/share/thumbnailers`, such as
 //!   ffmpegthumbnailer for video, glycin for images, and papers or evince for
 //!   PDFs), each given [`THUMBNAILER_TIMEOUT`] before it is killed. Failures
@@ -17,8 +17,10 @@
 //!   from places others put files: Downloads, Trash, other disks, removable
 //!   media and network mounts.
 //! - Decoded thumbnails stay only for the folder on screen, at most
-//!   [`MAX_DECODED`] of them (about 36 KiB each). Leaving the folder frees
-//!   them and stops the worker.
+//!   [`MAX_DECODED`] of them (about 36 KiB each): those on screen and the
+//!   nearest around them. Scrolling moves that window; the queue then
+//!   holds only its missing thumbnails, and the ones seen longest ago
+//!   make room. Leaving the folder frees them and stops the worker.
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
@@ -33,9 +35,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Files thumbnailed per folder at most.
-pub const MAX_QUEUE: usize = 256;
-/// Decoded thumbnails kept at most.
+/// Decoded thumbnails kept at most; also the window of files around the
+/// ones on screen that are thumbnailed ahead.
 pub const MAX_DECODED: usize = 128;
 /// Pixels of a decoded thumbnail (2× the 48px grid image).
 pub const DECODED_PIXELS: u32 = 96;
@@ -593,8 +594,12 @@ fn run_confined(
 }
 
 struct Shared {
+    /// Files still to thumbnail, nearest the screen first. Replaced as the
+    /// window moves, so work for files scrolled past is dropped.
+    queue: std::collections::VecDeque<PathBuf>,
     done: Vec<(PathBuf, Option<Arc<Thumbnail>>)>,
-    finished: bool,
+    /// A worker thread is taking from `queue`.
+    running: bool,
 }
 
 /// Creates `dir` (inside the thumbnail `cache`) and every directory
@@ -718,9 +723,16 @@ fn thumbnail(
 /// Thumbnails for the folder on screen.
 pub struct Thumbs {
     folder: PathBuf,
-    decoded: HashMap<PathBuf, Arc<Thumbnail>>,
+    /// Decoded thumbnails, with when each was last in the window.
+    decoded: HashMap<PathBuf, (Arc<Thumbnail>, u64)>,
     /// Files with no thumbnail, so they are not queued again.
     missing: std::collections::HashSet<PathBuf>,
+    /// Counts [`Self::show`] calls that moved the window.
+    tick: u64,
+    /// The files and the range on screen at the last [`Self::show`].
+    shown: Option<(usize, std::ops::Range<usize>)>,
+    /// Paths in the current window, which are not evicted for others.
+    window: std::collections::HashSet<PathBuf>,
     waker: Option<Arc<Waker>>,
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
@@ -733,10 +745,14 @@ impl Default for Thumbs {
             folder: PathBuf::new(),
             decoded: HashMap::new(),
             missing: std::collections::HashSet::default(),
+            tick: 0,
+            shown: None,
+            window: std::collections::HashSet::default(),
             waker: None,
             shared: Arc::new(Mutex::new(Shared {
+                queue: std::collections::VecDeque::new(),
                 done: Vec::new(),
-                finished: false,
+                running: false,
             })),
             cancel: Arc::new(AtomicBool::new(false)),
             cancel_waker: None,
@@ -751,6 +767,27 @@ impl Drop for Thumbs {
             waker.wake();
         }
     }
+}
+
+/// The order in which files around `shown` (indices into `count` files)
+/// get thumbnails: those on screen, then alternately the next below and
+/// the next above.
+fn window_order(count: usize, shown: std::ops::Range<usize>) -> impl Iterator<Item = usize> {
+    let (first, end) = (shown.start.min(count), shown.end.min(count));
+    let (mut below, mut above) = (end, first.min(end));
+    let around = std::iter::from_fn(move || {
+        let next = if below < count && (below - end <= first - above || above == 0) {
+            below += 1;
+            below - 1
+        } else if above > 0 {
+            above -= 1;
+            above
+        } else {
+            return None;
+        };
+        Some(next)
+    });
+    (first.min(end)..end).chain(around)
 }
 
 /// Whether a file might have a thumbnail: images, video, documents.
@@ -800,38 +837,89 @@ pub fn wanted(path: &Path) -> bool {
 }
 
 impl Thumbs {
-    /// Shows `folder`: thumbnails of other folders are dropped and work for
-    /// them stops. `files` are queued in the order given (the visible ones
-    /// first).
-    pub fn show(&mut self, folder: &Path, files: impl Iterator<Item = PathBuf>) {
+    /// Shows `folder`, whose files (in the order shown) are `files`, with
+    /// `shown` of them on screen. Thumbnails of other folders are dropped
+    /// and work for them stops. `changed` says the files are new or
+    /// reordered; otherwise nothing is done unless `shown` moved.
+    pub fn show<T>(
+        &mut self,
+        folder: &Path,
+        files: &[T],
+        path_of: impl Fn(&T) -> &Path,
+        shown: std::ops::Range<usize>,
+        changed: bool,
+    ) {
         if self.folder != folder {
             let mut fresh = Self::default();
             fresh.folder = folder.to_path_buf();
             *self = fresh;
         }
-        let queue: Vec<PathBuf> = files
-            .filter(|path| wanted(path))
-            .filter(|path| !self.decoded.contains_key(path) && !self.missing.contains(path))
-            .take(MAX_QUEUE)
-            .collect();
-        if queue.is_empty() || self.waker.is_some() {
+        let key = (files.len(), shown.clone());
+        if !changed && self.shown.as_ref() == Some(&key) {
             return;
         }
+        self.shown = Some(key);
+        self.tick += 1;
+        // The window: up to MAX_DECODED files that can have a thumbnail,
+        // nearest the screen first.
+        let mut window = Vec::new();
+        for index in window_order(files.len(), shown) {
+            let path = path_of(&files[index]);
+            if !wanted(path) {
+                continue;
+            }
+            window.push(path);
+            if window.len() == MAX_DECODED {
+                break;
+            }
+        }
+        self.window.clear();
+        let mut queue = std::collections::VecDeque::new();
+        for path in window {
+            if let Some((_, seen)) = self.decoded.get_mut(path) {
+                *seen = self.tick;
+            } else if !self.missing.contains(path) {
+                queue.push_back(path.to_path_buf());
+            }
+            self.window.insert(path.to_path_buf());
+        }
+        let start = match self.shared.lock() {
+            Ok(mut shared) => {
+                shared.queue = queue;
+                let start = !shared.running && !shared.queue.is_empty();
+                shared.running |= start;
+                start
+            }
+            Err(_) => false,
+        };
+        if start {
+            self.start_worker();
+        }
+    }
+
+    /// Starts the thread that takes from the queue until it is empty.
+    fn start_worker(&mut self) {
+        let not_running = || {
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.running = false;
+            }
+        };
         let Some(cache) = cache_home() else {
-            return;
+            return not_running();
         };
-        let Ok(waker) = Waker::new().map(Arc::new) else {
-            return;
-        };
-        let cancel_waker = Waker::new().ok().map(Arc::new);
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.finished = false;
+        if self.waker.is_none() {
+            self.waker = Waker::new().map(Arc::new).ok();
         }
-        let (shared, cancel, waker_bg, cancel_waker_bg) = (
+        if self.cancel_waker.is_none() {
+            self.cancel_waker = Waker::new().ok().map(Arc::new);
+        }
+        let Some(waker) = self.waker.clone() else {
+            return not_running();
+        };
+        let (shared, cancel, cancel_waker) = (
             Arc::clone(&self.shared),
             Arc::clone(&self.cancel),
-            Arc::clone(&waker),
-            cancel_waker.clone(),
+            self.cancel_waker.clone(),
         );
         let spawned = std::thread::Builder::new()
             .name("lattice-thumbs".into())
@@ -840,33 +928,37 @@ impl Thumbs {
                     .unwrap_or_else(std::env::temp_dir)
                     .join(format!("crystal/thumbnailer-{}", std::process::id()));
                 let mut external = External::load(work);
-                for path in queue {
-                    if cancel.load(Ordering::Relaxed) {
+                loop {
+                    let next = shared.lock().ok().and_then(|mut shared| {
+                        let next = shared.queue.pop_front();
+                        if next.is_none() || cancel.load(Ordering::Relaxed) {
+                            shared.running = false;
+                            return None;
+                        }
+                        next
+                    });
+                    let Some(path) = next else {
                         break;
-                    }
+                    };
                     let thumb = thumbnail(
                         &path,
                         &cache,
                         &mut external,
                         &cancel,
-                        cancel_waker_bg.as_deref(),
+                        cancel_waker.as_deref(),
                     );
                     if let Ok(mut shared) = shared.lock() {
                         shared.done.push((path, thumb));
                     }
-                    waker_bg.wake();
+                    waker.wake();
                 }
-                if let Ok(mut shared) = shared.lock() {
-                    shared.finished = true;
-                }
-                waker_bg.wake();
             });
-        if spawned.is_ok() {
-            self.waker = Some(waker);
-            self.cancel_waker = cancel_waker;
+        if spawned.is_err() {
+            not_running();
         }
     }
 
+    /// The worker's waker, once a worker has run in this folder.
     pub(crate) fn as_fd(&self) -> Option<BorrowedFd<'_>> {
         self.waker.as_ref().map(|waker| waker.as_fd())
     }
@@ -876,27 +968,16 @@ impl Thumbs {
         if let Some(waker) = &self.waker {
             let _ = waker.drain();
         }
-        let (done, finished) = self
+        let done = self
             .shared
             .lock()
-            .map(|mut shared| {
-                (
-                    std::mem::take(&mut shared.done),
-                    std::mem::take(&mut shared.finished),
-                )
-            })
-            .unwrap_or_else(|_| (Vec::new(), true));
-        if finished {
-            self.waker = None;
-        }
+            .map(|mut shared| std::mem::take(&mut shared.done))
+            .unwrap_or_default();
         let mut changed = false;
         for (path, thumb) in done {
             match thumb {
-                Some(thumb) if self.decoded.len() < MAX_DECODED => {
-                    self.decoded.insert(path, thumb);
-                    changed = true;
-                }
-                _ => {
+                Some(thumb) => changed |= self.keep(path, thumb),
+                None => {
                     self.missing.insert(path);
                 }
             }
@@ -904,14 +985,95 @@ impl Thumbs {
         changed
     }
 
+    /// Keeps a decoded thumbnail, making room by dropping the one seen
+    /// longest ago outside the window. One that finished after the window
+    /// moved past it is kept only while there is room.
+    fn keep(&mut self, path: PathBuf, thumb: Arc<Thumbnail>) -> bool {
+        let in_window = self.window.contains(&path);
+        if self.decoded.len() >= MAX_DECODED {
+            let oldest = self
+                .decoded
+                .iter()
+                .filter(|(path, _)| !self.window.contains(*path))
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(path, _)| path.clone());
+            match oldest {
+                Some(oldest) if in_window => {
+                    self.decoded.remove(&oldest);
+                }
+                _ => return false,
+            }
+        }
+        let seen = if in_window { self.tick } else { 0 };
+        self.decoded.insert(path, (thumb, seen));
+        in_window
+    }
+
     pub(crate) fn get(&self, path: &Path) -> Option<&Arc<Thumbnail>> {
-        self.decoded.get(path)
+        self.decoded.get(path).map(|(thumb, _)| thumb)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_starts_on_screen_and_alternates_around_it() {
+        let order: Vec<usize> = window_order(10, 4..6).collect();
+        assert_eq!(order, [4, 5, 6, 3, 7, 2, 8, 1, 9, 0]);
+        assert_eq!(window_order(3, 0..2).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(window_order(3, 5..9).collect::<Vec<_>>(), [2, 1, 0]);
+        assert_eq!(window_order(0, 0..4).count(), 0);
+    }
+
+    #[test]
+    fn scrolling_keeps_the_window_decoded_and_evicts_the_oldest() {
+        let image = crystal_renderer::ArgbImage {
+            width: 1,
+            height: 1,
+            pixels: vec![0xff00_0000],
+        };
+        let thumb = Arc::new(Thumbnail::from_image(&image, 1, 1));
+        let files: Vec<PathBuf> = (0..1000)
+            .map(|i| PathBuf::from(format!("/none/f{i}.png")))
+            .collect();
+        let mut thumbs = Thumbs::default();
+        thumbs.folder = PathBuf::from("/none");
+        // A worker counted as running keeps the queue for the test to read.
+        thumbs.shared.lock().unwrap().running = true;
+        let show = |thumbs: &mut Thumbs, shown: std::ops::Range<usize>| {
+            thumbs.show(Path::new("/none"), &files, PathBuf::as_path, shown, false);
+            let queue: Vec<PathBuf> = thumbs.shared.lock().unwrap().queue.drain(..).collect();
+            queue
+        };
+        let queue = show(&mut thumbs, 0..20);
+        assert_eq!(queue.len(), MAX_DECODED);
+        assert_eq!(queue[0], files[0]);
+        for path in queue {
+            assert!(thumbs.keep(path, Arc::clone(&thumb)));
+        }
+        assert_eq!(thumbs.decoded.len(), MAX_DECODED);
+        // Far down: the new window is queued, and each arrival replaces
+        // one of the files seen longest ago.
+        let queue = show(&mut thumbs, 500..520);
+        assert_eq!(queue[0], files[500]);
+        for path in queue {
+            assert!(thumbs.keep(path, Arc::clone(&thumb)));
+        }
+        assert_eq!(thumbs.decoded.len(), MAX_DECODED);
+        assert!(thumbs.get(&files[510]).is_some());
+        assert!(thumbs.get(&files[5]).is_none());
+        // A late arrival for a file scrolled past takes no window slot.
+        assert!(!thumbs.keep(files[3].clone(), Arc::clone(&thumb)));
+        assert!(thumbs.get(&files[3]).is_none());
+        // Back near the top: only what was evicted is queued again.
+        let queue = show(&mut thumbs, 0..20);
+        assert!(queue.contains(&files[0]));
+        assert!(!queue.contains(&files[500]));
+        // An unchanged screen queues nothing new.
+        assert!(show(&mut thumbs, 0..20).is_empty());
+    }
 
     #[test]
     fn md5_matches_rfc_1321() {
