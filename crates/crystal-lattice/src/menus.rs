@@ -27,7 +27,7 @@ impl Lattice {
         let shortcut = matches!(target, Target::Shortcut(_));
         match target {
             Target::Item(path) => {
-                let directory = super::files::is_directory(&path);
+                let directory = super::listing::is_directory(&path);
                 let properties = row(
                     "Properties",
                     I::CircleInfo,

@@ -227,6 +227,12 @@ enum ServerPrompt {
         field: TextField,
         error: Option<String>,
     },
+    /// A new SFTP server's key fingerprints, to trust or not.
+    Trust {
+        job: volumes::Job,
+        host: String,
+        fingerprints: Vec<String>,
+    },
 }
 
 /// A prompt's field has the keyboard as soon as it shows (its caret, and
@@ -237,9 +243,10 @@ fn focused(field: TextField) -> TextField {
 }
 
 impl ServerPrompt {
-    fn field(&self) -> &TextField {
+    fn field(&self) -> Option<&TextField> {
         match self {
-            Self::Connect { field, .. } | Self::Password { field, .. } => field,
+            Self::Connect { field, .. } | Self::Password { field, .. } => Some(field),
+            Self::Trust { .. } => None,
         }
     }
 }
@@ -421,11 +428,9 @@ impl Lattice {
     /// waiting [`listing::WAIT`] for it; a slower one arrives through
     /// [`LIST_SOURCE`] while the window goes on.
     fn list(&mut self, watch: bool) -> io::Result<()> {
-        // User directories live in home: re-read them when it changes, so a
-        // new ~/Music shows up in Places.
-        if self.path() == self.home {
-            self.user_dirs = userdirs::load(&self.home);
-        }
+        // User directories live in home: the helper re-reads them when it
+        // lists home, so a new ~/Music shows up in Places.
+        let user_dirs = self.path() == self.home;
         // The desktop's folder is local, and watched another way.
         let watch = watch && self.desktop.is_none();
         if watch {
@@ -443,6 +448,7 @@ impl Lattice {
             self.show_hidden || self.in_trash(),
             trashes,
             watch,
+            user_dirs,
         )?;
         match pending.wait(listing::WAIT) {
             Some(listed) => {
@@ -479,6 +485,9 @@ impl Lattice {
 
     fn apply_listing(&mut self, listed: listing::Listed) {
         self.entries = listed.entries;
+        if let Some(user_dirs) = listed.user_dirs {
+            self.user_dirs = user_dirs;
+        }
         if listed.watch.is_some() {
             self.watch = listed.watch;
         }
@@ -584,7 +593,7 @@ impl Lattice {
             Command::new(program)
         };
         if program == "crystal-onyx" {
-            if files::is_directory(path) {
+            if listing::is_directory(path) {
                 command.current_dir(path);
             } else {
                 let path = path.to_str().ok_or(io::ErrorKind::InvalidData)?;
@@ -705,7 +714,8 @@ impl Lattice {
         files::validate_filename(&edit.text)?;
         let destination = path.with_file_name(&edit.text);
         if &destination != path {
-            fs::rename_noreplace(path, &destination)?;
+            let (from, to) = (path.clone(), destination.clone());
+            listing::within(path, move || fs::rename_noreplace(&from, &to))?;
             self.rename = None;
             self.selected = Some(destination);
             self.reload()?;
@@ -773,8 +783,15 @@ impl Lattice {
                 return;
             }
         };
-        if let Some(volumes) = &mut self.volumes {
-            volumes.start(job);
+        self.start_volume_job(job);
+    }
+
+    fn start_volume_job(&mut self, job: volumes::Job) {
+        if let Some(volumes) = &mut self.volumes
+            && !volumes.start(job)
+        {
+            self.notice = None;
+            self.status = Some("Wait for the drive and server work under way to finish".into());
         }
     }
 
@@ -812,6 +829,7 @@ impl Lattice {
                 volumes::Job::Connect {
                     address: text,
                     password: Default::default(),
+                    host_keys: None,
                 }
             }
             // Straight from the masked field into a zeroing string.
@@ -820,17 +838,19 @@ impl Lattice {
                     object,
                     password: field.take_secret(),
                 },
-                volumes::Job::Connect { address, .. } => volumes::Job::Connect {
+                volumes::Job::Connect {
+                    address, host_keys, ..
+                } => volumes::Job::Connect {
                     address,
                     password: field.take_secret(),
+                    host_keys,
                 },
                 other => other,
             },
+            ServerPrompt::Trust { job, .. } => job,
         };
         self.notice = Some("Connecting…".into());
-        if let Some(volumes) = &mut self.volumes {
-            volumes.start(job);
-        }
+        self.start_volume_job(job);
     }
 
     fn volume_done(&mut self, result: volumes::JobResult) {
@@ -852,6 +872,17 @@ impl Lattice {
                     title,
                     field: focused(TextField::password()),
                     error,
+                });
+            }
+            volumes::JobResult::TrustHost {
+                job,
+                host,
+                fingerprints,
+            } => {
+                self.server = Some(ServerPrompt::Trust {
+                    job,
+                    host,
+                    fingerprints,
                 });
             }
             volumes::JobResult::Failed(message) => self.status = Some(message),
@@ -1009,7 +1040,7 @@ impl Lattice {
 
     /// Shows what a finished batch changed.
     fn after_ops(&mut self, arrivals: Option<Arrivals>, created: Option<PathBuf>) {
-        if self.desktop.is_none() || files::is_directory(self.path()) {
+        if self.desktop.is_none() || listing::is_directory(self.path()) {
             let _ = self.reload();
         }
         if let Some(created) = created
@@ -1159,8 +1190,8 @@ impl Lattice {
         match msg {
             Msg::Volume(action) => self.volume(action),
             Msg::PromptPointer(event) => {
-                if let Some(prompt) = &self.server {
-                    prompt.field().pointer(event, cx.modifiers().shift);
+                if let Some(field) = self.server.as_ref().and_then(ServerPrompt::field) {
+                    field.pointer(event, cx.modifiers().shift);
                 }
             }
             Msg::PromptConfirm => self.confirm_server(),
@@ -1232,7 +1263,7 @@ impl Lattice {
                 return Ok(Redraw::None);
             }
             Msg::New(kind) if !self.in_trash() => {
-                if self.desktop.is_some() && !files::is_directory(self.path()) {
+                if self.desktop.is_some() && !listing::is_directory(self.path()) {
                     fs::create_dir_all(self.path())?;
                     self.arm_watch();
                 }
@@ -1241,16 +1272,20 @@ impl Lattice {
                     NewItem::Folder => "New folder",
                     NewItem::TextFile => "New text file.txt",
                 };
-                let path = unique_destination(self.path(), name.as_ref());
-                match kind {
-                    NewItem::Folder => fs::create_dir(&path)?,
-                    NewItem::TextFile => {
-                        fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&path)?;
+                let folder = self.path().to_path_buf();
+                let path = listing::within(self.path(), move || {
+                    let path = unique_destination(&folder, name.as_ref());
+                    match kind {
+                        NewItem::Folder => fs::create_dir(&path)?,
+                        NewItem::TextFile => {
+                            fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&path)?;
+                        }
                     }
-                }
+                    Ok(path)
+                })?;
                 self.collapsed[usize::from(!is_folder)] = false;
                 self.reload()?;
                 self.begin_rename(path)?;
@@ -1280,7 +1315,7 @@ impl Lattice {
                 config.set_show_hidden_files(next);
                 self.config.save(config).map_err(io::Error::other)?;
                 self.show_hidden = next;
-                if self.desktop.is_none() || files::is_directory(self.path()) {
+                if self.desktop.is_none() || listing::is_directory(self.path()) {
                     self.reload()?;
                 }
             }
@@ -1428,7 +1463,7 @@ impl Lattice {
                     skipped,
                     extracted,
                 });
-                if self.desktop.is_none() || files::is_directory(self.path()) {
+                if self.desktop.is_none() || listing::is_directory(self.path()) {
                     let _ = self.reload();
                 }
                 if destination.parent() == Some(self.path()) {
@@ -1464,7 +1499,7 @@ impl Lattice {
         let show_hidden = self.config.current().show_hidden_files();
         if self.show_hidden != show_hidden {
             self.show_hidden = show_hidden;
-            if self.desktop.is_none() || files::is_directory(self.path()) {
+            if self.desktop.is_none() || listing::is_directory(self.path()) {
                 let _ = self.reload();
             }
         }
@@ -1484,7 +1519,7 @@ impl Lattice {
             }
         }
         if self.desktop.is_some() {
-            let exists = files::is_directory(self.path());
+            let exists = listing::is_directory(self.path());
             if self.watching_parent == exists {
                 self.arm_watch();
             }
@@ -1506,7 +1541,10 @@ impl Lattice {
             return Some(match key.key {
                 Key::Escape => self.update(Msg::PromptCancel, cx),
                 Key::Enter => self.update(Msg::PromptConfirm, cx),
-                _ => prompt.field().key(key, cx).redraw(),
+                _ => match prompt.field() {
+                    Some(field) => field.key(key, cx).redraw(),
+                    None => Redraw::None,
+                },
             });
         }
         if let Some(menu) = &mut self.menu {
@@ -2516,7 +2554,7 @@ mod tests {
         fs::write(app.home.join("late.txt"), b"").unwrap();
         // As if the wait ran out: the listing is left pending.
         app.entries.clear();
-        app.listing = Some(listing::start(app.home.clone(), false, None, true).unwrap());
+        app.listing = Some(listing::start(app.home.clone(), false, None, true, true).unwrap());
         let pending = app.listing.as_ref().unwrap();
         let mut fds = [crystal_sys::poll::PollFd::readable(pending.as_fd())];
         crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::from_secs(10))).unwrap();

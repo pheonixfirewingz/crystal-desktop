@@ -381,13 +381,25 @@ impl Lattice {
                 I::Lock,
                 "Continue",
             ),
+            ServerPrompt::Trust {
+                host, fingerprints, ..
+            } => (
+                "Trust this server?".to_owned(),
+                format!(
+                    "This computer has not connected to {host} before. Trust it only if its \
+                     key fingerprints match the ones its owner gives you: {}",
+                    fingerprints.join(", ")
+                ),
+                I::Server,
+                "Trust",
+            ),
         };
         Some(
             Prompt {
                 title,
                 message: Some(message),
                 icon: Some(icon),
-                field: Some(prompt.field().node_with(Msg::PromptPointer)),
+                field: prompt.field().map(|f| f.node_with(Msg::PromptPointer)),
                 confirm: Some((confirm.into(), Msg::PromptConfirm)),
                 cancel: ("Cancel".into(), Msg::PromptCancel),
                 inside: Msg::Inside,
