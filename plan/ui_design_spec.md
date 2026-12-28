@@ -488,6 +488,9 @@ block it.
   selection and Enter runs it. The body keeps the height of the idle
   layout and the results scroll inside it, so typing never resizes Start
   (a resize would reallocate the surface's buffers on every keystroke).
+- **Launching:** an app runs its desktop entry's `Exec` line, quoted as
+  GLib does: single quotes are accepted as well as the spec's double
+  quotes, because real desktop files use them.
 - **Pinned:** a 6-column grid of 44px tiles with labels.
 - **Recent:** a 2-column list of recently opened files, each with a 32px
   type icon, the file name, and its folder.
@@ -1417,15 +1420,24 @@ Only the DRM backend does any of this.
 ### Wayland protocols
 
 Clients draw into `wl_shm` buffers or, with Vulkan, `zwp_linux_dmabuf_v1`
-buffers. Configures must be acknowledged, positioners are validated, and
-frame callbacks fire only after Crystal presents. An app that stops
+buffers. Positioners are validated, and frame callbacks fire only after
+Crystal presents. An app that stops
 reading for a while keeps its connection: up to 1 MiB of events waits for
 it, with pointer motion reduced to the latest position. Only an app that
 falls further behind is disconnected. A protocol error is sent as
 `wl_display.error` before the connection closes: on the object, with the
 code from its interface's error enum, or on `wl_display` as
-`invalid_method`, naming the object, when no code fits. Requests newer
-than the bound version are refused.
+`invalid_method`, naming the object, when no code fits. `wl_surface`
+refuses requests newer than the bound version.
+
+Some checks are lenient on purpose, because real clients break under the
+strict rule: `ack_configure` serials are not matched, a buffer may be
+attached before the first configure, destroying an object with live
+children does not raise `defunct_*`, popups are configured at `get_popup`,
+toplevel icons accept ARGB, syncobj buffers may be committed without
+points, a failed acquire-fence export is ignored, and the dma-buf `create`
+path is accepted alongside `create_immed`. Other interfaces accept
+requests above the bound version.
 
 **Surfaces and windows**
 

@@ -28,10 +28,22 @@ items are removed; history lives in git.
   - Per-output workspaces, tiling bounds, and taskbar placement. Windows move
     back to their monitor when it returns.
   - Lid-closed docked mode (no suspend while an external monitor is attached).
+  - Pick a free CRTC per output: `crtc_for` does not yet avoid one another
+    output already uses.
 - [ ] **Gaming & multi-GPU**
   - Variable refresh rate (VRR / FreeSync / G-Sync) per output.
   - Hybrid GPU (PRIME / Optimus): import buffers from the second GPU and
     launch apps on it ("Launch using dedicated GPU" in Start).
+
+---
+
+## Compositor
+
+- [ ] **One poll set for clients (`crates/crystal-comp/src/inner/`)**
+  - Every inner Wayland client, sandboxed ones included, is served on its
+    own thread. Serve them all from the compositor's poll set, as
+    `CLAUDE.md` asks ("One poll set, not a thread per object").
+    Security-context listeners are already in the accept loop and capped.
 
 ---
 
