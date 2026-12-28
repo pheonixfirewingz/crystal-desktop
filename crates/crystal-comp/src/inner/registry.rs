@@ -19,8 +19,8 @@ use super::{
     GLOBAL_VIEWPORTER, GLOBAL_VIRTUAL_KEYBOARD, GLOBAL_WM_DIALOG, GLOBAL_XDG_ACTIVATION,
     GLOBAL_XDG_OUTPUT, GLOBAL_XDG_SESSION_MANAGER, GLOBAL_XDG_WM_BASE, GlobalOffer,
     LINUX_DMABUF_VERSION, Object, OutputState, TOPLEVEL_ICON_PIXELS, announce_globals,
-    capture_wire, color_management, ensure_new_id, input_method, object_interface, protocol,
-    protocol_error, read_new_id, send_output, with_a11y,
+    capture_wire, color_management, ensure_new_id, error, input_method, object_error,
+    object_interface, protocol, protocol_error, read_new_id, send_output, with_a11y,
 };
 use crate::a11y;
 use crate::sync::Locked;
@@ -329,7 +329,18 @@ pub(super) fn dispatch(
                 {
                     Object::LinuxDmabuf { version }
                 }
-                _ => return Err(protocol_error("invalid registry bind")),
+                // No such global at that version: wl_display.invalid_object,
+                // as libwayland reports it.
+                _ => {
+                    return Err(object_error(
+                        1,
+                        error::DISPLAY_INVALID_OBJECT,
+                        &format!(
+                            "wl_registry@{}: invalid global {interface} ({name}) version {version}",
+                            message.sender_id
+                        ),
+                    ));
+                }
             };
             objects.insert(id, bound);
             if let Some(object) = objects.get(&id) {

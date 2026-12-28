@@ -51,6 +51,7 @@ pub(super) fn dispatch(
                     id,
                     Object::ToplevelDrag {
                         source,
+                        manager: message.sender_id,
                         attached: None,
                     },
                 );
@@ -61,7 +62,9 @@ pub(super) fn dispatch(
                 ));
             }
         },
-        Object::ToplevelDrag { source, attached } => {
+        Object::ToplevelDrag {
+            source, attached, ..
+        } => {
             let source = *source;
             let previous = *attached;
             match message.opcode {

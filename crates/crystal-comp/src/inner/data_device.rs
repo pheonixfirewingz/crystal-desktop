@@ -6,7 +6,8 @@ use super::{
     ClientContext, ClipboardCapture, ClipboardEvent, ClipboardHub, DataSourceUse, DragDescriptor,
     DraggedToplevel, Object, PASSWORD_MANAGER_HINT, SECRET_CLIPBOARD_LIFETIME, SelectionDescriptor,
     SurfaceKind, SurfaceRole, cancel_drag, ctrl_held, dnd_action, ensure_new_id, error,
-    may_set_selection, protocol_error, protocol_error_code, read_new_id, spawn_clipboard_capture,
+    may_set_selection, object_error, protocol_error, protocol_error_code, read_new_id,
+    spawn_clipboard_capture,
 };
 use crate::sync::Locked;
 use crystal_wayland::{Arguments, Connection, Message, Reader};
@@ -230,6 +231,7 @@ pub(super) fn dispatch(
                         Object::ToplevelDrag {
                             source: dragged,
                             attached: Some((toplevel, x, y)),
+                            ..
                         } if source != 0 && *dragged == source => Some((*toplevel, (*x, *y))),
                         _ => None,
                     })
@@ -273,10 +275,28 @@ pub(super) fn dispatch(
                 let (selection, capture_mime, previous_usage) = if source == 0 {
                     (None, None, DataSourceUse::Unused)
                 } else {
-                    if objects.values().any(|object| {
-                        matches!(object, Object::ToplevelDrag { source: dragged, .. } if *dragged == source)
+                    // xdg_toplevel_drag_manager_v1: a drag's source used as
+                    // a selection raises invalid_source on the manager.
+                    if let Some(manager) = objects.values().find_map(|object| match object {
+                        Object::ToplevelDrag {
+                            source: dragged,
+                            manager,
+                            ..
+                        } if *dragged == source => Some(*manager),
+                        _ => None,
                     }) {
-                        return Err(protocol_error("toplevel drag source used as a selection"));
+                        let text = "toplevel drag source used as a selection";
+                        return Err(
+                            if matches!(objects.get(&manager), Some(Object::ToplevelDragManager)) {
+                                object_error(
+                                    manager,
+                                    error::TOPLEVEL_DRAG_MANAGER_INVALID_SOURCE,
+                                    text,
+                                )
+                            } else {
+                                protocol_error(text)
+                            },
+                        );
                     }
                     let Some(Object::DataSource {
                         mime_types, usage, ..

@@ -4446,6 +4446,9 @@ enum Object {
     ToplevelDragManager,
     ToplevelDrag {
         source: u32,
+        /// The xdg_toplevel_drag_manager_v1 it came from: a misused source
+        /// raises `invalid_source` there.
+        manager: u32,
         /// The attached xdg_toplevel and its offset from the pointer.
         attached: Option<(u32, i32, i32)>,
     },
