@@ -15,6 +15,7 @@ mod calendar;
 mod clipboard;
 mod crash;
 mod geo_agent;
+mod levels;
 mod location;
 mod media;
 mod menu;
@@ -169,7 +170,12 @@ const SOURCE_CRASH: u32 = 14;
 const SOURCE_CRASH_REPORT: u32 = 15;
 const SOURCE_MEDIA: u32 = 16;
 const SOURCE_TODAY: u32 = 17;
+/// The portal file chooser's folder or preview reader finished.
+const SOURCE_PORTAL_DIALOG: u32 = 18;
 const SOURCE_CHILD: u32 = 100;
+/// The shell's own notice that a wallpaper could not be shown. D-Bus ids
+/// count up from 1 and portal ids start at 0x8000_0000.
+const WALLPAPER_NOTICE_ID: u32 = 0x7fff_ff00;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 /// Kept at 12 so the shell's fixed sources (17) plus watched children stay
 /// within `MAX_FDS - 3 = 29`.
@@ -522,6 +528,8 @@ pub struct Shell {
     deterministic: bool,
     system_session: bool,
     pub apps: Vec<AppEntry>,
+    /// Installed apps left out of `apps` (past `apps::MAX_APPS`).
+    pub apps_omitted: usize,
     pub windows: Vec<Window>,
     /// `crystal_shell_v1.a11y_reading` kinds: bit 0 screen reader, bit 1
     /// agent. Nonzero while a consumer reads windows; the taskbar shows the
@@ -554,6 +562,8 @@ pub struct Shell {
     pub status: Status,
     /// NetworkManager, BlueZ, and logind on the system bus.
     radios: Option<radios::Radios>,
+    /// Applies volume, mute and brightness off the UI thread.
+    levels: levels::Levels,
     /// GeoClue lookups for the automatic time zone and Night Light.
     locator: location::Locator,
     /// Third-party system tray apps (`org.kde.StatusNotifierWatcher`) on the session bus.
@@ -873,13 +883,7 @@ impl Shell {
     }
 
     fn set_brightness(&mut self, percent: u8) {
-        let result = match &mut self.radios {
-            Some(radios) => radios.set_brightness(percent),
-            None => status::set_brightness(percent),
-        };
-        if let Err(error) = result {
-            eprintln!("crystal-shell: cannot set brightness: {error}");
-        }
+        self.levels.send(levels::Change::Brightness(percent));
     }
 
     /// Applies volume and brightness that another program (Refract) wrote
@@ -890,9 +894,8 @@ impl Shell {
         let quick = *self.quick();
         if quick.volume != self.applied_quick.volume
             && let Some(sink) = self.status.sink.clone()
-            && let Err(error) = crystal_ui::pulse::set_volume(&sink, u32::from(quick.volume))
         {
-            eprintln!("crystal-shell: failed to change volume: {error}");
+            self.levels.send(levels::Change::Volume(sink, quick.volume));
         }
         if quick.brightness != self.applied_quick.brightness
             && self.status.brightness != Some(quick.brightness)
@@ -1106,10 +1109,34 @@ impl Shell {
         if self.wallpaper_applied.as_ref() == Some(&wanted) {
             return;
         }
-        let pixels = wallpaper::pixels(phys_w, phys_h, &wanted.0);
+        let (pixels, error) = wallpaper::load(phys_w, phys_h, &wanted.0);
         cx.resize_surface(WALLPAPER, logical_w, logical_h);
         cx.commit_buffer(WALLPAPER, phys_w, phys_h, false, pixels);
+        // Said once per picture, not on every resize.
+        let new_picture = self
+            .wallpaper_applied
+            .as_ref()
+            .is_none_or(|(applied, _)| *applied != wanted.0);
         self.wallpaper_applied = Some(wanted);
+        if let Some(error) = error
+            && new_picture
+            && !self.deterministic
+        {
+            let incoming = crystal_ui::dbus::IncomingNotification {
+                id: WALLPAPER_NOTICE_ID,
+                app: "Wallpaper".into(),
+                desktop_entry: "crystal.refract".into(),
+                summary: "Wallpaper not shown".into(),
+                body: error,
+                ..Default::default()
+            };
+            self.apply_notification_events(
+                [crystal_ui::dbus::NotificationEvent::Show(Box::new(
+                    incoming,
+                ))],
+                cx,
+            );
+        }
     }
 
     /// Where a popover's surface goes, `away` (0–1) of the way through its
@@ -1214,7 +1241,9 @@ impl Shell {
             }
             if open && which == Panel::Start {
                 if !self.deterministic {
-                    self.apps = apps::discover_apps();
+                    let discovery = apps::discover();
+                    self.apps = discovery.apps;
+                    self.apps_omitted = discovery.omitted;
                 }
                 let mode = search::Mode::from_config(self.config.current());
                 if !self.deterministic {
@@ -1566,15 +1595,12 @@ impl Shell {
             _ => (osd::step(current, false, 0), sink.muted),
         };
         if !self.deterministic {
-            if level != current
-                && let Err(error) = crystal_ui::pulse::set_volume(&sink, u32::from(level))
-            {
-                eprintln!("crystal-shell: failed to change volume: {error}");
+            if level != current {
+                self.levels
+                    .send(levels::Change::Volume(sink.clone(), level));
             }
-            if muted != sink.muted
-                && let Err(error) = crystal_ui::pulse::set_muted(&sink, muted)
-            {
-                eprintln!("crystal-shell: failed to change mute: {error}");
+            if muted != sink.muted {
+                self.levels.send(levels::Change::Muted(sink.clone(), muted));
             }
             if !muted && key != osd::KEY_MUTE {
                 self.play_volume_feedback();
@@ -3169,8 +3195,9 @@ impl Shell {
         if self.deterministic {
             return;
         }
-        let fresh = apps::discover_apps();
-        self.apply_apps(fresh, cx);
+        let fresh = apps::discover();
+        self.apps_omitted = fresh.omitted;
+        self.apply_apps(fresh.apps, cx);
     }
 
     /// Installs the app list `fresh` and reloads the logos that went stale: a
@@ -4297,10 +4324,12 @@ impl App for Shell {
                 let percent = (min + fraction * (100.0 - min)).round() as u8;
                 if self.dragging_brightness != Some(percent) {
                     self.dragging_brightness = Some(percent);
-                    self.set_brightness(percent);
+                    self.levels
+                        .preview(levels::Change::Brightness(percent), Instant::now());
                 }
             }
             Msg::BrightnessDone => {
+                self.levels.release();
                 if let Some(percent) = self.dragging_brightness.take() {
                     self.status.refresh_backlight();
                     self.save_quick(|quick| quick.brightness = percent);
@@ -4310,14 +4339,14 @@ impl App for Shell {
                 let percent = (fraction * 100.0).round() as u8;
                 if self.dragging_volume != Some(percent) {
                     self.dragging_volume = Some(percent);
-                    if let Some(sink) = self.status.sink.clone()
-                        && let Err(error) = crystal_ui::pulse::set_volume(&sink, u32::from(percent))
-                    {
-                        eprintln!("crystal-shell: failed to change volume: {error}");
+                    if let Some(sink) = self.status.sink.clone() {
+                        self.levels
+                            .preview(levels::Change::Volume(sink, percent), Instant::now());
                     }
                 }
             }
             Msg::VolumeDone => {
+                self.levels.release();
                 if let Some(percent) = self.dragging_volume.take() {
                     if self.pulse.is_none() {
                         self.status.refresh_sink();
@@ -4752,6 +4781,13 @@ impl App for Shell {
         if let Some(portal) = &self.portal {
             sources.push(Source::new(SOURCE_PORTAL, portal.fd()));
         }
+        if let Some(fd) = self
+            .portal_dialog
+            .as_ref()
+            .and_then(portal::PortalDialog::source)
+        {
+            sources.push(Source::new(SOURCE_PORTAL_DIALOG, fd));
+        }
         if let Some(fd) = self.radios.as_ref().and_then(|r| r.geo_agent.fd()) {
             sources.push(Source::new(SOURCE_GEO_AGENT, fd));
         }
@@ -4840,6 +4876,13 @@ impl App for Shell {
             }
             SOURCE_PORTAL => {
                 self.drain_portal(cx);
+                Redraw::None
+            }
+            SOURCE_PORTAL_DIALOG => {
+                if let Some(dialog) = &mut self.portal_dialog {
+                    let outcome = dialog.poll();
+                    self.apply_portal_dialog_outcome(outcome, cx);
+                }
                 Redraw::None
             }
             SOURCE_GEO_AGENT => {
@@ -5185,7 +5228,8 @@ fn main() -> Result<()> {
     // shell must never inherit it (it is taken close-on-exec).
     let stream = crystal_sys::net::take_inherited_stream(fd)?;
     let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
-    let apps = apps::discover_apps();
+    let discovery = apps::discover();
+    let apps = discovery.apps;
     // The first sample gives memory at once; CPU needs a second one.
     let mut first_usage = usage::Usage::default();
     first_usage.sample(&apps, deterministic);
@@ -5263,6 +5307,7 @@ fn main() -> Result<()> {
         deterministic,
         system_session: std::env::var_os("CRYSTAL_SYSTEM_SESSION").is_some(),
         apps,
+        apps_omitted: discovery.omitted,
         windows: Vec::new(),
         a11y_reading: 0,
         logos: HashMap::new(),
@@ -5302,6 +5347,7 @@ fn main() -> Result<()> {
         taskbar_slides: HashMap::new(),
         dragging_brightness: None,
         dragging_volume: None,
+        levels: levels::Levels::new(!deterministic),
         start_popover: Popover::new(START),
         quick_popover: Popover::new(QUICK),
         centre_popover: Popover::new(CENTRE),

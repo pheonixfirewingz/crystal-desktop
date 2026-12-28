@@ -257,7 +257,7 @@ Built in the order the apps need them:
 | Navigation | Sidebar, Toolbar (back/forward, title), Breadcrumb, Tabs (pills and attached) and the TabSet model, Drawer, PushStack (iOS list → detail) | Lattice, Refract |
 | Find | FindBar (query, `n / m` count, previous/next/close, optional replace row) | Beryl, Onyx |
 | Overlays | ContextMenu (strip + rows + flyouts), ActionSheet, Popover, Dialog (Properties), Tooltip, Toast/OSD | Lattice |
-| Choosers | FileChooser (Places, breadcrumb, filtered list, image preview), Thumbnail | Refract |
+| Choosers | FileChooser (Places, breadcrumb, filtered list, image preview; folders and previews read on worker threads, the host polls `FileChooser::source`), Thumbnail | Refract |
 | Feedback | Focus ring, scroll bars that auto-hide, pressed and hover states | all |
 
 ### Menus

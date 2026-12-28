@@ -6,9 +6,9 @@ use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection, Reader};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod protocol {
     pub use crystal_wayland::protocol::*;
@@ -330,7 +330,7 @@ struct DataOfferInfo {
 
 struct ActiveDragSource {
     id: u32,
-    payloads: Vec<(String, Vec<u8>)>,
+    payloads: Vec<(String, std::sync::Arc<[u8]>)>,
     icon_surface: Option<u32>,
     chosen_action: u32,
 }
@@ -475,7 +475,9 @@ pub struct WaylandRuntime {
     pointer_focus: Option<SurfaceId>,
     keyboard_focus: Option<SurfaceId>,
     data_device: bool,
-    data_sources: HashMap<u32, Vec<u8>>,
+    data_sources: HashMap<u32, std::sync::Arc<[u8]>>,
+    /// Clipboard and drag data still being written to pasting apps.
+    sends: crate::data_send::Sends,
     data_offers: HashMap<u32, DataOfferInfo>,
     selection_offer: Option<u32>,
     pending_paste: Option<PendingPaste>,
@@ -757,6 +759,7 @@ impl WaylandRuntime {
             keyboard_focus: None,
             data_device,
             data_sources: HashMap::new(),
+            sends: crate::data_send::Sends::default(),
             data_offers: HashMap::new(),
             selection_offer: None,
             pending_paste: None,
@@ -1691,8 +1694,10 @@ impl WaylandRuntime {
 
     /// Blocks in `crystal_sys::poll::wait` until the Wayland socket is readable,
     /// a pending paste has data, one of `extra` is ready, or `timeout` elapses.
+    /// Clipboard and drag data that did not fit the paster's pipe is
+    /// written here as it drains, and ends at its deadline.
     pub fn wait(
-        &self,
+        &mut self,
         extra: &[crate::Source<'_>],
         timeout: Option<Duration>,
     ) -> io::Result<WaitResult> {
@@ -1704,7 +1709,7 @@ impl WaylandRuntime {
                 extra_ready_mask: 0,
             });
         }
-        let max_extra = crystal_sys::poll::MAX_FDS.saturating_sub(3);
+        let max_extra = crystal_sys::poll::MAX_FDS.saturating_sub(3 + crate::data_send::MAX_SENDS);
         let extra = if extra.len() > max_extra {
             &extra[..max_extra]
         } else {
@@ -1734,15 +1739,30 @@ impl WaylandRuntime {
                 PollFd::readable(source.fd)
             });
         }
+        let sends_start = fds.len();
+        fds.extend(self.sends.fds().map(PollFd::writable));
+        let send_deadline = self.sends.deadline();
+        let timeout = match send_deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                Some(timeout.map_or(left, |timeout| timeout.min(left)))
+            }
+            None => timeout,
+        };
         let ready = crystal_sys::poll::wait(&mut fds, timeout)?;
+        let sends_ready: Vec<bool> = fds[sends_start..].iter().map(PollFd::is_ready).collect();
         let wayland_ready = fds[0].is_ready()
             || paste_idx.is_some_and(|idx| fds[idx].is_ready())
             || drop_idx.is_some_and(|idx| fds[idx].is_ready());
         let mut mask = 0u32;
-        for (i, pfd) in fds[extra_start..].iter().enumerate() {
+        for (i, pfd) in fds[extra_start..sends_start].iter().enumerate() {
             if pfd.is_ready() && i < 32 {
                 mask |= 1u32 << i;
             }
+        }
+        drop(fds);
+        if send_deadline.is_some() {
+            self.sends.advance(&sends_ready, Instant::now());
         }
         Ok(WaitResult {
             wayland_ready,
@@ -1777,7 +1797,7 @@ impl WaylandRuntime {
             1,
             Arguments::new().object(source).uint(self.last_serial),
         )?;
-        self.data_sources.insert(source, bytes);
+        self.data_sources.insert(source, bytes.into());
         Ok(true)
     }
 
@@ -1947,7 +1967,10 @@ impl WaylandRuntime {
         }
         self.active_drag_source = Some(ActiveDragSource {
             id: source,
-            payloads,
+            payloads: payloads
+                .into_iter()
+                .map(|(mime, bytes)| (mime, bytes.into()))
+                .collect(),
             icon_surface,
             chosen_action: 0,
         });
@@ -2487,11 +2510,8 @@ impl WaylandRuntime {
                             && let Some((_, bytes)) =
                                 src.payloads.iter().find(|(m, _)| m == &mime_type)
                         {
-                            let bytes = bytes.clone();
-                            std::thread::spawn(move || {
-                                let mut destination = File::from(fd);
-                                let _ = destination.write_all(&bytes);
-                            });
+                            self.sends
+                                .start(fd, std::sync::Arc::clone(bytes), Instant::now());
                         }
                     }
                     2 => {
@@ -2533,11 +2553,8 @@ impl WaylandRuntime {
                     io::Error::new(io::ErrorKind::InvalidData, "clipboard send missing fd")
                 })?;
                 if let Some(bytes) = self.data_sources.get(&sender) {
-                    let bytes = bytes.clone();
-                    std::thread::spawn(move || {
-                        let mut destination = File::from(fd);
-                        let _ = destination.write_all(&bytes);
-                    });
+                    self.sends
+                        .start(fd, std::sync::Arc::clone(bytes), Instant::now());
                 }
             }
             (sender, 2) if self.data_sources.remove(&sender).is_some() => {
@@ -2730,7 +2747,7 @@ fn pipe() -> io::Result<(File, File)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
 
     #[test]
     fn clipboard_pipe_handles_payloads_larger_than_pipe_capacity() {

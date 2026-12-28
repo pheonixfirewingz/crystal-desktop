@@ -50,6 +50,8 @@ use std::time::Instant;
 const APP_ID: &str = "crystal.opal";
 /// The worker's waker: finished decodes and copies.
 const DECODE_SOURCE: u32 = 1;
+/// The file chooser's folder or preview reader finished.
+const CHOOSER_SOURCE: u32 = 2;
 /// Zoom step for buttons, keys, and one wheel notch.
 const ZOOM_STEP: f32 = 1.25;
 /// Logical distance a swipe must travel to change pictures.
@@ -599,10 +601,21 @@ impl App for Opal {
     }
 
     fn sources(&self) -> SourceSet<'_> {
-        SourceSet::single(Source::new(DECODE_SOURCE, self.worker.waker.as_fd()))
+        let mut sources = SourceSet::single(Source::new(DECODE_SOURCE, self.worker.waker.as_fd()));
+        if let Some(fd) = self.chooser.as_ref().and_then(|chooser| chooser.source()) {
+            sources.push(Source::new(CHOOSER_SOURCE, fd));
+        }
+        sources
     }
 
     fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+        if id == CHOOSER_SOURCE {
+            let Some(chooser) = &mut self.chooser else {
+                return Redraw::None;
+            };
+            let event = chooser.poll();
+            return self.handle_chooser(event, cx);
+        }
         if id != DECODE_SOURCE {
             return Redraw::None;
         }

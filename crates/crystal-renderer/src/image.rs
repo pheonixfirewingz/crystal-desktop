@@ -65,7 +65,7 @@ pub fn decode_png_limited<R: BufRead + Seek>(
 }
 
 /// 8-bit PNG samples (after `normalize_to_color8`) as premultiplied ARGB.
-fn png_pixels(bytes: &[u8], color_type: png::ColorType) -> io::Result<Vec<u32>> {
+pub(crate) fn png_pixels(bytes: &[u8], color_type: png::ColorType) -> io::Result<Vec<u32>> {
     let opaque =
         |r: u8, g: u8, b: u8| 0xff00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
     Ok(match color_type {
@@ -462,7 +462,7 @@ fn premultiply(red: u8, green: u8, blue: u8, alpha: u8) -> u32 {
     alpha_u32 << 24 | scale(red) << 16 | scale(green) << 8 | scale(blue)
 }
 
-fn png_error(error: png::DecodingError) -> io::Error {
+pub(crate) fn png_error(error: png::DecodingError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 

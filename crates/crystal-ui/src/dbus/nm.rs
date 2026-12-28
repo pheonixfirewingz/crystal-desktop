@@ -26,6 +26,8 @@ const MAX_SAVED: usize = 128;
 const MAX_VPNS: usize = 32;
 const MAX_ACTIVE: usize = 32;
 const MAX_PENDING: usize = 256;
+/// Wi-Fi adapters followed at once.
+const MAX_WIFI_DEVICES: usize = 8;
 /// `NM_DEVICE_TYPE_WIFI`.
 const DEVICE_TYPE_WIFI: u32 = 2;
 const STATE_ACTIVATED: u32 = 100;
@@ -221,6 +223,17 @@ struct AccessPoint {
     strength: u8,
     security: Security,
     frequency: u32,
+    /// The Wi-Fi device that sees it.
+    device: String,
+}
+
+/// One Wi-Fi adapter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WifiDevice {
+    path: String,
+    state: u32,
+    interface: String,
+    active_ap: String,
 }
 
 /// One network in range, merged from the access points sharing its name.
@@ -401,12 +414,7 @@ pub fn connection_settings(
         }
         (Security::Enterprise, _) => return Ok(Err(Join::NeedsSignIn)),
         (_, Secret::Password(password)) => {
-            if !(8..=63).contains(&password.len()) && password.len() != 64 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Wi-Fi passwords have 8 to 63 characters",
-                ));
-            }
+            check_password(password)?;
             sections.push((
                 "802-11-wireless-security",
                 Value::properties([
@@ -425,6 +433,63 @@ pub fn connection_settings(
         (_, _) => return Ok(Err(Join::NeedsPassword)),
     }
     Ok(Ok(sections))
+}
+
+/// A WPA passphrase has 8 to 63 characters; 64 characters are the raw
+/// key, which must be hexadecimal.
+fn check_password(password: &str) -> io::Result<()> {
+    let raw_key = password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit());
+    if (8..=63).contains(&password.len()) || raw_key {
+        return Ok(());
+    }
+    let message = if password.len() == 64 {
+        "A 64-character Wi-Fi key uses only 0–9 and a–f"
+    } else {
+        "Wi-Fi passwords have 8 to 63 characters"
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
+/// `settings` (as read with `GetSettings`) with the Wi-Fi password set to
+/// `password` and everything else kept: `Update` replaces the whole
+/// profile, so the rest is sent back as it was. A profile saved without
+/// security gets `key_mgmt` with the password.
+pub fn with_password(settings: &Value, password: &str, key_mgmt: &str) -> io::Result<Value> {
+    check_password(password)?;
+    let Value::Dict {
+        key,
+        value,
+        entries,
+    } = settings
+    else {
+        return Err(io::Error::other("The saved network could not be read"));
+    };
+    let mut entries = entries.clone();
+    let psk = (Value::str("psk"), Value::variant(Value::str(password)));
+    match entries
+        .iter_mut()
+        .find(|(name, _)| name.as_str() == Some("802-11-wireless-security"))
+    {
+        Some((_, Value::Dict { entries: old, .. })) => {
+            old.retain(|(name, _)| name.as_str() != Some("psk"));
+            old.push(psk);
+        }
+        _ => {
+            entries.retain(|(name, _)| name.as_str() != Some("802-11-wireless-security"));
+            entries.push((
+                Value::str("802-11-wireless-security"),
+                Value::properties([
+                    ("key-mgmt", Value::str(key_mgmt)),
+                    ("psk", Value::str(password)),
+                ]),
+            ));
+        }
+    }
+    Ok(Value::Dict {
+        key: key.clone(),
+        value: value.clone(),
+        entries,
+    })
 }
 
 /// The settings of the hotspot profile: WPA2 personal with CCMP, which
@@ -654,8 +719,28 @@ enum Pending {
     Root,
     Devices,
     Device(String),
-    Wireless,
-    AccessPoint(String),
+    /// A Wi-Fi device's wireless properties.
+    Wireless(String),
+    /// An access point, and the device that reported it.
+    AccessPoint(String, String),
+    /// A saved profile's settings, read to change its password in place
+    /// and then connect.
+    UpdatePassword {
+        path: String,
+        ssid: String,
+        password: String,
+        /// For a profile saved without security.
+        key_mgmt: &'static str,
+        device: String,
+        specific: String,
+    },
+    /// The profile was saved with the new password: connect.
+    PasswordSaved {
+        path: String,
+        ssid: String,
+        device: String,
+        specific: String,
+    },
     Primary(String),
     PrimarySsid(String),
     Connections,
@@ -714,10 +799,16 @@ pub struct NetworkManager {
     primary_path: String,
     /// The primary connection's type.
     primary_kind: String,
+    /// Every Wi-Fi adapter. `device`, `device_state`, `interface` and
+    /// `active_ap` mirror the current one: the connected one, else the
+    /// first ([`Self::sync_current`]).
+    devices: Vec<WifiDevice>,
     device: Option<String>,
     pub device_state: u32,
     pub interface: String,
     active_ap: String,
+    /// The device a join runs on, whose state ends it.
+    join_device: Option<String>,
     access_points: BTreeMap<String, AccessPoint>,
     saved: Vec<Saved>,
     pending: Vec<(u32, Pending)>,
@@ -785,6 +876,13 @@ impl NetworkManager {
             bus.add_match(&format!("{sender},interface='{WIRELESS}'"))?;
             bus.add_match(&format!(
                 "{sender},interface='{DEVICE}',member='StateChanged'"
+            ))?;
+            // Adapters plugged in or out later (USB Wi-Fi).
+            bus.add_match(&format!(
+                "{sender},interface='{SERVICE}',member='DeviceAdded',path='{ROOT}'"
+            ))?;
+            bus.add_match(&format!(
+                "{sender},interface='{SERVICE}',member='DeviceRemoved',path='{ROOT}'"
             ))?;
         } else {
             bus.add_match(&format!(
@@ -856,10 +954,13 @@ impl NetworkManager {
 
     /// Networks in range, strongest first, the connected one leading.
     pub fn networks(&self) -> Vec<Network> {
-        let active = self
-            .access_points
-            .get(&self.active_ap)
-            .map(|ap| ap.ssid.clone());
+        let active: Vec<&[u8]> = self
+            .devices
+            .iter()
+            .filter(|device| device.state == STATE_ACTIVATED)
+            .filter_map(|device| self.access_points.get(&device.active_ap))
+            .map(|ap| ap.ssid.as_slice())
+            .collect();
         let mut networks: Vec<Network> = Vec::new();
         for ap in self.access_points.values() {
             if ap.ssid.is_empty() || ap.ssid.iter().all(|byte| *byte == 0) {
@@ -875,8 +976,7 @@ impl NetworkManager {
                 }
                 None => networks.push(Network {
                     saved: self.saved.iter().any(|saved| saved.ssid == ap.ssid),
-                    active: self.device_state == STATE_ACTIVATED
-                        && active.as_ref() == Some(&ap.ssid),
+                    active: active.contains(&ap.ssid.as_slice()),
                     ssid,
                     strength: ap.strength,
                     security: ap.security,
@@ -908,17 +1008,43 @@ impl NetworkManager {
 
     /// Asks for a fresh scan. NetworkManager rate-limits scans itself.
     pub fn scan(&mut self, bus: &mut Bus) -> io::Result<()> {
-        if let Some(device) = &self.device {
-            let serial = bus.call(
-                SERVICE,
-                device,
-                WIRELESS,
-                "RequestScan",
-                &[Value::properties([])],
-            )?;
-            self.expect(serial, Pending::Ignore);
+        let paths: Vec<String> = self.devices.iter().map(|d| d.path.clone()).collect();
+        for device in paths {
+            self.scan_device(bus, &device)?;
         }
         Ok(())
+    }
+
+    fn scan_device(&mut self, bus: &mut Bus, device: &str) -> io::Result<()> {
+        let serial = bus.call(
+            SERVICE,
+            device,
+            WIRELESS,
+            "RequestScan",
+            &[Value::properties([])],
+        )?;
+        self.expect(serial, Pending::Ignore);
+        Ok(())
+    }
+
+    /// Picks the device the other fields describe: the connected one,
+    /// else the first.
+    fn sync_current(&mut self) {
+        let current = self
+            .devices
+            .iter()
+            .find(|device| device.state == STATE_ACTIVATED)
+            .or_else(|| self.devices.first())
+            .cloned()
+            .unwrap_or_default();
+        self.device = (!current.path.is_empty()).then_some(current.path);
+        self.device_state = current.state;
+        self.interface = current.interface;
+        self.active_ap = current.active_ap;
+    }
+
+    fn wifi_device(&mut self, path: &str) -> Option<&mut WifiDevice> {
+        self.devices.iter_mut().find(|device| device.path == path)
     }
 
     /// The security of the strongest access point named `ssid`, if one is
@@ -944,16 +1070,19 @@ impl NetworkManager {
         hidden: bool,
         hint: Option<Security>,
     ) -> io::Result<Join> {
-        let device = self
+        let current = self
             .device
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No Wi-Fi adapter"))?;
-        let ap = self
+        let strongest = self
             .access_points
             .iter()
             .filter(|(_, ap)| ap.ssid == ssid.as_bytes())
-            .max_by_key(|(_, ap)| ap.strength)
-            .map(|(path, ap)| (path.clone(), ap.security));
+            .max_by_key(|(_, ap)| ap.strength);
+        // The adapter that sees the network best joins it.
+        let device = strongest.map_or(current, |(_, ap)| ap.device.clone());
+        let ap = strongest.map(|(path, ap)| (path.clone(), ap.security));
+        self.join_device = Some(device.clone());
         let saved = self
             .saved
             .iter()
@@ -991,7 +1120,29 @@ impl NetworkManager {
             Err(needed) => return Ok(needed),
         };
         if let Some(profile) = saved {
-            // Replace the profile that holds the old secret.
+            if let Secret::Password(password) = secret {
+                // Change the saved profile's password in place, keeping
+                // its other settings, then connect.
+                let serial = bus.call(SERVICE, &profile, CONNECTION, "GetSettings", &[])?;
+                self.expect(
+                    serial,
+                    Pending::UpdatePassword {
+                        path: profile,
+                        ssid: ssid.into(),
+                        password: password.into(),
+                        key_mgmt: if security == Security::Sae {
+                            "sae"
+                        } else {
+                            "wpa-psk"
+                        },
+                        device,
+                        specific: ap.map_or_else(|| "/".to_owned(), |(path, _)| path),
+                    },
+                );
+                self.activity = Activity::Connecting(ssid.into());
+                return Ok(Join::Started);
+            }
+            // A new sign-in replaces the profile that holds the old one.
             bus.call_no_reply(SERVICE, &profile, CONNECTION, "Delete", &[])?;
         }
         let specific = ap.map_or_else(|| "/".to_owned(), |(path, _)| path);
@@ -1428,6 +1579,14 @@ impl NetworkManager {
                 };
                 changed || self.error.is_some()
             }
+            Pending::UpdatePassword { ssid, .. } | Pending::PasswordSaved { ssid, .. } => {
+                self.activity = Activity::Failed {
+                    ssid,
+                    message: format!("The new password could not be saved: {}", error_of(message)),
+                    needs_password: false,
+                };
+                true
+            }
             Pending::Activate(ssid) => {
                 self.delete_created(bus);
                 self.activity = Activity::Failed {
@@ -1526,27 +1685,86 @@ impl NetworkManager {
             Pending::Device(path) => {
                 let properties = first.cloned().unwrap_or(Value::Struct(Vec::new()));
                 if properties.get("DeviceType").and_then(Value::as_u32) != Some(DEVICE_TYPE_WIFI)
-                    || self.device.is_some()
+                    || self.devices.iter().any(|device| device.path == path)
+                    || self.devices.len() >= MAX_WIFI_DEVICES
                 {
                     return Ok(false);
                 }
-                self.device_state = properties.get("State").and_then(Value::as_u32).unwrap_or(0);
-                self.interface = properties
-                    .get("Interface")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .into();
+                self.devices.push(WifiDevice {
+                    state: properties.get("State").and_then(Value::as_u32).unwrap_or(0),
+                    interface: properties
+                        .get("Interface")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .into(),
+                    path: path.clone(),
+                    active_ap: String::new(),
+                });
+                self.sync_current();
                 let serial = bus.get_all(SERVICE, &path, WIRELESS)?;
-                self.expect(serial, Pending::Wireless);
-                self.device = Some(path);
-                self.scan(bus)?;
+                self.expect(serial, Pending::Wireless(path.clone()));
+                self.scan_device(bus, &path)?;
             }
-            Pending::Wireless => {
+            Pending::Wireless(device) => {
                 if let Some(properties) = first {
-                    self.wireless_properties(bus, properties)?;
+                    self.wireless_properties(bus, &device, properties)?;
                 }
             }
-            Pending::AccessPoint(path) => {
+            Pending::UpdatePassword {
+                path,
+                ssid,
+                password,
+                key_mgmt,
+                device,
+                specific,
+            } => {
+                let updated = first
+                    .ok_or_else(|| io::Error::other("The saved network could not be read"))
+                    .and_then(|settings| with_password(settings, &password, key_mgmt));
+                match updated {
+                    Ok(updated) => {
+                        let serial = bus.call(SERVICE, &path, CONNECTION, "Update", &[updated])?;
+                        self.expect(
+                            serial,
+                            Pending::PasswordSaved {
+                                path,
+                                ssid,
+                                device,
+                                specific,
+                            },
+                        );
+                        return Ok(false);
+                    }
+                    Err(error) => {
+                        self.activity = Activity::Failed {
+                            ssid,
+                            message: error.to_string(),
+                            needs_password: false,
+                        };
+                    }
+                }
+            }
+            Pending::PasswordSaved {
+                path,
+                ssid,
+                device,
+                specific,
+            } => {
+                let serial = bus.call(
+                    SERVICE,
+                    ROOT,
+                    SERVICE,
+                    "ActivateConnection",
+                    &[
+                        Value::path(path),
+                        Value::path(device),
+                        Value::path(specific),
+                    ],
+                )?;
+                self.expect(serial, Pending::Activate(ssid));
+                return Ok(false);
+            }
+            Pending::AccessPoint(path, device) => {
                 let Some(properties) = first else {
                     return Ok(false);
                 };
@@ -1555,11 +1773,15 @@ impl NetworkManager {
                 {
                     return Ok(false);
                 }
+                if !self.devices.iter().any(|known| known.path == device) {
+                    return Ok(false);
+                }
                 let mut ap = AccessPoint {
                     ssid: Vec::new(),
                     strength: 0,
                     security: Security::Open,
                     frequency: 0,
+                    device,
                 };
                 update_access_point(&mut ap, properties);
                 self.access_points.insert(path, ap);
@@ -1969,27 +2191,57 @@ impl NetworkManager {
         Ok(())
     }
 
-    fn wireless_properties(&mut self, bus: &mut Bus, properties: &Value) -> io::Result<()> {
-        if let Some(active) = properties.get("ActiveAccessPoint").and_then(Value::as_str) {
-            self.active_ap = active.into();
+    fn wireless_properties(
+        &mut self,
+        bus: &mut Bus,
+        device: &str,
+        properties: &Value,
+    ) -> io::Result<()> {
+        if let Some(active) = properties.get("ActiveAccessPoint").and_then(Value::as_str)
+            && let Some(known) = self.wifi_device(device)
+        {
+            known.active_ap = active.into();
+            self.sync_current();
         }
         if let Some(list) = properties.get("AccessPoints") {
             let paths: Vec<&str> = list.items().iter().filter_map(Value::as_str).collect();
             self.access_points
-                .retain(|path, _| paths.contains(&path.as_str()));
+                .retain(|path, ap| ap.device != device || paths.contains(&path.as_str()));
             for path in paths.into_iter().take(MAX_ACCESS_POINTS) {
                 if !self.access_points.contains_key(path) {
-                    self.request_access_point(bus, path)?;
+                    self.request_access_point(bus, device, path)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn request_access_point(&mut self, bus: &mut Bus, path: &str) -> io::Result<()> {
+    fn request_access_point(&mut self, bus: &mut Bus, device: &str, path: &str) -> io::Result<()> {
         let serial = bus.get_all(SERVICE, path, ACCESS_POINT)?;
-        self.expect(serial, Pending::AccessPoint(path.into()));
+        self.expect(serial, Pending::AccessPoint(path.into(), device.into()));
         Ok(())
+    }
+
+    /// An adapter was plugged in (`DeviceAdded`): learn whether it is Wi-Fi.
+    fn device_added(&mut self, bus: &mut Bus, path: &str) -> io::Result<()> {
+        let serial = bus.get_all(SERVICE, path, DEVICE)?;
+        self.expect(serial, Pending::Device(path.into()));
+        Ok(())
+    }
+
+    /// An adapter went away: forget it and what it saw.
+    fn device_removed(&mut self, path: &str) -> bool {
+        let before = self.devices.len();
+        self.devices.retain(|device| device.path != path);
+        if self.devices.len() == before {
+            return false;
+        }
+        self.access_points.retain(|_, ap| ap.device != path);
+        if self.join_device.as_deref() == Some(path) {
+            self.join_device = None;
+        }
+        self.sync_current();
+        true
     }
 
     fn delete_created(&mut self, bus: &mut Bus) {
@@ -2033,8 +2285,8 @@ impl NetworkManager {
             };
             match interface {
                 SERVICE if path == ROOT => self.root_properties(bus, changed)?,
-                WIRELESS if Some(path) == self.device.as_deref() => {
-                    self.wireless_properties(bus, changed)?
+                WIRELESS if self.devices.iter().any(|device| device.path == path) => {
+                    self.wireless_properties(bus, path, changed)?
                 }
                 ACTIVE => {
                     return Ok(changed
@@ -2042,9 +2294,12 @@ impl NetworkManager {
                         .and_then(Value::as_u32)
                         .is_some_and(|state| self.active_state(path, state, None)));
                 }
-                DEVICE if Some(path) == self.device.as_deref() => {
-                    if let Some(state) = changed.get("State").and_then(Value::as_u32) {
-                        self.device_state = state;
+                DEVICE if self.devices.iter().any(|device| device.path == path) => {
+                    if let Some(state) = changed.get("State").and_then(Value::as_u32)
+                        && let Some(device) = self.wifi_device(path)
+                    {
+                        device.state = state;
+                        self.sync_current();
                     }
                 }
                 ACCESS_POINT => match self.access_points.get_mut(path) {
@@ -2059,7 +2314,17 @@ impl NetworkManager {
             }
             return Ok(true);
         }
-        if message.interface == WIRELESS && Some(path) == self.device.as_deref() {
+        if message.is_signal(SERVICE, "DeviceAdded") && path == ROOT {
+            if let Some(device) = message.args.first().and_then(Value::as_str) {
+                self.device_added(bus, device)?;
+            }
+            return Ok(false);
+        }
+        if message.is_signal(SERVICE, "DeviceRemoved") && path == ROOT {
+            let device = message.args.first().and_then(Value::as_str).unwrap_or("");
+            return Ok(self.device_removed(device));
+        }
+        if message.interface == WIRELESS && self.devices.iter().any(|device| device.path == path) {
             let ap = message
                 .args
                 .first()
@@ -2067,18 +2332,28 @@ impl NetworkManager {
                 .unwrap_or_default();
             match message.member.as_str() {
                 "AccessPointAdded" if !self.access_points.contains_key(ap) => {
-                    self.request_access_point(bus, ap)?;
+                    self.request_access_point(bus, path, ap)?;
                     return Ok(false);
                 }
                 "AccessPointRemoved" => return Ok(self.access_points.remove(ap).is_some()),
                 _ => return Ok(false),
             }
         }
-        if message.is_signal(DEVICE, "StateChanged") && Some(path) == self.device.as_deref() {
+        if message.is_signal(DEVICE, "StateChanged")
+            && self.devices.iter().any(|device| device.path == path)
+        {
             let state = message.args.first().and_then(Value::as_u32).unwrap_or(0);
             let reason = message.args.get(2).and_then(Value::as_u32).unwrap_or(0);
-            self.device_state = state;
-            if let Activity::Connecting(ssid) = &self.activity {
+            if let Some(device) = self.wifi_device(path) {
+                device.state = state;
+            }
+            self.sync_current();
+            // Only the adapter the join runs on ends it.
+            let joining = self
+                .join_device
+                .as_deref()
+                .is_none_or(|device| device == path);
+            if joining && let Activity::Connecting(ssid) = &self.activity {
                 if state == STATE_ACTIVATED {
                     self.created = None;
                     self.activity = Activity::Idle;
@@ -2203,6 +2478,7 @@ mod tests {
             strength,
             security: security(if rsn == 0 { 0 } else { 1 }, 0, rsn),
             frequency,
+            device: "/dev/1".into(),
         }
     }
 
@@ -2223,8 +2499,13 @@ mod tests {
             path: "/s/1".into(),
             ssid: b"Home".to_vec(),
         });
-        nm.active_ap = "/ap/4".into();
-        nm.device_state = STATE_ACTIVATED;
+        nm.devices.push(WifiDevice {
+            path: "/dev/1".into(),
+            state: STATE_ACTIVATED,
+            interface: "wlan0".into(),
+            active_ap: "/ap/4".into(),
+        });
+        nm.sync_current();
         let networks = nm.networks();
         let names: Vec<_> = networks.iter().map(|n| n.ssid.as_str()).collect();
         assert_eq!(names, ["Home", "Café", "Office"]);
@@ -2348,10 +2629,139 @@ mod tests {
         );
     }
 
+    fn signal(path: &str, interface: &str, member: &str, args: Vec<Value>) -> Message {
+        Message {
+            kind: Some(Kind::Signal),
+            path: path.into(),
+            interface: interface.into(),
+            member: member.into(),
+            args,
+            ..Message::default()
+        }
+    }
+
+    #[test]
+    fn adapters_plugged_in_and_out_are_followed() {
+        let (a, b) = crystal_sys::net::UnixStream::pair().unwrap();
+        let mut bus = Bus::for_test(a);
+        let _peer = b;
+        let mut nm = NetworkManager::full();
+        for path in ["/dev/1", "/dev/2"] {
+            nm.devices.push(WifiDevice {
+                path: path.into(),
+                state: 30,
+                ..WifiDevice::default()
+            });
+        }
+        nm.sync_current();
+        nm.access_points
+            .insert("/ap/1".into(), ap("Home", 50, 2412, 0x108));
+        let mut usb = ap("Cafe", 70, 2437, 0);
+        usb.device = "/dev/2".into();
+        nm.access_points.insert("/ap/2".into(), usb);
+        // A plugged-in device is asked about; nothing shows until it answers.
+        let added = signal(ROOT, SERVICE, "DeviceAdded", vec![Value::path("/dev/3")]);
+        assert!(!nm.handle(&mut bus, &added).unwrap());
+        assert!(
+            nm.pending
+                .iter()
+                .any(|(_, p)| matches!(p, Pending::Device(path) if path == "/dev/3"))
+        );
+        // The second adapter connects: it becomes the current one.
+        let connected = signal(
+            "/dev/2",
+            DEVICE,
+            "StateChanged",
+            vec![Value::U32(STATE_ACTIVATED), Value::U32(30), Value::U32(0)],
+        );
+        assert!(nm.handle(&mut bus, &connected).unwrap());
+        assert_eq!(nm.device.as_deref(), Some("/dev/2"));
+        // Pulled out: it and what it saw are forgotten.
+        let removed = signal(ROOT, SERVICE, "DeviceRemoved", vec![Value::path("/dev/2")]);
+        assert!(nm.handle(&mut bus, &removed).unwrap());
+        assert_eq!(nm.device.as_deref(), Some("/dev/1"));
+        assert_eq!(nm.device_state, 30);
+        let names: Vec<_> = nm.networks().into_iter().map(|n| n.ssid).collect();
+        assert_eq!(names, ["Home"]);
+    }
+
+    #[test]
+    fn a_new_password_changes_the_saved_profile_in_place() {
+        let settings = Value::settings([
+            (
+                "connection",
+                Value::properties([
+                    ("id", Value::str("Home")),
+                    ("autoconnect-priority", Value::I32(5)),
+                ]),
+            ),
+            (
+                "802-11-wireless-security",
+                Value::properties([
+                    ("key-mgmt", Value::str("sae")),
+                    ("psk-flags", Value::U32(0)),
+                ]),
+            ),
+            (
+                "ipv4",
+                Value::properties([("method", Value::str("manual"))]),
+            ),
+        ]);
+        let updated = with_password(&settings, "correct horse", "wpa-psk").unwrap();
+        let security = updated.get("802-11-wireless-security").unwrap();
+        assert_eq!(
+            security.get("psk").and_then(Value::as_str),
+            Some("correct horse")
+        );
+        assert_eq!(
+            security.get("key-mgmt").and_then(Value::as_str),
+            Some("sae")
+        );
+        assert_eq!(
+            updated
+                .get("ipv4")
+                .and_then(|v| v.get("method"))
+                .and_then(Value::as_str),
+            Some("manual")
+        );
+        assert!(
+            updated
+                .get("connection")
+                .unwrap()
+                .get("autoconnect-priority")
+                .is_some()
+        );
+        // An open profile gains the security section.
+        let open = Value::settings([(
+            "connection",
+            Value::properties([("id", Value::str("Cafe"))]),
+        )]);
+        let secured = with_password(&open, "12345678", "wpa-psk").unwrap();
+        assert_eq!(
+            secured
+                .get("802-11-wireless-security")
+                .and_then(|v| v.get("key-mgmt"))
+                .and_then(Value::as_str),
+            Some("wpa-psk")
+        );
+    }
+
+    #[test]
+    fn a_64_character_key_must_be_hex() {
+        assert!(check_password(&"a1".repeat(32)).is_ok());
+        assert!(check_password(&"zz".repeat(32)).is_err());
+        assert!(check_password("short").is_err());
+        assert!(check_password("eight ch").is_ok());
+    }
+
     #[test]
     fn device_failure_asks_for_a_password_again() {
         let mut nm = NetworkManager::full();
-        nm.device = Some("/dev/1".into());
+        nm.devices.push(WifiDevice {
+            path: "/dev/1".into(),
+            ..WifiDevice::default()
+        });
+        nm.sync_current();
         nm.activity = Activity::Connecting("Home".into());
         let message = Message {
             kind: Some(Kind::Signal),
