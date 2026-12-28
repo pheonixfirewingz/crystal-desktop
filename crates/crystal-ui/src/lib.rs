@@ -2197,17 +2197,13 @@ pub fn run_with_options<A: App>(
             if !st.configured || st.frame_pending || !st.has_pending_work() {
                 continue;
             }
-            let (slot, frame) = if st.direct_shm {
-                let Some((slot, frame)) =
-                    runtime.paint_shm(sid, st.viewport_px, st.argb, |pixels, stale, zeroed| {
-                        st.render_into(&mut text, &mut icons, now, pixels, stale, zeroed)
-                    })?
-                else {
-                    continue;
-                };
-                (Some(slot), frame)
-            } else {
-                (None, st.render(&mut text, &mut icons, now))
+            // Runner surfaces always paint into their shared memory.
+            let Some((slot, frame)) =
+                runtime.paint_shm(sid, st.viewport_px, st.argb, |pixels, stale, zeroed| {
+                    st.render_into(&mut text, &mut icons, now, pixels, stale, zeroed)
+                })?
+            else {
+                continue;
             };
             if frame.glass_regions_changed {
                 runtime.set_glass_regions(sid, st.glass_regions())?;
@@ -2219,19 +2215,7 @@ pub fn run_with_options<A: App>(
                 runtime.a11y_set_private(sid)?;
             }
             if !frame.damage.is_empty() {
-                if let Some(slot) = slot {
-                    runtime.present_shm(sid, slot, &frame.damage)?;
-                } else {
-                    runtime.commit_damage(
-                        sid,
-                        frame.width,
-                        frame.height,
-                        st.argb,
-                        st.pixels(),
-                        &frame.damage,
-                        st.opacity,
-                    )?;
-                }
+                runtime.present_shm(sid, slot, &frame.damage)?;
                 st.frame_pending = true;
                 if let Some(stats) = &options.stats {
                     stats.frames_committed.fetch_add(1, Ordering::Relaxed);
