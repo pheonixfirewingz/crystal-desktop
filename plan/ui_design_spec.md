@@ -1444,7 +1444,7 @@ requests above the bound version.
 
 | Protocol | Version | Notes |
 |---|---|---|
-| `wl_compositor`, `wl_subcompositor` | 7, 1 | Synchronized subsurfaces keep their state until the parent commits. All eight `set_buffer_transform` values are honoured: SHM buffers are read turned on commit, and dma-bufs are sampled turned by the GPU renderer (never scanned out directly). Buffer release events (`get_release`) say when a buffer is free. |
+| `wl_compositor`, `wl_subcompositor` | 7, 1 | Synchronized subsurfaces keep their state until the parent commits. All eight `set_buffer_transform` values are honoured: SHM buffers are read turned on commit, and dma-bufs are sampled turned by the GPU renderer (never scanned out directly). Buffer release events (`get_release`) say when a buffer is free. An SHM or single-pixel buffer is copied on commit; its `wl_buffer.release` is sent just before the frame callback that commit asked for (at once without one, and when the client commits another buffer), so a frame-paced client wakes once a frame. |
 | `wl_shm`, `wl_output`, `wl_fixes` | 3, 4, 2 | |
 | `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1` | 1 | |
 | `xdg_wm_base` | 7 | Suspended and constrained states, the window manager's capabilities, `show_window_menu`, and popup grabs, which a click outside or a focus change ends. |
@@ -1538,6 +1538,7 @@ memory over ten seconds with every app open, and damage during a drag.
 | Notification centre open | redraws only on change |
 | Pointer moving over the desktop | cursor damage only |
 | Window drag at 60 Hz, 1080p | damage limited to the old and new window rectangles |
+| A client drawing one frame per frame callback | the client wakes once a frame for the compositor (its SHM buffer's `wl_buffer.release` goes out with the callback) |
 | Power saver | blur off, motion off, frame rate capped at 30 Hz |
 
 ### Rendering

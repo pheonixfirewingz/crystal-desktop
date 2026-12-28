@@ -5068,6 +5068,12 @@ struct ClientContext<'a> {
     /// Replaced dma-bufs, the generation that frees them, and any explicit-sync
     /// release timeline point to signal on retirement.
     pending_releases: Vec<(u32, u64, Option<SyncobjRelease>)>,
+    /// The SHM or single-pixel buffer committed last, copied already but
+    /// not released yet: its `wl_buffer.release` goes out with the frame
+    /// callback that commit asked for, so a frame-paced client wakes once
+    /// a frame, not twice. Released at once when no callback is pending,
+    /// and by the next buffer commit, so a client never runs out.
+    held_release: Option<u32>,
     /// Toplevels whose first configure waits for the initial commit:
     /// xdg_surface to (toplevel, serial).
     initial_configures: HashMap<u32, (u32, u32)>,
@@ -5246,6 +5252,7 @@ fn serve_client_with_security(
         gpu: &gpu,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
@@ -5786,6 +5793,16 @@ fn send_pending_state(
         }
     }
     let presented = presentation.load(Ordering::Acquire);
+    // A held SHM release goes out with the frame callbacks (before them,
+    // so the buffer is free when the client draws), or now when none is
+    // pending to carry it.
+    if context
+        .pending_callbacks
+        .iter()
+        .all(|&(_, target)| target <= presented)
+    {
+        commit::send_held_release(connection, objects, context)?;
+    }
     let mut callback_index = 0;
     while callback_index < context.pending_callbacks.len() {
         if context.pending_callbacks[callback_index].1 <= presented {

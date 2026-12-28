@@ -62,6 +62,10 @@ pub(super) fn dispatch(
         | Object::Pool { .. }
         | Object::Buffer(_)
         | Object::SinglePixelBuffer { .. } => {
+            // A destroyed buffer is not released; its id may come back.
+            if message.opcode == 0 && context.held_release == Some(sender_id) {
+                context.held_release = None;
+            }
             super::shm::dispatch(connection, objects, message)?;
         }
         Object::Callback => return Err(protocol_error("callback accepts no requests")),

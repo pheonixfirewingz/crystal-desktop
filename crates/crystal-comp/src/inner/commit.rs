@@ -72,6 +72,24 @@ pub(super) fn fire_release_callbacks(
     Ok(())
 }
 
+/// Sends the `wl_buffer.release` held back for a copied SHM or
+/// single-pixel buffer, if its buffer still exists.
+pub(super) fn send_held_release(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    if let Some(buffer) = context.held_release.take()
+        && matches!(
+            objects.get(&buffer),
+            Some(Object::Buffer(_) | Object::SinglePixelBuffer { .. })
+        )
+    {
+        connection.send(buffer, 0, Arguments::new())?;
+    }
+    Ok(())
+}
+
 pub(super) fn retire_dmabuf(
     context: &mut ClientContext<'_>,
     surface: u32,
@@ -1324,8 +1342,12 @@ pub(super) fn commit_buffer(
         context.bell.ring(client);
     }
     if shm.is_some() || single_pixel.is_some() {
-        // SHM / single-pixel contents were copied above.
-        connection.send(buffer_id, 0, Arguments::new())?;
+        // SHM / single-pixel contents were copied above: released with
+        // the frame callback (see `ClientContext::held_release`).
+        if context.held_release != Some(buffer_id) {
+            send_held_release(connection, objects, context)?;
+            context.held_release = Some(buffer_id);
+        }
         retire_dmabuf(context, surface_id, None);
     } else {
         retire_dmabuf(context, surface_id, Some((buffer_id, syncobj_release)));
