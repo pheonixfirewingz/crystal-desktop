@@ -217,15 +217,44 @@ fn read_volume_percent(fd: i32, id: ElemId) -> Option<u32> {
     // holds no pointer.
     unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_READ, &mut val) }.ok()?;
     let channels = (info.count as usize).min(128);
-    let loudest = val.values[..channels]
+    Some(volume_percent(&val.values[..channels], info.min, info.max))
+}
+
+/// The loudest channel's level as a percentage of `min..=max` (`min <
+/// max`). In `i128`, so no range a driver reports can overflow.
+fn volume_percent(channels: &[i64], min: i64, max: i64) -> u32 {
+    let loudest = channels
         .iter()
         .copied()
         .max()
-        .unwrap_or(info.min)
-        .clamp(info.min, info.max);
-    let span = (info.max - info.min) as u128;
-    let pos = (loudest - info.min) as u128;
-    Some(((pos * 100 + span / 2) / span) as u32)
+        .unwrap_or(min)
+        .clamp(min, max);
+    let span = i128::from(max) - i128::from(min);
+    let pos = i128::from(loudest) - i128::from(min);
+    ((pos * 100 + span / 2) / span) as u32
+}
+
+/// Sets `channels` so the loudest is at `percent` of `min..=max` and the
+/// others keep their level relative to it (the balance).
+fn scale_channels(channels: &mut [i64], min: i64, max: i64, percent: u32) {
+    // Levels above `min` fit in `u128` (at most 2^64 - 1), and so do their
+    // products.
+    let span = (i128::from(max) - i128::from(min)) as u128;
+    let target = (span * u128::from(percent.min(100)) + 50) / 100;
+    let level = |value: i64| (i128::from(value.clamp(min, max)) - i128::from(min)) as u128;
+    let loudest = channels
+        .iter()
+        .map(|&value| level(value))
+        .max()
+        .unwrap_or(0);
+    for slot in channels.iter_mut() {
+        // All silent: every channel gets the new level.
+        let scaled = (level(*slot) * target + loudest / 2)
+            .checked_div(loudest)
+            .unwrap_or(target);
+        // At most `span` above `min`, so back within `i64`.
+        *slot = (i128::from(min) + scaled as i128) as i64;
+    }
 }
 
 fn read_muted(fd: i32, id: ElemId) -> Option<bool> {
@@ -255,14 +284,12 @@ fn write_volume_percent(fd: i32, id: ElemId, percent: u32) -> io::Result<()> {
             "not an integer volume control",
         ));
     }
-    let pct = u128::from(percent.min(100));
-    let span = (info.max - info.min) as u128;
-    let target = info.min + ((span * pct + 50) / 100) as i64;
     let mut val = ElemValue::for_id(id);
+    // SAFETY: `ELEM_READ` reads and writes one `snd_ctl_elem_value` (size checked above), which
+    // holds no pointer.
+    unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_READ, &mut val) }?;
     let channels = (info.count as usize).min(128);
-    for slot in &mut val.values[..channels] {
-        *slot = target;
-    }
+    scale_channels(&mut val.values[..channels], info.min, info.max, percent);
     // SAFETY: `ELEM_WRITE` reads and writes one `snd_ctl_elem_value` (size checked above), which
     // holds no pointer.
     unsafe { ffi::ioctl_ptr(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &mut val) }
@@ -448,6 +475,25 @@ impl AsFd for ControlMonitor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volume_keeps_the_balance_and_survives_extreme_ranges() {
+        let mut channels = [100, 50];
+        super::scale_channels(&mut channels, 0, 100, 40);
+        assert_eq!(channels, [40, 20]);
+        assert_eq!(super::volume_percent(&channels, 0, 100), 40);
+        let mut silent = [0, 0];
+        super::scale_channels(&mut silent, 0, 100, 30);
+        assert_eq!(silent, [30, 30]);
+        let (min, max) = (i64::MIN, i64::MAX);
+        let mut wide = [max, 0];
+        super::scale_channels(&mut wide, min, max, 100);
+        assert_eq!(wide[0], max);
+        assert_eq!(super::volume_percent(&wide, min, max), 100);
+        assert_eq!(super::volume_percent(&[min], min, max), 0);
+        super::scale_channels(&mut wide, min, max, 0);
+        assert_eq!(wide, [min, min]);
+    }
+
     use super::*;
 
     #[test]
