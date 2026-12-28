@@ -527,7 +527,8 @@ impl Cursor {
 
 /// An open DRM primary node.
 pub struct Card {
-    file: File,
+    /// Shared with [`SyncobjDevice`]s made by [`Card::syncobj_device`].
+    file: Arc<File>,
     /// The connector's `max bpc` before HDR raised it (`u64::MAX`: none).
     saved_max_bpc: std::sync::atomic::AtomicU64,
 }
@@ -540,13 +541,19 @@ impl Card {
             .custom_flags(ffi::O_CLOEXEC | ffi::O_NONBLOCK)
             .open(path)?;
         Ok(Self {
-            file,
+            file: Arc::new(file),
             saved_max_bpc: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
     }
 
     fn fd(&self) -> i32 {
         self.file.as_raw_fd()
+    }
+
+    /// Timeline syncobjs on this card's own descriptor, so explicit sync
+    /// needs no further DRM node open.
+    pub fn syncobj_device(&self) -> io::Result<SyncobjDevice> {
+        SyncobjDevice::on(Arc::clone(&self.file))
     }
 
     /// Connected outputs, built-in panels first, each with its preferred
@@ -1534,7 +1541,7 @@ impl Card {
         let mut buffer = [0u8; 1024];
         let mut completed = None;
         loop {
-            let count = match (&self.file).read(&mut buffer) {
+            let count = match (&*self.file).read(&mut buffer) {
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(completed),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1711,6 +1718,13 @@ impl SyncobjDevice {
             .write(true)
             .custom_flags(ffi::O_CLOEXEC)
             .open(path)?;
+        Self::on(Arc::new(file))
+    }
+
+    /// Syncobjs on an already open DRM node, sharing its descriptor.
+    /// Syncobj file descriptors import on any DRM node, whatever GPU made
+    /// them, so the display's primary node serves as well as a render node.
+    fn on(file: Arc<File>) -> io::Result<Self> {
         let mut cap = GetCap {
             capability: CAP_SYNCOBJ_TIMELINE,
             value: 0,
@@ -1723,9 +1737,7 @@ impl SyncobjDevice {
                 "DRM device does not support timeline syncobjs",
             ));
         }
-        Ok(Self {
-            file: Arc::new(file),
-        })
+        Ok(Self { file })
     }
 
     /// Imports a client's DRM syncobj file descriptor as a timeline handle.

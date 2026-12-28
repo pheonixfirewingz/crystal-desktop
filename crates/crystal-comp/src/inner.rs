@@ -992,6 +992,9 @@ pub struct SurfaceSnapshot {
     /// contents are already cropped to it (always zero); a dma-buf is
     /// sampled from here.
     pub source_offset: (u32, u32),
+    /// How a dma-buf is turned to show it (`set_buffer_transform`); SHM
+    /// contents are turned on commit (always normal).
+    pub buffer_transform: crate::desktop::BufferTransform,
     /// The part of the surface `pixels` holds, when it is trimmed to what
     /// the client drew (the desktop-icon layer); the rest is transparent.
     /// `None`: `pixels` is the whole surface.
@@ -1216,11 +1219,14 @@ impl InnerServer {
     /// buffers on `main_device` (a `dev_t`) in the given format and
     /// modifier pairs. Only a renderer that can import them calls this.
     /// Fullscreen windows are asked for one of the `scanout` pairs.
+    /// Explicit sync uses `syncobj` (the backend's own DRM descriptor) when
+    /// given, so no further node is opened; otherwise `main_device`'s.
     pub fn enable_dmabuf(
         &self,
         main_device: u64,
         formats: &[(u32, u64)],
         scanout: &[(u32, u64)],
+        syncobj: Option<crystal_sys::drm::SyncobjDevice>,
     ) -> io::Result<()> {
         let mut table = crystal_sys::shm::memfd("crystal-dmabuf-formats")?;
         let mut bytes = Vec::with_capacity(formats.len() * 16);
@@ -1230,8 +1236,8 @@ impl InnerServer {
             bytes.extend_from_slice(&modifier.to_ne_bytes());
         }
         io::Write::write_all(&mut table, &bytes)?;
-        let syncobj = crystal_sys::drm::SyncobjDevice::open_device(main_device)
-            .ok()
+        let syncobj = syncobj
+            .or_else(|| crystal_sys::drm::SyncobjDevice::open_device(main_device).ok())
             .map(Arc::new);
         *self.gpu.dmabuf.locked() = Some(Arc::new(DmabufSupport {
             main_device,
@@ -4952,7 +4958,8 @@ struct DmabufSupport {
     scanout: Vec<u16>,
     /// `format_table` contents: (format, padding, modifier) entries.
     table: File,
-    /// Open DRM render/primary node supporting `DRM_CAP_SYNCOBJ_TIMELINE`, when
+    /// DRM node supporting `DRM_CAP_SYNCOBJ_TIMELINE` (the backend's card
+    /// descriptor, else a render node opened for it), when
     /// available on this device. `wp_linux_drm_syncobj_manager_v1` is only
     /// advertised while this is `Some`.
     syncobj: Option<Arc<crystal_sys::drm::SyncobjDevice>>,
@@ -5067,6 +5074,12 @@ struct ClientContext<'a> {
     /// Replaced dma-bufs, the generation that frees them, and any explicit-sync
     /// release timeline point to signal on retirement.
     pending_releases: Vec<(u32, u64, Option<SyncobjRelease>)>,
+    /// The SHM or single-pixel buffer committed last, copied already but
+    /// not released yet: its `wl_buffer.release` goes out with the frame
+    /// callback that commit asked for, so a frame-paced client wakes once
+    /// a frame, not twice. Released at once when no callback is pending,
+    /// and by the next buffer commit, so a client never runs out.
+    held_release: Option<u32>,
     /// Toplevels whose first configure waits for the initial commit:
     /// xdg_surface to (toplevel, serial).
     initial_configures: HashMap<u32, (u32, u32)>,
@@ -5245,6 +5258,7 @@ fn serve_client_with_security(
         gpu: &gpu,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
@@ -5785,6 +5799,16 @@ fn send_pending_state(
         }
     }
     let presented = presentation.load(Ordering::Acquire);
+    // A held SHM release goes out with the frame callbacks (before them,
+    // so the buffer is free when the client draws), or now when none is
+    // pending to carry it.
+    if context
+        .pending_callbacks
+        .iter()
+        .all(|&(_, target)| target <= presented)
+    {
+        commit::send_held_release(connection, objects, context)?;
+    }
     let mut callback_index = 0;
     while callback_index < context.pending_callbacks.len() {
         if context.pending_callbacks[callback_index].1 <= presented {

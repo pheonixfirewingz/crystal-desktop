@@ -667,6 +667,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -874,6 +875,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -933,6 +935,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -1071,6 +1074,7 @@ fn the_wm_sync_runs_only_after_a_change() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -1128,6 +1132,7 @@ fn resize_border_is_covered_by_windows_above() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -1367,6 +1372,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: crate::desktop::BufferTransform::NORMAL,
             pixel_bounds: None,
             client_decorated: false,
             icon: None,
@@ -1403,6 +1409,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: crate::desktop::BufferTransform::NORMAL,
             pixel_bounds: None,
             client_decorated: false,
             icon: None,
@@ -1822,6 +1829,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         wake_peers: false,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
@@ -1911,6 +1919,7 @@ fn private_shell_global_streams_state_and_routes_actions() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -2348,6 +2357,7 @@ fn drag_window(client_id: u64, surface_id: u32, x: i32) -> SurfaceSnapshot {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: true,
         icon: None,
@@ -2991,6 +3001,7 @@ pub(super) fn shell_surface(
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -3427,7 +3438,9 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     let server = test_server(Vec::new());
     let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
     let device = (226u64 << 8) | 128;
-    server.enable_dmabuf(device, &[(argb, 0)], &[]).unwrap();
+    server
+        .enable_dmabuf(device, &[(argb, 0)], &[], None)
+        .unwrap();
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
     let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));
@@ -3522,7 +3535,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .unwrap();
     let failed = client.receive().unwrap();
     assert_eq!((failed.sender_id, failed.opcode), (10, 1));
-    // An interlaced buffer cannot be drawn: `create_immed` marks it failed
+    // A flag the protocol does not define fails: `create_immed` marks it failed
     // rather than ending the client, and the buffer stays destroyable.
     client.send(4, 1, Arguments::new().new_id(20)).unwrap();
     plane(&mut client, 20, 0);
@@ -3530,7 +3543,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .send(
             20,
             3,
-            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(2),
+            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(8),
         )
         .unwrap();
     let failed = client.receive().unwrap();
@@ -3546,6 +3559,14 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .unwrap();
     let created = client.receive().unwrap();
     assert_eq!((created.sender_id, created.opcode), (22, 0));
+    // So is an interlaced, bottom-first one, shown as one progressive frame.
+    client.send(4, 1, Arguments::new().new_id(23)).unwrap();
+    plane(&mut client, 23, 0);
+    client
+        .send(23, 2, Arguments::new().int(4).int(4).uint(argb).uint(6))
+        .unwrap();
+    let created = client.receive().unwrap();
+    assert_eq!((created.sender_id, created.opcode), (23, 0));
     {
         let surfaces = server.surfaces.locked();
         let surface = &surfaces[0];
@@ -3557,6 +3578,8 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     client
         .send(6, 1, Arguments::new().object(second).int(0).int(0))
         .unwrap();
+    // Turned by 90 degrees: the dma-buf keeps the transform for the GPU.
+    client.send(6, 7, Arguments::new().int(1)).unwrap();
     client.send(6, 6, Arguments::new()).unwrap();
     // Round trip: the commit was handled once the callback arrives,
     // and the first buffer was not released yet.
@@ -3564,6 +3587,10 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     let done = client.receive().unwrap();
     assert_eq!(done.sender_id, 11);
     assert_eq!(client.receive().unwrap().sender_id, 1);
+    assert_eq!(
+        server.surfaces.locked()[0].buffer_transform,
+        crate::desktop::BufferTransform::new(1)
+    );
     let generation = server.buffer_generation();
     assert_eq!(generation, 1);
     // The compositor finished every frame that read the first buffer.
@@ -3675,7 +3702,12 @@ fn fullscreen_windows_are_told_what_the_display_scans_out() {
     let xrgb = crystal_sys::gpu::Format::Xrgb8888.fourcc();
     let device = (226u64 << 8) | 128;
     server
-        .enable_dmabuf(device, &[(argb, 0), (xrgb, 5), (xrgb, 0)], &[(xrgb, 0)])
+        .enable_dmabuf(
+            device,
+            &[(argb, 0), (xrgb, 5), (xrgb, 0)],
+            &[(xrgb, 0)],
+            None,
+        )
         .unwrap();
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
@@ -4873,6 +4905,7 @@ fn alt_tab_and_the_overview_switch_windows() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -4967,6 +5000,7 @@ fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -5003,6 +5037,7 @@ fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -5233,6 +5268,7 @@ fn phone_layout_gestures_switcher_and_desktop_restore() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -5269,6 +5305,7 @@ fn phone_layout_gestures_switcher_and_desktop_restore() {
         history: DamageHistory::default(),
         dmabuf: None,
         source_offset: (0, 0),
+        buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
         client_decorated: false,
         icon: None,
@@ -5719,6 +5756,7 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         wake_peers: false,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
@@ -5836,6 +5874,7 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         wake_peers: false,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
@@ -5877,7 +5916,7 @@ fn core_v6_v9_and_modern_desktop_protocols_work_end_to_end() {
     let server = test_server(Vec::new());
     let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
     server
-        .enable_dmabuf((226u64 << 8) | 128, &[(argb, 0)], &[])
+        .enable_dmabuf((226u64 << 8) | 128, &[(argb, 0)], &[], None)
         .unwrap();
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
@@ -6861,6 +6900,7 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         wake_peers: false,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
@@ -7117,6 +7157,7 @@ fn selections_accept_reasserting_same_source_with_added_targets() {
         wake_peers: false,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
@@ -7341,6 +7382,7 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         wake_peers: false,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
@@ -7401,7 +7443,9 @@ fn linux_dmabuf_v6_feedback_has_no_main_device_and_flags_sampling() {
     let server = test_server(Vec::new());
     let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
     let device = (226u64 << 8) | 128;
-    server.enable_dmabuf(device, &[(argb, 0)], &[]).unwrap();
+    server
+        .enable_dmabuf(device, &[(argb, 0)], &[], None)
+        .unwrap();
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
     let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));
@@ -7574,6 +7618,7 @@ fn destroying_a_surface_forgets_its_offset_and_shell_position() {
         wake_peers: false,
         current_dmabufs: HashMap::new(),
         pending_releases: Vec::new(),
+        held_release: None,
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),

@@ -1293,7 +1293,10 @@ impl GpuPainter {
             self.draw_window_image(
                 rect,
                 (image, content),
-                (layer.argb, buffer.y_inverted),
+                (
+                    layer.argb,
+                    layer.buffer_transform.sampling_flags(buffer.y_inverted),
+                ),
                 buffer_limit,
                 offset,
                 radius,
@@ -1315,7 +1318,7 @@ impl GpuPainter {
         self.draw_window_image(
             rect,
             (&surface.image, surface.content),
-            (layer.argb, false),
+            (layer.argb, 0),
             buffer_limit,
             (0, 0),
             radius,
@@ -1335,7 +1338,7 @@ impl GpuPainter {
         &mut self,
         rect: Rect,
         (image, content): (&Image, u64),
-        (argb, y_inverted): (bool, bool),
+        (argb, turn): (bool, u32),
         buffer: (u32, u32),
         offset: (u32, u32),
         radius: u32,
@@ -1361,15 +1364,19 @@ impl GpuPainter {
             flags |= 32;
             push.params[3] = (f64::from(alpha_multiplier) / f64::from(u32::MAX)) as f32;
         }
-        if y_inverted {
-            flags |= 64;
-        }
+        // A turned dma-buf (see `BufferTransform::sampling_flags`).
+        flags |= turn;
         push.radii = [0.0, 0.0, radius, radius];
         push.color = color4(fallback);
         push.params[0] = flags as f32;
+        let (image_w, image_h) = if turn & 256 != 0 {
+            (image.height(), image.width())
+        } else {
+            (image.width(), image.height())
+        };
         let shown = (
-            buffer.0.min(image.width().saturating_sub(offset.0)),
-            buffer.1.min(image.height().saturating_sub(offset.1)),
+            buffer.0.min(image_w.saturating_sub(offset.0)),
+            buffer.1.min(image_h.saturating_sub(offset.1)),
         );
         push.extra = [
             shown.0 as f32,
@@ -1493,22 +1500,23 @@ impl GpuPainter {
         if radius > 0.0 {
             flags |= 8;
         }
-        if card.buffer.y_inverted {
-            flags |= 64;
-        }
+        flags |= card.buffer_transform.sampling_flags(card.buffer.y_inverted);
         if let Some(color) = card.color.filter(|color| !color.is_srgb()) {
             flags |= 16;
             self.set_surface_color(&mut push, color);
         }
         push.radii = [radius; 4];
         push.params[0] = flags as f32;
+        let (image_w, image_h) = card
+            .buffer_transform
+            .shown_size((image.width(), image.height()));
         let shown = (
             card.buffer_size
                 .0
-                .min(image.width().saturating_sub(card.source_offset.0)),
+                .min(image_w.saturating_sub(card.source_offset.0)),
             card.buffer_size
                 .1
-                .min(image.height().saturating_sub(card.source_offset.1)),
+                .min(image_h.saturating_sub(card.source_offset.1)),
         );
         push.extra = [
             shown.0 as f32,
@@ -1529,8 +1537,20 @@ impl GpuPainter {
                 push.radii = [top as f32, top as f32, bottom as f32, bottom as f32];
             }
             Mask::Surface(layer) => {
-                push.params[0] = 1.0;
-                push.extra = [layer.x as f32, layer.y as f32, 0.0, 0.0];
+                // A dma-buf's mask is read from its shown part, turned.
+                let (turn, offset) = layer.dmabuf.as_ref().map_or((0, (0, 0)), |buffer| {
+                    (
+                        layer.buffer_transform.sampling_flags(buffer.y_inverted) >> 6,
+                        layer.source_offset,
+                    )
+                });
+                push.params[0] = 1.0 + turn as f32;
+                push.extra = [
+                    layer.x as f32,
+                    layer.y as f32,
+                    offset.0 as f32,
+                    offset.1 as f32,
+                ];
                 return (push, Some((layer.client_id, layer.surface_id)));
             }
         }
@@ -1580,12 +1600,7 @@ impl GpuPainter {
                 };
                 if let Some(image) = &import.image {
                     let content = mix(content, mask_content);
-                    let mut push = *push;
-                    if import.buffer.y_inverted {
-                        // The alpha mask of a bottom-first buffer.
-                        push.params[0] = 2.0;
-                    }
-                    self.draw(Pipe::Glass, &[blurred, image], &push, content);
+                    self.draw(Pipe::Glass, &[blurred, image], push, content);
                 }
                 self.imports.insert(buffer, import);
             }
@@ -2065,6 +2080,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: crate::desktop::BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -2253,6 +2269,59 @@ mod tests {
         }
     }
 
+    /// A stand-in for a client's GPU: renders pixels into an image it
+    /// exported as a dma-buf. Scan-out images take no uploads (they have no
+    /// `TRANSFER_DST` usage), so the pixels are drawn, as a client would.
+    struct FakeClient(OffscreenBackend, DamageHistory);
+
+    impl FakeClient {
+        fn new(device: &Device, modifier: u64, (w, h): (u32, u32)) -> (Self, Dmabuf) {
+            let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+            let dmabuf = gpu.add_scanout_target(Format::Argb8888, modifier).unwrap();
+            (
+                Self(OffscreenBackend::new(gpu), DamageHistory::default()),
+                dmabuf,
+            )
+        }
+
+        /// Draws opaque `pixels` over the whole image and waits for them.
+        fn draw(&mut self, pixels: &[u32]) {
+            let (w, h) = self.0.gpu.size();
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            };
+            // New contents: the uploaded copy of the last ones is stale.
+            self.1 = self.1.after(whole);
+            self.0.gpu.invalidate_targets();
+            let mut desktop = DesktopState::new(w, h);
+            // No pointer over the client's own rendering.
+            desktop.set_client_cursor(Some(crate::desktop::ClientCursor {
+                pixels: Arc::from([0]),
+                width: 1,
+                height: 1,
+                scale: 1,
+                hotspot: (0, 0),
+                generation: 1,
+            }));
+            let mut contents = layer(
+                1,
+                LayerKind::Wallpaper,
+                whole,
+                pixels.to_vec(),
+                false,
+                vec![],
+            );
+            contents.history = self.1.clone();
+            desktop.set_layers(vec![contents]);
+            desktop.render(&mut self.0).unwrap();
+            // Reading the image back waits until the frame is drawn.
+            assert_eq!(self.0.gpu.read_target(0).unwrap(), pixels);
+        }
+    }
+
     /// A client dma-buf is sampled in place and matches the same pixels
     /// sent through SHM to the software renderer, before and after the
     /// client draws new contents into it.
@@ -2277,27 +2346,8 @@ mod tests {
             height: 120,
         };
         // The "client" renders into an image it exported as a dma-buf.
-        let (client_image, dmabuf) = device
-            .create_scanout(window.width, window.height, Format::Argb8888, modifier)
-            .unwrap();
-        let client = |pixels: &[u32]| {
-            let mut frame = device.begin_frame().unwrap();
-            frame
-                .upload(
-                    &client_image,
-                    0,
-                    0,
-                    window.width,
-                    window.height,
-                    pixels,
-                    window.width as usize,
-                )
-                .unwrap();
-            if let Some(fence) = frame.submit().unwrap() {
-                let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
-                crystal_sys::poll::wait(&mut fds, None).unwrap();
-            }
-        };
+        let (mut client, dmabuf) =
+            FakeClient::new(&device, modifier, (window.width, window.height));
         let buffer = Arc::new(ClientBuffer::new(dmabuf));
         let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
         gpu.add_offscreen_target().unwrap();
@@ -2318,7 +2368,7 @@ mod tests {
                     0xff00_0000 | ((x + frame * 40) & 255) << 16 | (y & 255) << 8 | 0x40
                 })
                 .collect();
-            client(&contents);
+            client.draw(&contents);
             if frame > 0 {
                 history = history.after(Rect {
                     x: 0,
@@ -2363,10 +2413,11 @@ mod tests {
         assert_eq!(gpu_backend.gpu.imports.len(), 1);
     }
 
-    /// A y-inverted dma-buf holds its rows bottom first and is drawn
-    /// upright, like the same pixels through SHM.
+    /// A dma-buf drawn turned (each `set_buffer_transform`, with and
+    /// without y-invert, whose first row is the bottom one) looks like the
+    /// same pixels through SHM, which are turned on commit.
     #[test]
-    fn y_inverted_dmabufs_draw_upright() {
+    fn turned_dmabufs_draw_like_shm() {
         let device = match Device::open(None, false) {
             Ok(device) => device,
             Err(error) => {
@@ -2385,44 +2436,7 @@ mod tests {
             width: 200,
             height: 120,
         };
-        let (client_image, dmabuf) = device
-            .create_scanout(window.width, window.height, Format::Argb8888, modifier)
-            .unwrap();
-        let upright: Vec<u32> = (0..window.width * window.height)
-            .map(|i| {
-                let (x, y) = (i % window.width, i / window.width);
-                0xff00_0000 | (x & 255) << 16 | ((y * 2) & 255) << 8 | 0x40
-            })
-            .collect();
-        let bottom_first: Vec<u32> = upright
-            .chunks_exact(window.width as usize)
-            .rev()
-            .flatten()
-            .copied()
-            .collect();
-        let mut frame = device.begin_frame().unwrap();
-        frame
-            .upload(
-                &client_image,
-                0,
-                0,
-                window.width,
-                window.height,
-                &bottom_first,
-                window.width as usize,
-            )
-            .unwrap();
-        if let Some(fence) = frame.submit().unwrap() {
-            let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
-            crystal_sys::poll::wait(&mut fds, None).unwrap();
-        }
-        let buffer = Arc::new(ClientBuffer::new(dmabuf).y_inverted(true));
-        let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
-        gpu.add_offscreen_target().unwrap();
-        let mut gpu_backend = OffscreenBackend::new(gpu);
-        let mut software_backend = HeadlessBackend::new(w, h).unwrap();
-        let mut on_gpu = DesktopState::new(w, h);
-        let mut on_cpu = DesktopState::new(w, h);
+        let shown = (window.width, window.height);
         let wallpaper = layer(
             1,
             LayerKind::Wallpaper,
@@ -2436,20 +2450,64 @@ mod tests {
             false,
             vec![],
         );
-        let shm = layer(4, LayerKind::Application, window, upright, true, vec![]);
-        let mut shared = shm.clone();
-        shared.pixels = Arc::from([]);
-        shared.dmabuf = Some(Arc::clone(&buffer));
-        on_cpu.set_layers(vec![wallpaper.clone(), shm]);
-        on_gpu.set_layers(vec![wallpaper, shared]);
-        on_cpu.render(&mut software_backend).unwrap();
-        on_gpu.render(&mut gpu_backend).unwrap();
-        let (mean, far, _) = compare(
-            software_backend.framebuffer(),
-            &gpu_backend.gpu.read_target(0).unwrap(),
-        );
-        assert!(mean < 1.0, "mean difference {mean}");
-        assert!(far < 0.005, "{:.2}% far", far * 100.0);
+        let upright: Vec<u32> = (0..window.width * window.height)
+            .map(|i| {
+                let (x, y) = (i % window.width, i / window.width);
+                0xff00_0000 | (x & 255) << 16 | ((y * 2) & 255) << 8 | 0x40
+            })
+            .collect();
+        for (value, y_inverted) in (0..8).flat_map(|value| [(value, false), (value, true)]) {
+            let turn = crate::desktop::BufferTransform::new(value);
+            let (raw_w, raw_h) = turn.shown_size(shown);
+            // The client's buffer: the upright window turned back, and
+            // stored bottom row first when y-inverted.
+            let mut raw = vec![0; (raw_w * raw_h) as usize];
+            for y in 0..shown.1 {
+                for x in 0..shown.0 {
+                    let (bx, by) = turn.buffer_pixel((x, y), shown);
+                    let by = if y_inverted { raw_h - 1 - by } else { by };
+                    raw[(by * raw_w + bx) as usize] = upright[(y * shown.0 + x) as usize];
+                }
+            }
+            let (mut client, dmabuf) = FakeClient::new(&device, modifier, (raw_w, raw_h));
+            client.draw(&raw);
+            let buffer = Arc::new(ClientBuffer::new(dmabuf).y_inverted(y_inverted));
+            let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+            gpu.add_offscreen_target().unwrap();
+            let mut gpu_backend = OffscreenBackend::new(gpu);
+            let mut software_backend = HeadlessBackend::new(w, h).unwrap();
+            let mut on_gpu = DesktopState::new(w, h);
+            let mut on_cpu = DesktopState::new(w, h);
+            let shm = layer(
+                4,
+                LayerKind::Application,
+                window,
+                upright.clone(),
+                true,
+                vec![],
+            );
+            let mut shared = shm.clone();
+            shared.pixels = Arc::from([]);
+            shared.dmabuf = Some(Arc::clone(&buffer));
+            shared.buffer_transform = turn;
+            on_cpu.set_layers(vec![wallpaper.clone(), shm]);
+            on_gpu.set_layers(vec![wallpaper.clone(), shared]);
+            on_cpu.render(&mut software_backend).unwrap();
+            on_gpu.render(&mut gpu_backend).unwrap();
+            let (mean, far, _) = compare(
+                software_backend.framebuffer(),
+                &gpu_backend.gpu.read_target(0).unwrap(),
+            );
+            assert!(
+                mean < 1.0,
+                "transform {value}, y-inverted {y_inverted}: mean difference {mean}"
+            );
+            assert!(
+                far < 0.005,
+                "transform {value}, y-inverted {y_inverted}: {:.2}% far",
+                far * 100.0
+            );
+        }
     }
 
     /// A dma-buf window shown in the switcher or overview is sampled live on
@@ -2468,20 +2526,8 @@ mod tests {
             return;
         };
         let (w, h) = (320, 240);
-        let (client_image, dmabuf) = device
-            .create_scanout(160, 100, Format::Argb8888, modifier)
-            .unwrap();
-        let upload = |color: u32| {
-            let pixels = vec![color; 160 * 100];
-            let mut frame = device.begin_frame().unwrap();
-            frame
-                .upload(&client_image, 0, 0, 160, 100, &pixels, 160)
-                .unwrap();
-            if let Some(fence) = frame.submit().unwrap() {
-                let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
-                crystal_sys::poll::wait(&mut fds, None).unwrap();
-            }
-        };
+        let (mut client, dmabuf) = FakeClient::new(&device, modifier, (160, 100));
+        let mut upload = |color: u32| client.draw(&vec![color; 160 * 100]);
         let buffer = Arc::new(ClientBuffer::new(dmabuf));
         let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
         gpu.add_offscreen_target().unwrap();
@@ -2504,6 +2550,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: crate::desktop::BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,
@@ -2534,6 +2581,7 @@ mod tests {
                         buffer: Arc::clone(&buffer),
                         buffer_size: (160, 100),
                         source_offset: (0, 0),
+                        buffer_transform: crate::desktop::BufferTransform::NORMAL,
                         argb: false,
                         color: None,
                         history: history.clone(),
@@ -3016,7 +3064,7 @@ mod tests {
             desktop.render(&mut backend).unwrap();
             let drawn = backend.gpu.read_target(0).unwrap();
             let shown = device
-                .read_pixels(&device.import_dmabuf(&dmabuf.borrow()).unwrap())
+                .read_pixels(&device.import_dmabuf_readable(&dmabuf.borrow()).unwrap())
                 .unwrap();
             let lit = shown.iter().filter(|&&p| p & 0x00ff_ffff != 0).count();
             let (mean, _, worst) = compare(&drawn, &shown);
@@ -3112,6 +3160,7 @@ mod bench {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_transform: crate::desktop::BufferTransform::NORMAL,
             buffer_size: None,
             scale_buffer: false,
             color: None,

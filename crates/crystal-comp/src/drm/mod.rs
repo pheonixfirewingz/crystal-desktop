@@ -1461,7 +1461,7 @@ impl Backend for DrmBackend {
             let pixels = &mut self.pixels;
             let result = if let Some(buffer) = self.direct_front.as_ref() {
                 gpu.device()
-                    .import_dmabuf(&buffer.dmabuf.borrow())
+                    .import_dmabuf_readable(&buffer.dmabuf.borrow())
                     .and_then(|image| gpu.device().read_pixels_into(&image, pixels))
             } else {
                 gpu.read_target_into(self.front, pixels)
@@ -1877,6 +1877,10 @@ impl Backend for DrmBackend {
 
     fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {
         self.gpu.as_ref()?.client_buffer_formats()
+    }
+
+    fn syncobj_device(&self) -> Option<crystal_sys::drm::SyncobjDevice> {
+        self.card.syncobj_device().ok()
     }
 
     fn cursor_plane(&self) -> Option<(u32, u32)> {

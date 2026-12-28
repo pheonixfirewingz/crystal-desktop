@@ -1593,6 +1593,7 @@ mod tests {
                         buffer: Arc::clone(buf),
                         buffer_size: (640, 400),
                         source_offset: (0, 0),
+                        buffer_transform: crate::desktop::BufferTransform::NORMAL,
                         argb: false,
                         color: None,
                         history: hist.clone(),

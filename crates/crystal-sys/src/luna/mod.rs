@@ -793,6 +793,10 @@ pub mod drm {
             luna_gap!("a display-controller object (mode set, page flip, vblank events)")
         }
 
+        pub fn syncobj_device(&self) -> io::Result<SyncobjDevice> {
+            luna_gap!("DRM syncobj timelines on the display device")
+        }
+
         pub fn create_cursor(&self) -> io::Result<Cursor> {
             luna_gap!("cursor-plane buffer allocation")
         }
@@ -1416,6 +1420,10 @@ pub mod gpu {
 
         pub fn import_dmabuf(&self, dmabuf: &DmabufRef<'_>) -> io::Result<Image> {
             luna_gap!("importing a client's GPU buffer object by handle")
+        }
+
+        pub fn import_dmabuf_readable(&self, dmabuf: &DmabufRef<'_>) -> io::Result<Image> {
+            luna_gap!("importing a client's GPU buffer object by handle for read-back")
         }
 
         pub fn create_pipeline(

@@ -4028,6 +4028,9 @@ mod parity {
             let _: fn(&b::drm::Framebuffer) -> u32 = b::drm::Framebuffer::pitch;
             let _: fn(&mut b::drm::Framebuffer) -> &mut [u8] = b::drm::Framebuffer::bytes_mut;
             let _: fn(&b::drm::Card) -> io::Result<b::drm::Cursor> = b::drm::Card::create_cursor;
+            let _: fn(&b::drm::Card) -> io::Result<b::drm::SyncobjDevice> =
+                b::drm::Card::syncobj_device;
+            let _: fn(u64) -> io::Result<b::drm::SyncobjDevice> = b::drm::SyncobjDevice::open_device;
             let _: fn(&b::drm::Card, &crate::gpu::DmabufRef<'_>) -> io::Result<b::drm::Framebuffer> =
                 b::drm::Card::import_framebuffer;
             let _: fn(&b::drm::Card) -> io::Result<u64> = b::drm::Card::device_number;
@@ -4067,6 +4070,8 @@ mod parity {
                 b::gpu::Device::create_scanout;
             let _: fn(&b::gpu::Device, &crate::gpu::DmabufRef<'_>) -> io::Result<b::gpu::Image> =
                 b::gpu::Device::import_dmabuf;
+            let _: fn(&b::gpu::Device, &crate::gpu::DmabufRef<'_>) -> io::Result<b::gpu::Image> =
+                b::gpu::Device::import_dmabuf_readable;
             let _: fn(&b::gpu::Device, &[u32], &[u32], crate::gpu::Blend) -> io::Result<b::gpu::Pipeline> =
                 b::gpu::Device::create_pipeline;
             let _: fn(&b::gpu::Device) -> io::Result<b::gpu::Frame> = b::gpu::Device::begin_frame;

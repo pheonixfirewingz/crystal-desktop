@@ -2,9 +2,11 @@
 // A client surface or a CPU-drawn patch. params.x flags: 1 opaque (ignore
 // alpha), 2 swap red and blue, 4 scaled (sample the whole buffer across
 // rect), 8 rounded (coverage against shape/radii), 16 colour-managed (see
-// below), 32 faded (multiply by params.w, wp_alpha_modifier_v1), 64 bottom-first
-// (a y-inverted dma-buf: its first row is the bottom one). extra.xy:
-// buffer size, extra.zw: where the shown window starts in the buffer.
+// below), 32 faded (multiply by params.w, wp_alpha_modifier_v1); a turned
+// dma-buf (set_buffer_transform, y-inverted) is sampled through 256 swap
+// x and y, then 128 mirror x and 64 mirror y across the buffer. extra.xy:
+// the shown size, extra.zw: where the shown window starts, both in the
+// turned buffer.
 // Colour-managed surfaces (wp_color_management_v1) are converted to the
 // composition space (extended sRGB, see color.glsl): extra2.x transfer
 // function (1 PQ, 2 linear, 3 gamma 2.2, 4 BT.1886), extra2.y primaries
@@ -57,17 +59,29 @@ void main() {
     vec2 pixel = gl_FragCoord.xy;
     vec2 local = pixel - pc.rect.xy;
     vec4 texel;
-    bool flipped = (flags & 64) != 0;
     if ((flags & 4) != 0) {
         vec2 uv = local / pc.rect.zw;
-        if (flipped) {
+        if ((flags & 256) != 0) {
+            uv = uv.yx;
+        }
+        if ((flags & 128) != 0) {
+            uv.x = 1.0 - uv.x;
+        }
+        if ((flags & 64) != 0) {
             uv.y = 1.0 - uv.y;
         }
         texel = texture(source, uv);
     } else if (local.x < pc.extra.x && local.y < pc.extra.y) {
         ivec2 at = ivec2(local + pc.extra.zw);
-        if (flipped) {
-            at.y = textureSize(source, 0).y - 1 - at.y;
+        ivec2 size = textureSize(source, 0);
+        if ((flags & 256) != 0) {
+            at = at.yx;
+        }
+        if ((flags & 128) != 0) {
+            at.x = size.x - 1 - at.x;
+        }
+        if ((flags & 64) != 0) {
+            at.y = size.y - 1 - at.y;
         }
         texel = texelFetch(source, at, 0);
     } else {

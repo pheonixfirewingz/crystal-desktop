@@ -1283,6 +1283,77 @@ fn a_release_callback_says_when_the_buffer_is_free_and_wl_fixes_frees_registries
     assert!(thread.join().unwrap().is_err());
 }
 
+/// An SHM buffer's release waits for the frame callback its commit asked
+/// for, so a frame-paced client wakes once a frame. A commit without one,
+/// or the next buffer's commit, releases it at once.
+#[test]
+fn shm_releases_go_out_with_the_frame_callback() {
+    let server = test_server(Vec::new());
+    let (mut client, _thread) = app(&server, APP);
+    bind_more(&mut client, &[("wl_shm", 1, 50), ("wl_compositor", 4, 53)]);
+    let file = super::tests::memfd().unwrap();
+    file.set_len(128).unwrap();
+    client
+        .send_fd(50, 0, Arguments::new().new_id(51).int(128), file.as_fd())
+        .unwrap();
+    for (buffer, offset) in [(80, 0), (81, 64)] {
+        let args = Arguments::new()
+            .new_id(buffer)
+            .int(offset)
+            .int(4)
+            .int(4)
+            .int(16)
+            .uint(0);
+        client.send(51, 0, args).unwrap();
+    }
+    client.send(53, 0, Arguments::new().new_id(55)).unwrap();
+    let commit = |client: &mut Connection, buffer: u32, frame: Option<u32>| {
+        client
+            .send(55, 1, Arguments::new().object(buffer).int(0).int(0))
+            .unwrap();
+        if let Some(callback) = frame {
+            client
+                .send(55, 3, Arguments::new().new_id(callback))
+                .unwrap();
+        }
+        client.send(55, 6, Arguments::new()).unwrap();
+    };
+    let released = |events: &[Message], buffer: u32| {
+        events
+            .iter()
+            .position(|e| (e.sender_id, e.opcode) == (buffer, 0))
+    };
+    // Without a frame callback the buffer is free at once.
+    commit(&mut client, 80, None);
+    assert!(released(&sync(&mut client, 70), 80).is_some());
+    // With one, it is released just before the callback is done.
+    commit(&mut client, 80, Some(56));
+    assert!(released(&sync(&mut client, 71), 80).is_none());
+    server.presented();
+    let mut events = Vec::new();
+    while !events.iter().any(|e: &Message| e.sender_id == 56) {
+        events.push(client.receive().unwrap());
+    }
+    let done = events.iter().position(|e| e.sender_id == 56).unwrap();
+    assert!(released(&events, 80).is_some_and(|at| at < done));
+    // The next buffer's commit frees the one held, so a double-buffered
+    // client never runs out.
+    commit(&mut client, 80, Some(57));
+    commit(&mut client, 81, Some(58));
+    let events = sync(&mut client, 72);
+    assert!(released(&events, 80).is_some());
+    assert!(released(&events, 81).is_none());
+    // A destroyed buffer is never released.
+    client.send(81, 0, Arguments::new()).unwrap();
+    sync(&mut client, 73);
+    server.presented();
+    let mut events = Vec::new();
+    while !events.iter().any(|e: &Message| e.sender_id == 58) {
+        events.push(client.receive().unwrap());
+    }
+    assert!(released(&events, 81).is_none());
+}
+
 #[test]
 fn pointer_warp_validates_bounds_and_notifies_version_11_pointers() {
     const SEAT_V11: u32 = 68;

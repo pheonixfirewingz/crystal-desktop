@@ -73,6 +73,7 @@ pub struct CardDmabuf {
     pub buffer: Arc<ClientBuffer>,
     pub buffer_size: (u32, u32),
     pub source_offset: (u32, u32),
+    pub buffer_transform: crate::desktop::BufferTransform,
     pub argb: bool,
     pub color: Option<SurfaceColor>,
     pub history: DamageHistory,
@@ -84,6 +85,7 @@ impl PartialEq for CardDmabuf {
             && Arc::ptr_eq(&self.buffer, &other.buffer)
             && self.buffer_size == other.buffer_size
             && self.source_offset == other.source_offset
+            && self.buffer_transform == other.buffer_transform
             && self.argb == other.argb
             && self.color == other.color
             && self.history == other.history

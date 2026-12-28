@@ -4,8 +4,9 @@
 // params.zw: the used top-left part of the blurred image (0: all of it);
 // bilinear taps stay inside it, as clamp-to-edge does at an image's edge.
 // params.x: 0 rounded mask (shape, radii); 1 alpha mask from the surface at
-// binding 1 placed at extra.xy (premultiplied alpha above 0x50 is glass);
-// 2 the same from a bottom-first (y-inverted) buffer.
+// binding 1 placed at extra.xy, its shown part starting at extra.zw
+// (premultiplied alpha above 0x50 is glass); above 1, a turned dma-buf:
+// params.x - 1 holds texture.frag's 64/128/256 bits shifted down by 6.
 #include "common.glsl"
 #include "sdf.glsl"
 layout(set = 0, binding = 0) uniform sampler2D blurred;
@@ -17,9 +18,17 @@ void main() {
     if (pc.params.x < 0.5) {
         amount = coverage(pixel, pc.shape, pc.radii);
     } else {
-        ivec2 at = ivec2(pixel - pc.extra.xy);
-        if (pc.params.x > 1.5) {
-            at.y = textureSize(mask, 0).y - 1 - at.y;
+        ivec2 at = ivec2(pixel - pc.extra.xy + pc.extra.zw);
+        ivec2 size = textureSize(mask, 0);
+        int turn = int(pc.params.x) - 1;
+        if ((turn & 4) != 0) {
+            at = at.yx;
+        }
+        if ((turn & 2) != 0) {
+            at.x = size.x - 1 - at.x;
+        }
+        if ((turn & 1) != 0) {
+            at.y = size.y - 1 - at.y;
         }
         float alpha = texelFetch(mask, at, 0).a * 255.0;
         amount = clamp((alpha - 80.0) * 4.0 / 255.0, 0.0, 1.0);

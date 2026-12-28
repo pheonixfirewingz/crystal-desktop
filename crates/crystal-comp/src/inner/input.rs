@@ -717,6 +717,7 @@ pub(super) fn card_dmabuf(s: &SurfaceSnapshot) -> Option<CardDmabuf> {
         buffer: Arc::clone(buffer),
         buffer_size: s.buffer_size,
         source_offset: s.source_offset,
+        buffer_transform: s.buffer_transform,
         argb: s.argb,
         color: s.color,
         history: s.history.clone(),

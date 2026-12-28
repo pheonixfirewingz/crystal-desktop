@@ -1400,8 +1400,9 @@ Only the DRM backend does any of this.
 
 - **Direct scan-out.** An opaque XRGB8888 dma-buf that fills the screen (a
   window's, or a subsurface's) is flipped onto the display with no
-  composition, while nothing is drawn over it, its content is sRGB, and the
-  pointer is on the cursor plane. The flip waits for the client's
+  composition, while nothing is drawn over it, its content is sRGB, it is
+  neither y-inverted nor turned (`set_buffer_transform`), and the pointer
+  is on the cursor plane. The flip waits for the client's
   implicit or explicit fence. A fullscreen window's dma-buf feedback first
   lists the layouts the display scans out, so clients allocate those.
 - **Tearing.** A fullscreen window that sets `wp_tearing_control_v1` to
@@ -1455,7 +1456,7 @@ requests above the bound version.
 
 | Protocol | Version | Notes |
 |---|---|---|
-| `wl_compositor`, `wl_subcompositor` | 7, 1 | Synchronized subsurfaces keep their state until the parent commits. SHM buffers honour `set_buffer_transform`; dma-bufs do not yet. Buffer release events (`get_release`) say when a buffer is free. |
+| `wl_compositor`, `wl_subcompositor` | 7, 1 | Synchronized subsurfaces keep their state until the parent commits. All eight `set_buffer_transform` values are honoured: SHM buffers are read turned on commit, and dma-bufs are sampled turned by the GPU renderer (never scanned out directly). Buffer release events (`get_release`) say when a buffer is free. An SHM or single-pixel buffer is copied on commit; its `wl_buffer.release` is sent just before the frame callback that commit asked for (at once without one, and when the client commits another buffer), so a frame-paced client wakes once a frame. |
 | `wl_shm`, `wl_output`, `wl_fixes` | 3, 4, 2 | |
 | `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1` | 1 | |
 | `xdg_wm_base` | 7 | Suspended and constrained states, the window manager's capabilities, `show_window_menu`, and popup grabs, which a click outside or a focus change ends. |
@@ -1477,7 +1478,7 @@ requests above the bound version.
 |---|---|---|
 | `wp_presentation` | 3 | When each update reached the screen: the page flip's kernel vblank time and sequence, with the vsync, hardware-clock, and hardware-completion flags. Nested and headless sessions sample the clock at submission and set no flags. |
 | `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1` | 1 | Updates wait, at most four deep, for the frame or the time they name. A queue moves only when Crystal draws a frame, and a commit-timing deadline is a real timer, so nothing polls. A hidden surface's queue waits for a real frame. |
-| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. A y-inverted buffer is drawn flipped and never scanned out directly. Interlaced and bottom-first buffers are not drawn: such a buffer fails, and from `create_immed` it is a failed buffer that shows nothing, not an error. See [Rendering](#rendering). |
+| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. A y-inverted buffer is drawn flipped and never scanned out directly. An interlaced buffer (both fields interleaved line by line) is shown as one progressive frame (weave); bottom-first only orders the fields in time, so it changes nothing on screen. A flag the protocol does not define fails the buffer, and from `create_immed` it is a failed buffer that shows nothing, not an error. See [Rendering](#rendering). |
 | `wp_linux_drm_syncobj_manager_v1` | 1 | Explicit sync, where the driver supports it. |
 | `wp_content_type_manager_v1`, `wp_tearing_control_manager_v1` | 1 | See [Fullscreen games and video](#fullscreen-games-and-video). |
 
@@ -1549,6 +1550,7 @@ memory over ten seconds with every app open, and damage during a drag.
 | Notification centre open | redraws only on change |
 | Pointer moving over the desktop | cursor damage only |
 | Window drag at 60 Hz, 1080p | damage limited to the old and new window rectangles |
+| A client drawing one frame per frame callback | the client wakes once a frame for the compositor (its SHM buffer's `wl_buffer.release` goes out with the callback) |
 | Power saver | blur off, motion off, frame rate capped at 30 Hz |
 
 ### Rendering

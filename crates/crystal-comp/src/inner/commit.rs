@@ -3,14 +3,14 @@
 use super::buffer::{MAX_DAMAGE_EXTENT, SparePixels};
 use super::dispatch::{apply_toplevel_icon, transient_of, xdg_toplevel_of};
 use super::{
-    ClientContext, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput, SurfaceKind,
-    SurfaceRole, SurfaceSnapshot, SyncobjRelease, anchor_subsurface, content_rect,
+    ClientContext, InputHub, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput, SurfaceKind,
+    SurfaceList, SurfaceRole, SurfaceSnapshot, SyncobjRelease, anchor_subsurface, content_rect,
     discard_feedback, error, follow_anchors, input_method, next_serial, object_error,
     protocol_error, protocol_error_code, publish_cursor, queue_input, read_buffer_rows,
     read_transformed_shm, read_trimmed, read_viewport_shm, read_whole, set_keyboard_focus,
     settle_resize, shown_input_region, union_damage, unmap_surface,
 };
-use crate::desktop::DamageHistory;
+use crate::desktop::{BufferTransform, ClientBuffer, DamageHistory};
 use crate::sync::Locked;
 use crate::wm::{self, LayoutMode, WindowManager};
 use crystal_renderer::{DecorationLayout, GlassRegion, Rect, Theme, WindowState};
@@ -68,6 +68,24 @@ pub(super) fn fire_release_callbacks(
             connection.send(1, 1, Arguments::new().uint(callback))?;
             connection.unregister_interface(callback);
         }
+    }
+    Ok(())
+}
+
+/// Sends the `wl_buffer.release` held back for a copied SHM or
+/// single-pixel buffer, if its buffer still exists.
+pub(super) fn send_held_release(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    if let Some(buffer) = context.held_release.take()
+        && matches!(
+            objects.get(&buffer),
+            Some(Object::Buffer(_) | Object::SinglePixelBuffer { .. })
+        )
+    {
+        connection.send(buffer, 0, Arguments::new())?;
     }
     Ok(())
 }
@@ -1045,6 +1063,85 @@ fn commit_cursor(
     Ok(())
 }
 
+/// The buffer a commit attached: exactly one of the three is set.
+struct Attached<'a> {
+    shm: Option<&'a super::Buffer>,
+    dmabuf: Option<Arc<ClientBuffer>>,
+    /// `wp_single_pixel_buffer_v1`: (pixel, has alpha).
+    single_pixel: Option<(u32, bool)>,
+    /// Untransformed buffer size.
+    size: (u32, u32),
+    argb: bool,
+}
+
+/// Where a committed buffer's shown part lies, in the turned buffer's
+/// pixels (see [`BufferTransform`]).
+struct BufferLayout {
+    /// `wl_surface.set_buffer_transform` (0 for a single-pixel buffer).
+    transform: u32,
+    /// The turned buffer's size.
+    raw: (u32, u32),
+    vp_source: Option<(i32, i32, i32, i32)>,
+    logical_rect: Rect,
+    /// The window geometry inside `logical_rect`.
+    crop: Rect,
+    /// The crop starts where it started at the last commit.
+    same_origin: bool,
+    /// The shown part in buffer pixels: (x, y, width, height).
+    buf: (u32, u32, u32, u32),
+    /// What changed, relative to `buf`.
+    damage: Option<Rect>,
+    /// Where a dma-buf's shown part starts (viewport source and crop).
+    source_offset: (u32, u32),
+}
+
+/// An xdg popup's parent `xdg_surface` and its geometry from the
+/// parent's window geometry `(x, y, width, height)`.
+type PopupPlace = (Option<u32>, (i32, i32, i32, i32));
+
+/// What a surface's role says about it at this commit.
+struct RoleDetails {
+    /// An xdg popup's parent `xdg_surface` and geometry.
+    popup: Option<PopupPlace>,
+    kind: SurfaceKind,
+    is_xdg_toplevel: bool,
+    toplevel_tag: Option<String>,
+    /// The window this toplevel is transient for (dialogs open over it),
+    /// and whether it is modal.
+    transient: (Option<wm::WindowId>, bool),
+    /// The client acked the latest configure, so this commit answers it.
+    acked: bool,
+    /// Decorated by the client unless it negotiated Crystal's frame.
+    client_decorated: bool,
+    title: String,
+    app_id: String,
+    maximized: bool,
+    fullscreen: bool,
+    min_size: (u32, u32),
+    max_size: (u32, u32),
+}
+
+/// Where a surface goes before the window manager has its say.
+struct Placement {
+    workspace: u8,
+    /// Its last snapshot's (x, y, workspace, minimized).
+    previous: Option<(i32, i32, u8, bool)>,
+    output: (u32, u32),
+    default_position: (i32, i32),
+    position: (i32, i32),
+}
+
+/// A toplevel's commit, as [`manage_toplevel`] needs it.
+#[derive(Clone, Copy)]
+struct NewWindow<'a> {
+    id: wm::WindowId,
+    size: (u32, u32),
+    output: (u32, u32),
+    workspace: u8,
+    default_position: (i32, i32),
+    details: &'a RoleDetails,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the commit's pending state, unpacked by the one caller"
@@ -1062,6 +1159,204 @@ pub(super) fn commit_buffer(
     syncobj_release: Option<SyncobjRelease>,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
+    let attached = attached_buffer(objects, buffer_id)?;
+    let layout = buffer_layout(
+        objects,
+        &attached,
+        surface_id,
+        buffer_scale,
+        (damage, surface_damage),
+        role,
+        context,
+    )?;
+    let (pixels, history, pixel_bounds) =
+        read_contents(&attached, &layout, surface_id, role, context)?;
+    let details = role_details(objects, role, context);
+    let (width, height) = (layout.crop.width, layout.crop.height);
+    let Placement {
+        workspace,
+        previous: placement,
+        output,
+        default_position,
+        mut position,
+    } = place_surface(
+        objects,
+        role,
+        surface_id,
+        &details,
+        (width, height),
+        context,
+    );
+    let Attached {
+        shm,
+        dmabuf,
+        single_pixel,
+        argb,
+        ..
+    } = attached;
+    let RoleDetails {
+        kind,
+        is_xdg_toplevel,
+        client_decorated,
+        ref title,
+        ref app_id,
+        maximized,
+        fullscreen,
+        ..
+    } = details;
+    let (buf_w, buf_h) = (layout.buf.2, layout.buf.3);
+    let mut surfaces = context.shared.locked();
+    let mut input = context.input.locked();
+    let id = (context.client_id, surface_id);
+    if is_xdg_toplevel {
+        settle_resize(
+            &mut input,
+            id,
+            (width, height),
+            details.acked,
+            &mut position,
+        );
+    }
+    let (tiled, floating) = if kind == SurfaceKind::Application && is_xdg_toplevel {
+        manage_toplevel(
+            &mut surfaces,
+            &mut input,
+            context,
+            NewWindow {
+                id,
+                size: (width, height),
+                output,
+                workspace,
+                default_position,
+                details: &details,
+            },
+            &mut position,
+        )
+    } else {
+        (false, false)
+    };
+    let surface_workspace = input.wm.window(id).map_or_else(
+        || placement.map_or(workspace, |value| value.2),
+        |w| w.workspace,
+    );
+    let snapshot = SurfaceSnapshot {
+        client_id: context.client_id,
+        surface_id,
+        width,
+        height,
+        buffer_size: (buf_w, buf_h),
+        pixels,
+        title: title.clone(),
+        app_id: app_id.clone(),
+        maximized,
+        fullscreen,
+        tiled,
+        floating,
+        focused: false,
+        decoration_hover: None,
+        flat: false,
+        scaled: false,
+        x: position.0,
+        y: position.1,
+        workspace: surface_workspace,
+        minimized: placement.is_some_and(|value| value.3),
+        kind,
+        argb,
+        glass_regions,
+        history,
+        source_offset: if shm.is_some() {
+            (0, 0)
+        } else {
+            layout.source_offset
+        },
+        buffer_transform: if dmabuf.is_some() {
+            BufferTransform::new(layout.transform)
+        } else {
+            BufferTransform::NORMAL
+        },
+        pixel_bounds,
+        dmabuf,
+        client_decorated,
+        icon: if is_xdg_toplevel {
+            context.toplevel_icons.get(&surface_id).cloned()
+        } else {
+            None
+        },
+        input_region: shown_input_region(context, surface_id),
+        color: context.surface_colors.get(&surface_id).copied(),
+        alpha_multiplier: context
+            .surface_alpha
+            .get(&surface_id)
+            .copied()
+            .unwrap_or(u32::MAX),
+        hints: context.hints.committed(surface_id),
+        anchor: None,
+    };
+    let inserted = if let Some(old) = surfaces
+        .iter_mut()
+        .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
+    {
+        *old = snapshot;
+        false
+    } else {
+        surfaces.push(snapshot);
+        true
+    };
+    // Subsurfaces committed before this surface was placed (Firefox fills
+    // a popup's content subsurface before mapping the popup) follow it.
+    place_subsurfaces(
+        objects,
+        &context.surface_offsets,
+        context.client_id,
+        &mut surfaces,
+        surface_id,
+        0,
+    );
+    anchor_subsurface(objects, context.client_id, &mut surfaces, surface_id);
+    if inserted {
+        // A newly shown surface takes its place in its tree's stack.
+        let root = super::input::subsurface_root(objects, surface_id).unwrap_or(surface_id);
+        super::subsurface::restack(
+            &context.subsurface_stacks,
+            context.client_id,
+            &mut surfaces,
+            root,
+        );
+    }
+    // Other windows this commit re-tiled carry their subsurfaces along.
+    follow_anchors(&mut surfaces);
+    if inserted && kind == SurfaceKind::Application && surface_workspace == input.active_workspace {
+        input.switcher = None;
+        input.wm.set_focused(Some(id));
+        set_keyboard_focus(&mut input, Some(id));
+    }
+    // A fresh window id per mapping (lock order: surfaces, input, a11y).
+    let a11y_wake = inserted.then(|| {
+        let mut hub = context.a11y.hub.locked();
+        hub.window_mapped(context.client_id, surface_id, kind);
+        hub.take_wake()
+    });
+    drop(input);
+    drop(surfaces);
+    for client in a11y_wake.into_iter().flatten() {
+        context.bell.ring(client);
+    }
+    if shm.is_some() || single_pixel.is_some() {
+        // SHM / single-pixel contents were copied above: released with
+        // the frame callback (see `ClientContext::held_release`).
+        if context.held_release != Some(buffer_id) {
+            send_held_release(connection, objects, context)?;
+            context.held_release = Some(buffer_id);
+        }
+        retire_dmabuf(context, surface_id, None);
+    } else {
+        retire_dmabuf(context, surface_id, Some((buffer_id, syncobj_release)));
+    }
+    Ok(())
+}
+
+/// The buffer `buffer_id` names.
+fn attached_buffer(objects: &HashMap<u32, Object>, buffer_id: u32) -> io::Result<Attached<'_>> {
     let (shm, dmabuf, single_pixel) = match objects.get(&buffer_id) {
         Some(Object::Buffer(buffer)) => (Some(buffer), None, None),
         Some(Object::DmabufBuffer(buffer)) => (None, Some(Arc::clone(buffer)), None),
@@ -1069,6 +1364,38 @@ pub(super) fn commit_buffer(
         Some(_) => return Err(protocol_error("attached object is not a buffer")),
         None => return Err(protocol_error("missing attached buffer")),
     };
+    let (raw_width, raw_height, argb) = match (shm, &dmabuf, single_pixel) {
+        (Some(buffer), _, _) => (buffer.width, buffer.height, buffer.argb),
+        (None, Some(buffer), _) => (
+            buffer.dmabuf.width,
+            buffer.dmabuf.height,
+            !buffer.dmabuf.format.opaque(),
+        ),
+        (None, None, Some((_, argb))) => (1, 1, argb),
+        (None, None, None) => unreachable!("a buffer is SHM, dma-buf, or single-pixel"),
+    };
+    Ok(Attached {
+        shm,
+        dmabuf,
+        single_pixel,
+        size: (raw_width, raw_height),
+        argb,
+    })
+}
+
+/// Validates the viewport against `attached` and works out which part of
+/// it the surface shows, and what changed.
+fn buffer_layout(
+    objects: &HashMap<u32, Object>,
+    attached: &Attached<'_>,
+    surface_id: u32,
+    buffer_scale: u32,
+    (damage, surface_damage): (Option<Rect>, Option<Rect>),
+    role: Option<SurfaceRole>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<BufferLayout> {
+    let (raw_width, raw_height) = attached.size;
+    let (dmabuf, single_pixel) = (&attached.dmabuf, attached.single_pixel);
     let viewport_id = context
         .surface_index
         .viewports
@@ -1083,30 +1410,19 @@ pub(super) fn commit_buffer(
         }) => Some((*source, *destination)),
         _ => None,
     };
-    let (raw_width, raw_height, argb) = match (shm, &dmabuf, single_pixel) {
-        (Some(buffer), _, _) => (buffer.width, buffer.height, buffer.argb),
-        (None, Some(buffer), _) => (
-            buffer.dmabuf.width,
-            buffer.dmabuf.height,
-            !buffer.dmabuf.format.opaque(),
-        ),
-        (None, None, Some((_, argb))) => (1, 1, argb),
-        (None, None, None) => unreachable!("a buffer is SHM, dma-buf, or single-pixel"),
-    };
-    // An SHM buffer drawn rotated or flipped is read the right way round,
-    // so from here on its size is the surface's. (A dma-buf is shown as
-    // it is: the GPU renderer does not turn client buffers.)
+    // A buffer drawn rotated or flipped is handled the right way round
+    // from here on: its size is the surface's. SHM contents are read
+    // turned; a dma-buf keeps its transform and the GPU samples it turned.
     let transform = context
         .buffer_transforms
         .get(&surface_id)
         .copied()
-        .filter(|_| shm.is_some())
+        .filter(|_| single_pixel.is_none())
         .unwrap_or(0);
-    let (raw_width, raw_height) = if transform % 2 == 1 {
-        (raw_height, raw_width)
-    } else {
-        (raw_width, raw_height)
-    };
+    let turned = BufferTransform::new(transform);
+    // Buffer damage names untransformed buffer pixels.
+    let damage = damage.map(|rect| turned.buffer_rect_to_surface(rect, (raw_width, raw_height)));
+    let (raw_width, raw_height) = turned.shown_size((raw_width, raw_height));
     let (vp_source, vp_dest) = viewport.unwrap_or((None, None));
     if let Some((sx, sy, sw, sh)) = vp_source {
         if vp_dest.is_none() && (sw % 256 != 0 || sh % 256 != 0) {
@@ -1231,6 +1547,41 @@ pub(super) fn commit_buffer(
         vp_src_origin.0.saturating_add(buf_x),
         vp_src_origin.1.saturating_add(buf_y),
     );
+    Ok(BufferLayout {
+        transform,
+        raw: (raw_width, raw_height),
+        vp_source,
+        logical_rect,
+        crop,
+        same_origin,
+        buf: (buf_x, buf_y, buf_w, buf_h),
+        damage: combined_damage,
+        source_offset,
+    })
+}
+
+/// The surface's pixels after this commit: read from an SHM buffer
+/// (only the damaged rows when the size is unchanged), filled from a
+/// single-pixel buffer, or none for a dma-buf, whose damage is still kept.
+fn read_contents(
+    attached: &Attached<'_>,
+    layout: &BufferLayout,
+    surface_id: u32,
+    role: Option<SurfaceRole>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<(Arc<[u32]>, DamageHistory, Option<Rect>)> {
+    let (shm, single_pixel, argb) = (attached.shm, attached.single_pixel, attached.argb);
+    let BufferLayout {
+        transform,
+        raw: (raw_width, raw_height),
+        vp_source,
+        logical_rect,
+        crop,
+        same_origin,
+        buf: (buf_x, buf_y, buf_w, buf_h),
+        damage: combined_damage,
+        ..
+    } = *layout;
     let read_shape = (buf_w as usize, (buf_x as usize, buf_y as usize));
     let full = Rect {
         x: 0,
@@ -1259,65 +1610,64 @@ pub(super) fn commit_buffer(
         .map(SparePixels::into_parts)
         .unzip();
     let spare = spare.flatten();
-    let (pixels, history, pixel_bounds): (Arc<[u32]>, DamageHistory, Option<Rect>) =
-        match (shm, single_pixel, previous) {
-            (Some(buffer), None, _) if transform != 0 && vp_source.is_none() => {
-                let pixels = read_transformed_shm(
-                    buffer,
-                    transform,
-                    (raw_width, raw_height),
-                    (buf_x, buf_y, buf_w, buf_h),
-                )?;
-                (pixels, DamageHistory::default().after(full), None)
-            }
-            (None, Some((pixel, _)), _) => (
-                Arc::from(vec![pixel; (buf_w as usize) * (buf_h as usize)]),
-                DamageHistory::default().after(full),
-                None,
-            ),
-            (Some(buffer), None, _) if vp_source.is_some() => {
-                let src = vp_source.unwrap_or((
-                    0,
-                    0,
-                    (raw_width as i32) * 256,
-                    (raw_height as i32) * 256,
-                ));
-                let pixels = read_viewport_shm(
-                    buffer,
-                    src,
-                    (logical_rect.width, logical_rect.height),
-                    crop,
-                )?;
-                (pixels, DamageHistory::default().after(full), None)
-            }
-            (Some(buffer), None, previous) if trim => {
-                let previous = previous.and_then(|(pixels, history, bounds)| {
-                    bounds.map(|bounds| (pixels, history, bounds))
-                });
-                let (pixels, history, bounds) =
-                    read_trimmed(buffer, read_shape, full, damaged, previous)?;
-                (pixels, history, Some(bounds))
-            }
-            (shm, None, previous) => {
-                let is_wallpaper = matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Wallpaper)));
-                let previous = previous
-                    .filter(|(_, _, bounds)| bounds.is_none())
-                    .map(|(pixels, history, _)| (pixels, history));
-                let (pixels, history, next_spare) =
-                    read_whole(shm, read_shape, full, damaged, previous, spare)?;
-                if shm.is_some() && !is_wallpaper {
-                    let spare = SparePixels::after_commit(last_commit, next_spare, Instant::now());
-                    if spare.has_frame() {
-                        // Keep at most one recycled spare buffer per client so
-                        // multi-surface clients (e.g. shell) never hoard spares.
-                        context.spare_pixels.clear();
-                    }
-                    context.spare_pixels.insert(surface_id, spare);
+    Ok(match (shm, single_pixel, previous) {
+        (Some(buffer), None, _) if transform != 0 && vp_source.is_none() => {
+            let pixels = read_transformed_shm(
+                buffer,
+                transform,
+                (raw_width, raw_height),
+                (buf_x, buf_y, buf_w, buf_h),
+            )?;
+            (pixels, DamageHistory::default().after(full), None)
+        }
+        (None, Some((pixel, _)), _) => (
+            Arc::from(vec![pixel; (buf_w as usize) * (buf_h as usize)]),
+            DamageHistory::default().after(full),
+            None,
+        ),
+        (Some(buffer), None, _) if vp_source.is_some() => {
+            let src =
+                vp_source.unwrap_or((0, 0, (raw_width as i32) * 256, (raw_height as i32) * 256));
+            let pixels =
+                read_viewport_shm(buffer, src, (logical_rect.width, logical_rect.height), crop)?;
+            (pixels, DamageHistory::default().after(full), None)
+        }
+        (Some(buffer), None, previous) if trim => {
+            let previous = previous.and_then(|(pixels, history, bounds)| {
+                bounds.map(|bounds| (pixels, history, bounds))
+            });
+            let (pixels, history, bounds) =
+                read_trimmed(buffer, read_shape, full, damaged, previous)?;
+            (pixels, history, Some(bounds))
+        }
+        (shm, None, previous) => {
+            let is_wallpaper = matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Wallpaper)));
+            let previous = previous
+                .filter(|(_, _, bounds)| bounds.is_none())
+                .map(|(pixels, history, _)| (pixels, history));
+            let (pixels, history, next_spare) =
+                read_whole(shm, read_shape, full, damaged, previous, spare)?;
+            if shm.is_some() && !is_wallpaper {
+                let spare = SparePixels::after_commit(last_commit, next_spare, Instant::now());
+                if spare.has_frame() {
+                    // Keep at most one recycled spare buffer per client so
+                    // multi-surface clients (e.g. shell) never hoard spares.
+                    context.spare_pixels.clear();
                 }
-                (pixels, history, None)
+                context.spare_pixels.insert(surface_id, spare);
             }
-            (Some(_), Some(_), _) => unreachable!("a buffer is never both SHM and single-pixel"),
-        };
+            (pixels, history, None)
+        }
+        (Some(_), Some(_), _) => unreachable!("a buffer is never both SHM and single-pixel"),
+    })
+}
+
+/// Reads what `role` says about the surface from its xdg objects.
+fn role_details(
+    objects: &HashMap<u32, Object>,
+    role: Option<SurfaceRole>,
+    context: &ClientContext<'_>,
+) -> RoleDetails {
     let popup = role.and_then(|role| {
         let SurfaceRole::Xdg(xdg) = role else {
             return None;
@@ -1426,6 +1776,34 @@ pub(super) fn commit_buffer(
             _ => None,
         })
         .unwrap_or_default();
+    RoleDetails {
+        popup,
+        kind,
+        is_xdg_toplevel,
+        toplevel_tag,
+        transient,
+        acked,
+        client_decorated,
+        title,
+        app_id,
+        maximized,
+        fullscreen,
+        min_size,
+        max_size,
+    }
+}
+
+/// Where the surface goes by its kind, before the window manager places a
+/// toplevel.
+fn place_surface(
+    objects: &HashMap<u32, Object>,
+    role: Option<SurfaceRole>,
+    surface_id: u32,
+    details: &RoleDetails,
+    (width, height): (u32, u32),
+    context: &ClientContext<'_>,
+) -> Placement {
+    let (kind, popup) = (details.kind, details.popup);
     let workspace = context.input.locked().active_workspace;
     let placement = context
         .shared
@@ -1527,7 +1905,7 @@ pub(super) fn commit_buffer(
         SurfaceKind::Subsurface => subsurface_position.unwrap_or((0, 0)),
         SurfaceKind::Popup => popup_position.unwrap_or((0, 0)),
     };
-    let mut position = match role {
+    let position = match role {
         Some(SurfaceRole::Shell(_)) => context
             .shell_positions
             .get(&surface_id)
@@ -1538,387 +1916,323 @@ pub(super) fn commit_buffer(
         }
         _ => default_position,
     };
-    let mut surfaces = context.shared.locked();
-    let mut input = context.input.locked();
-    let id = (context.client_id, surface_id);
-    if is_xdg_toplevel {
-        settle_resize(&mut input, id, (width, height), acked, &mut position);
+    Placement {
+        workspace,
+        previous: placement,
+        output,
+        default_position,
+        position,
     }
-    let mut tiled = false;
-    let mut floating = false;
-    if kind == SurfaceKind::Application {
-        let reserved = (input.reserved_top, input.reserved_bottom);
-        let now = Instant::now();
-        if is_xdg_toplevel {
-            if !input.wm.contains(id) {
-                let parent = transient
-                    .0
-                    .filter(|&parent| input.wm.contains(parent) && !input.wm.is_phone());
-                let area = wm::work_area(output, reserved);
-                // A toplevel being dragged opens under the pointer; a
-                // dialog opens centred over its parent.
-                let dragged = {
-                    let clipboard = context.clipboard.locked();
-                    clipboard
-                        .drag
-                        .as_ref()
-                        .filter(|drag| !drag.dropped && drag.origin_client == context.client_id)
-                        .and_then(|drag| drag.toplevel)
-                        .filter(|dragged| dragged.surface == surface_id)
-                };
-                let start = if let Some(dragged) = dragged.filter(|_| !input.wm.is_phone()) {
-                    Some((
-                        input.pointer_x as i32 - dragged.offset.0,
-                        input.pointer_y as i32 - dragged.offset.1,
-                    ))
-                } else {
-                    parent
-                        .and_then(|parent| {
-                            surfaces
-                                .iter()
-                                .find(|s| (s.client_id, s.surface_id) == parent)
-                        })
-                        .map(|parent| {
-                            centred_over(
-                                content_rect(parent),
-                                (width, height),
-                                area,
-                                client_decorated,
-                            )
-                        })
-                };
-                if let Some(start) = start {
-                    position = start;
-                }
-                let float_frame = frame_of(
+}
+
+/// Lets the window manager place a toplevel: a new one is mapped (rules,
+/// restored session state, dialogs over their parent), a known one keeps
+/// its floating frame. Returns whether it is (tiled, floating).
+fn manage_toplevel(
+    surfaces: &mut SurfaceList,
+    input: &mut InputHub,
+    context: &ClientContext<'_>,
+    window: NewWindow<'_>,
+    position: &mut (i32, i32),
+) -> (bool, bool) {
+    let NewWindow {
+        id,
+        size: (width, height),
+        details,
+        ..
+    } = window;
+    let RoleDetails {
+        client_decorated,
+        maximized,
+        fullscreen,
+        ..
+    } = *details;
+    if !input.wm.contains(id) {
+        map_new_window(surfaces, input, context, window, position);
+    } else {
+        let mode = input.wm.layout_mode();
+        let is_phone = input.wm.is_phone();
+        if let Some(w) = input.wm.window_mut(id) {
+            if !is_phone {
+                w.maximized = maximized;
+            }
+            w.fullscreen = fullscreen;
+            if !is_phone && w.is_floating(mode) && !maximized && !fullscreen && w.snapped.is_none()
+            {
+                let frame = frame_of(
                     Rect {
-                        x: start.map_or(default_position.0, |p| p.0),
-                        y: start.map_or(default_position.1, |p| p.1),
+                        x: position.0,
+                        y: position.1,
                         width,
                         height,
                     },
-                    maximized && input.wm.layout_mode() == LayoutMode::Floating,
-                    fullscreen,
+                    false,
+                    false,
                     client_decorated,
                 );
-                input
-                    .wm
-                    .insert_window(id, float_frame, output, reserved, now);
-                if let Some(w) = input.wm.window_mut(id) {
-                    w.maximized = maximized;
-                    w.fullscreen = fullscreen;
-                    w.client_decorated = client_decorated;
-                    w.min_content_size = min_size;
-                    w.max_content_size = max_size;
-                    if w.is_fixed_size() {
-                        w.floating = true;
-                    }
-                    if (min_size, max_size) != ((0, 0), (0, 0)) {
-                        let (min_frame, max_frame) = (w.min_frame_size(), w.max_frame_size());
-                        w.float_frame = wm::clamp_floating_frame_with_limits(
-                            area,
-                            w.float_frame,
-                            min_frame,
-                            max_frame,
-                        );
-                    }
-                    if dragged.is_some() {
-                        w.floating = true;
-                    }
-                }
-                input.wm.set_transient(id, parent, transient.1);
-                if let Some(ref t) = toplevel_tag {
-                    input.window_tags.insert(id, t.clone());
-                }
-                // Apply first matching window rule (app_id and/or xdg_toplevel_tag_v1).
-                let matched_rule = input
-                    .window_rules
-                    .iter()
-                    .find(|rule| rule.matches(&app_id, toplevel_tag.as_deref()))
-                    .cloned();
-                let mut rule_changed = (min_size, max_size) != ((0, 0), (0, 0));
-                // Restore saved session state (xx_session_manager_v1 first, then fallback)
-                // before applying explicit window rules so rules take precedence.
-                let restored = input.pending_session_restore.remove(&id).or_else(|| {
-                    (input.session_restore && parent.is_none() && dragged.is_none())
-                        .then(|| {
-                            input
-                                .session_store
-                                .take_fallback(&app_id, toplevel_tag.as_deref())
-                        })
-                        .flatten()
-                });
-                if let Some(saved) = restored
-                    && !input.wm.is_phone()
-                    && let Some(w) = input.wm.window_mut(id)
-                {
-                    w.workspace = saved.workspace.min(wm::MAX_WORKSPACE);
-                    w.floating = saved.floating;
-                    w.maximized = saved.maximized;
-                    w.always_on_top = saved.always_on_top;
-                    let clamped = wm::clamp_floating_frame(area, saved.frame());
-                    w.float_frame = clamped;
-                    w.target_frame = clamped;
-                    rule_changed = true;
-                }
-                if let Some(rule) = &matched_rule {
-                    if let Some(ws) = rule.workspace {
-                        let target_ws = ws.saturating_sub(1).min(wm::MAX_WORKSPACE);
-                        if let Some(w) = input.wm.window_mut(id) {
-                            w.workspace = target_ws;
-                            rule_changed = true;
-                        }
-                    }
-                    if let Some(f) = rule.floating
-                        && let Some(w) = input.wm.window_mut(id)
-                    {
-                        w.floating = f;
-                        rule_changed = true;
-                    }
-                    if let Some(aot) = rule.always_on_top
-                        && let Some(w) = input.wm.window_mut(id)
-                    {
-                        w.always_on_top = aot;
-                        rule_changed = true;
-                    }
-                    if (rule.size.is_some() || rule.position.is_some())
-                        && let Some(w) = input.wm.window_mut(id)
-                    {
-                        let mut frame = w.float_frame;
-                        if let Some((rw, rh)) = rule.size {
-                            frame.width = rw;
-                            frame.height = rh;
-                        }
-                        if let Some((rx, ry)) = rule.position {
-                            frame.x = rx;
-                            frame.y = ry;
-                        }
-                        let clamped = wm::clamp_floating_frame(area, frame);
-                        w.float_frame = clamped;
-                        w.target_frame = clamped;
-                        rule_changed = true;
-                    }
-                    if let Some(op) = rule.opacity_u32() {
-                        input.rule_opacity.insert(id, op);
-                    }
-                    if rule.pip == Some(true) {
-                        input.wm.set_pip(id, true, output, reserved, now);
-                        rule_changed = true;
-                    }
-                }
-                // Automatic Picture-in-Picture for browser/video PiP windows
-                // unless a window rule explicitly opted out.
-                let auto_pip = matched_rule.as_ref().and_then(|r| r.pip) != Some(false)
-                    && (title.eq_ignore_ascii_case("picture-in-picture")
-                        || title.eq_ignore_ascii_case("picture in picture")
-                        || toplevel_tag
-                            .as_deref()
-                            .is_some_and(|t| t.eq_ignore_ascii_case("picture-in-picture")));
-                if auto_pip && !input.wm.is_phone() {
-                    input.wm.set_pip(id, true, output, reserved, now);
-                    rule_changed = true;
-                }
-                let final_ws = input.wm.window(id).map_or(workspace, |w| w.workspace);
-                if maximized || fullscreen || parent.is_some() || dragged.is_some() || rule_changed
-                {
-                    input
-                        .wm
-                        .relayout_workspace(final_ws, output, reserved, now, false);
-                    if final_ws != workspace {
-                        input
-                            .wm
-                            .relayout_workspace(workspace, output, reserved, now, false);
-                    }
-                }
-                // Reconfigure any existing sibling tiles on this workspace whose geometry changed.
-                for other in surfaces.iter_mut() {
-                    if other.kind != SurfaceKind::Application
-                        || (other.client_id, other.surface_id) == id
-                    {
-                        continue;
-                    }
-                    let other_id = (other.client_id, other.surface_id);
-                    if let Some(target) = input.wm.target_content_rect(other_id) {
-                        other.x = target.x;
-                        other.y = target.y;
-                        if (other.width, other.height) != (target.width, target.height) {
-                            other.width = target.width;
-                            other.height = target.height;
-                            queue_input(
-                                &mut input,
-                                other.client_id,
-                                RoutedInput::Configure {
-                                    surface: other.surface_id,
-                                    width: target.width,
-                                    height: target.height,
-                                },
-                            );
-                        }
-                    }
-                }
-                // The new window drew at the size of its initial configure,
-                // which predates windows mapped since (apps started
-                // together). Tell it the size the layout actually gave it.
-                if input.wm.is_window_tiled(id)
-                    && !maximized
-                    && !fullscreen
-                    && let Some(target) = input.wm.target_content_rect(id)
-                    && (target.width, target.height) != (width, height)
-                {
-                    queue_input(
-                        &mut input,
-                        context.client_id,
-                        RoutedInput::Configure {
-                            surface: surface_id,
-                            width: target.width,
-                            height: target.height,
-                        },
-                    );
-                }
-            } else {
-                let mode = input.wm.layout_mode();
-                let is_phone = input.wm.is_phone();
-                if let Some(w) = input.wm.window_mut(id) {
-                    if !is_phone {
-                        w.maximized = maximized;
-                    }
-                    w.fullscreen = fullscreen;
-                    if !is_phone
-                        && w.is_floating(mode)
-                        && !maximized
-                        && !fullscreen
-                        && w.snapped.is_none()
-                    {
-                        let frame = frame_of(
-                            Rect {
-                                x: position.0,
-                                y: position.1,
-                                width,
-                                height,
-                            },
-                            false,
-                            false,
-                            client_decorated,
-                        );
-                        w.float_frame = frame;
-                        w.target_frame = frame;
-                    }
-                }
+                w.float_frame = frame;
+                w.target_frame = frame;
             }
-            if let Some(target) = input.wm.target_content_rect(id)
-                && (input.wm.is_window_tiled(id) || maximized || fullscreen || input.wm.is_phone())
-            {
-                position = (target.x, target.y);
-            }
-            tiled = input.wm.is_window_tiled(id);
-            floating = input.wm.window(id).is_some_and(|w| w.floating);
         }
     }
-    let surface_workspace = input.wm.window(id).map_or_else(
-        || placement.map_or(workspace, |value| value.2),
-        |w| w.workspace,
-    );
-    let snapshot = SurfaceSnapshot {
-        client_id: context.client_id,
-        surface_id,
-        width,
-        height,
-        buffer_size: (buf_w, buf_h),
-        pixels,
-        title,
-        app_id,
+    if let Some(target) = input.wm.target_content_rect(id)
+        && (input.wm.is_window_tiled(id) || maximized || fullscreen || input.wm.is_phone())
+    {
+        *position = (target.x, target.y);
+    }
+    (
+        input.wm.is_window_tiled(id),
+        input.wm.window(id).is_some_and(|w| w.floating),
+    )
+}
+
+/// Maps a toplevel's first commit into the window manager.
+fn map_new_window(
+    surfaces: &mut SurfaceList,
+    input: &mut InputHub,
+    context: &ClientContext<'_>,
+    window: NewWindow<'_>,
+    position: &mut (i32, i32),
+) {
+    let NewWindow {
+        id,
+        size: (width, height),
+        output,
+        workspace,
+        default_position,
+        details,
+    } = window;
+    let RoleDetails {
+        ref toplevel_tag,
+        transient,
+        client_decorated,
+        ref title,
+        ref app_id,
         maximized,
         fullscreen,
-        tiled,
-        floating,
-        focused: false,
-        decoration_hover: None,
-        flat: false,
-        scaled: false,
-        x: position.0,
-        y: position.1,
-        workspace: surface_workspace,
-        minimized: placement.is_some_and(|value| value.3),
-        kind,
-        argb,
-        glass_regions,
-        history,
-        source_offset: if shm.is_some() { (0, 0) } else { source_offset },
-        pixel_bounds,
-        dmabuf,
-        client_decorated,
-        icon: if is_xdg_toplevel {
-            context.toplevel_icons.get(&surface_id).cloned()
-        } else {
-            None
-        },
-        input_region: shown_input_region(context, surface_id),
-        color: context.surface_colors.get(&surface_id).copied(),
-        alpha_multiplier: context
-            .surface_alpha
-            .get(&surface_id)
-            .copied()
-            .unwrap_or(u32::MAX),
-        hints: context.hints.committed(surface_id),
-        anchor: None,
+        min_size,
+        max_size,
+        ..
+    } = *details;
+    let reserved = (input.reserved_top, input.reserved_bottom);
+    let now = Instant::now();
+    let parent = transient
+        .0
+        .filter(|&parent| input.wm.contains(parent) && !input.wm.is_phone());
+    let area = wm::work_area(output, reserved);
+    // A toplevel being dragged opens under the pointer; a
+    // dialog opens centred over its parent.
+    let dragged = {
+        let clipboard = context.clipboard.locked();
+        clipboard
+            .drag
+            .as_ref()
+            .filter(|drag| !drag.dropped && drag.origin_client == context.client_id)
+            .and_then(|drag| drag.toplevel)
+            .filter(|dragged| dragged.surface == id.1)
     };
-    let inserted = if let Some(old) = surfaces
-        .iter_mut()
-        .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
-    {
-        *old = snapshot;
-        false
+    let start = if let Some(dragged) = dragged.filter(|_| !input.wm.is_phone()) {
+        Some((
+            input.pointer_x as i32 - dragged.offset.0,
+            input.pointer_y as i32 - dragged.offset.1,
+        ))
     } else {
-        surfaces.push(snapshot);
-        true
+        parent
+            .and_then(|parent| {
+                surfaces
+                    .iter()
+                    .find(|s| (s.client_id, s.surface_id) == parent)
+            })
+            .map(|parent| {
+                centred_over(
+                    content_rect(parent),
+                    (width, height),
+                    area,
+                    client_decorated,
+                )
+            })
     };
-    // Subsurfaces committed before this surface was placed (Firefox fills
-    // a popup's content subsurface before mapping the popup) follow it.
-    place_subsurfaces(
-        objects,
-        &context.surface_offsets,
-        context.client_id,
-        &mut surfaces,
-        surface_id,
-        0,
+    if let Some(start) = start {
+        *position = start;
+    }
+    let float_frame = frame_of(
+        Rect {
+            x: start.map_or(default_position.0, |p| p.0),
+            y: start.map_or(default_position.1, |p| p.1),
+            width,
+            height,
+        },
+        maximized && input.wm.layout_mode() == LayoutMode::Floating,
+        fullscreen,
+        client_decorated,
     );
-    anchor_subsurface(objects, context.client_id, &mut surfaces, surface_id);
-    if inserted {
-        // A newly shown surface takes its place in its tree's stack.
-        let root = super::input::subsurface_root(objects, surface_id).unwrap_or(surface_id);
-        super::subsurface::restack(
-            &context.subsurface_stacks,
+    input
+        .wm
+        .insert_window(id, float_frame, output, reserved, now);
+    if let Some(w) = input.wm.window_mut(id) {
+        w.maximized = maximized;
+        w.fullscreen = fullscreen;
+        w.client_decorated = client_decorated;
+        w.min_content_size = min_size;
+        w.max_content_size = max_size;
+        if w.is_fixed_size() {
+            w.floating = true;
+        }
+        if (min_size, max_size) != ((0, 0), (0, 0)) {
+            let (min_frame, max_frame) = (w.min_frame_size(), w.max_frame_size());
+            w.float_frame =
+                wm::clamp_floating_frame_with_limits(area, w.float_frame, min_frame, max_frame);
+        }
+        if dragged.is_some() {
+            w.floating = true;
+        }
+    }
+    input.wm.set_transient(id, parent, transient.1);
+    if let Some(t) = toplevel_tag {
+        input.window_tags.insert(id, t.clone());
+    }
+    // Apply first matching window rule (app_id and/or xdg_toplevel_tag_v1).
+    let matched_rule = input
+        .window_rules
+        .iter()
+        .find(|rule| rule.matches(app_id, toplevel_tag.as_deref()))
+        .cloned();
+    let mut rule_changed = (min_size, max_size) != ((0, 0), (0, 0));
+    // Restore saved session state (xx_session_manager_v1 first, then fallback)
+    // before applying explicit window rules so rules take precedence.
+    let restored = input.pending_session_restore.remove(&id).or_else(|| {
+        (input.session_restore && parent.is_none() && dragged.is_none())
+            .then(|| {
+                input
+                    .session_store
+                    .take_fallback(app_id, toplevel_tag.as_deref())
+            })
+            .flatten()
+    });
+    if let Some(saved) = restored
+        && !input.wm.is_phone()
+        && let Some(w) = input.wm.window_mut(id)
+    {
+        w.workspace = saved.workspace.min(wm::MAX_WORKSPACE);
+        w.floating = saved.floating;
+        w.maximized = saved.maximized;
+        w.always_on_top = saved.always_on_top;
+        let clamped = wm::clamp_floating_frame(area, saved.frame());
+        w.float_frame = clamped;
+        w.target_frame = clamped;
+        rule_changed = true;
+    }
+    if let Some(rule) = &matched_rule {
+        if let Some(ws) = rule.workspace {
+            let target_ws = ws.saturating_sub(1).min(wm::MAX_WORKSPACE);
+            if let Some(w) = input.wm.window_mut(id) {
+                w.workspace = target_ws;
+                rule_changed = true;
+            }
+        }
+        if let Some(f) = rule.floating
+            && let Some(w) = input.wm.window_mut(id)
+        {
+            w.floating = f;
+            rule_changed = true;
+        }
+        if let Some(aot) = rule.always_on_top
+            && let Some(w) = input.wm.window_mut(id)
+        {
+            w.always_on_top = aot;
+            rule_changed = true;
+        }
+        if (rule.size.is_some() || rule.position.is_some())
+            && let Some(w) = input.wm.window_mut(id)
+        {
+            let mut frame = w.float_frame;
+            if let Some((rw, rh)) = rule.size {
+                frame.width = rw;
+                frame.height = rh;
+            }
+            if let Some((rx, ry)) = rule.position {
+                frame.x = rx;
+                frame.y = ry;
+            }
+            let clamped = wm::clamp_floating_frame(area, frame);
+            w.float_frame = clamped;
+            w.target_frame = clamped;
+            rule_changed = true;
+        }
+        if let Some(op) = rule.opacity_u32() {
+            input.rule_opacity.insert(id, op);
+        }
+        if rule.pip == Some(true) {
+            input.wm.set_pip(id, true, output, reserved, now);
+            rule_changed = true;
+        }
+    }
+    // Automatic Picture-in-Picture for browser/video PiP windows
+    // unless a window rule explicitly opted out.
+    let auto_pip = matched_rule.as_ref().and_then(|r| r.pip) != Some(false)
+        && (title.eq_ignore_ascii_case("picture-in-picture")
+            || title.eq_ignore_ascii_case("picture in picture")
+            || toplevel_tag
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("picture-in-picture")));
+    if auto_pip && !input.wm.is_phone() {
+        input.wm.set_pip(id, true, output, reserved, now);
+        rule_changed = true;
+    }
+    let final_ws = input.wm.window(id).map_or(workspace, |w| w.workspace);
+    if maximized || fullscreen || parent.is_some() || dragged.is_some() || rule_changed {
+        input
+            .wm
+            .relayout_workspace(final_ws, output, reserved, now, false);
+        if final_ws != workspace {
+            input
+                .wm
+                .relayout_workspace(workspace, output, reserved, now, false);
+        }
+    }
+    // Reconfigure any existing sibling tiles on this workspace whose geometry changed.
+    for other in surfaces.iter_mut() {
+        if other.kind != SurfaceKind::Application || (other.client_id, other.surface_id) == id {
+            continue;
+        }
+        let other_id = (other.client_id, other.surface_id);
+        if let Some(target) = input.wm.target_content_rect(other_id) {
+            other.x = target.x;
+            other.y = target.y;
+            if (other.width, other.height) != (target.width, target.height) {
+                other.width = target.width;
+                other.height = target.height;
+                queue_input(
+                    input,
+                    other.client_id,
+                    RoutedInput::Configure {
+                        surface: other.surface_id,
+                        width: target.width,
+                        height: target.height,
+                    },
+                );
+            }
+        }
+    }
+    // The new window drew at the size of its initial configure,
+    // which predates windows mapped since (apps started
+    // together). Tell it the size the layout actually gave it.
+    if input.wm.is_window_tiled(id)
+        && !maximized
+        && !fullscreen
+        && let Some(target) = input.wm.target_content_rect(id)
+        && (target.width, target.height) != (width, height)
+    {
+        queue_input(
+            input,
             context.client_id,
-            &mut surfaces,
-            root,
+            RoutedInput::Configure {
+                surface: id.1,
+                width: target.width,
+                height: target.height,
+            },
         );
     }
-    // Other windows this commit re-tiled carry their subsurfaces along.
-    follow_anchors(&mut surfaces);
-    if inserted && kind == SurfaceKind::Application && surface_workspace == input.active_workspace {
-        input.switcher = None;
-        input.wm.set_focused(Some(id));
-        set_keyboard_focus(&mut input, Some(id));
-    }
-    // A fresh window id per mapping (lock order: surfaces, input, a11y).
-    let a11y_wake = inserted.then(|| {
-        let mut hub = context.a11y.hub.locked();
-        hub.window_mapped(context.client_id, surface_id, kind);
-        hub.take_wake()
-    });
-    drop(input);
-    drop(surfaces);
-    for client in a11y_wake.into_iter().flatten() {
-        context.bell.ring(client);
-    }
-    if shm.is_some() || single_pixel.is_some() {
-        // SHM / single-pixel contents were copied above.
-        connection.send(buffer_id, 0, Arguments::new())?;
-        retire_dmabuf(context, surface_id, None);
-    } else {
-        retire_dmabuf(context, surface_id, Some((buffer_id, syncobj_release)));
-    }
-    Ok(())
 }
 
 /// Moves the subsurfaces of `parent` (and theirs) to their offsets from
