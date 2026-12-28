@@ -3427,7 +3427,9 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     let server = test_server(Vec::new());
     let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
     let device = (226u64 << 8) | 128;
-    server.enable_dmabuf(device, &[(argb, 0)], &[]).unwrap();
+    server
+        .enable_dmabuf(device, &[(argb, 0)], &[], None)
+        .unwrap();
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
     let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));
@@ -3675,7 +3677,12 @@ fn fullscreen_windows_are_told_what_the_display_scans_out() {
     let xrgb = crystal_sys::gpu::Format::Xrgb8888.fourcc();
     let device = (226u64 << 8) | 128;
     server
-        .enable_dmabuf(device, &[(argb, 0), (xrgb, 5), (xrgb, 0)], &[(xrgb, 0)])
+        .enable_dmabuf(
+            device,
+            &[(argb, 0), (xrgb, 5), (xrgb, 0)],
+            &[(xrgb, 0)],
+            None,
+        )
         .unwrap();
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
@@ -5874,7 +5881,7 @@ fn core_v6_v9_and_modern_desktop_protocols_work_end_to_end() {
     let server = test_server(Vec::new());
     let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
     server
-        .enable_dmabuf((226u64 << 8) | 128, &[(argb, 0)], &[])
+        .enable_dmabuf((226u64 << 8) | 128, &[(argb, 0)], &[], None)
         .unwrap();
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
@@ -7398,7 +7405,9 @@ fn linux_dmabuf_v6_feedback_has_no_main_device_and_flags_sampling() {
     let server = test_server(Vec::new());
     let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
     let device = (226u64 << 8) | 128;
-    server.enable_dmabuf(device, &[(argb, 0)], &[]).unwrap();
+    server
+        .enable_dmabuf(device, &[(argb, 0)], &[], None)
+        .unwrap();
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
     let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));

@@ -1216,11 +1216,14 @@ impl InnerServer {
     /// buffers on `main_device` (a `dev_t`) in the given format and
     /// modifier pairs. Only a renderer that can import them calls this.
     /// Fullscreen windows are asked for one of the `scanout` pairs.
+    /// Explicit sync uses `syncobj` (the backend's own DRM descriptor) when
+    /// given, so no further node is opened; otherwise `main_device`'s.
     pub fn enable_dmabuf(
         &self,
         main_device: u64,
         formats: &[(u32, u64)],
         scanout: &[(u32, u64)],
+        syncobj: Option<crystal_sys::drm::SyncobjDevice>,
     ) -> io::Result<()> {
         let mut table = crystal_sys::shm::memfd("crystal-dmabuf-formats")?;
         let mut bytes = Vec::with_capacity(formats.len() * 16);
@@ -1230,8 +1233,8 @@ impl InnerServer {
             bytes.extend_from_slice(&modifier.to_ne_bytes());
         }
         io::Write::write_all(&mut table, &bytes)?;
-        let syncobj = crystal_sys::drm::SyncobjDevice::open_device(main_device)
-            .ok()
+        let syncobj = syncobj
+            .or_else(|| crystal_sys::drm::SyncobjDevice::open_device(main_device).ok())
             .map(Arc::new);
         *self.gpu.dmabuf.locked() = Some(Arc::new(DmabufSupport {
             main_device,
@@ -4946,7 +4949,8 @@ struct DmabufSupport {
     scanout: Vec<u16>,
     /// `format_table` contents: (format, padding, modifier) entries.
     table: File,
-    /// Open DRM render/primary node supporting `DRM_CAP_SYNCOBJ_TIMELINE`, when
+    /// DRM node supporting `DRM_CAP_SYNCOBJ_TIMELINE` (the backend's card
+    /// descriptor, else a render node opened for it), when
     /// available on this device. `wp_linux_drm_syncobj_manager_v1` is only
     /// advertised while this is `Some`.
     syncobj: Option<Arc<crystal_sys::drm::SyncobjDevice>>,

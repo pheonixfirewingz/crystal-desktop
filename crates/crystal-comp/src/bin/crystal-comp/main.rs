@@ -378,9 +378,12 @@ fn trim_glass(
 /// Offers client dma-bufs while the backend's renderer can draw them.
 fn sync_client_buffers<B: Backend>(inner: &InnerServer, backend: &B) -> std::io::Result<()> {
     match backend.client_buffer_formats() {
-        Some((device, formats)) if !inner.dmabuf_enabled() => {
-            inner.enable_dmabuf(device, formats, backend.scanout_formats())
-        }
+        Some((device, formats)) if !inner.dmabuf_enabled() => inner.enable_dmabuf(
+            device,
+            formats,
+            backend.scanout_formats(),
+            backend.syncobj_device(),
+        ),
         None if inner.dmabuf_enabled() => {
             inner.disable_dmabuf();
             Ok(())

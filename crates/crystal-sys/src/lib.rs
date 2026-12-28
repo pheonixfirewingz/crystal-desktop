@@ -3986,6 +3986,9 @@ mod parity {
             let _: fn(&b::drm::Framebuffer) -> u32 = b::drm::Framebuffer::pitch;
             let _: fn(&mut b::drm::Framebuffer) -> &mut [u8] = b::drm::Framebuffer::bytes_mut;
             let _: fn(&b::drm::Card) -> io::Result<b::drm::Cursor> = b::drm::Card::create_cursor;
+            let _: fn(&b::drm::Card) -> io::Result<b::drm::SyncobjDevice> =
+                b::drm::Card::syncobj_device;
+            let _: fn(u64) -> io::Result<b::drm::SyncobjDevice> = b::drm::SyncobjDevice::open_device;
             let _: fn(&b::drm::Card, &crate::gpu::DmabufRef<'_>) -> io::Result<b::drm::Framebuffer> =
                 b::drm::Card::import_framebuffer;
             let _: fn(&b::drm::Card) -> io::Result<u64> = b::drm::Card::device_number;

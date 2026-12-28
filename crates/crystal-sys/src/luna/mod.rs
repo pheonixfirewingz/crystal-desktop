@@ -764,6 +764,10 @@ pub mod drm {
             luna_gap!("a display-controller object (mode set, page flip, vblank events)")
         }
 
+        pub fn syncobj_device(&self) -> io::Result<SyncobjDevice> {
+            luna_gap!("DRM syncobj timelines on the display device")
+        }
+
         pub fn create_cursor(&self) -> io::Result<Cursor> {
             luna_gap!("cursor-plane buffer allocation")
         }

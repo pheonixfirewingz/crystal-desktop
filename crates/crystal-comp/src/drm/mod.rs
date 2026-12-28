@@ -1879,6 +1879,10 @@ impl Backend for DrmBackend {
         self.gpu.as_ref()?.client_buffer_formats()
     }
 
+    fn syncobj_device(&self) -> Option<crystal_sys::drm::SyncobjDevice> {
+        self.card.syncobj_device().ok()
+    }
+
     fn cursor_plane(&self) -> Option<(u32, u32)> {
         self.cursor.as_ref().map(Cursor::size)
     }

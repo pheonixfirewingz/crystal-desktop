@@ -4351,6 +4351,11 @@ pub trait Backend {
     fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {
         None
     }
+    /// Timeline syncobjs on a DRM descriptor the backend already holds,
+    /// so explicit sync opens no node of its own. `None`: open one.
+    fn syncobj_device(&self) -> Option<crystal_sys::drm::SyncobjDevice> {
+        None
+    }
     fn monotonic(&self) -> Duration;
     fn buffer_age(&self) -> u32 {
         0
