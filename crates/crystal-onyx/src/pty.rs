@@ -46,6 +46,12 @@ impl Pty {
         self.session.master()
     }
 
+    /// Hangs up the shell; returns it while it has not exited yet, to be
+    /// reaped from the poll set.
+    pub fn hang_up(self) -> Option<crystal_sys::pty::PtyChild> {
+        self.session.hang_up()
+    }
+
     pub fn resize(
         &mut self,
         columns: u16,
@@ -72,6 +78,8 @@ pub struct Session {
     /// `None` until the user answers the first request.
     pub clipboard_allowed: Option<bool>,
     pending_write: VecDeque<u8>,
+    /// The shell after its terminal closed, until it has exited.
+    exited_child: Option<crystal_sys::pty::PtyChild>,
 }
 
 impl Session {
@@ -97,7 +105,22 @@ impl Session {
             terminal: Terminal::new(columns, rows),
             clipboard_allowed: None,
             pending_write: VecDeque::new(),
+            exited_child: None,
         })
+    }
+
+    /// Hangs up the shell (closing the tab) and hands over whatever is
+    /// still to be reaped.
+    pub fn close(mut self) -> Option<crystal_sys::pty::PtyChild> {
+        self.pty
+            .take()
+            .and_then(Pty::hang_up)
+            .or_else(|| self.exited_child.take())
+    }
+
+    /// The shell whose terminal closed but that had not exited yet.
+    pub fn take_exited_child(&mut self) -> Option<crystal_sys::pty::PtyChild> {
+        self.exited_child.take()
     }
 
     pub fn master_fd(&self) -> Option<crystal_sys::fd::BorrowedFd<'_>> {
@@ -201,7 +224,7 @@ impl Session {
         }
         self.flush_writes();
         if exited {
-            self.pty = None;
+            self.exited_child = self.pty.take().and_then(Pty::hang_up);
             self.pending_write.clear();
         }
         received

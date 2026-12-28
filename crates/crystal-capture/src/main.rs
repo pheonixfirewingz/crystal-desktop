@@ -55,13 +55,68 @@ fn user_dir(env: &str, fallback: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Saves `frame` as a PNG in `~/Pictures/Screenshots`.
+/// Saves `frame` as a PNG in `~/Pictures/Screenshots`, under a name no
+/// other file has (two screenshots in one second get "(2)").
 pub fn save(frame: &grab::Frame) -> std::io::Result<PathBuf> {
     let dir = user_dir("XDG_PICTURES_DIR", "Pictures").join("Screenshots");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("Screenshot {}.png", local_stamp()));
-    std::fs::write(&path, frame.png()?)?;
-    Ok(path)
+    save_new(
+        &dir,
+        &format!("Screenshot {}", local_stamp()),
+        "png",
+        &frame.png()?,
+    )
+}
+
+/// Most names tried for one file ("name (2)" … "name (99)").
+const MAX_NAME_TRIES: u32 = 99;
+
+/// Writes `bytes` as `dir/<stem>.<extension>`, or `<stem> (2).<extension>`
+/// and so on, the first name not taken. An existing file is never
+/// replaced, and the name appears only once the whole file is written: the
+/// file is written under a hidden temporary name, then linked to its name
+/// (a link fails when the name is taken).
+fn save_new(
+    dir: &std::path::Path,
+    stem: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    use std::io::{ErrorKind, Write};
+    let temp = dir.join(format!(".{stem}.{}.part", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    let mut result = Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "every screenshot name is taken",
+    ));
+    for attempt in 1..=MAX_NAME_TRIES {
+        let path = if attempt == 1 {
+            dir.join(format!("{stem}.{extension}"))
+        } else {
+            dir.join(format!("{stem} ({attempt}).{extension}"))
+        };
+        match std::fs::hard_link(&temp, &path) {
+            Ok(()) => {
+                result = Ok(path);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&temp);
+    result
 }
 
 /// Asks, and returns the prompt's choices if the user allowed it.
@@ -198,5 +253,25 @@ fn main() -> ExitCode {
             eprintln!("crystal-capture: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_files_never_replace_each_other() {
+        let dir = std::env::temp_dir().join(format!("capture-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = save_new(&dir, "Screenshot now", "png", b"one").unwrap();
+        let second = save_new(&dir, "Screenshot now", "png", b"two").unwrap();
+        assert_eq!(first, dir.join("Screenshot now.png"));
+        assert_eq!(second, dir.join("Screenshot now (2).png"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(left.len(), 2, "no temporary file is left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

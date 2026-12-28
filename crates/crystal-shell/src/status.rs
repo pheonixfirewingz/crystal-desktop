@@ -148,14 +148,6 @@ fn local_clock(h24: bool) -> String {
     )
 }
 
-pub fn set_brightness(percent: u8) -> std::io::Result<()> {
-    if deterministic() {
-        Ok(())
-    } else {
-        crystal_sys::power::set_brightness(percent)
-    }
-}
-
 fn local_date() -> String {
     let Some(local) = crystal_sys::time::local_time() else {
         return String::new();

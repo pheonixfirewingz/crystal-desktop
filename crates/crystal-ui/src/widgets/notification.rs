@@ -3,6 +3,7 @@
 //! a collapsed group's stack, the centre's pill and text buttons, and the
 //! empty state.
 
+use crate::a11y::{Role, Semantics};
 use crate::geom::{Insets, Radii};
 use crate::icon::IconName;
 use crate::layout::{Align, Column, PanelBox, PressStyle, Row, Stack};
@@ -277,6 +278,7 @@ fn close_button<Msg>(msg: Msg) -> Node<Msg> {
     .width_px(22.0)
     .height_px(22.0)
     .on_click(msg)
+    .semantics(Semantics::role(Role::Button).with_label("Dismiss"))
 }
 
 /// A collapsed group (`.stack`): `card` (from [`notification_card_with`]) with

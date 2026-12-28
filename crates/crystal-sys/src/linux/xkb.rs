@@ -23,9 +23,7 @@ const XKB_STATE_MODS_LOCKED: u32 = 1 << 2;
 const XKB_STATE_MODS_EFFECTIVE: u32 = 1 << 3;
 const XKB_STATE_LAYOUT_DEPRESSED: u32 = 1 << 4;
 const XKB_STATE_LAYOUT_LATCHED: u32 = 1 << 5;
-const XKB_STATE_LAYOUT_LOCKED: u32 = 1 << 6;
 const XKB_STATE_LAYOUT_EFFECTIVE: u32 = 1 << 7;
-const XKB_STATE_LEDS: u32 = 1 << 8;
 
 const XKB_COMPOSE_COMPILE_NO_FLAGS: u32 = 0;
 const XKB_COMPOSE_STATE_NO_FLAGS: u32 = 0;
@@ -523,10 +521,6 @@ impl State {
         let code = unsafe { (self.api.keysym_to_utf32)(sym) };
         char::from_u32(code).filter(|c| *c != '\0' && !c.is_control())
     }
-
-    /// Unused constant guard so `XKB_STATE_LEDS` stays documented alongside the other masks.
-    #[allow(dead_code)]
-    const _LEDS_MASK: u32 = XKB_STATE_LEDS | XKB_STATE_LAYOUT_LOCKED;
 }
 
 /// XKB Compose state machine for dead keys and Compose sequences.

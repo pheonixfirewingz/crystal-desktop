@@ -1,7 +1,7 @@
 //! `xx_session_manager_v1` and `xdg_session_management_v1` requests.
 
 use super::dispatch::{activation_token, surface_mapped};
-use super::{ClientContext, Object, ensure_new_id, protocol_error};
+use super::{ClientContext, Object, ensure_new_id, error, protocol_error, protocol_error_code};
 use crate::sync::Locked;
 use crystal_wayland::{Arguments, Connection, Message, Reader};
 use std::collections::HashMap;
@@ -29,7 +29,10 @@ pub(super) fn dispatch(
                 ensure_new_id(objects, new_id)?;
                 let reason = reader.uint()?;
                 if stable && !(1..=3).contains(&reason) {
-                    return Err(protocol_error("invalid_reason: unknown session reason"));
+                    return Err(protocol_error_code(
+                        error::SESSION_MANAGER_INVALID_REASON,
+                        "invalid_reason: unknown session reason",
+                    ));
                 }
                 let requested = reader.string().unwrap_or_default().to_owned();
                 let (session_id, restored) = {
@@ -41,7 +44,10 @@ pub(super) fn dispatch(
                             .get(&requested)
                             .is_some_and(|&owner| owner != context.client_id)
                     {
-                        return Err(protocol_error("in_use: the session is already in use"));
+                        return Err(protocol_error_code(
+                            error::SESSION_MANAGER_IN_USE,
+                            "in_use: the session is already in use",
+                        ));
                     }
                     if !requested.is_empty()
                         && input.session_store.sessions.contains_key(&requested)
@@ -60,7 +66,9 @@ pub(super) fn dispatch(
                                 )
                             }
                         };
-                        input.session_store.sessions.entry(id.clone()).or_default();
+                        // Through the cap: random ids must not push saved
+                        // windows out of the store.
+                        input.session_store.add_session(&id);
                         (id, false)
                     }
                 };
@@ -132,22 +140,34 @@ pub(super) fn dispatch(
                 let win_id = (context.client_id, surface_id);
                 if stable {
                     if name.is_empty() {
-                        return Err(protocol_error("invalid_name: empty toplevel name"));
+                        return Err(protocol_error_code(
+                            error::SESSION_INVALID_NAME,
+                            "invalid_name: empty toplevel name",
+                        ));
                     }
                     let input = context.input.locked();
                     if input.session_bindings.contains_key(&win_id) {
-                        return Err(protocol_error("already_added: toplevel is in a session"));
+                        return Err(protocol_error_code(
+                            error::SESSION_ALREADY_ADDED,
+                            "already_added: toplevel is in a session",
+                        ));
                     }
                     if input
                         .session_bindings
                         .values()
                         .any(|(s, n)| *s == sid && *n == name)
                     {
-                        return Err(protocol_error("name_in_use: toplevel name is in use"));
+                        return Err(protocol_error_code(
+                            error::SESSION_NAME_IN_USE,
+                            "name_in_use: toplevel name is in use",
+                        ));
                     }
                     drop(input);
                     if message.opcode == 3 && surface_mapped(context, surface_id) {
-                        return Err(protocol_error("already_mapped: restore before mapping"));
+                        return Err(protocol_error_code(
+                            error::SESSION_ALREADY_MAPPED,
+                            "already_mapped: restore before mapping",
+                        ));
                     }
                 }
                 connection.register_interface(

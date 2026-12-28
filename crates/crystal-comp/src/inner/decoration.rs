@@ -1,6 +1,8 @@
 //! `zxdg_decoration_manager_v1` and `zxdg_toplevel_decoration_v1` requests.
 
-use super::{ClientContext, Object, ensure_new_id, next_serial, protocol_error};
+use super::{
+    ClientContext, Object, ensure_new_id, error, next_serial, protocol_error, protocol_error_code,
+};
 use crystal_wayland::{Arguments, Connection, Message, Reader};
 use std::collections::HashMap;
 use std::io;
@@ -30,7 +32,7 @@ pub(super) fn dispatch(
                 if objects.values().any(|object| {
                     matches!(object, Object::ToplevelDecoration { toplevel: existing } if *existing == toplevel)
                 }) {
-                    return Err(protocol_error("toplevel already has a decoration object"));
+                    return Err(protocol_error_code(error::TOPLEVEL_DECORATION_ALREADY_CONSTRUCTED, "toplevel already has a decoration object"));
                 }
                 connection.register_interface(id, "zxdg_toplevel_decoration_v1");
                 objects.insert(id, Object::ToplevelDecoration { toplevel });
@@ -55,7 +57,10 @@ pub(super) fn dispatch(
                 let mut reader = Reader::new(&message.body);
                 let mode = reader.uint()?;
                 if mode != 1 && mode != 2 {
-                    return Err(protocol_error("invalid decoration mode"));
+                    return Err(protocol_error_code(
+                        error::TOPLEVEL_DECORATION_INVALID_MODE,
+                        "invalid decoration mode",
+                    ));
                 }
                 let toplevel = *toplevel;
                 if mode == 2 {

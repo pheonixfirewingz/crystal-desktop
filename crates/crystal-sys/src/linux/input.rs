@@ -12,8 +12,29 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// `struct input_event` on x86_64: a 16-byte timeval, type, code, value.
-const EVENT_SIZE: usize = 24;
+/// `struct input_event`: the time as two `long`s (16 bytes on 64-bit
+/// targets, 8 on 32-bit ones, where the kernel splits it so even time64
+/// userspace sees two `long`s), then type, code and value.
+const TIME_SIZE: usize = 2 * std::mem::size_of::<std::ffi::c_long>();
+const EVENT_SIZE: usize = TIME_SIZE + 8;
+const _: () = assert!(
+    EVENT_SIZE
+        == if cfg!(target_pointer_width = "64") {
+            24
+        } else {
+            16
+        }
+);
+
+/// Type, code and value of one `input_event` record.
+fn decode_event(record: &[u8; EVENT_SIZE]) -> (u16, u16, i32) {
+    let field = &record[TIME_SIZE..];
+    (
+        u16::from_ne_bytes([field[0], field[1]]),
+        u16::from_ne_bytes([field[2], field[3]]),
+        i32::from_ne_bytes([field[4], field[5], field[6], field[7]]),
+    )
+}
 
 const fn eviocgbit(kind: u16, length: usize) -> usize {
     ioc(IOC_READ, b'E', 0x20 + kind as u8, length)
@@ -63,7 +84,8 @@ pub fn open_seat_device(path: &Path) -> io::Result<OwnedFd> {
 /// Revokes the evdev open file behind `fd` (`EVIOCREVOKE`): every
 /// descriptor of it, in any process, reads nothing more.
 pub fn revoke_device(fd: BorrowedFd<'_>) -> io::Result<()> {
-    ffi::ioctl_int(fd.as_raw_fd(), EVIOCREVOKE, 0)
+    // SAFETY: `EVIOCREVOKE` takes its argument (which must be 0) by value.
+    unsafe { ffi::ioctl_int(fd.as_raw_fd(), EVIOCREVOKE, 0) }
 }
 
 #[repr(C)]
@@ -150,7 +172,9 @@ impl InputDevice {
 
     pub fn abs_range(&self, axis: u16) -> Option<AbsRange> {
         let mut info = AbsInfo::default();
-        if axis > 0x3f || ffi::ioctl_ptr(self.file.as_raw_fd(), eviocgabs(axis), &mut info).is_err()
+        // SAFETY: `EVIOCGABS` writes one `input_absinfo`, which holds no pointer.
+        if axis > 0x3f
+            || unsafe { ffi::ioctl_ptr(self.file.as_raw_fd(), eviocgabs(axis), &mut info) }.is_err()
         {
             return None;
         }
@@ -164,7 +188,8 @@ impl InputDevice {
     /// Takes (or releases) exclusive delivery so the text console and other
     /// readers stop seeing this device's events.
     pub fn grab(&self, exclusive: bool) -> io::Result<()> {
-        ffi::ioctl_int(self.file.as_raw_fd(), EVIOCGRAB, usize::from(exclusive))
+        // SAFETY: `EVIOCGRAB` takes its argument (grab or release) by value.
+        unsafe { ffi::ioctl_int(self.file.as_raw_fd(), EVIOCGRAB, usize::from(exclusive)) }
     }
 
     /// Updates keyboard indicator LEDs (Caps Lock, Num Lock, Scroll Lock) on
@@ -196,11 +221,8 @@ impl InputDevice {
             };
             let (records, _) = buffer[..count].as_chunks::<EVENT_SIZE>();
             for record in records {
-                out.push(RawInputEvent {
-                    kind: u16::from_ne_bytes([record[16], record[17]]),
-                    code: u16::from_ne_bytes([record[18], record[19]]),
-                    value: i32::from_ne_bytes([record[20], record[21], record[22], record[23]]),
-                });
+                let (kind, code, value) = decode_event(record);
+                out.push(RawInputEvent { kind, code, value });
             }
         }
     }
@@ -221,9 +243,9 @@ fn encode_led_events(leds: KeyboardLeds) -> [u8; EVENT_SIZE * 4] {
         (EV_SYN, SYN_REPORT, 0),
     ];
     for (slot, (kind, code, value)) in buffer.chunks_exact_mut(EVENT_SIZE).zip(events) {
-        slot[16..18].copy_from_slice(&kind.to_ne_bytes());
-        slot[18..20].copy_from_slice(&code.to_ne_bytes());
-        slot[20..24].copy_from_slice(&value.to_ne_bytes());
+        slot[TIME_SIZE..TIME_SIZE + 2].copy_from_slice(&kind.to_ne_bytes());
+        slot[TIME_SIZE + 2..TIME_SIZE + 4].copy_from_slice(&code.to_ne_bytes());
+        slot[TIME_SIZE + 4..EVENT_SIZE].copy_from_slice(&value.to_ne_bytes());
     }
     buffer
 }
@@ -273,16 +295,7 @@ mod tests {
         });
         let (records, rest) = bytes.as_chunks::<EVENT_SIZE>();
         assert!(rest.is_empty(), "{} trailing bytes", rest.len());
-        let decoded: Vec<(u16, u16, i32)> = records
-            .iter()
-            .map(|record| {
-                (
-                    u16::from_ne_bytes([record[16], record[17]]),
-                    u16::from_ne_bytes([record[18], record[19]]),
-                    i32::from_ne_bytes([record[20], record[21], record[22], record[23]]),
-                )
-            })
-            .collect();
+        let decoded: Vec<(u16, u16, i32)> = records.iter().map(decode_event).collect();
         assert_eq!(
             decoded,
             vec![

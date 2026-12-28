@@ -186,8 +186,11 @@ Do not enable `NetworkManager-wait-online.service`.
   read the keyboard, and nothing opened survives a switch. Only the
   `crystal` session and the login screen get the broker. `--system`
   without the greeter (greetd and other display managers) installs the rule
-  instead, which lets any process of the active user read every key; an
-  install that turns the greeter on removes it (an ACL already given stays
+  instead, which lets any process of the active user read every key (a
+  known limit under other display managers: they hand Crystal no input
+  devices, and Crystal uses no logind API to take them). `--system` on a
+  machine where crystal-greeter is enabled never installs it; an install
+  that turns the greeter on removes it (an ACL already given stays
   until the next reboot). The seat-ACL paragraph below applies only
   then.
 - `/etc/udev/rules.d/90-crystal-power.rules`: lets the `video` group write
@@ -259,8 +262,17 @@ session.
 - Passwords go through PAM service `crystal-greeter`, including expired
   passwords and any other prompt PAM asks. The session opens through
   `pam_systemd` and starts the chosen `wayland-sessions` entry through the
-  person's login shell. The last person and each person's session are kept
-  in `/var/lib/crystal-greeter/state`.
+  person's login shell, as the account PAM settled on (`PAM_USER`, which
+  LDAP or `pam_mapuser` may map from the name typed). The last person and
+  each person's installed session ID are kept in
+  `/var/lib/crystal-greeter/state`, replaced atomically.
+- The login screen lists the accounts NSS enumerates; **Someone else…**
+  takes a typed user name for accounts it does not list (LDAP, SSSD,
+  systemd-homed). It shows only pictures the daemon read as their owner
+  and staged in `/run/crystal-greeter`; it never opens users' files.
+- The VT is hung up (`vhangup`) before a session gets it and after the
+  session ends, so nothing left from a previous session keeps a
+  descriptor to it; it goes back to root if the session cannot start.
 - While someone is selected, a second worker runs `crystal-fingerprint`
   (`pam_fprintd`) beside the password; either logs in. `crystal-greeter`
   and `crystal-lock` ask a registered FIDO2 key (`pam_u2f`) or smart card
@@ -273,8 +285,12 @@ session.
 - Administrator changes in Refract run `pkexec /usr/lib/crystal/crystal-admin
   ACTION`; Polkit matches `org.crystal.admin.policy`, the shell's agent
   asks for an administrator, and the helper checks every argument.
-- The daemon sleeps in `poll`. Its only timer is the restart back-off for a
-  login screen that keeps crashing or does not start.
+- The daemon sleeps in `poll`. Starting the login screen or a session
+  (`pam_open_session`, which may mount a network home) runs in that
+  session's worker while the daemon keeps serving the other sessions; a
+  session that has not started after 2 minutes is stopped and the login
+  screen comes back. Its other timer is the restart back-off for a login
+  screen that keeps crashing or does not start.
 - Installing an update does not restart the daemon: it starts its workers
   and the login screen from the path it was started from, so logging out
   shows the new login screen.
@@ -314,3 +330,12 @@ from Arch's repositories (`mkosi`, `pacman`, `erofs-utils`, `systemd-ukify`,
   because `crystal-admin` edits it.
 - First-run setup happens at the login screen (`systemd.firstboot=no`).
   Root has no password.
+- **The first administrator.** Until the first account exists and
+  `/var/lib/crystal-greeter/setup-done` is written, whoever is at the
+  keyboard can create an administrator from the login screen. So can the
+  greeter user's processes: a compromised login screen holds that power
+  too. This is intended (the person installing the machine owns it) but it
+  means a machine must not be left at first-run setup where others can
+  reach it. The daemon applies setup requests only while no person's
+  account exists and the marker is missing, so once set up, the login
+  screen can never create accounts.

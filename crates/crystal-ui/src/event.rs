@@ -87,6 +87,24 @@ pub struct Modifiers {
     pub group: u32,
 }
 
+/// The real-modifier masks of the default XKB keymap, as
+/// `wl_keyboard.modifiers` reports them (`xkbcommon`'s `XKB_MOD_NAME_*`
+/// in keymap order).
+pub mod xkb_mod {
+    pub const SHIFT: u32 = 1 << 0;
+    /// Caps Lock.
+    pub const LOCK: u32 = 1 << 1;
+    pub const CONTROL: u32 = 1 << 2;
+    /// Alt.
+    pub const MOD1: u32 = 1 << 3;
+    /// Num Lock.
+    pub const MOD2: u32 = 1 << 4;
+    /// Super (Logo).
+    pub const MOD4: u32 = 1 << 6;
+    /// AltGr (ISO Level 3 Shift).
+    pub const MOD5: u32 = 1 << 7;
+}
+
 impl Modifiers {
     #[cfg(test)]
     pub const fn from_wayland(depressed: u32, locked: u32) -> Self {
@@ -95,13 +113,13 @@ impl Modifiers {
 
     pub const fn from_wayland_full(depressed: u32, _latched: u32, locked: u32, group: u32) -> Self {
         Self {
-            shift: (depressed & (1 << 0)) != 0,
-            ctrl: (depressed & (1 << 2)) != 0,
-            alt: (depressed & (1 << 3)) != 0,
-            super_key: (depressed & (1 << 6)) != 0,
-            caps_lock: (locked & (1 << 1)) != 0,
-            num_lock: (locked & (1 << 4)) != 0,
-            alt_gr: (depressed & (1 << 7)) != 0,
+            shift: (depressed & xkb_mod::SHIFT) != 0,
+            ctrl: (depressed & xkb_mod::CONTROL) != 0,
+            alt: (depressed & xkb_mod::MOD1) != 0,
+            super_key: (depressed & xkb_mod::MOD4) != 0,
+            caps_lock: (locked & xkb_mod::LOCK) != 0,
+            num_lock: (locked & xkb_mod::MOD2) != 0,
+            alt_gr: (depressed & xkb_mod::MOD5) != 0,
             group,
         }
     }
@@ -1513,23 +1531,23 @@ mod tests {
         })
         .expect("compile gb");
         let mut uk = XkbInput::from_xkb_text(&uk_km.to_string().expect("serialize gb"));
-        let shift = Modifiers::from_wayland(1 << 0, 0);
-        let caps = Modifiers::from_wayland(0, 1 << 1);
-        uk.update_modifiers(1 << 0, 0, 0, 0);
+        let shift = Modifiers::from_wayland(xkb_mod::SHIFT, 0);
+        let caps = Modifiers::from_wayland(0, xkb_mod::LOCK);
+        uk.update_modifiers(xkb_mod::SHIFT, 0, 0, 0);
         assert_eq!(uk.translate(3, true, shift)[0].text, Some('"'));
         assert_eq!(uk.translate(4, true, shift)[0].text, Some('£'));
         assert_eq!(uk.translate(40, true, shift)[0].text, Some('@'));
-        uk.update_modifiers(0, 0, 1 << 1, 0);
+        uk.update_modifiers(0, 0, xkb_mod::LOCK, 0);
         assert_eq!(uk.translate(3, true, caps)[0].text, Some('2'));
         assert_eq!(uk.translate(30, true, caps)[0].text, Some('A'));
 
         // Keypad with Num Lock on vs off vs Shift.
-        let num = Modifiers::from_wayland(0, 1 << 4);
-        uk.update_modifiers(0, 0, 1 << 4, 0);
+        let num = Modifiers::from_wayland(0, xkb_mod::MOD2);
+        uk.update_modifiers(0, 0, xkb_mod::MOD2, 0);
         assert_eq!(uk.translate(71, true, num)[0].text, Some('7'));
         assert_eq!(uk.translate(83, true, num)[0].text, Some('.'));
-        let num_shift = Modifiers::from_wayland(1 << 0, 1 << 4);
-        uk.update_modifiers(1 << 0, 0, 1 << 4, 0);
+        let num_shift = Modifiers::from_wayland(xkb_mod::SHIFT, xkb_mod::MOD2);
+        uk.update_modifiers(xkb_mod::SHIFT, 0, xkb_mod::MOD2, 0);
         assert_eq!(uk.translate(71, true, num_shift)[0].text, None);
         assert_eq!(uk.translate(71, true, num_shift)[0].key, Key::Home);
         uk.update_modifiers(0, 0, 0, 0);
@@ -1563,8 +1581,8 @@ mod tests {
         assert_eq!(input.translate(12, true, mods_de)[0].text, Some('ß'));
         assert_eq!(input.translate(21, true, mods_de)[0].text, Some('z'));
 
-        input.update_modifiers(1 << 7, 0, 0, 1);
-        let mods_altgr = Modifiers::from_wayland_full(1 << 7, 0, 0, 1);
+        input.update_modifiers(xkb_mod::MOD5, 0, 0, 1);
+        let mods_altgr = Modifiers::from_wayland_full(xkb_mod::MOD5, 0, 0, 1);
         assert!(mods_altgr.alt_gr);
         assert_eq!(input.translate(18, true, mods_altgr)[0].text, Some('€'));
     }
@@ -1579,8 +1597,8 @@ mod tests {
             .expect("compile keymap");
             XkbInput::from_xkb_text(&km.to_string().expect("serialize"))
         };
-        let ctrl = Modifiers::from_wayland(1 << 2, 0);
-        let ctrl_shift = Modifiers::from_wayland((1 << 2) | 1, 0);
+        let ctrl = Modifiers::from_wayland(xkb_mod::CONTROL, 0);
+        let ctrl_shift = Modifiers::from_wayland(xkb_mod::CONTROL | xkb_mod::SHIFT, 0);
         let press = |input: &mut XkbInput, code: u32, mods: Modifiers| {
             input.update_modifiers(0, 0, 0, mods.group);
             input.translate(code, true, mods).remove(0)
@@ -1610,9 +1628,9 @@ mod tests {
         // Greek beside German: Greek keys use the German layout, as GTK
         // does; with German active it is used directly.
         let mut gr = input("de,gr");
-        let greek = Modifiers::from_wayland_full(1 << 2, 0, 0, 1);
+        let greek = Modifiers::from_wayland_full(xkb_mod::CONTROL, 0, 0, 1);
         assert!(press(&mut gr, 21, greek).is_shortcut('z'));
-        let german = Modifiers::from_wayland_full(1 << 2, 0, 0, 0);
+        let german = Modifiers::from_wayland_full(xkb_mod::CONTROL, 0, 0, 0);
         assert!(press(&mut gr, 21, german).is_shortcut('z'));
 
         // Without a keymap, the US table.

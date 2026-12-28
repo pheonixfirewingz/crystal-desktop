@@ -697,6 +697,18 @@ fn clock_button(shell: &Shell) -> Node<Msg> {
     .on_click(Msg::ClockButton)
 }
 
+/// What a screen reader says for an icon-only taskbar app button: the
+/// app's name, and "running" when it has windows.
+fn app_semantics(name: &str, running: bool) -> crystal_ui::a11y::Semantics {
+    let semantics =
+        crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button).with_label(name);
+    if running {
+        semantics.with_description("running")
+    } else {
+        semantics
+    }
+}
+
 pub fn view(shell: &Shell) -> Node<Msg> {
     if shell.output.0 == 0 {
         return Node::column(Column::new(Vec::new()));
@@ -720,7 +732,10 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         shell.panel() == Some(Panel::Start),
     )
     .width_px(BUTTON)
-    .on_click(Msg::StartButton);
+    .on_click(Msg::StartButton)
+    .semantics(
+        crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button).with_label("Start"),
+    );
     let mut centre = Vec::with_capacity(items.len() + 1);
     let pinned = &shell.config.current().taskbar_pins;
     for item in &items {
@@ -733,7 +748,8 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         let mut button = taskbar_app(&item.icon, running, focused, attention)
             .on_click(Msg::TaskbarApp(item.key.clone()))
             .on_middle(Msg::TaskbarNew(item.key.clone()))
-            .on_secondary(Msg::TaskbarMenu(item.key.clone()));
+            .on_secondary(Msg::TaskbarMenu(item.key.clone()))
+            .semantics(app_semantics(display_name(shell, &item.key), running));
         if compact {
             button = button.on_long_press(Msg::TaskbarMenu(item.key.clone()));
         } else if pinned.contains(&item.key) {

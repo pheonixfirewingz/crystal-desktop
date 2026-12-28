@@ -1,15 +1,59 @@
 //! Wallpapers: Crystal's six built-in presets (`aurora`, `midnight`, `dusk`,
-//! `ember`, `snow`, `nebula`), plus custom PNGs.
+//! `ember`, `snow`, `nebula`), plus custom pictures (PNG, JPEG, BMP),
+//! shrunk to screen size as they load.
 
 use crystal_config::WallpaperPreset;
 use crystal_renderer::ArgbImage;
 use std::path::{Path, PathBuf};
 
+/// Largest wallpaper file read.
+const MAX_FILE: u64 = 128 * 1024 * 1024;
+/// Most pixels a wallpaper keeps once shrunk (two 4K screens' worth).
+const MAX_PIXELS: usize = 16 * 1024 * 1024;
+/// Most pixels a JPEG, BMP or interlaced PNG may have, since those are
+/// decoded whole before they shrink (an 8K picture fits).
+const MAX_SOURCE_PIXELS: usize = 40 * 1000 * 1000;
+
+/// The wallpaper `configured` names at `width`×`height`. A custom picture
+/// that cannot be loaded gives Aurora; [`load`] also says why.
 pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
+    load(width, height, configured).0
+}
+
+/// [`pixels`], and why a custom picture could not be loaded, as a
+/// sentence to show the user.
+pub fn load(width: u32, height: u32, configured: &str) -> (Vec<u32>, Option<String>) {
     let width = width.max(1);
     let height = height.max(1);
-    match WallpaperPreset::parse(configured) {
-        Some(WallpaperPreset::Aurora) => gradient(
+    let Some(preset) = WallpaperPreset::parse(configured) else {
+        let path = expand_home(configured);
+        return match open_picture(&path, width, height) {
+            Ok(image) => (cover_opaque(&image, width, height, 0x05_070c), None),
+            Err(error) => {
+                eprintln!(
+                    "crystal-shell: cannot load wallpaper {}: {error}",
+                    path.display()
+                );
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                (
+                    gradient(
+                        width,
+                        height,
+                        160.0,
+                        &[231, 236, 250],
+                        &[244, 238, 246],
+                        &AURORA_RADIALS,
+                    ),
+                    Some(format!("The wallpaper {name} could not be shown: {error}.")),
+                )
+            }
+        };
+    };
+    let pixels = match preset {
+        WallpaperPreset::Aurora => gradient(
             width,
             height,
             160.0,
@@ -17,7 +61,7 @@ pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
             &[244, 238, 246],
             &AURORA_RADIALS,
         ),
-        Some(WallpaperPreset::Midnight) => gradient(
+        WallpaperPreset::Midnight => gradient(
             width,
             height,
             160.0,
@@ -25,7 +69,7 @@ pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
             &[22, 12, 28],
             &MIDNIGHT_RADIALS,
         ),
-        Some(WallpaperPreset::Dusk) => gradient(
+        WallpaperPreset::Dusk => gradient(
             width,
             height,
             200.0,
@@ -33,7 +77,7 @@ pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
             &[251, 233, 225],
             &DUSK_RADIALS,
         ),
-        Some(WallpaperPreset::Ember) => gradient(
+        WallpaperPreset::Ember => gradient(
             width,
             height,
             200.0,
@@ -41,7 +85,7 @@ pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
             &[28, 15, 16],
             &EMBER_RADIALS,
         ),
-        Some(WallpaperPreset::Snow) => gradient(
+        WallpaperPreset::Snow => gradient(
             width,
             height,
             170.0,
@@ -49,7 +93,7 @@ pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
             &[238, 242, 248],
             &SNOW_RADIALS,
         ),
-        Some(WallpaperPreset::Nebula) => load_nebula(width, height).unwrap_or_else(|| {
+        WallpaperPreset::Nebula => load_nebula(width, height).unwrap_or_else(|| {
             gradient(
                 width,
                 height,
@@ -59,27 +103,31 @@ pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
                 &MIDNIGHT_RADIALS,
             )
         }),
-        None => {
-            let path = expand_home(configured);
-            match crystal_renderer::open_png(&path) {
-                Ok(image) => cover_opaque(&image, width, height, 0x05_070c),
-                Err(error) => {
-                    eprintln!(
-                        "crystal-shell: cannot load wallpaper {}: {error}",
-                        path.display()
-                    );
-                    gradient(
-                        width,
-                        height,
-                        160.0,
-                        &[231, 236, 250],
-                        &[244, 238, 246],
-                        &AURORA_RADIALS,
-                    )
-                }
-            }
-        }
+    };
+    (pixels, None)
+}
+
+/// Reads the picture at `path` (a regular file under [`MAX_FILE`]) and
+/// shrinks it to cover `width`×`height`.
+fn open_picture(path: &Path, width: u32, height: u32) -> std::io::Result<ArgbImage> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "it is not a file",
+        ));
     }
+    if metadata.len() > MAX_FILE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            "the file is larger than 128 MB",
+        ));
+    }
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_FILE).read_to_end(&mut data)?;
+    crystal_renderer::decode_picture_to_cover(&data, width, height, MAX_PIXELS, MAX_SOURCE_PIXELS)
 }
 
 /// `value` with a leading `~/` replaced by the home directory.
@@ -109,7 +157,7 @@ fn nebula_candidates() -> Vec<PathBuf> {
 
 fn load_nebula(width: u32, height: u32) -> Option<Vec<u32>> {
     for candidate in nebula_candidates() {
-        if let Ok(image) = crystal_renderer::open_png(&candidate) {
+        if let Ok(image) = open_picture(&candidate, width, height) {
             return Some(cover_opaque(&image, width, height, 0x05_070c));
         }
     }

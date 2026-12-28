@@ -167,73 +167,129 @@ pub fn application_directories() -> Vec<std::path::PathBuf> {
     directories
 }
 
+/// Most apps listed. Past this the rest (by name) are left out and
+/// [`Discovery::omitted`] says how many.
+pub const MAX_APPS: usize = 512;
+/// Desktop files looked at over every directory.
+const MAX_DESKTOP_FILES: usize = 4096;
+/// Subdirectory levels searched below an applications directory
+/// (`kde4/foo.desktop` is the desktop id `kde4-foo`).
+const MAX_DEPTH: usize = 3;
+
+/// The installed apps, and how many did not fit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Discovery {
+    pub apps: Vec<AppEntry>,
+    /// Apps left out past [`MAX_APPS`] (or desktop files past the scan
+    /// limit), so Start can say that some are missing.
+    pub omitted: usize,
+}
+
+/// [`discover`]'s apps alone.
 pub fn discover_apps() -> Vec<AppEntry> {
-    const MAX_APPS: usize = 256;
-    const MAX_ENTRIES: usize = 4096;
-    const MAX_DESKTOP_FILE: u64 = 64 * 1024;
+    discover().apps
+}
+
+/// Crystal's own apps, then the installed desktop entries sorted by name.
+/// The first directory in [`application_directories`] that has a desktop
+/// id wins. Entries are sorted before the list is cut at [`MAX_APPS`], so
+/// it is the same apps that are left out every time.
+pub fn discover() -> Discovery {
     let mut apps = builtin_apps();
     if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
-        return apps;
+        return Discovery { apps, omitted: 0 };
     }
+    // Listed only when installed beside the shell, like the other apps.
     for (id, name, kind, binary) in [
         ("crystal.quartz", "Quartz", "Task Manager", "crystal-quartz"),
         ("crystal.opal", "Opal", "Image Viewer", "crystal-opal"),
     ] {
-        apps.push(AppEntry {
-            id: id.into(),
-            name: name.into(),
-            kind: kind.into(),
-            command: vec![binary.into()],
-            icon: None,
-            terminal: false,
-            working_dir: None,
-        });
+        if sibling(binary).is_some() {
+            apps.push(AppEntry {
+                id: id.into(),
+                name: name.into(),
+                kind: kind.into(),
+                command: vec![binary.into()],
+                icon: None,
+                terminal: false,
+                working_dir: None,
+            });
+        }
     }
-    let directories = application_directories();
-
-    let mut seen = std::collections::HashSet::new();
     let builtin = apps.len();
-    'directories: for directory in directories {
-        let Ok(entries) = std::fs::read_dir(directory) else {
+    let mut files = Vec::new();
+    let mut skipped = 0;
+    for directory in application_directories() {
+        skipped += desktop_files(&directory, "", 0, &mut files);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (id, path) in files {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(contents) = read_desktop_file(&path) else {
             continue;
         };
-        for entry in entries.flatten() {
-            if apps.len() >= MAX_APPS || seen.len() >= MAX_ENTRIES {
-                break 'directories;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(id) = path.file_name().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            if !seen.insert(id.to_owned()) {
-                continue;
-            }
-            use std::io::Read;
-            let Ok(file) = std::fs::File::open(&path) else {
-                continue;
-            };
-            let mut contents = String::new();
-            if file
-                .take(MAX_DESKTOP_FILE + 1)
-                .read_to_string(&mut contents)
-                .is_err()
-                || contents.len() as u64 > MAX_DESKTOP_FILE
-            {
-                continue;
-            }
-            if let Some(mut app) = parse_desktop_entry(&contents) {
-                app.id = id.trim_end_matches(".desktop").to_owned();
-                if !apps[..builtin].iter().any(|known| known.id == app.id) {
-                    apps.push(app);
-                }
+        if let Some(mut app) = parse_desktop_entry(&contents) {
+            app.id = id;
+            if !apps[..builtin].iter().any(|known| known.id == app.id) {
+                apps.push(app);
             }
         }
     }
-    apps[builtin..].sort_by_key(|app| app.name.to_lowercase());
-    apps
+    apps[builtin..].sort_by_cached_key(|app| (app.name.to_lowercase(), app.id.clone()));
+    let omitted = apps.len().saturating_sub(MAX_APPS) + skipped;
+    apps.truncate(MAX_APPS);
+    Discovery { apps, omitted }
+}
+
+/// Adds the `.desktop` files under `directory` to `files` as
+/// `(desktop id, path)`; `prefix` is the id prefix of the subdirectory
+/// (`kde4-`). Answers how many were left unread past
+/// [`MAX_DESKTOP_FILES`].
+fn desktop_files(
+    directory: &std::path::Path,
+    prefix: &str,
+    depth: usize,
+    files: &mut Vec<(String, std::path::PathBuf)>,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    // Sorted, so the files kept at the limit do not depend on readdir.
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut skipped = 0;
+    for entry in entries {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path();
+        if let Some(stem) = name.strip_suffix(".desktop") {
+            if files.len() >= MAX_DESKTOP_FILES {
+                skipped += 1;
+                continue;
+            }
+            files.push((format!("{prefix}{stem}"), path));
+        } else if depth < MAX_DEPTH
+            && !name.starts_with('.')
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            skipped += desktop_files(&path, &format!("{prefix}{name}-"), depth + 1, files);
+        }
+    }
+    skipped
+}
+
+fn read_desktop_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const MAX_DESKTOP_FILE: u64 = crystal_config::desktop_entry::MAX_FILE_BYTES;
+    let file = std::fs::File::open(path).ok()?;
+    let mut contents = String::new();
+    file.take(MAX_DESKTOP_FILE + 1)
+        .read_to_string(&mut contents)
+        .ok()?;
+    (contents.len() as u64 <= MAX_DESKTOP_FILE).then_some(contents)
 }
 
 pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
@@ -317,6 +373,38 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn desktop_ids_include_subdirectories_and_files_are_found_in_order() {
+        let dir = std::env::temp_dir().join(format!("crystal-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kde4/sub")).unwrap();
+        for name in [
+            "b.desktop",
+            "a.desktop",
+            "kde4/foo.desktop",
+            "kde4/sub/bar.desktop",
+        ] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        let mut files = Vec::new();
+        assert_eq!(desktop_files(&dir, "", 0, &mut files), 0);
+        let ids: Vec<_> = files.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "kde4-foo", "kde4-sub-bar"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exec_keeps_codes_inside_arguments_and_single_quotes_like_glib() {
+        // `%f` inside an argument expands (to nothing without a target)
+        // instead of dropping the argument.
+        let app = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=T\nExec=viewer --open=%f 'two words'\n",
+        )
+        .unwrap();
+        assert_eq!(app.command, ["viewer", "--open=", "two words"]);
     }
 
     #[test]

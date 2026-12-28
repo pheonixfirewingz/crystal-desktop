@@ -216,38 +216,6 @@ pub fn set_enabled_in(
     std::fs::rename(tmp, user_file)
 }
 
-/// Writes or removes a user autostart `.desktop` entry (used by the
-/// `org.freedesktop.impl.portal.Background` portal and Refract).
-pub fn write_user_entry(
-    id: &str,
-    name: &str,
-    command: &[String],
-    enabled: bool,
-) -> io::Result<PathBuf> {
-    let dir = user_autostart_dir().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "autostart directory unavailable")
-    })?;
-    if id.is_empty() || id.contains('/') || id.contains("..") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid autostart id",
-        ));
-    }
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{id}.desktop"));
-    let content = format!(
-        "[Desktop Entry]\nType=Application\nName={}\nExec={}\nHidden={}\nX-GNOME-Autostart-enabled={}\n",
-        desktop_entry::escape(name),
-        desktop_entry::exec_line(command),
-        if enabled { "false" } else { "true" },
-        if enabled { "true" } else { "false" },
-    );
-    let tmp = path.with_extension("crystal-new");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(path)
-}
-
 /// Launches every enabled XDG autostart entry for Crystal and returns the
 /// spawned children so the caller can reap them.
 pub fn launch_all() -> Vec<Child> {

@@ -53,12 +53,39 @@ impl Drop for X11Sockets {
 }
 
 /// The socket directory is shared by every user: sticky and world-writable.
+///
+/// An existing one is used only when it is a real directory owned by root
+/// (as `tmpfiles.d/x11.conf` makes it) or by this user, and is sticky if
+/// others can write to it, the rule the X transport itself applies.
+/// Otherwise another local user who made it first could replace or remove
+/// the sockets.
 fn ensure_socket_dir(dir: &Path) -> io::Result<()> {
     match std::fs::create_dir(dir) {
-        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777)),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
+        Ok(()) => return std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
     }
+    let metadata = std::fs::symlink_metadata(dir)?;
+    if socket_dir_trusted(&metadata, super::ffi::getuid()) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a sticky directory owned by root or this user",
+                dir.display()
+            ),
+        ))
+    }
+}
+
+fn socket_dir_trusted(metadata: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let shared = metadata.mode() & 0o022 != 0;
+    let sticky = metadata.mode() & 0o1000 != 0;
+    metadata.file_type().is_dir()
+        && (metadata.uid() == 0 || metadata.uid() == uid)
+        && (sticky || !shared)
 }
 
 /// Takes display `display`, or `None` when another server holds it.
@@ -153,5 +180,40 @@ mod tests {
         assert!(!take_lock(&lock).unwrap());
         let _ = std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn socket_dir_must_be_sticky_and_owned_by_root_or_us() {
+        let dir = std::env::temp_dir().join(format!("crystal-sys-x11-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uid = super::super::ffi::getuid();
+        // Made here: world-writable and sticky.
+        ensure_socket_dir(&dir).unwrap();
+        let metadata = std::fs::symlink_metadata(&dir).unwrap();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o7777,
+            0o1777
+        );
+        ensure_socket_dir(&dir).unwrap();
+        // Seen from another user, a directory a non-root user owns is refused.
+        if uid != 0 {
+            assert!(!socket_dir_trusted(&metadata, uid + 1));
+        }
+        // Shared without the sticky bit is refused.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            ensure_socket_dir(&dir).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Private to this user is fine.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_socket_dir(&dir).unwrap();
+        // A link is refused even when it points at a good directory.
+        let link = dir.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(ensure_socket_dir(&link).is_err());
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

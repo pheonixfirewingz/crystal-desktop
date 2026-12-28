@@ -10,12 +10,15 @@
 //! Each request runs on a short-lived worker with its own bus connection:
 //! the keyring may show an unlock prompt and wait on the user, and the portal
 //! thread must keep serving meanwhile. The worker blocks on its socket and
-//! exits when the request ends.
+//! a cancel waker, and exits when the request ends: on its own, when the
+//! frontend closes the request (the prompt is dismissed), or at
+//! [`PROMPT_DEADLINE`].
 
-use crystal_sys::fd::OwnedFd;
+use crystal_sys::fd::{AsFd, OwnedFd};
+use crystal_sys::poll::{PollFd, Waker};
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SECRETS: &str = "org.freedesktop.secrets";
 const SERVICE_PATH: &str = "/org/freedesktop/secrets";
@@ -29,6 +32,8 @@ const SCHEMA: &str = "org.freedesktop.portal.Secret";
 pub const KEY_LEN: usize = 64;
 /// Calls that never wait on the user.
 const CALL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Longest a keyring prompt may wait on the user before it is dismissed.
+const PROMPT_DEADLINE: Duration = Duration::from_secs(300);
 
 /// How a request ended, as the portal reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,9 +55,10 @@ impl Outcome {
 }
 
 /// Looks up (or creates) `app_id`'s key and writes it to `fd`, which is
-/// closed afterwards so the app sees end of file.
-pub fn retrieve(app_id: &str, fd: OwnedFd) -> Outcome {
-    match fetch_key(app_id) {
+/// closed afterwards so the app sees end of file. Waking `cancel` dismisses
+/// a keyring prompt that is waiting on the user.
+pub fn retrieve(app_id: &str, fd: OwnedFd, cancel: &Waker) -> Outcome {
+    match fetch_key(app_id, cancel) {
         Ok(Some(mut key)) => {
             let written = std::fs::File::from(fd).write_all(&key);
             crystal_sys::secret::zeroize(&mut key);
@@ -75,7 +81,7 @@ pub fn retrieve(app_id: &str, fd: OwnedFd) -> Outcome {
 }
 
 /// The key, or `None` when the user dismissed an unlock prompt.
-fn fetch_key(app_id: &str) -> io::Result<Option<Vec<u8>>> {
+fn fetch_key(app_id: &str, cancel: &Waker) -> io::Result<Option<Vec<u8>>> {
     let mut bus = Bus::open(BusKind::Session)?;
     let reply = bus.call_wait(
         SECRETS,
@@ -86,13 +92,18 @@ fn fetch_key(app_id: &str) -> io::Result<Option<Vec<u8>>> {
         CALL_TIMEOUT,
     )?;
     let session = path_arg(&reply, 1)?;
-    let result = key_in_session(&mut bus, &session, app_id);
+    let result = key_in_session(&mut bus, &session, app_id, cancel);
     let _ = bus.call_no_reply(SECRETS, &session, SESSION, "Close", &[]);
     result
 }
 
-fn key_in_session(bus: &mut Bus, session: &str, app_id: &str) -> io::Result<Option<Vec<u8>>> {
-    let Some(collection) = default_collection(bus)? else {
+fn key_in_session(
+    bus: &mut Bus,
+    session: &str,
+    app_id: &str,
+    cancel: &Waker,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(collection) = default_collection(bus, cancel)? else {
         return Ok(None);
     };
     let reply = bus.call_wait(
@@ -103,7 +114,7 @@ fn key_in_session(bus: &mut Bus, session: &str, app_id: &str) -> io::Result<Opti
         &[object_list([collection.clone()])],
         CALL_TIMEOUT,
     )?;
-    if run_prompt(bus, &path_arg(&reply, 1)?)?.is_none() {
+    if run_prompt(bus, &path_arg(&reply, 1)?, cancel)?.is_none() {
         return Ok(None);
     }
 
@@ -145,7 +156,7 @@ fn key_in_session(bus: &mut Bus, session: &str, app_id: &str) -> io::Result<Opti
         CALL_TIMEOUT,
     );
     let created = match reply {
-        Ok(reply) => run_prompt(bus, &path_arg(&reply, 1)?).map(|done| done.is_some()),
+        Ok(reply) => run_prompt(bus, &path_arg(&reply, 1)?, cancel).map(|done| done.is_some()),
         Err(error) => Err(error),
     };
     match created {
@@ -163,7 +174,7 @@ fn key_in_session(bus: &mut Bus, session: &str, app_id: &str) -> io::Result<Opti
 
 /// The `default` alias, creating the login collection when the keyring has
 /// none yet. `None` when the user dismissed the creation prompt.
-fn default_collection(bus: &mut Bus) -> io::Result<Option<String>> {
+fn default_collection(bus: &mut Bus, cancel: &Waker) -> io::Result<Option<String>> {
     let reply = bus.call_wait(
         SECRETS,
         SERVICE_PATH,
@@ -194,14 +205,15 @@ fn default_collection(bus: &mut Bus) -> io::Result<Option<String>> {
     if created != "/" {
         return Ok(Some(created));
     }
-    Ok(run_prompt(bus, &path_arg(&reply, 1)?)?
+    Ok(run_prompt(bus, &path_arg(&reply, 1)?, cancel)?
         .and_then(|result| result.as_str().map(str::to_owned))
         .filter(|path| path != "/"))
 }
 
 /// Shows a keyring prompt (`/` means none is needed) and waits for the user.
-/// Returns the prompt's result, or `None` when it was dismissed.
-fn run_prompt(bus: &mut Bus, prompt: &str) -> io::Result<Option<Value>> {
+/// Returns the prompt's result, or `None` when it was dismissed: by the
+/// user, by waking `cancel`, or at [`PROMPT_DEADLINE`].
+fn run_prompt(bus: &mut Bus, prompt: &str, cancel: &Waker) -> io::Result<Option<Value>> {
     if prompt == "/" {
         return Ok(Some(Value::str("")));
     }
@@ -216,18 +228,28 @@ fn run_prompt(bus: &mut Bus, prompt: &str) -> io::Result<Option<Value>> {
         &[Value::str("")],
         CALL_TIMEOUT,
     )?;
-    // The prompt waits on the user, so there is no deadline. A keyring that
-    // exits closes its side of the bus routing, and the bus reports it.
+    // The prompt waits on the user; the request's end or the deadline
+    // dismisses it, so the worker and its connection never outlive it.
+    let deadline = Instant::now() + PROMPT_DEADLINE;
     loop {
         for message in bus.receive()? {
             if let Some(result) = prompt_completion(&message, prompt) {
                 return Ok(result);
             }
         }
-        let mut fds = [crystal_sys::poll::PollFd::readable(
-            crystal_sys::fd::AsFd::as_fd(bus),
-        )];
-        crystal_sys::poll::wait(&mut fds, None)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let cancelled = {
+            let mut fds = [
+                PollFd::readable(bus.as_fd()),
+                PollFd::readable(cancel.as_fd()),
+            ];
+            crystal_sys::poll::wait(&mut fds, Some(left))?;
+            fds[1].is_ready()
+        };
+        if cancelled || left.is_zero() {
+            let _ = bus.call_no_reply(SECRETS, prompt, PROMPT, "Dismiss", &[]);
+            return Ok(None);
+        }
     }
 }
 
@@ -412,7 +434,10 @@ mod tests {
         use std::io::Read;
         let fetch = |app_id: &str| {
             let (mut reader, writer) = std::io::pipe().unwrap();
-            assert_eq!(retrieve(app_id, writer.into()), Outcome::Delivered);
+            assert_eq!(
+                retrieve(app_id, writer.into(), &Waker::new().unwrap()),
+                Outcome::Delivered
+            );
             let mut key = Vec::new();
             reader.read_to_end(&mut key).unwrap();
             key

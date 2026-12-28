@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APPEARANCE: &str = "org.freedesktop.appearance";
 pub const INTERFACE: &str = "org.gnome.desktop.interface";
@@ -323,24 +323,288 @@ pub enum PortalDialogMsg {
     AccessGrant,
     AccessDeny,
     Print(PrintMsg),
+    /// Replace the existing files a save dialog asked about.
+    ReplaceConfirm,
+    /// Back to the save dialog without replacing.
+    ReplaceCancel,
 }
 
-/// Active modal dialog owned by `crystal-shell` on behalf of a portal request.
-pub enum PortalDialog {
+/// How long after a dialog (or its replace question) appears Enter and
+/// its default buttons are ignored, so an Enter typed into the window
+/// below never answers it.
+pub const INPUT_DELAY: Duration = Duration::from_millis(600);
+
+/// Active modal dialog owned by `crystal-shell` on behalf of a portal
+/// request. For [`INPUT_DELAY`] after it appears it ignores Enter and the
+/// buttons that grant, print, or replace.
+pub struct PortalDialog {
+    dialog: Dialog,
+    /// When the dialog, or the replace question in it, appeared.
+    shown: Instant,
+}
+
+impl PortalDialog {
+    fn wrap(dialog: Dialog) -> Self {
+        Self {
+            dialog,
+            shown: Instant::now(),
+        }
+    }
+
+    pub fn from_file_request(req: FileChooserRequest) -> Self {
+        Self::wrap(Dialog::from_file_request(req))
+    }
+
+    pub fn from_app_chooser_request(req: AppChooserRequest, installed: &[AppEntry]) -> Self {
+        Self::wrap(Dialog::from_app_chooser_request(req, installed))
+    }
+
+    pub fn update_app_chooser_choices(
+        &mut self,
+        handle: &str,
+        choices: &[String],
+        installed: &[AppEntry],
+    ) -> bool {
+        self.dialog
+            .update_app_chooser_choices(handle, choices, installed)
+    }
+
+    pub fn from_access_request(req: AccessRequest) -> Self {
+        Self::wrap(Dialog::Access(req))
+    }
+
+    pub fn from_print_request(req: PrintRequest) -> Self {
+        Self::wrap(Dialog::Print(Box::new(PrintDialog::new(req))))
+    }
+
+    pub fn handle(&self) -> &str {
+        self.dialog.handle()
+    }
+
+    /// The descriptor to poll while the file chooser reads a folder or a
+    /// preview elsewhere; call [`Self::poll`] when it is readable.
+    pub fn source(&self) -> Option<BorrowedFd<'_>> {
+        self.dialog.source()
+    }
+
+    /// Shows what the file chooser's reader finished.
+    pub fn poll(&mut self) -> DialogOutcome {
+        self.dialog.poll()
+    }
+
+    pub fn type_text(&mut self, text: &str) -> bool {
+        if self.dialog.replacing().is_some() {
+            return false;
+        }
+        self.dialog.type_text(text)
+    }
+
+    /// Whether the dialog appeared too recently to take Enter or a
+    /// default button.
+    fn settling(&self) -> bool {
+        self.shown.elapsed() < INPUT_DELAY
+    }
+
+    /// `cx` carries the clipboard for the text fields.
+    pub fn key(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> DialogOutcome {
+        if event.key == Key::Enter && self.settling() {
+            return DialogOutcome::Unchanged;
+        }
+        if let Some(outcome) = self.replace_key(event) {
+            return outcome;
+        }
+        let outcome = self.dialog.key(event, cx);
+        self.confirm_replace(outcome)
+    }
+
+    pub fn update(&mut self, msg: PortalDialogMsg) -> DialogOutcome {
+        let grants = matches!(
+            msg,
+            PortalDialogMsg::AccessGrant
+                | PortalDialogMsg::ReplaceConfirm
+                | PortalDialogMsg::Print(PrintMsg::Confirm)
+                | PortalDialogMsg::AppChooser(AppChooserMsg::Confirm)
+        );
+        if grants && self.settling() {
+            return DialogOutcome::Unchanged;
+        }
+        match msg {
+            PortalDialogMsg::ReplaceConfirm => return self.answer_replace(true),
+            PortalDialogMsg::ReplaceCancel => return self.answer_replace(false),
+            _ if self.dialog.replacing().is_some() => return DialogOutcome::Unchanged,
+            _ => {}
+        }
+        let outcome = self.dialog.update(msg);
+        self.confirm_replace(outcome)
+    }
+
+    /// Enter and Escape answer an open replace question; other keys do
+    /// nothing while it shows.
+    fn replace_key(&mut self, event: &KeyEvent) -> Option<DialogOutcome> {
+        self.dialog.replacing()?;
+        Some(match event.key {
+            Key::Enter => self.answer_replace(true),
+            Key::Escape => self.answer_replace(false),
+            _ => DialogOutcome::Unchanged,
+        })
+    }
+
+    fn answer_replace(&mut self, replace: bool) -> DialogOutcome {
+        let Dialog::FileChooser {
+            handle, replacing, ..
+        } = &mut self.dialog
+        else {
+            return DialogOutcome::Unchanged;
+        };
+        let Some(paths) = replacing.take() else {
+            return DialogOutcome::Unchanged;
+        };
+        if !replace {
+            return DialogOutcome::Changed;
+        }
+        DialogOutcome::FilePicked {
+            handle: handle.clone(),
+            paths: Some(paths),
+        }
+    }
+
+    /// A save that would replace existing files asks first.
+    fn confirm_replace(&mut self, outcome: DialogOutcome) -> DialogOutcome {
+        let Dialog::FileChooser {
+            kind: FileChooserKind::Save { .. } | FileChooserKind::SaveFiles { .. },
+            replacing,
+            ..
+        } = &mut self.dialog
+        else {
+            return outcome;
+        };
+        let DialogOutcome::FilePicked {
+            paths: Some(paths), ..
+        } = &outcome
+        else {
+            return outcome;
+        };
+        if !paths.iter().any(|path| would_replace(path)) {
+            return outcome;
+        }
+        *replacing = Some(paths.clone());
+        self.shown = Instant::now();
+        DialogOutcome::Changed
+    }
+
+    pub fn view<M: Clone + From<PortalDialogMsg> + From<FileChooserMsg>>(
+        &self,
+        viewport: Size,
+        breakpoint: Breakpoint,
+    ) -> Node<M> {
+        match self.dialog.replacing() {
+            Some(paths) => replace_view(paths, viewport),
+            None => self.dialog.view(viewport, breakpoint),
+        }
+    }
+
+    /// Backdates the dialog so tests need not wait out [`INPUT_DELAY`].
+    #[cfg(test)]
+    fn settled(mut self) -> Self {
+        self.shown = Instant::now()
+            .checked_sub(INPUT_DELAY)
+            .unwrap_or(self.shown);
+        self
+    }
+}
+
+/// Whether saving to `path` would overwrite something: anything there but
+/// a folder (`SaveFiles` with no names returns the folder itself).
+fn would_replace(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| !meta.is_dir())
+}
+
+/// The question a save dialog asks before replacing existing files.
+fn replace_view<M: Clone + From<PortalDialogMsg>>(paths: &[PathBuf], viewport: Size) -> Node<M> {
+    let existing: Vec<&PathBuf> = paths.iter().filter(|path| would_replace(path)).collect();
+    let name = |path: &Path| -> String {
+        path.file_name()
+            .map(|name| name.to_string_lossy().chars().take(80).collect())
+            .unwrap_or_default()
+    };
+    let title = match existing.as_slice() {
+        [one] => format!("Replace “{}”?", name(one)),
+        many => format!("Replace {} files?", many.len()),
+    };
+    let folder = existing
+        .first()
+        .and_then(|path| path.parent())
+        .map(name)
+        .unwrap_or_default();
+    let body = if existing.len() == 1 {
+        format!("A file with this name already exists in “{folder}”. Replacing it overwrites it.")
+    } else {
+        format!(
+            "Files with these names already exist in “{folder}”. Replacing them overwrites them."
+        )
+    };
+    let rows: Vec<Node<M>> = vec![
+        Node::row(
+            Row::new(vec![
+                Node::icon(
+                    Icon::new(IconName::CircleInfo)
+                        .with_size(20.0)
+                        .with_color(ColorToken::Warn),
+                ),
+                Node::label(Label::new(title).with_style(TextStyle::title())),
+            ])
+            .with_gap(10.0)
+            .with_align(Align::Center),
+        )
+        .fill_width(),
+        Node::label(Label::new(body).with_style(TextStyle::body()).wrap(None)).fill_width(),
+        Node::row(
+            Row::new(vec![
+                Node::button(
+                    Button::new("Cancel").on_click(M::from(PortalDialogMsg::ReplaceCancel)),
+                ),
+                Node::button(
+                    Button::new("Replace")
+                        .danger()
+                        .on_click(M::from(PortalDialogMsg::ReplaceConfirm)),
+                ),
+            ])
+            .with_gap(10.0)
+            .with_justify(Justify::End)
+            .with_align(Align::Center),
+        )
+        .fill_width(),
+    ];
+    crystal_ui::widgets::dialog_card(rows, 14.0, SCREENCAST_MODAL_WIDTH as f32, viewport)
+}
+
+/// The dialog itself, without the input delay and replace question.
+enum Dialog {
     FileChooser {
         handle: String,
         chooser: Box<FileChooser>,
         kind: FileChooserKind,
         /// The typed file name (save dialogs only).
         save_name: TextField,
+        /// The paths a save would write, while the user is asked whether
+        /// to replace the files already there.
+        replacing: Option<Vec<PathBuf>>,
     },
     AppChooser(Box<AppChooserDialog>),
     Access(AccessRequest),
     Print(Box<PrintDialog>),
 }
 
-impl PortalDialog {
-    pub fn from_file_request(req: FileChooserRequest) -> Self {
+impl Dialog {
+    /// The paths a replace question asks about, while it shows.
+    fn replacing(&self) -> Option<&[PathBuf]> {
+        match self {
+            Self::FileChooser { replacing, .. } => replacing.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn from_file_request(req: FileChooserRequest) -> Self {
         let save_name = match &req.kind {
             FileChooserKind::Save { current_name } => save_name_field(current_name),
             _ => TextField::new(String::new()).with_limit(0),
@@ -356,6 +620,7 @@ impl PortalDialog {
             chooser,
             kind: req.kind,
             save_name,
+            replacing: None,
         };
         dialog.sync_ready();
         dialog
@@ -373,7 +638,7 @@ impl PortalDialog {
         {
             chooser.set_ready(match kind {
                 FileChooserKind::Save { .. } => {
-                    Some(!save_name.with_text(|name| name.trim().is_empty()))
+                    Some(save_name.with_text(|name| valid_save_name(name.trim())))
                 }
                 FileChooserKind::SaveFiles { .. } | FileChooserKind::Open { directory: true } => {
                     Some(true)
@@ -383,11 +648,11 @@ impl PortalDialog {
         }
     }
 
-    pub fn from_app_chooser_request(req: AppChooserRequest, installed: &[AppEntry]) -> Self {
+    fn from_app_chooser_request(req: AppChooserRequest, installed: &[AppEntry]) -> Self {
         Self::AppChooser(Box::new(AppChooserDialog::new(req, installed)))
     }
 
-    pub fn update_app_chooser_choices(
+    fn update_app_chooser_choices(
         &mut self,
         handle: &str,
         choices: &[String],
@@ -402,15 +667,29 @@ impl PortalDialog {
         false
     }
 
-    pub fn from_access_request(req: AccessRequest) -> Self {
-        Self::Access(req)
+    /// The descriptor to poll while the file chooser reads a folder or a
+    /// preview elsewhere; call [`Self::poll`] when it is readable.
+    fn source(&self) -> Option<BorrowedFd<'_>> {
+        match self {
+            Self::FileChooser { chooser, .. } => chooser.source(),
+            _ => None,
+        }
     }
 
-    pub fn from_print_request(req: PrintRequest) -> Self {
-        Self::Print(Box::new(PrintDialog::new(req)))
+    /// Shows what the file chooser's reader finished.
+    fn poll(&mut self) -> DialogOutcome {
+        let Self::FileChooser { chooser, .. } = self else {
+            return DialogOutcome::Unchanged;
+        };
+        let outcome = match chooser.poll() {
+            FileChooserEvent::Changed => DialogOutcome::Changed,
+            _ => DialogOutcome::Unchanged,
+        };
+        self.sync_ready();
+        outcome
     }
 
-    pub fn handle(&self) -> &str {
+    fn handle(&self) -> &str {
         match self {
             Self::FileChooser { handle, .. } => handle,
             Self::AppChooser(dialog) => &dialog.handle,
@@ -419,7 +698,7 @@ impl PortalDialog {
         }
     }
 
-    pub fn type_text(&mut self, text: &str) -> bool {
+    fn type_text(&mut self, text: &str) -> bool {
         let changed = self.type_text_inner(text);
         self.sync_ready();
         changed
@@ -444,8 +723,7 @@ impl PortalDialog {
         }
     }
 
-    /// `cx` carries the clipboard for the text fields.
-    pub fn key(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> DialogOutcome {
+    fn key(&mut self, event: &KeyEvent, cx: &mut UpdateCx) -> DialogOutcome {
         let outcome = self.key_inner(event, cx);
         self.sync_ready();
         outcome
@@ -477,12 +755,16 @@ impl PortalDialog {
                 chooser,
                 kind,
                 save_name,
+                ..
             } => {
                 if matches!(kind, FileChooserKind::Save { .. }) {
                     if event.key == Key::Enter {
+                        let Some(path) = save_path(chooser, save_name) else {
+                            return DialogOutcome::Unchanged;
+                        };
                         return DialogOutcome::FilePicked {
                             handle: handle.clone(),
-                            paths: Some(vec![save_path(chooser, save_name)]),
+                            paths: Some(vec![path]),
                         };
                     }
                     // A slash would leave the chosen folder.
@@ -521,7 +803,7 @@ impl PortalDialog {
         }
     }
 
-    pub fn update(&mut self, msg: PortalDialogMsg) -> DialogOutcome {
+    fn update(&mut self, msg: PortalDialogMsg) -> DialogOutcome {
         let outcome = self.update_inner(msg);
         self.sync_ready();
         outcome
@@ -535,6 +817,7 @@ impl PortalDialog {
                     chooser,
                     kind,
                     save_name,
+                    ..
                 },
                 PortalDialogMsg::File(fmsg),
             ) => {
@@ -551,9 +834,12 @@ impl PortalDialog {
                             };
                         }
                         FileChooserKind::Save { .. } => {
+                            let Some(path) = save_path(chooser, save_name) else {
+                                return DialogOutcome::Unchanged;
+                            };
                             return DialogOutcome::FilePicked {
                                 handle: handle.clone(),
-                                paths: Some(vec![save_path(chooser, save_name)]),
+                                paths: Some(vec![path]),
                             };
                         }
                         FileChooserKind::SaveFiles { files } => {
@@ -616,7 +902,7 @@ impl PortalDialog {
         }
     }
 
-    pub fn view<M: Clone + From<PortalDialogMsg> + From<FileChooserMsg>>(
+    fn view<M: Clone + From<PortalDialogMsg> + From<FileChooserMsg>>(
         &self,
         viewport: Size,
         breakpoint: Breakpoint,
@@ -747,14 +1033,20 @@ fn save_name_field(name: &str) -> TextField {
     field
 }
 
+/// Whether `name` (trimmed) names a file in the chosen folder: not
+/// empty, and not `.` or `..`, which name a folder. Slashes and control
+/// characters are kept out as the name is typed.
+fn valid_save_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+}
+
 /// Where a save dialog saves: the typed name (or "untitled") in the
-/// chooser's folder.
-fn save_path(chooser: &FileChooser, save_name: &TextField) -> PathBuf {
+/// chooser's folder; `None` for `.` or `..`.
+fn save_path(chooser: &FileChooser, save_name: &TextField) -> Option<PathBuf> {
     save_name.with_text(|name| {
         let name = name.trim();
-        chooser
-            .dir()
-            .join(if name.is_empty() { "untitled" } else { name })
+        let name = if name.is_empty() { "untitled" } else { name };
+        valid_save_name(name).then(|| chooser.dir().join(name))
     })
 }
 
@@ -978,7 +1270,6 @@ impl Portal {
 }
 
 struct ShortcutSession {
-    sender: String,
     /// The app id the frontend passed to `CreateSession`, for the prompt.
     app_id: String,
     shortcuts: Vec<(String, String, u32)>, // (shortcut_id, description, comp_id)
@@ -993,9 +1284,11 @@ struct RequestedShortcut {
     key: u32,
 }
 
+/// An inhibitor, ended by the frontend's `Request.Close` (for every impl
+/// call the sender is the frontend, never the app, so watching senders
+/// would only notice the frontend itself exiting).
 struct InhibitorEntry {
     flags: u32,
-    sender: String,
 }
 
 struct PendingAccess {
@@ -1014,6 +1307,8 @@ enum AccessAction {
         name: String,
         token: String,
     },
+    /// `SetWallpaperURI` with `show-preview`: set only if allowed.
+    Wallpaper(PathBuf),
     /// `BindShortcuts`: the session's bindings are replaced only if allowed.
     BindShortcuts {
         session: String,
@@ -1029,21 +1324,58 @@ struct PendingPrint {
     /// The document of a `Print` call; `None` for `PreparePrint`.
     document: Option<OwnedFd>,
     settings: PrintSettings,
+    /// Stops the job's worker while it still reads the document.
+    cancel: Option<Arc<Waker>>,
+}
+
+/// A `RetrieveSecret` call and the waker that ends its worker.
+struct PendingSecret {
+    call: Message,
+    cancel: Arc<Waker>,
+}
+
+/// Counts running workers of one kind, so cancelled requests whose
+/// workers are still finishing count against the cap too.
+#[derive(Default)]
+struct WorkerCount(Arc<std::sync::atomic::AtomicUsize>);
+
+/// One running worker; dropping it (when the thread ends) frees its slot.
+struct WorkerSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl WorkerCount {
+    /// A slot, unless `max` workers already run.
+    fn start(&self, max: usize) -> Option<WorkerSlot> {
+        use std::sync::atomic::Ordering;
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < max).then_some(live + 1)
+            })
+            .ok()?;
+        Some(WorkerSlot(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 struct PortalState {
     pending_file_choosers: HashMap<String, Message>,
     pending_app_choosers: HashMap<String, PendingAppChooser>,
     pending_access: HashMap<String, PendingAccess>,
-    inhibitors: HashMap<String, InhibitorEntry>, // handle -> (flags, sender)
+    inhibitors: HashMap<String, InhibitorEntry>, // handle -> flags
     inhibit_active: bool,
     shortcut_sessions: HashMap<String, ShortcutSession>, // session_handle -> session
     shortcut_lookup: HashMap<u32, (String, String)>,     // comp_id -> (session_handle, shortcut_id)
-    /// Refcounts for targeted `NameOwnerChanged` matches on inhibitor/session senders.
-    watched_senders: HashMap<String, usize>,
     next_shortcut_id: u32,
     next_launcher_token: u32,
-    pending_secrets: HashMap<String, Message>, // handle -> RetrieveSecret call
+    pending_secrets: HashMap<String, PendingSecret>,
+    /// Secret workers still running, closed requests' included.
+    secret_workers: WorkerCount,
+    /// Print jobs still sending, closed requests' included.
+    print_workers: WorkerCount,
     pending_prints: HashMap<String, PendingPrint>,
     print_tokens: std::collections::VecDeque<(u32, PrintSettings)>,
     next_print_token: u32,
@@ -1065,10 +1397,11 @@ impl PortalState {
             inhibit_active: false,
             shortcut_sessions: HashMap::new(),
             shortcut_lookup: HashMap::new(),
-            watched_senders: HashMap::new(),
             next_shortcut_id: 1,
             next_launcher_token: 1,
             pending_secrets: HashMap::new(),
+            secret_workers: WorkerCount::default(),
+            print_workers: WorkerCount::default(),
             pending_prints: HashMap::new(),
             print_tokens: std::collections::VecDeque::new(),
             next_print_token: 1,
@@ -1087,75 +1420,6 @@ impl PortalState {
         if active != self.inhibit_active {
             self.inhibit_active = active;
             let _ = event_tx.send(PortalEvent::InhibitChanged(active));
-            shell_waker.wake();
-        }
-    }
-
-    fn watch_sender(&mut self, bus: &mut Bus, sender: &str) {
-        let Some(rule) = crystal_ui::dbus::name_owner_match_rule(sender) else {
-            return;
-        };
-        let count = self.watched_senders.entry(sender.to_owned()).or_insert(0);
-        *count += 1;
-        if *count == 1 {
-            let _ = bus.add_match(&rule);
-        }
-    }
-
-    fn unwatch_sender(&mut self, bus: &mut Bus, sender: &str) {
-        let Some(count) = self.watched_senders.get_mut(sender) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.watched_senders.remove(sender);
-            if let Some(rule) = crystal_ui::dbus::name_owner_match_rule(sender) {
-                let _ = bus.remove_match(&rule);
-            }
-        }
-    }
-
-    fn cleanup_dead_sender(
-        &mut self,
-        bus: &mut Bus,
-        sender: &str,
-        event_tx: &Sender<PortalEvent>,
-        shell_waker: &Waker,
-    ) {
-        let dead_inhibitors: Vec<String> = self
-            .inhibitors
-            .iter()
-            .filter(|(_, entry)| entry.sender == sender)
-            .map(|(handle, _)| handle.clone())
-            .collect();
-        if !dead_inhibitors.is_empty() {
-            for handle in &dead_inhibitors {
-                if let Some(entry) = self.inhibitors.remove(handle) {
-                    self.unwatch_sender(bus, &entry.sender);
-                }
-            }
-            if let Ok(mut list) = self.logout_inhibitors.lock() {
-                list.retain(|inhibitor| !dead_inhibitors.contains(&inhibitor.handle));
-            }
-            self.sync_inhibit(event_tx, shell_waker);
-        }
-
-        let dead_sessions: Vec<String> = self
-            .shortcut_sessions
-            .iter()
-            .filter(|(_, session)| session.sender == sender)
-            .map(|(handle, _)| handle.clone())
-            .collect();
-        if !dead_sessions.is_empty() {
-            for handle in dead_sessions {
-                if let Some(session) = self.shortcut_sessions.remove(&handle) {
-                    self.unwatch_sender(bus, &session.sender);
-                    for (_, _, comp_id) in session.shortcuts {
-                        self.shortcut_lookup.remove(&comp_id);
-                        let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: comp_id });
-                    }
-                }
-            }
             shell_waker.wake();
         }
     }
@@ -1256,20 +1520,6 @@ fn run_portal_loop(
                         &event_tx,
                         &shell_waker,
                     );
-                } else if message.is_signal("org.freedesktop.DBus", "NameOwnerChanged") {
-                    let name = message
-                        .args
-                        .first()
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let new_owner = message
-                        .args
-                        .get(2)
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if !name.is_empty() && new_owner.is_empty() {
-                        state.cleanup_dead_sender(&mut bus, name, &event_tx, &shell_waker);
-                    }
                 }
             }
         }
@@ -1428,6 +1678,11 @@ fn handle_command(
                 }
                 let results = match pending.on_grant {
                     AccessAction::Empty => Value::properties([]),
+                    AccessAction::Wallpaper(path) => {
+                        let _ = event_tx.send(PortalEvent::SetWallpaper(path));
+                        shell_waker.wake();
+                        Value::properties([])
+                    }
                     AccessAction::BindShortcuts { session, shortcuts } => {
                         let Some(results) =
                             bind_shortcuts(state, &session, shortcuts, event_tx, shell_waker)
@@ -1450,9 +1705,9 @@ fn handle_command(
             }
         }
         PortalCommand::SecretDone { handle, outcome } => {
-            if let Some(call) = state.pending_secrets.remove(&handle) {
+            if let Some(pending) = state.pending_secrets.remove(&handle) {
                 let _ = bus.reply(
-                    &call,
+                    &pending.call,
                     &[Value::U32(outcome.response()), Value::properties([])],
                 );
             }
@@ -1475,9 +1730,10 @@ fn handle_command(
         }
         PortalCommand::ShortcutTriggered { id, pressed } => {
             if let Some((session_handle, shortcut_id)) = state.shortcut_lookup.get(&id) {
+                // Milliseconds, as the other backends send.
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
                     .unwrap_or(0);
                 let member = if pressed { "Activated" } else { "Deactivated" };
                 let _ = bus.signal(
@@ -1538,15 +1794,18 @@ fn handle_call(
             });
             shell_waker.wake();
         }
-        if let Some(entry) = state.inhibitors.remove(&handle) {
-            state.unwatch_sender(bus, &entry.sender);
+        if state.inhibitors.remove(&handle).is_some() {
             if let Ok(mut list) = state.logout_inhibitors.lock() {
                 list.retain(|inhibitor| inhibitor.handle != handle);
             }
             state.sync_inhibit(event_tx, shell_waker);
         }
-        // A job already sending finishes; only its reply is dropped.
+        // A job still reading the document stops; one already queued in
+        // CUPS stays there.
         if let Some(pending) = state.pending_prints.remove(&handle) {
+            if let Some(cancel) = &pending.cancel {
+                cancel.wake();
+            }
             let _ = bus.reply(
                 &pending.call,
                 &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
@@ -1556,10 +1815,11 @@ fn handle_call(
             });
             shell_waker.wake();
         }
-        // The keyring worker finishes on its own; its result is then dropped.
+        // The keyring worker dismisses its prompt and ends.
         if let Some(pending) = state.pending_secrets.remove(&handle) {
+            pending.cancel.wake();
             let _ = bus.reply(
-                &pending,
+                &pending.call,
                 &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
             );
         }
@@ -1569,7 +1829,6 @@ fn handle_call(
     if call.interface == IFACE_SESSION && call.member == "Close" {
         let session_handle = call.path.clone();
         if let Some(session) = state.shortcut_sessions.remove(&session_handle) {
-            state.unwatch_sender(bus, &session.sender);
             for (_, _, comp_id) in session.shortcuts {
                 state.shortcut_lookup.remove(&comp_id);
                 let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: comp_id });
@@ -1782,7 +2041,7 @@ fn handle_call(
             let uris = call.args.first().map(Value::items).unwrap_or(&[]);
             let mut opened = false;
             for uri in uris.iter().filter_map(Value::as_str).take(MAX_URIS) {
-                opened |= open_uri_target(uri, true, event_tx, shell_waker);
+                opened |= show_in_lattice(uri, event_tx, shell_waker);
             }
             if opened || uris.is_empty() {
                 bus.reply(call, &[])
@@ -1890,11 +2149,10 @@ fn handle_call(
                         "Too many active inhibitors",
                     );
                 }
-                if let Some(prev) = state.inhibitors.remove(&handle) {
-                    state.unwatch_sender(bus, &prev.sender);
-                    if let Ok(mut list) = state.logout_inhibitors.lock() {
-                        list.retain(|inhibitor| inhibitor.handle != handle);
-                    }
+                if state.inhibitors.remove(&handle).is_some()
+                    && let Ok(mut list) = state.logout_inhibitors.lock()
+                {
+                    list.retain(|inhibitor| inhibitor.handle != handle);
                 }
                 if flags & INHIBIT_LOGOUT != 0
                     && let Ok(mut list) = state.logout_inhibitors.lock()
@@ -1914,14 +2172,7 @@ fn handle_call(
                             .collect(),
                     });
                 }
-                state.watch_sender(bus, &call.sender);
-                state.inhibitors.insert(
-                    handle,
-                    InhibitorEntry {
-                        flags,
-                        sender: call.sender.clone(),
-                    },
-                );
+                state.inhibitors.insert(handle, InhibitorEntry { flags });
                 state.sync_inhibit(event_tx, shell_waker);
             }
             bus.reply(call, &[])
@@ -1938,11 +2189,9 @@ fn handle_call(
                 if state.shortcut_sessions.len() >= MAX_SHORTCUT_SESSIONS {
                     return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
                 }
-                state.watch_sender(bus, &call.sender);
                 state.shortcut_sessions.insert(
                     session_handle,
                     ShortcutSession {
-                        sender: call.sender.clone(),
                         app_id: arg_str(call, 2),
                         shortcuts: Vec::new(),
                     },
@@ -1961,11 +2210,9 @@ fn handle_call(
                 if state.shortcut_sessions.len() >= MAX_SHORTCUT_SESSIONS {
                     return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
                 }
-                state.watch_sender(bus, &call.sender);
                 state.shortcut_sessions.insert(
                     session_handle.clone(),
                     ShortcutSession {
-                        sender: call.sender.clone(),
                         app_id: String::new(),
                         shortcuts: Vec::new(),
                     },
@@ -2145,27 +2392,12 @@ fn handle_call(
             )
         }
         (IFACE_BACKGROUND, "EnableAutostart") => {
-            let app_id = call.args.first().and_then(Value::as_str).unwrap_or("");
-            let enable = call.args.get(1).and_then(Value::as_bool).unwrap_or(false);
-            let commandline: Vec<String> = call
-                .args
-                .get(2)
-                .map(|v| {
-                    v.items()
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let ok = if !app_id.is_empty() && !commandline.is_empty() {
-                crystal_ui::autostart::write_user_entry(app_id, app_id, &commandline, enable)
-                    .is_ok()
-            } else if !app_id.is_empty() {
-                crystal_ui::autostart::set_enabled(app_id, enable).is_ok()
-            } else {
-                false
-            };
-            bus.reply(call, &[Value::Bool(ok && enable)])
+            // `xdg-desktop-portal` writes and removes autostart entries
+            // itself (with the `flatpak run` wrapper) and never calls this.
+            // Writing an app's command line verbatim would let a sandboxed
+            // app run anything at login, so nothing is written: the answer
+            // is always "not enabled".
+            bus.reply(call, &[Value::Bool(false)])
         }
 
         // ---- Account ----
@@ -2181,14 +2413,37 @@ fn handle_call(
         // ---- Wallpaper ----
         (IFACE_WALLPAPER, "SetWallpaperURI") => {
             let uri = call.args.get(3).and_then(Value::as_str).unwrap_or("");
-            let code = if let Some(path) = file_uri_to_path(uri).filter(|p| p.is_file()) {
-                let _ = event_tx.send(PortalEvent::SetWallpaper(path));
-                shell_waker.wake();
-                RESPONSE_OK
-            } else {
-                RESPONSE_OTHER
+            let options = call.args.get(4);
+            let show_preview = options
+                .and_then(|o| o.get("show-preview"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let set_on = options
+                .and_then(|o| o.get("set-on"))
+                .and_then(Value::as_str)
+                .unwrap_or("both");
+            let path = file_uri_to_path(uri).filter(|p| p.is_file());
+            // The lock screen always shows the desktop's wallpaper, so a
+            // lock-screen-only wallpaper cannot be set.
+            let Some(path) = path.filter(|_| wallpaper_target_supported(set_on)) else {
+                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
             };
-            bus.reply(call, &[Value::U32(code), Value::properties([])])
+            if show_preview {
+                let request = wallpaper_request(arg_str(call, 0), &arg_str(call, 1), &path);
+                queue_access(
+                    bus,
+                    state,
+                    call,
+                    request,
+                    AccessAction::Wallpaper(path),
+                    event_tx,
+                    shell_waker,
+                );
+                return Ok(());
+            }
+            let _ = event_tx.send(PortalEvent::SetWallpaper(path));
+            shell_waker.wake();
+            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
         }
 
         // ---- Print ----
@@ -2225,6 +2480,7 @@ fn handle_call(
                         app_id: arg_str(call, 1),
                         document: Some(document),
                         settings,
+                        cancel: None,
                     };
                     send_print_job(state, bus, arg_str(call, 0), pending);
                 }
@@ -2264,18 +2520,24 @@ fn handle_call(
             let (Some(fd), false) = (fd, app_id.is_empty()) else {
                 return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
             };
-            if state.pending_secrets.len() >= MAX_PENDING_SECRETS
-                || state.pending_secrets.contains_key(&handle)
-            {
+            if state.pending_secrets.contains_key(&handle) {
                 return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
             }
+            let (Some(slot), Ok(cancel)) = (
+                state.secret_workers.start(MAX_PENDING_SECRETS),
+                Waker::new().map(Arc::new),
+            ) else {
+                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+            };
             let tx = state.worker_tx.clone();
             let waker = Arc::clone(&state.portal_waker);
             let worker_handle = handle.clone();
+            let worker_cancel = Arc::clone(&cancel);
             let spawned = std::thread::Builder::new()
                 .name("portal-secret".into())
                 .spawn(move || {
-                    let outcome = crate::keyring::retrieve(&app_id, fd);
+                    let _slot = slot;
+                    let outcome = crate::keyring::retrieve(&app_id, fd, &worker_cancel);
                     let _ = tx.send(PortalCommand::SecretDone {
                         handle: worker_handle,
                         outcome,
@@ -2285,7 +2547,13 @@ fn handle_call(
             if spawned.is_err() {
                 return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
             }
-            state.pending_secrets.insert(handle, call.clone());
+            state.pending_secrets.insert(
+                handle,
+                PendingSecret {
+                    call: call.clone(),
+                    cancel,
+                },
+            );
             Ok(())
         }
 
@@ -2506,6 +2774,34 @@ fn bind_shortcuts(
     )]))
 }
 
+/// Whether a `SetWallpaperURI` `set-on` value can be honoured: the lock
+/// screen shows the desktop wallpaper, so `lockscreen` alone cannot.
+fn wallpaper_target_supported(set_on: &str) -> bool {
+    matches!(set_on, "background" | "both" | "")
+}
+
+/// The confirmation `SetWallpaperURI` shows when the app asks for a
+/// preview.
+fn wallpaper_request(handle: String, app_id: &str, path: &Path) -> AccessRequest {
+    let file: String = path
+        .file_name()
+        .map(|name| name.to_string_lossy().chars().take(80).collect())
+        .unwrap_or_default();
+    let app: String = app_id.chars().take(64).collect();
+    AccessRequest {
+        handle,
+        title: "Change the wallpaper?".into(),
+        subtitle: if app.is_empty() {
+            format!("An app wants to set “{file}” as your wallpaper.")
+        } else {
+            format!("{app} wants to set “{file}” as your wallpaper.")
+        },
+        body: "The lock screen shows the same picture.".into(),
+        grant_label: "Set Wallpaper".into(),
+        deny_label: "Cancel".into(),
+    }
+}
+
 fn queue_access(
     bus: &mut Bus,
     state: &mut PortalState,
@@ -2593,6 +2889,7 @@ fn start_print(
             app_id: arg_str(call, 1),
             document,
             settings,
+            cancel: None,
         },
     );
 }
@@ -2611,6 +2908,17 @@ fn send_print_job(
         );
         return;
     };
+    let (Some(slot), Ok(cancel)) = (
+        state.print_workers.start(MAX_PENDING_PRINTS),
+        Waker::new().map(Arc::new),
+    ) else {
+        let _ = bus.reply(
+            &pending.call,
+            &[Value::U32(RESPONSE_OTHER), Value::properties([])],
+        );
+        return;
+    };
+    pending.cancel = Some(Arc::clone(&cancel));
     let tx = state.worker_tx.clone();
     let waker = Arc::clone(&state.portal_waker);
     let settings = pending.settings.clone();
@@ -2619,7 +2927,8 @@ fn send_print_job(
     let spawned = std::thread::Builder::new()
         .name("portal-print".into())
         .spawn(move || {
-            let result = crate::print::submit(&settings, &title, document);
+            let _slot = slot;
+            let result = crate::print::submit(&settings, &title, document, &cancel);
             let _ = tx.send(PortalCommand::PrintDone {
                 handle: worker_handle,
                 title,
@@ -2683,13 +2992,25 @@ pub fn build_mailto_uri(options: Option<&Value>) -> String {
         }
         for key in ["cc", "bcc"] {
             if let Some(list) = opts.get(key) {
-                let joined: Vec<&str> = list.items().iter().filter_map(Value::as_str).collect();
+                let joined: Vec<String> = list
+                    .items()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|address| !address.is_empty())
+                    .map(percent_encode_address)
+                    .collect();
                 if !joined.is_empty() {
-                    params.push(format!("{key}={}", percent_encode_query(&joined.join(","))));
+                    params.push(format!("{key}={}", joined.join(",")));
                 }
             }
         }
     }
+    // Each address is encoded, so one holding `?`, `&` or `,` cannot add
+    // header fields (`?attach=…`) or recipients.
+    let recipients: Vec<String> = recipients
+        .iter()
+        .map(|address| percent_encode_address(address))
+        .collect();
     let mut uri = format!("mailto:{}", recipients.join(","));
     if !params.is_empty() {
         uri.push('?');
@@ -2699,9 +3020,19 @@ pub fn build_mailto_uri(options: Option<&Value>) -> String {
 }
 
 fn percent_encode_query(input: &str) -> String {
+    percent_encode(input, b"-_.~")
+}
+
+/// One `mailto:` address, encoded but for `@` (RFC 6068 `addr-spec`).
+fn percent_encode_address(input: &str) -> String {
+    percent_encode(input, b"-_.~@")
+}
+
+/// Percent-encodes every byte but ASCII letters, digits and `keep`.
+fn percent_encode(input: &str, keep: &[u8]) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if b.is_ascii_alphanumeric() || keep.contains(&b) {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -2867,6 +3198,26 @@ fn open_uri_target(
         return open_path_target(&path, force_dir, event_tx, shell_waker);
     }
     spawn_detached("xdg-open", &[uri], event_tx, shell_waker)
+}
+
+/// `org.freedesktop.FileManager1`: shows a `file://` URI's folder (or the
+/// folder holding the item) in Lattice. Any other scheme is refused: any
+/// session-bus client may call this name, and a scheme handler started
+/// here would skip the OpenURI portal's choice and consent.
+fn show_in_lattice(uri: &str, event_tx: &Sender<PortalEvent>, shell_waker: &Waker) -> bool {
+    // `file_uri_to_path` takes only absolute `file://` URIs.
+    let Some(path) = file_uri_to_path(uri) else {
+        return false;
+    };
+    let Some(lattice) = sibling_binary("crystal-lattice") else {
+        return false;
+    };
+    spawn_detached(
+        &lattice.to_string_lossy(),
+        &[&path.to_string_lossy()],
+        event_tx,
+        shell_waker,
+    )
 }
 
 fn open_path_target(
@@ -3049,6 +3400,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mailto_addresses_cannot_add_fields() {
+        let options = Value::properties([
+            ("address", Value::str("a@example.com?attach=/etc/passwd")),
+            (
+                "cc",
+                Value::Array {
+                    item: "s".into(),
+                    items: vec![Value::str("b@example.com&bcc=c@example.com")],
+                },
+            ),
+            ("subject", Value::str("Hi there")),
+        ]);
+        assert_eq!(
+            build_mailto_uri(Some(&options)),
+            "mailto:a@example.com%3Fattach%3D%2Fetc%2Fpasswd\
+             ?subject=Hi%20there&cc=b@example.com%26bcc%3Dc@example.com"
+        );
+    }
+
+    #[test]
+    fn wallpaper_targets() {
+        assert!(wallpaper_target_supported("both"));
+        assert!(wallpaper_target_supported("background"));
+        assert!(!wallpaper_target_supported("lockscreen"));
+        let request = wallpaper_request("/h".into(), "org.example.App", Path::new("/p/sea.png"));
+        assert_eq!(
+            request.subtitle,
+            "org.example.App wants to set “sea.png” as your wallpaper."
+        );
+    }
+
+    #[test]
     fn encodes_and_decodes_file_uris() {
         let path = Path::new("/home/alice/My Photos/cat #1.png");
         let uri = path_to_file_uri(path);
@@ -3133,8 +3516,8 @@ mod tests {
 
     #[test]
     fn save_is_ready_with_a_name_and_no_selected_file() {
-        let ready = |dialog: &PortalDialog| match dialog {
-            PortalDialog::FileChooser { chooser, .. } => chooser.accept_ready(),
+        let ready = |dialog: &PortalDialog| match &dialog.dialog {
+            Dialog::FileChooser { chooser, .. } => chooser.accept_ready(),
             _ => unreachable!(),
         };
         let request = |kind| FileChooserRequest {
@@ -3163,6 +3546,111 @@ mod tests {
         let open =
             PortalDialog::from_file_request(request(FileChooserKind::Open { directory: false }));
         assert!(!ready(&open));
+
+        // `.` and `..` name folders, not files.
+        let mut dots = PortalDialog::from_file_request(request(FileChooserKind::Save {
+            current_name: "..".into(),
+        }))
+        .settled();
+        assert!(!ready(&dots));
+        let enter = KeyEvent {
+            code: 28,
+            key: Key::Enter,
+            text: None,
+            pressed: true,
+            mapped: None,
+            shortcut: None,
+            modifiers: Default::default(),
+        };
+        assert_eq!(dots.key(&enter, &mut cx), DialogOutcome::Unchanged);
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent {
+            code: 28,
+            key: Key::Enter,
+            text: None,
+            pressed: true,
+            mapped: None,
+            shortcut: None,
+            modifiers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn enter_typed_as_a_dialog_appears_is_ignored() {
+        let request = AccessRequest {
+            handle: "/request/3".into(),
+            title: "Allow?".into(),
+            subtitle: String::new(),
+            body: String::new(),
+            grant_label: "Allow".into(),
+            deny_label: "Deny".into(),
+        };
+        let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
+        let mut fresh = PortalDialog::from_access_request(request.clone());
+        assert_eq!(fresh.key(&enter(), &mut cx), DialogOutcome::Unchanged);
+        assert_eq!(
+            fresh.update(PortalDialogMsg::AccessGrant),
+            DialogOutcome::Unchanged
+        );
+        // Deny always works.
+        assert!(matches!(
+            fresh.update(PortalDialogMsg::AccessDeny),
+            DialogOutcome::Access {
+                approved: false,
+                ..
+            }
+        ));
+        let mut settled = PortalDialog::from_access_request(request).settled();
+        assert!(matches!(
+            settled.key(&enter(), &mut cx),
+            DialogOutcome::Access { approved: true, .. }
+        ));
+    }
+
+    #[test]
+    fn saving_over_a_file_asks_first() {
+        let dir = std::env::temp_dir().join(format!("portal-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.pdf"), b"old").unwrap();
+        let mut save = PortalDialog::from_file_request(FileChooserRequest {
+            handle: "/request/4".into(),
+            title: "Save File".into(),
+            accept_label: "Save".into(),
+            start_dir: dir.clone(),
+            kind: FileChooserKind::Save {
+                current_name: "a.pdf".into(),
+            },
+        })
+        .settled();
+        let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
+        assert_eq!(save.key(&enter(), &mut cx), DialogOutcome::Changed);
+        assert!(save.dialog.replacing().is_some());
+        // The question just appeared: an Enter held from the save waits.
+        assert_eq!(save.key(&enter(), &mut cx), DialogOutcome::Unchanged);
+        assert_eq!(
+            save.update(PortalDialogMsg::ReplaceCancel),
+            DialogOutcome::Changed
+        );
+        assert!(save.dialog.replacing().is_none());
+        let mut save = save.settled();
+        assert_eq!(save.key(&enter(), &mut cx), DialogOutcome::Changed);
+        let mut save = save.settled();
+        assert_eq!(
+            save.update(PortalDialogMsg::ReplaceConfirm),
+            DialogOutcome::FilePicked {
+                handle: "/request/4".into(),
+                paths: Some(vec![dir.join("a.pdf")]),
+            }
+        );
+        // A new name saves at once.
+        assert!(save.type_text("b"));
+        assert!(matches!(
+            save.key(&enter(), &mut cx),
+            DialogOutcome::FilePicked { .. }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3175,7 +3663,8 @@ mod tests {
             kind: FileChooserKind::Save {
                 current_name: "a.pdf".into(),
             },
-        });
+        })
+        .settled();
         let mut cx = UpdateCx::detached(crystal_ui::SurfaceId::PRIMARY);
         let key = |key: Key, text: Option<char>| KeyEvent {
             code: 0,

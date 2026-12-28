@@ -48,7 +48,9 @@ pub use image::{
 };
 pub use lru::Lru;
 pub use path::{AlphaMask, CornerRadii, InnerStroke, Path, PathFiller, Transform2D};
-pub use picture::{Orientation, Picture, PictureFormat, Placement, decode_picture};
+pub use picture::{
+    Orientation, Picture, PictureFormat, Placement, decode_picture, decode_picture_to_cover,
+};
 pub use rect::Rect;
 pub use shape::icon;
 pub use theme::{

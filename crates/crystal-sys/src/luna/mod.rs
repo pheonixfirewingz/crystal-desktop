@@ -66,6 +66,10 @@ pub mod fs {
         luna_gap!("object_kind::SOCKET reported through std::fs::FileType (BASIC_METADATA)")
     }
 
+    pub fn is_block_device(kind: &std::fs::FileType) -> bool {
+        luna_gap!("object_kind::BLOCK_DEVICE reported through std::fs::FileType (BASIC_METADATA)")
+    }
+
     pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
         luna_gap!("POSIX execute permission bits reported through std::fs::Metadata")
     }
@@ -112,6 +116,12 @@ pub mod fs {
 
     pub fn chown(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
         luna_gap!("change a file's owner")
+    }
+
+    pub fn open_regular(path: &std::path::Path, max: u64) -> std::io::Result<std::fs::File> {
+        luna_gap!(
+            "opening a regular file without following a final symbolic link or blocking on a FIFO"
+        )
     }
 
     pub fn fd_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
@@ -360,6 +370,16 @@ pub mod process {
         luna_gap!("SIGNAL_CONTROL delivery to a target task by pid")
     }
 
+    pub fn signal_process_started(
+        pid: u32,
+        start_ticks: u64,
+        signal: crate::process::ProcessSignal,
+    ) -> io::Result<()> {
+        luna_gap!(
+            "SIGNAL_CONTROL through a task handle opened by pid and checked against its start time"
+        )
+    }
+
     pub fn efficiency_core_count() -> usize {
         luna_gap!("hybrid CPU topology query reporting efficiency cores")
     }
@@ -437,6 +457,27 @@ pub mod pty {
 
         pub fn wait(self) -> io::Result<i32> {
             luna_gap!("TASK_WAIT for the PTY session's child and its exit status")
+        }
+
+        pub fn hang_up(self) -> Option<PtyChild> {
+            luna_gap!("hang-up delivery to the PTY session, then a WAIT_SET-registrable child task")
+        }
+    }
+
+    /// Requires a WAIT_SET-registrable handle for an exiting child task.
+    pub struct PtyChild {
+        _private: (),
+    }
+
+    impl PtyChild {
+        pub fn reap(self) -> Option<Self> {
+            luna_gap!("TASK_WAIT without blocking for the hung-up PTY child")
+        }
+    }
+
+    impl std::os::fd::AsFd for PtyChild {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable handle for the hung-up PTY child")
         }
     }
 }
@@ -1553,6 +1594,14 @@ pub mod session {
 
         pub fn change_token(&mut self, callback: &mut Callback<'_>) -> Result<(), String> {
             luna_gap!("login authority password change")
+        }
+
+        pub fn wrong_credentials(&self) -> bool {
+            luna_gap!("login authority failure reasons")
+        }
+
+        pub fn user(&self) -> io::Result<String> {
+            luna_gap!("the account a login authority settled on")
         }
 
         pub fn set_tty(&mut self, tty: &str) -> io::Result<()> {

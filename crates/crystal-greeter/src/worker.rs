@@ -289,7 +289,6 @@ fn run_greeter(
 
 fn run_auth(service: &str, user: &str, stream: &mut UnixStream, reader: &mut wire::Reader) {
     let auth = (|| -> Result<(Pam, User), String> {
-        let record = crystal_sys::users::by_name(user).map_err(|_| "Unknown user".to_owned())?;
         let mut pam = Pam::start(service, user).map_err(|e| e.to_string())?;
         let mut converse = |message: Message<'_>| {
             let (prompt, sent) = match message {
@@ -322,6 +321,7 @@ fn run_auth(service: &str, user: &str, stream: &mut UnixStream, reader: &mut wir
             ));
             pam.change_token(&mut converse)?;
         }
+        let record = settled_user(&pam, user)?;
         Ok((pam, record))
     })();
     let (pam, record) = match auth {
@@ -331,7 +331,7 @@ fn run_auth(service: &str, user: &str, stream: &mut UnixStream, reader: &mut wir
             return;
         }
     };
-    if wire::send(stream, &["authenticated"]).is_err() {
+    if wire::send(stream, &["authenticated", &record.name]).is_err() {
         return;
     }
     let Ok(Some(next)) = reader.read_one(stream) else {
@@ -358,6 +358,17 @@ fn run_auth(service: &str, user: &str, stream: &mut UnixStream, reader: &mut wir
     }
 }
 
+/// The account PAM settled on (`PAM_USER`), which a module may have mapped
+/// from the name typed; `typed` when PAM cannot say.
+fn settled_user(pam: &Pam, typed: &str) -> Result<User, String> {
+    let name = pam
+        .user()
+        .ok()
+        .filter(|name| config::valid_user(name))
+        .unwrap_or_else(|| typed.to_owned());
+    crystal_sys::users::by_name(&name).map_err(|_| "Unknown user".to_owned())
+}
+
 fn run_autologin(
     user: &str,
     vt: u16,
@@ -367,10 +378,10 @@ fn run_autologin(
     stream: &mut UnixStream,
     reader: &mut wire::Reader,
 ) -> Result<(), String> {
-    let record = crystal_sys::users::by_name(user).map_err(|e| e.to_string())?;
     let mut pam = Pam::start(AUTOLOGIN_SERVICE, user).map_err(|e| e.to_string())?;
     pam.authenticate(&mut |_| None)?;
     pam.account(&mut |_| None)?;
+    let record = settled_user(&pam, user)?;
     open_and_run_user_session(
         pam,
         record,
@@ -471,7 +482,7 @@ fn open_and_run_user_session(
     )
     .map_err(|e| e.to_string())?;
     drop(session_end);
-    let _ = wire::send(stream, &["started"]);
+    let _ = wire::send(stream, &["started", &user.name]);
     wait_child(&mut child, stream, reader, broker.as_mut());
     drop(pam);
     Ok(())

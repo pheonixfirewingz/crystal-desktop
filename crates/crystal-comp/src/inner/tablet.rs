@@ -6,9 +6,11 @@
 use super::input::{hit_window, queue_input, set_keyboard_focus};
 use super::{
     ClientContext, Contact, InputHub, Object, RoutedInput, SurfaceKind, SurfaceRole,
-    SurfaceSnapshot, next_serial, protocol_error, read_new_id, to_buffer_space, to_fixed,
+    SurfaceSnapshot, error, next_serial, protocol_error, protocol_error_code, read_new_id,
+    to_buffer_space, to_fixed,
 };
 use crate::sync::Locked;
+use crystal_renderer::icon::CursorShape;
 use crystal_sys::input::{TabletAxes, TabletEvent, TabletTool, TabletToolKind, tablet_axis};
 use crystal_wayland::{Arguments, Connection, Message, Reader};
 use std::collections::HashMap;
@@ -40,6 +42,9 @@ struct ToolState {
     down: bool,
     /// Where the tool is (logical).
     at: (f64, f64),
+    /// The shape the focused client set for this tool
+    /// (`wp_cursor_shape_device_v1`), until the tool leaves its window.
+    cursor_shape: Option<CursorShape>,
 }
 
 impl Hub {
@@ -64,8 +69,27 @@ impl Hub {
             if tool.focus.is_some_and(|(c, ..)| c == client) {
                 tool.focus = None;
                 tool.down = false;
+                tool.cursor_shape = None;
             }
         }
+    }
+
+    /// `wp_cursor_shape_device_v1.set_shape` for `tool`: kept while the
+    /// tool is over a window of `client`, which must be the one it entered.
+    pub(super) fn set_cursor_shape(&mut self, client: u64, tool: u64, shape: CursorShape) {
+        if let Some(state) = self.tools.get_mut(&tool)
+            && state.focus.is_some_and(|(c, ..)| c == client)
+        {
+            state.cursor_shape = Some(shape);
+        }
+    }
+
+    /// The shape a tool in range asks for: the pen moves the cursor, so
+    /// the window under it chooses the image.
+    pub(super) fn cursor_shape(&self) -> Option<CursorShape> {
+        self.tools
+            .values()
+            .find_map(|state| state.focus.and(state.cursor_shape))
     }
 }
 
@@ -174,6 +198,7 @@ pub(super) fn route(hub: &mut InputHub, surfaces: &mut Vec<SurfaceSnapshot>, eve
                 focus: None,
                 down: false,
                 at: (axes.x, axes.y),
+                cursor_shape: None,
             });
             motion(hub, surfaces, device, tool, axes);
             frame(hub, tool.id);
@@ -276,6 +301,9 @@ fn motion(
         }
     }
     if let Some(state) = hub.tablets.tools.get_mut(&tool.id) {
+        if moved {
+            state.cursor_shape = None;
+        }
         state.focus = focus;
         state.at = (axes.x, axes.y);
     }
@@ -693,7 +721,10 @@ pub(super) fn request(
                     *role = Some(SurfaceRole::Cursor);
                 }
                 Some(Object::Surface { .. }) => {
-                    return Err(protocol_error("tablet cursor surface already has a role"));
+                    return Err(protocol_error_code(
+                        error::TABLET_TOOL_ROLE,
+                        "tablet cursor surface already has a role",
+                    ));
                 }
                 _ => return Err(protocol_error("tablet cursor is not a wl_surface")),
             }

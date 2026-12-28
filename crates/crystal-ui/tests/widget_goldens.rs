@@ -345,7 +345,8 @@ fn prompt_and_file_chooser_respect_glass_effect() {
         "Prompt card should change appearance when glass is toggled"
     );
 
-    let chooser = FileChooser::new("Choose wallpaper", "Choose", FileFilter::PNG, None);
+    let mut chooser = FileChooser::new("Choose wallpaper", "Choose", FileFilter::PNG, None);
+    chooser.settle();
     for (width, height, bp) in [
         (960, 640, Breakpoint::Desktop),
         (390, 640, Breakpoint::Compact),

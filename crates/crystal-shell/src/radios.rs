@@ -208,10 +208,6 @@ impl Radios {
             _ => Ok(()),
         }
     }
-
-    pub fn set_brightness(&mut self, percent: u8) -> io::Result<()> {
-        crystal_ui::dbus::system::set_brightness(self.bus.as_mut(), percent)
-    }
 }
 
 /// Lifts a soft rfkill block (airplane mode) so a switch works at once.

@@ -221,6 +221,171 @@ pub fn decode_picture(data: &[u8], max_pixels: usize) -> io::Result<Picture> {
     }
 }
 
+/// Decodes a PNG, JPEG, or BMP file held in `data`, shrunk by a whole
+/// factor (box-averaged) to the smallest size that still covers
+/// `cover_width`×`cover_height`, and to at most `max_pixels`. Its first
+/// frame is taken and its orientation applied. Plain PNGs are shrunk row by
+/// row as they decode, so even very large ones never need more than the
+/// result; other pictures are decoded whole first, which is refused past
+/// `max_source_pixels`. For wallpapers, which are drawn at screen size.
+pub fn decode_picture_to_cover(
+    data: &[u8],
+    cover_width: u32,
+    cover_height: u32,
+    max_pixels: usize,
+    max_source_pixels: usize,
+) -> io::Result<ArgbImage> {
+    let (cover_width, cover_height) = (cover_width.max(1), cover_height.max(1));
+    if PictureFormat::sniff(&data[..data.len().min(512)], None) == Some(PictureFormat::Png)
+        && let Some(image) = streamed_png(data, cover_width, cover_height, max_pixels)?
+    {
+        return Ok(image);
+    }
+    let mut picture = decode_picture(data, max_source_pixels)?;
+    let image = if picture.orientation == Orientation::UPRIGHT {
+        // The first frame, moved out rather than copied.
+        picture.frames.swap_remove(0).image
+    } else {
+        picture.orientation.apply(picture.image())
+    };
+    drop(picture);
+    let factor = shrink_factor(
+        image.width,
+        image.height,
+        cover_width,
+        cover_height,
+        max_pixels,
+    )?;
+    if factor == 1 {
+        return Ok(image);
+    }
+    let (width, height) = (image.width / factor, image.height / factor);
+    let mut shrunk = BoxShrink::new(image.width, factor);
+    let mut pixels = Vec::with_capacity(width as usize * height as usize);
+    for row in image
+        .pixels
+        .chunks_exact(image.width as usize)
+        .take((height * factor) as usize)
+    {
+        shrunk.add_row(row, &mut pixels);
+    }
+    Ok(ArgbImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// The whole factor that shrinks `width`×`height` as far as it can while
+/// still covering `cover_width`×`cover_height`, and then far enough to
+/// hold at most `max_pixels`.
+fn shrink_factor(
+    width: u32,
+    height: u32,
+    cover_width: u32,
+    cover_height: u32,
+    max_pixels: usize,
+) -> io::Result<u32> {
+    if width == 0 || height == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty picture"));
+    }
+    let mut factor = (width / cover_width).min(height / cover_height).max(1);
+    while (width / factor) as usize * (height / factor) as usize > max_pixels {
+        factor += 1;
+    }
+    if width / factor == 0 || height / factor == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the picture is too long and thin to show",
+        ));
+    }
+    Ok(factor)
+}
+
+/// Averages `factor`×`factor` boxes of premultiplied pixels, one source
+/// row at a time. Columns and rows past the last whole box are dropped.
+struct BoxShrink {
+    factor: u32,
+    sums: Vec<[u32; 4]>,
+    rows: u32,
+}
+
+impl BoxShrink {
+    fn new(width: u32, factor: u32) -> Self {
+        Self {
+            factor,
+            sums: vec![[0; 4]; (width / factor) as usize],
+            rows: 0,
+        }
+    }
+
+    /// Adds a source row; every `factor` rows, a shrunk row goes to `out`.
+    fn add_row(&mut self, row: &[u32], out: &mut Vec<u32>) {
+        let factor = self.factor as usize;
+        for (sum, chunk) in self.sums.iter_mut().zip(row.chunks_exact(factor)) {
+            for &pixel in chunk {
+                for (channel, total) in sum.iter_mut().enumerate() {
+                    *total += (pixel >> (24 - channel * 8)) & 0xff;
+                }
+            }
+        }
+        self.rows += 1;
+        if self.rows < self.factor {
+            return;
+        }
+        let count = self.factor * self.factor;
+        for sum in &mut self.sums {
+            out.push(sum.iter().enumerate().fold(0, |pixel, (channel, total)| {
+                pixel | ((total + count / 2) / count) << (24 - channel * 8)
+            }));
+            *sum = [0; 4];
+        }
+        self.rows = 0;
+    }
+}
+
+/// A non-interlaced, still PNG shrunk while it decodes; `None` for one
+/// that is interlaced or animated, which is decoded whole instead.
+fn streamed_png(
+    data: &[u8],
+    cover_width: u32,
+    cover_height: u32,
+    max_pixels: usize,
+) -> io::Result<Option<ArgbImage>> {
+    let mut decoder = png::Decoder::new(io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(crate::image::png_error)?;
+    let info = reader.info();
+    if info.interlaced || info.animation_control.is_some() {
+        return Ok(None);
+    }
+    let (width, height) = (info.width, info.height);
+    let factor = shrink_factor(width, height, cover_width, cover_height, max_pixels)?;
+    let (out_width, out_height) = (width / factor, height / factor);
+    let color = reader.output_color_type().0;
+    let mut shrunk = BoxShrink::new(width, factor);
+    let mut pixels = Vec::with_capacity(out_width as usize * out_height as usize);
+    for _ in 0..out_height * factor {
+        let row = reader
+            .next_row()
+            .map_err(crate::image::png_error)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "PNG ends early"))?;
+        let row = crate::image::png_pixels(row.data(), color)?;
+        if row.len() != width as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PNG row has an inconsistent byte count",
+            ));
+        }
+        shrunk.add_row(&row, &mut pixels);
+    }
+    Ok(Some(ArgbImage {
+        width: out_width,
+        height: out_height,
+        pixels,
+    }))
+}
+
 /// Where and how large a picture is drawn: its displayed top-left corner
 /// at physical `(x, y)` and `scale` physical pixels per picture pixel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -545,5 +710,26 @@ mod tests {
         assert_eq!(picture.image().pixels, [0xffff0000, 0x80000080]);
         assert!(!picture.is_animated());
         assert!(decode_picture(&png, 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    #[test]
+    fn large_pictures_shrink_to_cover_the_screen() {
+        // 1000x600 grey PNG on a 300x100 screen: factor min(3, 6) = 3.
+        let png = crate::encode_png(1000, 600, &vec![0xff80_8080; 600_000]).unwrap();
+        let image = decode_picture_to_cover(&png, 300, 100, 1 << 20, 1 << 20).unwrap();
+        assert_eq!((image.width, image.height), (333, 200));
+        assert!(image.pixels.iter().all(|&p| p == 0xff80_8080));
+        // The pixel cap shrinks further.
+        let image = decode_picture_to_cover(&png, 300, 100, 10_000, 1 << 20).unwrap();
+        assert!(image.pixels.len() <= 10_000);
+        assert!(image.width >= 100);
+        // A small picture is kept as it is.
+        let image = decode_picture_to_cover(&png, 1920, 1080, 1 << 20, 1 << 20).unwrap();
+        assert_eq!((image.width, image.height), (1000, 600));
     }
 }

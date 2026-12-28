@@ -107,9 +107,31 @@ impl SessionStore {
         self.sessions.get(session_id)?.get(name)
     }
 
+    /// Starts an empty session, within the saved-session cap: an empty
+    /// session gives way to it when the store is full, a saved window
+    /// never does. Returns whether the session is held.
+    pub fn add_session(&mut self, session_id: &str) -> bool {
+        if self.sessions.contains_key(session_id) {
+            return true;
+        }
+        if self.sessions.len() >= MAX_SAVED_SESSIONS {
+            let Some(empty) = self
+                .sessions
+                .iter()
+                .find(|(_, toplevels)| toplevels.is_empty())
+                .map(|(id, _)| id.clone())
+            else {
+                return false;
+            };
+            self.sessions.remove(&empty);
+        }
+        self.sessions.insert(session_id.to_owned(), BTreeMap::new());
+        true
+    }
+
     /// Records or updates a named toplevel inside an `xx_session_v1` session.
     pub fn put_session_toplevel(&mut self, session_id: &str, name: &str, window: SavedWindow) {
-        if self.sessions.len() >= MAX_SAVED_SESSIONS && !self.sessions.contains_key(session_id) {
+        if !self.add_session(session_id) {
             return;
         }
         let entry = self.sessions.entry(session_id.to_owned()).or_default();
@@ -159,7 +181,12 @@ impl SessionStore {
 
     pub fn to_json_bytes(&self) -> Vec<u8> {
         let mut sessions_map = Map::new();
-        for (sid, toplevels) in self.sessions.iter().take(MAX_SAVED_SESSIONS) {
+        // An empty session has nothing to restore.
+        let saved = self
+            .sessions
+            .iter()
+            .filter(|(_, toplevels)| !toplevels.is_empty());
+        for (sid, toplevels) in saved.take(MAX_SAVED_SESSIONS) {
             let mut tl_map = Map::new();
             for (name, win) in toplevels.iter().take(MAX_WINDOWS_PER_SESSION) {
                 tl_map.insert(name.clone(), serialize_saved_window(win));
@@ -259,5 +286,36 @@ mod tests {
             Some(win)
         );
         assert_eq!(parsed.take_fallback("crystal.onyx", Some("main")), None);
+    }
+
+    #[test]
+    fn empty_sessions_never_push_out_saved_windows() {
+        let mut store = SessionStore::default();
+        let win = SavedWindow {
+            app_id: "crystal.onyx".into(),
+            tag: String::new(),
+            workspace: 1,
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+            floating: true,
+            maximized: false,
+            always_on_top: false,
+        };
+        // Sorted after every random-looking id below.
+        store.put_session_toplevel("~saved", "main", win.clone());
+        for n in 0..(MAX_SAVED_SESSIONS * 2) {
+            store.add_session(&format!("crystal-{n:04}"));
+        }
+        assert_eq!(store.sessions.len(), MAX_SAVED_SESSIONS);
+        // A window still finds room: an empty session gives way.
+        store.put_session_toplevel("~second", "main", win.clone());
+        assert_eq!(store.get_session_toplevel("~second", "main"), Some(&win));
+        assert_eq!(store.sessions.len(), MAX_SAVED_SESSIONS);
+        let parsed = SessionStore::parse(&store.to_json_bytes()).expect("parse");
+        assert_eq!(parsed.get_session_toplevel("~saved", "main"), Some(&win));
+        assert_eq!(parsed.get_session_toplevel("~second", "main"), Some(&win));
+        assert_eq!(parsed.sessions.len(), 2, "empty sessions are not saved");
     }
 }

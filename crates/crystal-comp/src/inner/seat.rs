@@ -1,7 +1,8 @@
 //! `wl_seat`, `wl_pointer`, `wl_keyboard`, `wl_touch`, and pointer gesture requests.
 
 use super::{
-    ClientContext, Object, SurfaceRole, ensure_new_id, protocol_error, publish_cursor, read_new_id,
+    ClientContext, Object, SurfaceRole, ensure_new_id, error, protocol_error, protocol_error_code,
+    publish_cursor, read_new_id,
 };
 use crate::sync::Locked;
 use crystal_renderer::icon::CursorShape;
@@ -140,7 +141,10 @@ pub(super) fn dispatch(
                             *role = Some(SurfaceRole::Cursor);
                         }
                         Some(Object::Surface { .. }) => {
-                            return Err(protocol_error("cursor surface already has a role"));
+                            return Err(protocol_error_code(
+                                error::POINTER_ROLE,
+                                "cursor surface already has a role",
+                            ));
                         }
                         _ => return Err(protocol_error("cursor is not a wl_surface")),
                     }

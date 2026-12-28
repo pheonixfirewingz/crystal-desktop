@@ -207,6 +207,10 @@ pub mod fs {
         std::os::unix::fs::FileTypeExt::is_socket(kind)
     }
 
+    pub fn is_block_device(kind: &std::fs::FileType) -> bool {
+        std::os::unix::fs::FileTypeExt::is_block_device(kind)
+    }
+
     pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
         std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0
     }
@@ -397,6 +401,7 @@ pub mod fs {
         unsafe {
             command.pre_exec(move || {
                 super::process::reset_signal_mask();
+                super::process::inherit_none_from(3);
                 if !same_groups {
                     ffi::setgroups(&groups)?;
                 }
@@ -494,6 +499,30 @@ pub mod fs {
             secure(&std::fs::metadata(dir)?, dir)?;
         }
         Ok(resolved)
+    }
+
+    pub fn open_regular(path: &std::path::Path, max: u64) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: opening a FIFO or a device must not wait for a peer.
+        // O_NOFOLLOW: the last component may not be a symbolic link.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::ffi::O_NONBLOCK | super::ffi::O_NOFOLLOW | super::ffi::O_NOCTTY)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        if metadata.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "file too large",
+            ));
+        }
+        Ok(file)
     }
 
     pub fn fd_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
@@ -1008,6 +1037,17 @@ pub mod process {
         Ok(raised.cur)
     }
 
+    /// Marks every descriptor from `first` up close-on-exec in a freshly
+    /// forked child, so one a library opened without `O_CLOEXEC` (Mesa,
+    /// lavapipe, PAM, xkeyboard-config) never reaches the program. Marking
+    /// instead of closing keeps the standard library's own exec-error pipe
+    /// working. Best effort: kernels before 5.11 lack the flag.
+    /// Async-signal-safe (one syscall).
+    pub(super) unsafe fn inherit_none_from(first: RawFd) {
+        // SAFETY: with `CLOSE_RANGE_CLOEXEC` no descriptor is closed.
+        let _ = unsafe { ffi::close_range(first as u32, u32::MAX, ffi::CLOSE_RANGE_CLOEXEC) };
+    }
+
     /// Restores the soft `RLIMIT_NOFILE` from before
     /// [`raise_open_file_limit`] in a freshly forked child before `exec`, so
     /// programs that still use `select` keep the limit they expect.
@@ -1044,6 +1084,7 @@ pub mod process {
                 reset_signal_mask();
                 reset_cpu_affinity();
                 reset_open_file_limit();
+                inherit_none_from(3);
                 Ok(())
             });
         }
@@ -1063,6 +1104,7 @@ pub mod process {
                 reset_signal_mask();
                 reset_cpu_affinity();
                 reset_open_file_limit();
+                inherit_none_from(3);
                 // SAFETY: source is live and target is private to the
                 // not-yet-executed child process. dup2 onto itself is a
                 // no-op that keeps close-on-exec, so clear it explicitly.
@@ -1087,6 +1129,7 @@ pub mod process {
                 reset_signal_mask();
                 reset_cpu_affinity();
                 reset_open_file_limit();
+                inherit_none_from(3);
                 // Move every source above the targets first, so placing one
                 // never overwrites another that is still to be placed.
                 let mut moved = [0 as RawFd; 16];
@@ -1155,6 +1198,7 @@ pub mod process {
             command.pre_exec(move || {
                 reset_signal_mask();
                 reset_cpu_affinity();
+                inherit_none_from(3);
                 // No controlling terminal, so the child cannot push input
                 // into one (TIOCSTI).
                 let _ = ffi::setsid();
@@ -1241,14 +1285,52 @@ pub mod process {
         }
         let pid = i32::try_from(pid)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"))?;
-        let signo = match signal {
+        // SAFETY: pid > 0 targets a single process with a standard POSIX signal number.
+        unsafe { ffi::kill(pid, signal_number(signal)) }
+    }
+
+    fn signal_number(signal: crate::process::ProcessSignal) -> i32 {
+        match signal {
             crate::process::ProcessSignal::Terminate => 15,
             crate::process::ProcessSignal::Kill => 9,
             crate::process::ProcessSignal::Stop => 19,
             crate::process::ProcessSignal::Continue => 18,
-        };
-        // SAFETY: pid > 0 targets a single process with a standard POSIX signal number.
-        unsafe { ffi::kill(pid, signo) }
+        }
+    }
+
+    pub fn signal_process_started(
+        pid: u32,
+        start_ticks: u64,
+        signal: crate::process::ProcessSignal,
+    ) -> io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let gone = || io::Error::new(io::ErrorKind::NotFound, "the process has exited");
+        if pid == 0 || i32::try_from(pid).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pid out of range",
+            ));
+        }
+        // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
+        let pidfd = unsafe { ffi::pidfd_open(pid, 0) }.map_err(|error| {
+            if error.raw_os_error() == Some(ffi::ESRCH) {
+                gone()
+            } else {
+                error
+            }
+        })?;
+        // SAFETY: a successful pidfd_open returns a uniquely owned descriptor.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+        // The pidfd now names one process. If that process still has the
+        // start time from the list, it is the one listed; a pid reused after
+        // this point cannot change what the pidfd names.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| gone())?;
+        let started = crate::system::parse_process_stat(&stat).map(|stat| stat.start_ticks);
+        if started != Some(start_ticks) {
+            return Err(gone());
+        }
+        // SAFETY: the pidfd is live; the signal is a standard number.
+        unsafe { ffi::pidfd_send_signal(pidfd.as_raw_fd(), signal_number(signal)) }.map(|_| ())
     }
 
     /// Extracts the AppImage FUSE mount root (e.g. `/tmp/.mount_Foo123`) from
@@ -2134,6 +2216,69 @@ mod tests {
             .wait()
             .unwrap();
         assert!(status.success(), "descriptors 3 and 4 were not passed");
+    }
+
+    #[test]
+    fn signal_process_started_spares_a_different_process() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let started = crate::system::parse_process_stat(&stat)
+            .unwrap()
+            .start_ticks;
+        assert_ne!(started, 0);
+        // Another start time: as if the pid had been reused.
+        let error =
+            process::signal_process_started(pid, started + 1, crate::process::ProcessSignal::Kill)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the process was spared"
+        );
+        process::signal_process_started(pid, started, crate::process::ProcessSignal::Kill).unwrap();
+        assert!(!child.wait().unwrap().success());
+        // Reaped: the pid names nothing now.
+        assert_eq!(
+            process::signal_process_started(pid, started, crate::process::ProcessSignal::Kill)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn spawn_helpers_pass_no_leaked_inheritable_descriptor() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        // What a library opening a file without O_CLOEXEC leaves behind.
+        // SAFETY: `a` is open; F_DUPFD returns a new, inheritable descriptor.
+        let leaked = unsafe {
+            ffi::fcntl(a.as_raw_fd(), 0 /* F_DUPFD */, 100)
+        }
+        .unwrap();
+        // SAFETY: `leaked` was just created and is owned only here.
+        let leaked = unsafe { OwnedFd::from_raw_fd(leaked) };
+        let script = format!("! [ -e /proc/self/fd/{} ]", leaked.as_raw_fd());
+        let run =
+            |spawn: &dyn Fn(&mut std::process::Command) -> std::io::Result<std::process::Child>| {
+                let mut command = std::process::Command::new("/bin/sh");
+                command.arg("-c").arg(&script);
+                spawn(&mut command).unwrap().wait().unwrap().success()
+            };
+        assert!(run(&|command| process::spawn(command)), "spawn");
+        assert!(
+            run(&|command| process::spawn_with_fd(command, fd::AsFd::as_fd(&a), 3)),
+            "spawn_with_fd"
+        );
+        assert!(
+            run(&|command| process::spawn_with_fds(command, &[fd::AsFd::as_fd(&a)])),
+            "spawn_with_fds"
+        );
+        drop(leaked);
     }
 
     #[test]

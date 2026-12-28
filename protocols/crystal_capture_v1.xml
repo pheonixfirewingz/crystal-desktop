@@ -20,6 +20,11 @@
         ARGB pixels, little-endian, into fd from offset 0, then sends done.
         With flags bit 0 (changed only), when nothing was drawn since this
         client's last frame, nothing is written and done has status 2.
+        With flags bit 1 (next change), such a request is held instead and
+        answered once a new frame is drawn, so a stream of a still screen
+        costs nothing. A few are held at once; past that the oldest is
+        answered with status 2. Nothing is read back from the output for a
+        request answered with status 2.
       </description>
       <arg name="id" type="uint"/>
       <arg name="flags" type="uint"/>

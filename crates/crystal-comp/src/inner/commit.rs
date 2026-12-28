@@ -5,9 +5,10 @@ use super::dispatch::{apply_toplevel_icon, transient_of, xdg_toplevel_of};
 use super::{
     ClientContext, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput, SurfaceKind,
     SurfaceRole, SurfaceSnapshot, SyncobjRelease, anchor_subsurface, content_rect,
-    discard_feedback, follow_anchors, input_method, next_serial, protocol_error, publish_cursor,
-    queue_input, read_buffer_rows, read_transformed_shm, read_trimmed, read_viewport_shm,
-    read_whole, set_keyboard_focus, settle_resize, shown_input_region, union_damage, unmap_surface,
+    discard_feedback, error, follow_anchors, input_method, next_serial, object_error,
+    protocol_error, protocol_error_code, publish_cursor, queue_input, read_buffer_rows,
+    read_transformed_shm, read_trimmed, read_viewport_shm, read_whole, set_keyboard_focus,
+    settle_resize, shown_input_region, union_damage, unmap_surface,
 };
 use crate::desktop::DamageHistory;
 use crate::sync::Locked;
@@ -603,6 +604,7 @@ pub(super) fn commit_surface(
         pending_buffer_scale,
         damage,
         surface_damage,
+        ..
     }) = objects.get_mut(&surface_id)
     else {
         return Err(protocol_error("commit of an unknown surface"));
@@ -623,10 +625,15 @@ pub(super) fn commit_surface(
     }
     let mut syncobj_acquire = None;
     let mut syncobj_release = None;
-    if let Some(&syncobj) = context.surface_index.syncobjs.get(&surface_id)
-        && let Some(Object::SyncobjSurface {
-            acquire, release, ..
-        }) = objects.get_mut(&syncobj)
+    let syncobj = context
+        .surface_index
+        .syncobjs
+        .get(&surface_id)
+        .copied()
+        .unwrap_or(0);
+    if let Some(Object::SyncobjSurface {
+        acquire, release, ..
+    }) = objects.get_mut(&syncobj)
     {
         syncobj_acquire = acquire.take();
         syncobj_release = release.take();
@@ -634,18 +641,24 @@ pub(super) fn commit_surface(
     let explicit_sync = match (syncobj_acquire, syncobj_release) {
         (None, None) => None,
         (Some(_), None) => {
-            return Err(protocol_error(
+            return Err(object_error(
+                syncobj,
+                error::SYNCOBJ_NO_RELEASE_POINT,
                 "syncobj acquire point without release point",
             ));
         }
         (None, Some(_)) => {
-            return Err(protocol_error(
+            return Err(object_error(
+                syncobj,
+                error::SYNCOBJ_NO_ACQUIRE_POINT,
                 "syncobj release point without acquire point",
             ));
         }
         (Some((acq_id, acq_tl, acq_pt)), Some((rel_id, rel_tl, rel_pt))) => {
             if acq_id == rel_id && acq_pt == rel_pt {
-                return Err(protocol_error(
+                return Err(object_error(
+                    syncobj,
+                    error::SYNCOBJ_CONFLICTING_POINTS,
                     "syncobj acquire and release points conflict",
                 ));
             }
@@ -657,11 +670,19 @@ pub(super) fn commit_surface(
                         Some((rel_tl, rel_pt))
                     }
                     _ => {
-                        return Err(protocol_error("syncobj requires a dma-buf buffer"));
+                        return Err(object_error(
+                            syncobj,
+                            error::SYNCOBJ_UNSUPPORTED_BUFFER,
+                            "syncobj requires a dma-buf buffer",
+                        ));
                     }
                 },
                 _ => {
-                    return Err(protocol_error("syncobj points committed without a buffer"));
+                    return Err(object_error(
+                        syncobj,
+                        error::SYNCOBJ_NO_BUFFER,
+                        "syncobj points committed without a buffer",
+                    ));
                 }
             }
         }
@@ -809,7 +830,8 @@ pub(super) fn commit_surface(
         .remove(&surface_id)
         .unwrap_or_default();
     if !release_callbacks.is_empty() && !matches!(buffer_change, Some(Some(_))) {
-        return Err(protocol_error(
+        return Err(protocol_error_code(
+            error::SURFACE_NO_BUFFER,
             "no_buffer: wl_surface.get_release without a buffer",
         ));
     }
@@ -1047,18 +1069,20 @@ pub(super) fn commit_buffer(
         Some(_) => return Err(protocol_error("attached object is not a buffer")),
         None => return Err(protocol_error("missing attached buffer")),
     };
-    let viewport = context
+    let viewport_id = context
         .surface_index
         .viewports
         .get(&surface_id)
-        .and_then(|viewport| match objects.get(viewport) {
-            Some(Object::Viewport {
-                source,
-                destination,
-                ..
-            }) => Some((*source, *destination)),
-            _ => None,
-        });
+        .copied()
+        .unwrap_or(0);
+    let viewport = match objects.get(&viewport_id) {
+        Some(Object::Viewport {
+            source,
+            destination,
+            ..
+        }) => Some((*source, *destination)),
+        _ => None,
+    };
     let (raw_width, raw_height, argb) = match (shm, &dmabuf, single_pixel) {
         (Some(buffer), _, _) => (buffer.width, buffer.height, buffer.argb),
         (None, Some(buffer), _) => (
@@ -1086,12 +1110,20 @@ pub(super) fn commit_buffer(
     let (vp_source, vp_dest) = viewport.unwrap_or((None, None));
     if let Some((sx, sy, sw, sh)) = vp_source {
         if vp_dest.is_none() && (sw % 256 != 0 || sh % 256 != 0) {
-            return Err(protocol_error("viewport source size is not an integer"));
+            return Err(object_error(
+                viewport_id,
+                error::VIEWPORT_BAD_SIZE,
+                "viewport source size is not an integer",
+            ));
         }
         if i64::from(sx) + i64::from(sw) > i64::from(raw_width) * 256
             || i64::from(sy) + i64::from(sh) > i64::from(raw_height) * 256
         {
-            return Err(protocol_error("viewport source rectangle out of buffer"));
+            return Err(object_error(
+                viewport_id,
+                error::VIEWPORT_OUT_OF_BUFFER,
+                "viewport source rectangle out of buffer",
+            ));
         }
     }
     let buffer_scale = buffer_scale.max(1);

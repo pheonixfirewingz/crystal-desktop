@@ -503,11 +503,17 @@ Replaces the separate tray popups. See `tray_widgets_design_spec.md`.
 (and on a free one to switch users) as `crystal-comp --kiosk`: one
 full-screen surface, no shell. Over the default wallpaper: the clock (64px)
 and the date, then a glass card (380px, 20px radius) with the people who
-can log in (36px avatars with names when there are several, Tab cycles),
-the chosen person's 72px avatar and name ("Logged in" under someone with a
-session), a **Password** field (or whatever PAM asks next: a code, a new
-password), messages in `text 2` or `error`, the session to start when
-more than one is installed, and **Log in**. Bottom right: Sleep, Restart,
+can log in (36px avatars with names when there are several, four to a
+row, scrolling past two rows; Tab cycles), the chosen person's 72px
+avatar and name ("Logged in" under someone with a session, gone when it
+ends), a **Password** field (or whatever PAM asks next: a code, a new
+password), **Someone else…** (a **User name** field for accounts not
+listed; it is the first field when nobody is listed, and Escape returns to
+the list), messages in `text 2` or `error`, the session to start when
+more than one is installed (every one, four to a row), and **Log in**.
+The keyboard button cycles only through the layouts configured, and the
+network button shows Wired, Wi-Fi, Wi-Fi is off, or Offline (a slashed
+Wi-Fi icon), following rfkill and link events. Bottom right: Sleep, Restart,
 and Shut down; bottom left: **Back** while switching users. Secret fields end in an eye button that shows
 or hides the text. Enter logs in, Escape clears. The screen never sees anyone's session; the root daemon
 checks passwords through PAM and starts the session.
@@ -519,7 +525,12 @@ Keyboard, Wi-Fi (networks from `nmcli`, a password field for secured
 ones, skippable), Time zone, Your account (full name, user name suggested
 from it, password twice; every password field has the eye button, a picture from `/usr/share/pixmaps/faces`), and
 Privacy (Location services and Weather, both off). Back and Next (or
-Enter, Escape) move between steps; "N of 6" shows where. Finish makes the
+Enter, Escape) move between steps; "N of 6" shows where. In the
+language, keyboard, Wi-Fi and time zone lists, Up, Down, Page Up, Page
+Down, Home and End move the selection, which stays in view. One Wi-Fi
+scan or connection runs at a time, each with a deadline; a rescan keeps
+the chosen network, and the Wi-Fi password reaches `nmcli` on its
+standard input, never its arguments. Finish makes the
 account an administrator through `crystal-admin add-user`, writes the
 privacy choices and keyboard to its Crystal settings, and returns to the
 login card with that person selected. The daemon applies setup requests
@@ -553,22 +564,29 @@ protocol.
 - **Print** (`Screenshot` shortcut): the prompt offers Screen, Window, or
   Region and a delay (now, 3 s, 5 s). The frozen frame opens in an editor
   window: click a window or drag a region, then draw with Pen or Box (red),
-  Undo, and Copy (`image/png`) or Save (`~/Pictures/Screenshots`).
+  Undo, and Copy (`image/png`) or Save (`~/Pictures/Screenshots`, under a
+  name no other file has: a second shot in the same second gets "(2)";
+  an existing file is never replaced).
 - **Portal:** `crystal-capture --portal` is the D-Bus-activated backend
   for `Screenshot`, `PickColor`, and `ScreenCast`; it serves only the
   root-owned `xdg-desktop-portal` and shows the app id the frontend
   passes. `PickColor` returns only the colour the user clicked.
   `ScreenCast`, after its prompt, publishes the screen as a PipeWire
   `Video/Source` node (GStreamer `pipewiresink`) and hands its id to the
-  portal; the share ends when the portal closes the session.
+  portal; the share ends when the portal closes the session. Prompts run
+  one at a time off the D-Bus loop, so closing a session, or a share
+  ending, is handled while a prompt is open.
 - **Recording** (`crystal-capture --record`): after the prompt, the same
   frames go to a GStreamer encoder (VP8/WebM, else H.264/MP4, whichever is
   installed) in `~/Videos`; a tray icon in the taskbar stops it. Stopping
   waits for the encoder to finish the file, and gives up on it only after 30
   seconds without progress.
-- Shares and recordings take 15 frames a second, and only frames the
-  compositor redrew are copied (`capture` with the changed-only flag); an
-  unchanged screen costs no copy.
+- A share sends a frame only when the compositor draws one, at most 15 a
+  second: its request carries the next-change flag, and the compositor
+  holds it until a new frame, so a still screen wakes neither process.
+  A recording takes 15 frames a second for its timing, with the
+  changed-only flag. The compositor answers an unchanged request before
+  reading anything back, so a still screen costs no read-back or copy.
 
 ## Input methods and the emoji picker
 
@@ -583,7 +601,10 @@ keys go straight to the app and their text is never shown to it.
 - **Engines:** `crystal-ime` relays keys to Fcitx5 (its D-Bus frontend,
   client-side input panel) or IBus (its portal on the session bus), chosen
   by the `input_method` preference (`auto` takes whichever is installed,
-  Fcitx5 first; `fcitx5`, `ibus`, `none`). The engine's composition shows
+  Fcitx5 first; `fcitx5`, `ibus`, `none`). Keys go only to an engine
+  whose bus name is owned by its own binary (`fcitx5`, `ibus-portal`)
+  installed root-owned, addressed by that owner's unique name; another
+  owner gets nothing. The engine's composition shows
   inline in the app; its candidates show in a glass popup under the text
   cursor (above it near the bottom of the screen): the candidate with its
   label key, the selected one highlighted, page arrows, and the engine's
@@ -1200,8 +1221,11 @@ The wallpaper sets the whole look, so the set covers both sides.
 - Gradient wallpapers are rendered once at the output's resolution into
   the wallpaper buffer and need no image file in memory. Images are decoded
   once and scaled to the output.
-- User images work the same way. Their brightness is measured from the
-  glass cache like any other wallpaper.
+- User images work the same way: PNG, JPEG or BMP, shrunk while they
+  decode to the smallest whole-factor size that still covers the output
+  (at most 16 MP kept), so a 5K or 8K picture works. Their brightness is
+  measured from the glass cache like any other wallpaper. One that cannot
+  be shown leaves Aurora and a notification saying why.
 - Glass looks best over color, so the gradient wallpapers keep soft
   saturated areas where the taskbar and popovers sit.
 
@@ -1387,7 +1411,11 @@ buffers. Configures must be acknowledged, positioners are validated, and
 frame callbacks fire only after Crystal presents. An app that stops
 reading for a while keeps its connection: up to 1 MiB of events waits for
 it, with pointer motion reduced to the latest position. Only an app that
-falls further behind is disconnected.
+falls further behind is disconnected. A protocol error is sent as
+`wl_display.error` before the connection closes: on the object, with the
+code from its interface's error enum, or on `wl_display` as
+`invalid_method`, naming the object, when no code fits. Requests newer
+than the bound version are refused.
 
 **Surfaces and windows**
 
@@ -1415,7 +1443,7 @@ falls further behind is disconnected.
 |---|---|---|
 | `wp_presentation` | 3 | When each update reached the screen: the page flip's kernel vblank time and sequence, with the vsync, hardware-clock, and hardware-completion flags. Nested and headless sessions sample the clock at submission and set no flags. |
 | `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1` | 1 | Updates wait, at most four deep, for the frame or the time they name. A queue moves only when Crystal draws a frame, and a commit-timing deadline is a real timer, so nothing polls. A hidden surface's queue waits for a real frame. |
-| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. See [Rendering](#rendering). |
+| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. Flags (y-invert, interlaced) are not drawn: such a buffer fails, and from `create_immed` it is a failed buffer that shows nothing, not an error. See [Rendering](#rendering). |
 | `wp_linux_drm_syncobj_manager_v1` | 1 | Explicit sync, where the driver supports it. |
 | `wp_content_type_manager_v1`, `wp_tearing_control_manager_v1` | 1 | See [Fullscreen games and video](#fullscreen-games-and-video). |
 
@@ -1424,7 +1452,7 @@ falls further behind is disconnected.
 | Protocol | Version | Notes |
 |---|---|---|
 | `wl_seat` | 11 | Pointer (the app's own cursor images, scroll sources and wheel clicks, warps), keyboard (a full XKB keymap), and touch while a touchscreen is attached. |
-| `wp_cursor_shape_manager_v1` | 2 | |
+| `wp_cursor_shape_manager_v1` | 2 | A tablet tool's shape shows while the pen is over its window. |
 | `zwp_pointer_gestures_v1` | 3 | Swipe, pinch, and hold. |
 | `zwp_tablet_manager_v2` | 2 | Tablets and tools. No pads. |
 | `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1` | 1 | Locks and confinement within a region. When a lock ends, its cursor position hint places the pointer. |
@@ -1432,7 +1460,7 @@ falls further behind is disconnected.
 | `zwp_input_timestamps_manager_v1` | 1 | |
 | `zwp_keyboard_shortcuts_inhibit_manager_v1`, `zwp_idle_inhibit_manager_v1` | 1 | |
 | `zwp_text_input_manager_v3` | 2 | See [Input methods and the emoji picker](#input-methods-and-the-emoji-picker). |
-| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | 4, 1 | The clipboard and drag-and-drop. Transfer descriptors go straight to the source over `SCM_RIGHTS`, so Crystal never reads clipboard data. Drags need the compositor-issued grab serial. The drop target is the surface under the pointer, never the drag icon (an icon committed before the drag is an overlay from its start). While Ctrl is held, a drag settles on copy wherever both sides allow it, since the target has no keyboard focus to see Ctrl. |
+| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | 4, 1 | The clipboard and drag-and-drop. Transfer descriptors go straight to the source over `SCM_RIGHTS`, so Crystal never reads clipboard data. Drags need the serial of a button press, touch, or pen tip still held, and the finger or pen then moves the drag. A drag asked for while another runs is cancelled. The drop target is the surface under the pointer, never the drag icon (an icon committed before the drag is an overlay from its start). While Ctrl is held, a drag settles on copy wherever both sides allow it, since the target has no keyboard focus to see Ctrl. |
 
 **Colour and effects**
 

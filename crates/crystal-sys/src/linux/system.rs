@@ -39,31 +39,48 @@ pub fn per_cpu_times() -> io::Result<Vec<CpuTimes>> {
     Ok(parse_per_cpu_times(&std::fs::read_to_string("/proc/stat")?))
 }
 
-/// Cached `(cpu_index, cpuinfo_max_freq_khz)` for each logical CPU with cpufreq.
-fn cpu_max_freqs() -> &'static [(usize, u64)] {
-    static MAX_FREQS: OnceLock<Vec<(usize, u64)>> = OnceLock::new();
-    MAX_FREQS.get_or_init(|| {
-        let mut cpus = Vec::new();
-        let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
-            return cpus;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("cpu")) else {
-                continue;
-            };
-            let Ok(index) = rest.parse::<usize>() else {
-                continue;
-            };
-            if let Some(max_khz) = read_u64_file(&entry.path().join("cpufreq/cpuinfo_max_freq"))
-                && max_khz > 0
-            {
-                cpus.push((index, max_khz));
-            }
+/// `(cpu_index, cpuinfo_max_freq_khz)` for each logical CPU with cpufreq.
+/// Cached until the set of online CPUs (one small sysfs read) changes, so a
+/// CPU hot-plugged in or out is picked up at the next sample.
+fn cpu_max_freqs() -> Vec<(usize, u64)> {
+    /// The online-CPU list the cache was built for, and the frequencies.
+    type Cache = Option<(String, Vec<(usize, u64)>)>;
+    static MAX_FREQS: Mutex<Cache> = Mutex::new(None);
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
+    let Ok(mut cache) = MAX_FREQS.lock() else {
+        return scan_cpu_max_freqs();
+    };
+    match &*cache {
+        Some((seen, cpus)) if *seen == online => cpus.clone(),
+        _ => {
+            let cpus = scan_cpu_max_freqs();
+            *cache = Some((online, cpus.clone()));
+            cpus
         }
-        cpus.sort_unstable_by_key(|&(index, _)| index);
-        cpus
-    })
+    }
+}
+
+fn scan_cpu_max_freqs() -> Vec<(usize, u64)> {
+    let mut cpus = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return cpus;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("cpu")) else {
+            continue;
+        };
+        let Ok(index) = rest.parse::<usize>() else {
+            continue;
+        };
+        if let Some(max_khz) = read_u64_file(&entry.path().join("cpufreq/cpuinfo_max_freq"))
+            && max_khz > 0
+        {
+            cpus.push((index, max_khz));
+        }
+    }
+    cpus.sort_unstable_by_key(|&(index, _)| index);
+    cpus
 }
 
 /// Aggregate ratio of current CPU frequency to maximum frequency (`0.0..=1.0`).
@@ -75,7 +92,7 @@ pub fn cpu_freq_scale() -> io::Result<f32> {
     }
     let mut cur_sum: u128 = 0;
     let mut max_sum: u128 = 0;
-    for &(index, max_khz) in cpus {
+    for &(index, max_khz) in &cpus {
         let path = format!("/sys/devices/system/cpu/cpu{index}/cpufreq/scaling_cur_freq");
         if let Some(cur_khz) = read_u64_file(Path::new(&path)) {
             cur_sum += u128::from(cur_khz.min(max_khz));
@@ -97,7 +114,7 @@ pub fn per_cpu_freq_scales() -> io::Result<Vec<f32>> {
     }
     let max_index = cpus.iter().map(|&(i, _)| i).max().unwrap_or(0);
     let mut scales = vec![1.0; max_index + 1];
-    for &(index, max_khz) in cpus {
+    for &(index, max_khz) in &cpus {
         let path = format!("/sys/devices/system/cpu/cpu{index}/cpufreq/scaling_cur_freq");
         if let Some(cur_khz) = read_u64_file(Path::new(&path)) {
             scales[index] =
@@ -150,6 +167,89 @@ fn proc_dirs() -> io::Result<impl Iterator<Item = (u32, std::path::PathBuf)>> {
         }))
 }
 
+/// Samples between forced `smaps_rollup` reads of a process whose resident
+/// memory did not change (its proportional share still moves when a
+/// process sharing its pages exits).
+const ROLLUP_MAX_AGE: u32 = 30;
+
+/// A process's last `smaps_rollup` result, kept while `status` shows the
+/// same resident anonymous and shared memory.
+#[derive(Clone, Copy)]
+struct Rollup {
+    resident: (u64, u64),
+    private_kib: u64,
+    age: u32,
+}
+
+/// The last sample's [`Rollup`]s by pid. Rebuilt on every sample from the
+/// processes it saw, so it holds at most [`MAX_PROCESSES`] entries.
+static ROLLUPS: Mutex<Option<HashMap<u32, Rollup>>> = Mutex::new(None);
+
+/// Private memory of one own process (see `parse_private_kib`).
+/// `smaps_rollup` walks every mapping under the process's mmap lock, so it
+/// is read only when `status` (cheap) shows the resident memory changed, or
+/// every [`ROLLUP_MAX_AGE`] samples; otherwise the last result is reused.
+fn own_private_kib(
+    pid: u32,
+    path: &Path,
+    status: &str,
+    buf: &mut String,
+    last: &HashMap<u32, Rollup>,
+    next: &mut HashMap<u32, Rollup>,
+) -> Option<u64> {
+    let kib = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let resident = (kib("RssAnon:"), kib("RssShmem:"));
+    if let Some(&rollup) = last.get(&pid)
+        && rollup.resident == resident
+        && rollup.age < ROLLUP_MAX_AGE
+    {
+        next.insert(
+            pid,
+            Rollup {
+                age: rollup.age + 1,
+                ..rollup
+            },
+        );
+        return Some(rollup.private_kib);
+    }
+    let read = read_into_string(&path.join("smaps_rollup"), buf).is_ok();
+    let private_kib = crate::system::parse_private_kib(read.then_some(buf.as_str()), status)?;
+    if read {
+        next.insert(
+            pid,
+            Rollup {
+                resident,
+                private_kib,
+                age: 0,
+            },
+        );
+    }
+    Some(private_kib)
+}
+
+/// Takes the last sample's rollups and an empty map for this one's.
+fn take_rollups() -> (HashMap<u32, Rollup>, HashMap<u32, Rollup>) {
+    let last = ROLLUPS
+        .lock()
+        .ok()
+        .and_then(|mut rollups| rollups.take())
+        .unwrap_or_default();
+    let next = HashMap::with_capacity(last.len());
+    (last, next)
+}
+
+fn keep_rollups(next: HashMap<u32, Rollup>) {
+    if let Ok(mut rollups) = ROLLUPS.lock() {
+        *rollups = Some(next);
+    }
+}
+
 /// The calling user's processes. Bounded: a sample never reads more than
 /// `MAX_PROCESSES` entries, and processes that exit mid-scan are skipped.
 pub fn processes() -> io::Result<Vec<ProcessUsage>> {
@@ -159,6 +259,7 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
     let mut stat_buf = String::with_capacity(512);
     let mut rollup_buf = String::with_capacity(512);
     let mut cmd_bytes = Vec::with_capacity(256);
+    let (last, mut next) = take_rollups();
 
     for (pid, path) in proc_dirs()? {
         if read_into_string(&path.join("status"), &mut buf).is_err() {
@@ -180,9 +281,7 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         {
             continue;
         }
-        let rollup = read_into_string(&path.join("smaps_rollup"), &mut rollup_buf).is_ok();
-        let Some(memory_kib) =
-            crate::system::parse_private_kib(rollup.then_some(rollup_buf.as_str()), &buf)
+        let Some(memory_kib) = own_private_kib(pid, &path, &buf, &mut rollup_buf, &last, &mut next)
         else {
             continue;
         };
@@ -202,6 +301,7 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
             break;
         }
     }
+    keep_rollups(next);
     Ok(list)
 }
 
@@ -236,6 +336,8 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
     let mut rollup_buf = String::with_capacity(1024);
     let mut cgroup_buf = String::with_capacity(128);
     let mut cmd_bytes = Vec::with_capacity(256);
+    let (last, mut next) = take_rollups();
+    let mut own_gpu_kib = 0;
 
     for (pid, path) in proc_dirs()? {
         if read_into_string(&path.join("status"), &mut status_buf).is_err() {
@@ -251,11 +353,12 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             .and_then(|u| u.parse::<u32>().ok())
             .unwrap_or(0);
         // Other users' smaps_rollup is unreadable: skip the failing open.
-        let rollup =
-            uid == my_uid && read_into_string(&path.join("smaps_rollup"), &mut rollup_buf).is_ok();
-        let Some(memory_kib) =
-            crate::system::parse_private_kib(rollup.then_some(rollup_buf.as_str()), &status_buf)
-        else {
+        let memory_kib = if uid == my_uid {
+            own_private_kib(pid, &path, &status_buf, &mut rollup_buf, &last, &mut next)
+        } else {
+            crate::system::parse_private_kib(None, &status_buf)
+        };
+        let Some(memory_kib) = memory_kib else {
             continue;
         };
         let gpu_kib = if uid == my_uid {
@@ -263,6 +366,7 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
         } else {
             0
         };
+        own_gpu_kib += gpu_kib;
         let cgroup = if read_into_string(&path.join("cgroup"), &mut cgroup_buf).is_ok() {
             parse_cgroup_path(&cgroup_buf).unwrap_or("").to_owned()
         } else {
@@ -277,6 +381,7 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             ppid,
             cpu_ticks,
             threads,
+            start_ticks,
         }) = parse_process_stat(&stat_buf)
         else {
             continue;
@@ -323,13 +428,33 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             cgroup,
             appimage_mount,
             gpu_kib,
+            start_ticks,
         });
         if list.len() == MAX_PROCESSES {
             break;
         }
     }
+    keep_rollups(next);
+    if let Ok(mut last) = LAST_GPU_KIB.lock() {
+        *last = Some((std::time::Instant::now(), own_gpu_kib));
+    }
     Ok(list)
 }
+
+/// Descriptors of one process checked for a `/dev/dri` node. They are
+/// listed in ascending order and GPU nodes are opened at start-up, so a
+/// browser with thousands of sockets and files costs at most this many
+/// `readlink`s.
+const MAX_FDS_SCANNED: usize = 512;
+
+/// How long [`gpu_memory_kib`] reuses the total the last
+/// [`detailed_processes`] found, instead of reading every descriptor of
+/// every process again.
+const GPU_TOTAL_REUSE: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// When the last [`detailed_processes`] ran and the GPU memory of the
+/// user's processes it found.
+static LAST_GPU_KIB: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
 
 /// GPU memory of the process at `/proc/<pid>` (`path`), from the fdinfo of
 /// its open `/dev/dri` descriptors; connections opened more than once
@@ -339,7 +464,7 @@ fn process_gpu_kib(path: &Path, buf: &mut String) -> u64 {
         return 0;
     };
     let mut clients: Vec<(u64, u64)> = Vec::new();
-    for fd in fds.flatten() {
+    for fd in fds.flatten().take(MAX_FDS_SCANNED) {
         let is_gpu =
             std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with("/dev/dri/"));
         if !is_gpu || read_into_string(&path.join("fdinfo").join(fd.file_name()), buf).is_err() {
@@ -355,6 +480,12 @@ fn process_gpu_kib(path: &Path, buf: &mut String) -> u64 {
 }
 
 pub fn gpu_memory_kib() -> io::Result<u64> {
+    if let Ok(last) = LAST_GPU_KIB.lock()
+        && let Some((when, kib)) = *last
+        && when.elapsed() < GPU_TOTAL_REUSE
+    {
+        return Ok(kib);
+    }
     let uid = super::process::user_id().to_string();
     let mut status = String::with_capacity(2048);
     let mut scratch = String::with_capacity(512);
@@ -710,6 +841,40 @@ pub fn system_summary() -> io::Result<SystemSummary> {
 #[cfg(test)]
 mod tests {
     use super::{format_cmdline, is_appimage_fuse_helper, max_cpu_freq_mhz};
+
+    #[test]
+    fn smaps_rollup_is_read_again_only_when_resident_memory_changes() {
+        use super::{ROLLUP_MAX_AGE, own_private_kib};
+        use std::collections::HashMap;
+        let dir = std::env::temp_dir().join(format!("crystal-rollup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rollup = |anon: u64| {
+            std::fs::write(dir.join("smaps_rollup"), format!("Pss_Anon: {anon} kB\n")).unwrap();
+        };
+        let status = |anon: u64| format!("VmRSS:\t9000 kB\nRssAnon:\t{anon} kB\nRssShmem:\t0 kB\n");
+        let mut buf = String::new();
+        let sample = |status: &str, last: &HashMap<_, _>, buf: &mut String| {
+            let mut next = HashMap::new();
+            let kib = own_private_kib(7, &dir, status, buf, last, &mut next);
+            (kib, next)
+        };
+        rollup(100);
+        let (kib, last) = sample(&status(500), &HashMap::new(), &mut buf);
+        assert_eq!(kib, Some(100));
+        // Unchanged status: the rollup is not read again.
+        rollup(200);
+        let (kib, mut last) = sample(&status(500), &last, &mut buf);
+        assert_eq!(kib, Some(100));
+        // Changed status: read again.
+        let (kib, next) = sample(&status(600), &last, &mut buf);
+        assert_eq!(kib, Some(200));
+        // A stale entry is refreshed even when status stays the same.
+        last.get_mut(&7).unwrap().age = ROLLUP_MAX_AGE;
+        rollup(300);
+        assert_eq!(sample(&status(500), &last, &mut buf).0, Some(300));
+        assert_eq!(next.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn max_cpu_freq_is_the_fastest_policy() {

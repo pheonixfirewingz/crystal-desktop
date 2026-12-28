@@ -520,6 +520,16 @@ fn idle_body(shell: &Shell, compact: bool) -> Node<Msg> {
     }
 }
 
+/// "12 apps", and how many installed apps Start leaves out, if any.
+fn apps_count(count: usize, omitted: usize) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    if omitted == 0 {
+        format!("{count} app{plural}")
+    } else {
+        format!("{count} app{plural}, {omitted} more not shown")
+    }
+}
+
 fn all_apps_body(shell: &Shell) -> Node<Msg> {
     let items = shell.start_items();
     let count = items.len();
@@ -529,7 +539,7 @@ fn all_apps_body(shell: &Shell) -> Node<Msg> {
                 Row::new(vec![
                     Node::label(Label::new("All apps").with_style(TextStyle::label())),
                     Node::label(
-                        Label::new(format!("{count} app{}", if count == 1 { "" } else { "s" }))
+                        Label::new(apps_count(count, shell.apps_omitted))
                             .with_style(TextStyle::small())
                             .secondary(),
                     ),

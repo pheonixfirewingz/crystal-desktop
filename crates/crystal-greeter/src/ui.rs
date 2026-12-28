@@ -13,7 +13,7 @@ use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row, Stack};
+use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row, Scroll, Stack};
 use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
@@ -28,12 +28,27 @@ use std::time::{Duration, Instant};
 
 const DAEMON: u32 = 1;
 const SETUP: u32 = 2;
+/// Radio kill switches: Wi-Fi turned off or on.
+const RFKILL: u32 = 3;
+/// Network links going up or down.
+const LINKS: u32 = 4;
 const CARD_WIDTH: f32 = 400.0;
 const AVATAR: f32 = 72.0;
+/// People chips in one row of the card, and rows shown before it scrolls.
+const CHIPS_PER_ROW: usize = 4;
+const CHIP_ROWS_SHOWN: f32 = 2.0;
+const CHIP_HEIGHT: f32 = 76.0;
+const CHIP_GAP: f32 = 6.0;
+/// Session buttons in one row of the session picker.
+const SESSIONS_PER_ROW: usize = 4;
+/// The longest user name typed in.
+const MAX_TYPED_USER: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     Person(usize),
+    /// Log in as someone not listed: type their user name.
+    SomeoneElse,
     Session(usize),
     Submit,
     Back,
@@ -62,6 +77,27 @@ enum NetState {
     Wifi,
     Wired,
     Offline,
+}
+
+/// Whether every Wi-Fi radio is blocked (none: no radio, or not known).
+fn wifi_blocked(rfkill: &crystal_sys::rfkill::Rfkill) -> bool {
+    use crystal_sys::rfkill::RadioKind;
+    let mut radios = rfkill
+        .radios()
+        .iter()
+        .filter(|radio| radio.kind == RadioKind::Wlan)
+        .peekable();
+    radios.peek().is_some() && radios.all(|radio| radio.soft_blocked || radio.hard_blocked)
+}
+
+/// The network button's icon, label, and whether it shows as on.
+fn network_button(network: NetState, wifi_off: bool) -> (IconName, &'static str, bool) {
+    match network {
+        NetState::Wired => (IconName::Globe, "Wired", true),
+        NetState::Wifi if !wifi_off => (IconName::Wifi, "Wi-Fi", true),
+        _ if wifi_off => (IconName::WifiSlash, "Wi-Fi is off", false),
+        _ => (IconName::WifiSlash, "Offline", false),
+    }
 }
 
 fn read_network() -> NetState {
@@ -97,6 +133,10 @@ fn read_network() -> NetState {
     }
 }
 
+fn redraw_if(changed: bool) -> Redraw {
+    if changed { Redraw::View } else { Redraw::None }
+}
+
 fn battery_icon(percent: u8, charging: bool) -> IconName {
     if charging {
         IconName::Bolt
@@ -105,34 +145,27 @@ fn battery_icon(percent: u8, charging: bool) -> IconName {
     }
 }
 
-fn next_layout(current: &str, configured: &[String]) -> String {
-    if configured.len() > 1 {
-        let idx = configured
-            .iter()
-            .position(|l| l.eq_ignore_ascii_case(current))
-            .unwrap_or(0);
-        return configured[(idx + 1) % configured.len()].clone();
+/// The layout after `current` among those configured; `None` when there
+/// is no other to switch to (no layout is made up).
+fn next_layout(current: &str, configured: &[String]) -> Option<String> {
+    if configured.len() < 2 {
+        return configured
+            .first()
+            .filter(|first| !first.eq_ignore_ascii_case(current))
+            .cloned();
     }
-    let primary = configured
-        .first()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("us");
-    let alt = if primary.eq_ignore_ascii_case("us") {
-        "gb"
-    } else {
-        "us"
-    };
-    if current.eq_ignore_ascii_case(primary) {
-        alt.to_owned()
-    } else {
-        primary.to_owned()
-    }
+    let idx = configured
+        .iter()
+        .position(|l| l.eq_ignore_ascii_case(current))
+        .unwrap_or(0);
+    Some(configured[(idx + 1) % configured.len()].clone())
 }
 
 /// Where the login stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Step {
+    /// Typing the user name of someone not listed.
+    Name,
     /// Typing the password for the selected person.
     Password,
     /// The daemon is checking.
@@ -145,6 +178,8 @@ enum Step {
 
 pub struct Greeter {
     daemon: Option<UnixStream>,
+    /// What the daemon's socket could not take yet.
+    outbox: wire::Outbox,
     reader: wire::Reader,
     people: Vec<Person>,
     avatars: Vec<Option<Arc<Thumbnail>>>,
@@ -169,6 +204,12 @@ pub struct Greeter {
     screen_reader: bool,
     caps_lock: bool,
     network: NetState,
+    /// Follows Wi-Fi being turned off and on (`/dev/rfkill`).
+    rfkill: Option<crystal_sys::rfkill::Rfkill>,
+    wifi_off: bool,
+    /// Follows links going up and down, so the network button is right
+    /// as soon as a toggle applies.
+    links: Option<crystal_sys::route::Monitor>,
     battery: Option<(u8, bool)>,
     viewport_size: Option<Size>,
     background: Option<(Size, Arc<Thumbnail>)>,
@@ -215,15 +256,9 @@ pub fn explain(reason: &str) -> String {
 impl Greeter {
     pub fn new() -> Self {
         let people = config::people();
-        let avatars = people
-            .iter()
-            .map(|person| {
-                person
-                    .avatar
-                    .as_deref()
-                    .and_then(|path| Thumbnail::load_square_png(path, 2 * AVATAR as u32).ok())
-            })
-            .collect();
+        // Pictures arrive from the daemon, which reads them as their owner
+        // and stages a checked copy; this process never opens users' files.
+        let avatars = vec![None; people.len()];
         let socket =
             std::env::var("CRYSTAL_GREETER_SOCKET").unwrap_or_else(|_| config::SOCKET.into());
         let mut daemon = UnixStream::connect(socket).ok();
@@ -253,17 +288,31 @@ impl Greeter {
         let screen_reader = initial_cfg.accessibility.screen_reader;
         let battery = crystal_sys::power::battery().map(|b| (b.percent, b.charging));
         let (clock, next_minute) = read_clock(clock_24h);
+        let rfkill = crystal_sys::rfkill::Rfkill::open().ok();
+        let wifi_off = rfkill.as_ref().is_some_and(wifi_blocked);
+        // Nobody listed (network or homed accounts only): the user name
+        // is typed first.
+        let step = if people.is_empty() {
+            Step::Name
+        } else {
+            Step::Password
+        };
         Self {
             daemon,
+            outbox: wire::Outbox::default(),
             reader: wire::Reader::default(),
-            field: TextField::password(),
+            field: if step == Step::Name {
+                TextField::new(String::new())
+            } else {
+                TextField::password()
+            },
             people,
             avatars,
             active: Vec::new(),
             selected: 0,
             sessions: config::sessions(),
             session: 0,
-            step: Step::Password,
+            step,
             pending: None,
             message: None,
             switching: false,
@@ -277,6 +326,9 @@ impl Greeter {
             screen_reader,
             caps_lock: false,
             network: read_network(),
+            rfkill,
+            wifi_off,
+            links: crystal_sys::route::Monitor::links_only().ok(),
             battery,
             viewport_size: None,
             background: None,
@@ -290,21 +342,30 @@ impl Greeter {
     /// Re-reads the people who can log in (after setup made the first).
     fn reload_people(&mut self) {
         self.people = config::people();
-        self.avatars = self
-            .people
-            .iter()
-            .map(|person| {
-                person
-                    .avatar
-                    .as_deref()
-                    .and_then(|path| Thumbnail::load_square_png(path, 2 * AVATAR as u32).ok())
-            })
-            .collect();
+        // The daemon sends the new pictures.
+        self.avatars = vec![None; self.people.len()];
     }
 
-    fn setup_send(daemon: &mut Option<UnixStream>, fields: &[&str]) {
+    /// Selects `user`, listing them first if they are not listed (an
+    /// account from the network, typed in or remembered).
+    fn person_index(&mut self, user: &str) -> Option<usize> {
+        if let Some(index) = self.people.iter().position(|p| p.user == user) {
+            return Some(index);
+        }
+        if !config::valid_user(user) {
+            return None;
+        }
+        self.people.push(Person {
+            user: user.to_owned(),
+            name: user.to_owned(),
+        });
+        self.avatars.push(None);
+        Some(self.people.len() - 1)
+    }
+
+    fn setup_send(daemon: &mut Option<UnixStream>, outbox: &mut wire::Outbox, fields: &[&str]) {
         if let Some(stream) = daemon
-            && wire::send(stream, fields).is_err()
+            && outbox.send(stream, fields).is_err()
         {
             *daemon = None;
         }
@@ -326,13 +387,20 @@ impl Greeter {
         self.background = Some((size, Arc::new(Thumbnail::from_image(&image, width, height))));
     }
 
+    /// Sends to the daemon; a full socket queues the message, and only a
+    /// daemon that is gone (or stopped reading) is given up on.
     fn send(&mut self, fields: &[&str]) {
         if let Some(stream) = &mut self.daemon
-            && wire::send(stream, fields).is_err()
+            && self.outbox.send(stream, fields).is_err()
         {
-            self.daemon = None;
-            self.message = Some(("The login service stopped.".into(), true));
+            self.lost_daemon();
         }
+    }
+
+    fn lost_daemon(&mut self) {
+        self.daemon = None;
+        self.outbox = wire::Outbox::default();
+        self.message = Some(("The login service stopped.".into(), true));
     }
 
     fn reset_field(&mut self, secret: bool) {
@@ -348,7 +416,7 @@ impl Greeter {
         if index >= self.people.len() || matches!(self.step, Step::Starting) {
             return;
         }
-        if self.selected != index {
+        if self.selected != index || self.step == Step::Name {
             self.selected = index;
             if matches!(self.step, Step::Checking | Step::Prompt { .. }) {
                 self.send(&["cancel"]);
@@ -378,6 +446,20 @@ impl Greeter {
         // a zeroing secret, and `wire::send` zeroes its encoded copy.
         let text = self.field.take_secret();
         match self.step.clone() {
+            Step::Name => {
+                let user = text.as_str().trim();
+                if user.len() > MAX_TYPED_USER || !config::valid_user(user) {
+                    self.message = Some(("Enter a user name.".into(), true));
+                    self.reset_field(false);
+                    return;
+                }
+                let user = user.to_owned();
+                if let Some(index) = self.person_index(&user) {
+                    self.message = None;
+                    self.select(index);
+                }
+                return;
+            }
             Step::Password => {
                 let Some(person) = self.people.get(self.selected) else {
                     return;
@@ -414,8 +496,9 @@ impl Greeter {
             ["setup-done", user] => {
                 self.setup = None;
                 self.reload_people();
-                if let Some(index) = self.people.iter().position(|p| p.user == *user) {
+                if let Some(index) = self.person_index(user) {
                     self.selected = index;
+                    self.step = Step::Password;
                 }
                 self.message = Some(("Welcome! Log in with your new password.".into(), false));
                 self.reset_field(true);
@@ -426,8 +509,14 @@ impl Greeter {
                 }
             }
             ["last", user, session] => {
-                if let Some(index) = self.people.iter().position(|p| p.user == *user) {
+                // A remembered account that is not listed (from the
+                // network) is offered too.
+                if let Some(index) = self.person_index(user) {
                     self.selected = index;
+                    if self.step == Step::Name {
+                        self.step = Step::Password;
+                        self.reset_field(true);
+                    }
                 }
                 if let Some(index) = self.sessions.iter().position(|s| s.id == *session) {
                     self.session = index;
@@ -438,6 +527,7 @@ impl Greeter {
                     self.active.push((*user).to_owned());
                 }
             }
+            ["inactive", user] => self.active.retain(|u| u != user),
             ["avatar", user, path] => {
                 if let Some(index) = self.people.iter().position(|p| p.user == *user)
                     && let Some(slot) = self.avatars.get_mut(index)
@@ -518,11 +608,10 @@ impl Greeter {
     fn card(&self) -> Node<Msg> {
         let mut rows = Vec::new();
         if self.people.len() > 1 {
-            let chips = self
+            let chips: Vec<Node<Msg>> = self
                 .people
                 .iter()
                 .enumerate()
-                .take(8)
                 .map(|(index, person)| {
                     let selected = index == self.selected;
                     Node::panel_box(
@@ -546,14 +635,19 @@ impl Greeter {
                         }),
                     )
                     .width_px(76.0)
+                    .height_px(CHIP_HEIGHT)
                     .on_click(Msg::Person(index))
                 })
                 .collect();
-            rows.push(
-                Node::row(Row::new(chips).with_gap(6.0).with_justify(Justify::Center)).fill_width(),
-            );
+            rows.push(self.chip_rows(chips));
         }
-        if let Some(person) = self.people.get(self.selected) {
+        if self.step == Step::Name {
+            rows.push(Node::label(
+                Label::new("Log in as someone not listed here.")
+                    .secondary()
+                    .wrap(Some(2)),
+            ));
+        } else if let Some(person) = self.people.get(self.selected) {
             rows.push(
                 Node::column(
                     Column::new(vec![
@@ -575,20 +669,17 @@ impl Greeter {
                         .with_style(TextStyle::caption().with_align(TextAlign::Center)),
                 ));
             }
-        } else {
-            rows.push(Node::label(Label::new(
-                "No accounts can log in here. Add one from a text console.",
-            )));
         }
         let field_label = match &self.step {
             Step::Prompt { text, .. } => text.trim_end_matches(':').trim().to_owned(),
+            Step::Name => "User name".to_owned(),
             _ => "Password".to_owned(),
         };
         let is_secret = matches!(
             self.step,
             Step::Password | Step::Prompt { secret: true, .. }
         );
-        if !self.people.is_empty() && self.step != Step::Starting {
+        if self.step != Step::Starting {
             let input_node = self
                 .field
                 .node_with(Msg::Field)
@@ -617,7 +708,12 @@ impl Greeter {
                 .fill_width(),
             );
         }
-        if self.caps_lock && !self.people.is_empty() && self.step != Step::Starting {
+        if self.step == Step::Password {
+            rows.push(
+                Node::button(Button::new("Someone else…").on_click(Msg::SomeoneElse)).fill_width(),
+            );
+        }
+        if self.caps_lock && self.step != Step::Starting {
             rows.push(Node::label(
                 Label::new("Caps Lock is on")
                     .with_color(ColorToken::Warn)
@@ -650,13 +746,13 @@ impl Greeter {
         // Single sleek icon-first bar inside the panel below the password area:
         // utility/status on the left, power icons on the right.
         let layout_label = self.layout.to_ascii_uppercase();
-        let (net_icon, net_label) = match self.network {
-            NetState::Wifi => (IconName::Wifi, "Wi-Fi"),
-            NetState::Wired => (IconName::Globe, "Wired"),
-            NetState::Offline => (IconName::Wifi, "Offline"),
-        };
+        let (net_icon, net_label, net_on) = network_button(self.network, self.wifi_off);
         let mut left_controls = vec![
-            Node::button(Button::new(layout_label).on_click(Msg::CycleLayout)),
+            Node::button(
+                Button::new(layout_label)
+                    .disabled(next_layout(&self.layout, &self.layouts).is_none())
+                    .on_click(Msg::CycleLayout),
+            ),
             Node::icon_button(
                 IconButton::new(IconName::UniversalAccess, "Accessibility")
                     .surface()
@@ -667,7 +763,7 @@ impl Greeter {
             Node::icon_button(
                 IconButton::new(net_icon, net_label)
                     .surface()
-                    .active(self.network != NetState::Offline)
+                    .active(net_on)
                     .with_size(36.0)
                     .on_click(Msg::ToggleWifi),
             ),
@@ -757,6 +853,46 @@ impl Greeter {
         .width_px(CARD_WIDTH)
         .on_click(Msg::Noop)
     }
+
+    /// People chips in rows, scrolling past [`CHIP_ROWS_SHOWN`] rows, with
+    /// the selected one kept in view.
+    fn chip_rows(&self, chips: Vec<Node<Msg>>) -> Node<Msg> {
+        let mut rows = Vec::new();
+        let mut chips = chips.into_iter().peekable();
+        while chips.peek().is_some() {
+            let row: Vec<Node<Msg>> = chips.by_ref().take(CHIPS_PER_ROW).collect();
+            rows.push(
+                Node::row(
+                    Row::new(row)
+                        .with_gap(CHIP_GAP)
+                        .with_justify(Justify::Center),
+                )
+                .fill_width(),
+            );
+        }
+        let count = rows.len();
+        let column = Node::column(Column::new(rows).with_gap(CHIP_GAP)).fill_width();
+        if count as f32 <= CHIP_ROWS_SHOWN {
+            return column;
+        }
+        let pitch = CHIP_HEIGHT + CHIP_GAP;
+        let top = (self.selected / CHIPS_PER_ROW) as f32 * pitch;
+        let mut scroll =
+            Node::scroll(Scroll::vertical(column).with_reveal(Some((top, top + CHIP_HEIGHT))))
+                .fill_width();
+        scroll.layout.max_height = Some(CHIP_ROWS_SHOWN * pitch);
+        scroll
+    }
+
+    /// Refreshes the network button; whether it changed.
+    fn refresh_network(&mut self) -> bool {
+        let before = (self.network, self.wifi_off);
+        self.network = read_network();
+        if let Some(rfkill) = &self.rfkill {
+            self.wifi_off = wifi_blocked(rfkill);
+        }
+        before != (self.network, self.wifi_off)
+    }
 }
 
 impl App for Greeter {
@@ -821,11 +957,10 @@ impl App for Greeter {
         // When multiple sessions are installed, show the session picker in the
         // bottom-right corner where the power bar used to sit.
         if self.sessions.len() > 1 && self.step == Step::Password {
-            let chips = self
+            let buttons: Vec<Node<Msg>> = self
                 .sessions
                 .iter()
                 .enumerate()
-                .take(4)
                 .map(|(index, session)| {
                     let button = Button::new(session.name.as_str()).on_click(Msg::Session(index));
                     Node::button(if index == self.session {
@@ -835,9 +970,21 @@ impl App for Greeter {
                     })
                 })
                 .collect();
+            // Every installed session, in rows.
+            let mut lines = Vec::new();
+            let mut buttons = buttons.into_iter().peekable();
+            while buttons.peek().is_some() {
+                let line: Vec<Node<Msg>> = buttons.by_ref().take(SESSIONS_PER_ROW).collect();
+                lines.push(Node::row(
+                    Row::new(line)
+                        .with_gap(6.0)
+                        .with_align(Align::Center)
+                        .with_justify(Justify::End),
+                ));
+            }
             let session_pill = Node::panel_box(
-                PanelBox::new(Node::row(
-                    Row::new(chips).with_gap(6.0).with_align(Align::Center),
+                PanelBox::new(Node::column(
+                    Column::new(lines).with_gap(6.0).with_align(Align::End),
                 ))
                 .with_glass(WidgetGlass::Glass { floating: true })
                 .with_radii(Radii::uniform(14.0))
@@ -872,11 +1019,23 @@ impl App for Greeter {
                     | Msg::SetupScan
             )
         {
-            let daemon = &mut self.daemon;
-            return setup.update(&msg, &mut |fields| Self::setup_send(daemon, fields));
+            let (daemon, outbox) = (&mut self.daemon, &mut self.outbox);
+            return setup.update(&msg, &mut |fields| Self::setup_send(daemon, outbox, fields));
         }
         match msg {
             Msg::Person(index) => self.select(index),
+            Msg::SomeoneElse => {
+                if matches!(self.step, Step::Starting) {
+                    return Redraw::None;
+                }
+                if matches!(self.step, Step::Checking | Step::Prompt { .. }) {
+                    self.send(&["cancel"]);
+                }
+                self.pending = None;
+                self.message = None;
+                self.step = Step::Name;
+                self.reset_field(false);
+            }
             Msg::Session(index) => {
                 if index < self.sessions.len() {
                     self.session = index;
@@ -891,7 +1050,9 @@ impl App for Greeter {
                 self.field.set_masked(!masked);
             }
             Msg::CycleLayout => {
-                let next = next_layout(&self.layout, &self.layouts);
+                let Some(next) = next_layout(&self.layout, &self.layouts) else {
+                    return Redraw::None;
+                };
                 self.layout = next.clone();
                 self.send(&["layout", &next]);
             }
@@ -916,10 +1077,9 @@ impl App for Greeter {
                 };
                 self.send(&["a11y", key, if next { "on" } else { "off" }]);
             }
-            Msg::ToggleWifi => {
-                self.send(&["wifi", "toggle"]);
-                self.network = read_network();
-            }
+            // The button follows rfkill and link events once the toggle
+            // applies; nothing is read back here.
+            Msg::ToggleWifi => self.send(&["wifi", "toggle"]),
             Msg::Field(event) => {
                 return self.field.pointer(event, cx.modifiers().shift);
             }
@@ -960,7 +1120,11 @@ impl App for Greeter {
         let mut redraw = Redraw::None;
         if self.next_minute.is_some_and(|at| at <= now) {
             (self.clock, self.next_minute) = read_clock(self.clock_24h);
-            self.network = read_network();
+            // Only without link events (which keep it current) is the
+            // network read on the minute.
+            if self.links.is_none() {
+                self.refresh_network();
+            }
             self.battery = crystal_sys::power::battery().map(|b| (b.percent, b.charging));
             redraw = Redraw::View;
         }
@@ -980,8 +1144,10 @@ impl App for Greeter {
             return caps_changed.then_some(Redraw::View);
         }
         if let Some(setup) = &mut self.setup {
-            let daemon = &mut self.daemon;
-            return Some(setup.key(key, cx, &mut |fields| Self::setup_send(daemon, fields)));
+            let (daemon, outbox) = (&mut self.daemon, &mut self.outbox);
+            return Some(setup.key(key, cx, &mut |fields| {
+                Self::setup_send(daemon, outbox, fields)
+            }));
         }
         match key.key {
             Key::Enter => Some(self.update(Msg::Submit, cx)),
@@ -990,11 +1156,16 @@ impl App for Greeter {
                     self.send(&["cancel"]);
                     self.step = Step::Password;
                 }
+                // Typing a name: back to the listed people, if any.
+                if self.step == Step::Name && !self.people.is_empty() {
+                    self.step = Step::Password;
+                    self.message = None;
+                }
                 self.pending = None;
-                self.reset_field(true);
+                self.reset_field(self.step != Step::Name);
                 Some(Redraw::View)
             }
-            Key::Tab if self.people.len() > 1 => {
+            Key::Tab if self.people.len() > 1 && self.step != Step::Name => {
                 let next = if key.modifiers.shift {
                     (self.selected + self.people.len() - 1) % self.people.len()
                 } else {
@@ -1016,7 +1187,13 @@ impl App for Greeter {
     fn sources(&self) -> SourceSet<'_> {
         let mut sources = SourceSet::new();
         if let Some(stream) = &self.daemon {
-            sources.push(Source::new(DAEMON, stream.as_fd()));
+            sources.push(Source::new(DAEMON, stream.as_fd()).or_writable(self.outbox.pending()));
+        }
+        if let Some(rfkill) = &self.rfkill {
+            sources.push(Source::new(RFKILL, rfkill.as_fd()));
+        }
+        if let Some(links) = &self.links {
+            sources.push(Source::new(LINKS, links.as_fd()));
         }
         if let Some(setup) = &self.setup {
             sources.push(Source::new(SETUP, setup.fd()));
@@ -1031,22 +1208,58 @@ impl App for Greeter {
                 .as_mut()
                 .map_or(Redraw::None, crate::setup::Setup::collect);
         }
+        if id == RFKILL {
+            let read = self.rfkill.as_mut().map(crystal_sys::rfkill::Rfkill::read);
+            let changed = match read {
+                Some(Ok(true)) => self.refresh_network(),
+                Some(Ok(false)) | None => false,
+                Some(Err(_)) => {
+                    self.rfkill = None;
+                    false
+                }
+            };
+            return redraw_if(changed);
+        }
+        if id == LINKS {
+            let changed = self
+                .links
+                .as_mut()
+                .map(crystal_sys::route::Monitor::changed);
+            let changed = match changed {
+                Some(Ok(true)) => self.refresh_network(),
+                Some(Ok(false)) | None => false,
+                Some(Err(_)) => {
+                    self.links = None;
+                    self.refresh_network()
+                }
+            };
+            return redraw_if(changed);
+        }
         if id != DAEMON {
             return Redraw::None;
         }
         let Some(stream) = &mut self.daemon else {
             return Redraw::None;
         };
+        if self.outbox.flush(stream).is_err() {
+            self.lost_daemon();
+            return Redraw::View;
+        }
         match self.reader.read(stream) {
             Ok((messages, closed)) => {
+                // Only written to (or woken with nothing to read): the
+                // screen is unchanged.
+                if messages.is_empty() && !closed {
+                    return Redraw::None;
+                }
                 for message in messages {
                     self.daemon_message(&message);
                 }
                 if closed {
-                    self.daemon = None;
+                    self.lost_daemon();
                 }
             }
-            Err(_) => self.daemon = None,
+            Err(_) => self.lost_daemon(),
         }
         Redraw::View
     }
@@ -1071,11 +1284,20 @@ mod tests {
     #[test]
     fn cycles_keyboard_layouts_and_picks_battery_icons() {
         let multi = vec!["gb".into(), "us".into(), "de".into()];
-        assert_eq!(next_layout("gb", &multi), "us");
-        assert_eq!(next_layout("us", &multi), "de");
-        assert_eq!(next_layout("de", &multi), "gb");
-        assert_eq!(next_layout("gb", &["gb".into()]), "us");
-        assert_eq!(next_layout("us", &["gb".into()]), "gb");
+        assert_eq!(next_layout("gb", &multi).as_deref(), Some("us"));
+        assert_eq!(next_layout("us", &multi).as_deref(), Some("de"));
+        assert_eq!(next_layout("de", &multi).as_deref(), Some("gb"));
+        // One layout: nothing made up to switch to.
+        assert_eq!(next_layout("gb", &["gb".into()]), None);
+        assert_eq!(next_layout("us", &["gb".into()]).as_deref(), Some("gb"));
+        assert_eq!(next_layout("us", &[]), None);
+        assert_eq!(network_button(NetState::Wifi, false).0, IconName::Wifi);
+        assert_eq!(
+            network_button(NetState::Offline, false).0,
+            IconName::WifiSlash
+        );
+        assert_eq!(network_button(NetState::Wifi, true).1, "Wi-Fi is off");
+        assert_eq!(network_button(NetState::Wired, true).0, IconName::Globe);
         assert_eq!(battery_icon(50, true), IconName::Bolt);
         assert_eq!(battery_icon(95, false), IconName::BatteryFull);
         assert_eq!(battery_icon(10, false), IconName::BatteryEmpty);
@@ -1113,7 +1335,6 @@ mod tests {
         greeter.people = vec![Person {
             user: "ada".into(),
             name: "Ada".into(),
-            avatar: None,
         }];
         greeter.avatars = vec![None];
 
@@ -1128,5 +1349,41 @@ mod tests {
         assert!(greeter.avatars[0].is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fields(text: &[&str]) -> Vec<String> {
+        text.iter().map(|&field| field.to_owned()).collect()
+    }
+
+    #[test]
+    fn logged_in_marks_follow_the_daemon() {
+        let mut greeter = Greeter::new();
+        greeter.daemon_message(&fields(&["active", "ada"]));
+        greeter.daemon_message(&fields(&["active", "ada"]));
+        assert_eq!(greeter.active, ["ada"]);
+        greeter.daemon_message(&fields(&["inactive", "ada"]));
+        assert!(greeter.active.is_empty());
+    }
+
+    #[test]
+    fn accounts_not_listed_can_be_typed_in() {
+        let mut greeter = Greeter::new();
+        greeter.daemon = None;
+        greeter.people.clear();
+        greeter.avatars.clear();
+        greeter.step = Step::Name;
+        greeter.reset_field(false);
+        greeter.field.paste("bad name!");
+        greeter.submit();
+        assert_eq!(greeter.step, Step::Name);
+        assert!(greeter.message.as_ref().is_some_and(|(_, error)| *error));
+        greeter.field.paste("ldap.user");
+        greeter.submit();
+        assert_eq!(greeter.step, Step::Password);
+        assert_eq!(greeter.people[greeter.selected].user, "ldap.user");
+        // A remembered network account is listed as well.
+        greeter.daemon_message(&fields(&["last", "homed", ""]));
+        assert_eq!(greeter.people[greeter.selected].user, "homed");
+        assert_eq!(greeter.avatars.len(), greeter.people.len());
     }
 }

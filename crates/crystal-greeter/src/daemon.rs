@@ -49,6 +49,9 @@ const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const CANCEL_KILL_DELAY: Duration = Duration::from_secs(2);
 /// Upper bound on waiting for the greeter worker (exceeds worker's 5s `STOP_TIMEOUT`).
 const GREETER_STOP_TIMEOUT: Duration = Duration::from_secs(7);
+/// How long a worker may take to open a session (`pam_open_session`, which
+/// may mount a network home) and start it before it is given up on.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn tty(vt: u16) -> PathBuf {
     PathBuf::from(format!("/dev/tty{vt}"))
@@ -67,11 +70,23 @@ struct Login {
     reader: wire::Reader,
 }
 
+/// Where a worker starting the login screen stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Opening the PAM session; its answer is read from the poll loop.
+    Starting,
+    Started,
+    /// It said it failed or closed its end; its exit is awaited.
+    Failed,
+}
+
 struct Greeter {
     vt: u16,
     child: Child,
     exit: OwnedFd,
     worker: UnixStream,
+    reader: wire::Reader,
+    phase: Phase,
     /// The VT to return to when the screen is dismissed (user switching).
     back_to: Option<u16>,
     client: Option<Client>,
@@ -85,6 +100,64 @@ struct Running {
     exit: OwnedFd,
     /// Kept open while the session runs; dropping it asks the worker to stop.
     _worker: UnixStream,
+}
+
+/// A user session whose worker is opening it. The daemon keeps serving
+/// everyone else meanwhile: PAM modules may take long.
+struct Starting {
+    user: String,
+    vt: u16,
+    session: String,
+    child: Child,
+    exit: OwnedFd,
+    stream: UnixStream,
+    reader: wire::Reader,
+    deadline: Instant,
+}
+
+/// What a starting worker said.
+enum Started {
+    Waiting,
+    /// Running, as this account (`PAM_USER`).
+    Running(String),
+    Failed(String),
+}
+
+impl Starting {
+    fn poll(&mut self) -> Started {
+        let (messages, closed) = match self.reader.read(&mut self.stream) {
+            Ok(pair) => pair,
+            Err(error) => return Started::Failed(error.to_string()),
+        };
+        for message in messages {
+            match message.first().map(String::as_str) {
+                Some("started") => {
+                    let name = message
+                        .get(1)
+                        .filter(|name| config::valid_user(name))
+                        .cloned()
+                        .unwrap_or_else(|| self.user.clone());
+                    return Started::Running(name);
+                }
+                Some("error") => {
+                    return Started::Failed(
+                        message
+                            .get(1)
+                            .cloned()
+                            .unwrap_or_else(|| "session worker failed".into()),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if closed || !matches!(self.child.try_wait(), Ok(None)) {
+            Started::Failed("session worker exited before starting".into())
+        } else if Instant::now() >= self.deadline {
+            Started::Failed("the session took too long to start".into())
+        } else {
+            Started::Waiting
+        }
+    }
 }
 
 struct Client {
@@ -112,6 +185,8 @@ pub struct Daemon {
     greeter_uid: u32,
     greeter: Option<Greeter>,
     sessions: Vec<Running>,
+    /// Sessions whose workers are still opening them.
+    starting: Vec<Starting>,
     login: Option<Login>,
     /// The fingerprint worker for the selected person.
     fingerprint: Option<Login>,
@@ -157,6 +232,7 @@ impl Daemon {
             greeter_uid: greeter.uid,
             greeter: None,
             sessions: Vec::new(),
+            starting: Vec::new(),
             login: None,
             fingerprint: None,
             chosen_session: None,
@@ -381,50 +457,65 @@ impl Daemon {
         let initial = self.initial_selected_user();
         self.apply_user_theme(initial.as_deref());
         self.stage_avatars();
-        let (mut child, exit, mut worker_stream) = self.spawn_worker()?;
+        let (child, exit, mut worker_stream) = self.spawn_worker()?;
         let vtnr = vt.to_string();
         let home_dir = self.crystal_home().to_string_lossy().into_owned();
         if let Err(error) = wire::send(
             &mut worker_stream,
             &["greeter", &self.config.greeter_user, &vtnr, &home_dir],
-        ) {
-            let _ = child.kill();
-            let _ = child.wait();
+        )
+        .and_then(|()| worker_stream.set_nonblocking(true))
+        {
+            self.retire(child, exit, Duration::ZERO);
             return Err(error);
         }
-        let mut reader = wire::Reader::default();
-        let reply = reader.read_one(&mut worker_stream);
-        match reply {
-            Ok(Some(fields)) if fields.first().map(String::as_str) == Some("started") => {
-                log(format_args!("login screen on VT {vt}"));
-                self.restart_at = None;
-                self.greeter = Some(Greeter {
-                    vt,
-                    child,
-                    exit,
-                    worker: worker_stream,
-                    back_to,
-                    client: None,
-                });
-                Ok(())
+        // The worker answers once its PAM session is open; that is read
+        // from the poll loop (`greeter_worker_events`).
+        self.greeter = Some(Greeter {
+            vt,
+            child,
+            exit,
+            worker: worker_stream,
+            reader: wire::Reader::default(),
+            phase: Phase::Starting,
+            back_to,
+            client: None,
+        });
+        Ok(())
+    }
+
+    fn greeter_worker_events(&mut self) {
+        let Some(greeter) = self.greeter.as_mut() else {
+            return;
+        };
+        let read = greeter.reader.read(&mut greeter.worker);
+        let vt = greeter.vt;
+        let (messages, closed) = match read {
+            Ok(pair) => pair,
+            Err(_) => (Vec::new(), true),
+        };
+        for message in messages {
+            match message.first().map(String::as_str) {
+                Some("started") => {
+                    log(format_args!("login screen on VT {vt}"));
+                    greeter.phase = Phase::Started;
+                    self.restart_at = None;
+                    return;
+                }
+                Some("error") => {
+                    let reason = message
+                        .get(1)
+                        .map_or("greeter worker failed", String::as_str);
+                    log(format_args!("cannot open the login screen: {reason}"));
+                    greeter.phase = Phase::Failed;
+                    return;
+                }
+                _ => {}
             }
-            Ok(Some(fields)) if fields.first().map(String::as_str) == Some("error") => {
-                let reason = fields
-                    .get(1)
-                    .cloned()
-                    .unwrap_or_else(|| "greeter worker failed".into());
-                let _ = child.wait();
-                Err(io::Error::other(reason))
-            }
-            Ok(_) => {
-                let _ = child.wait();
-                Err(io::Error::other("greeter worker exited before starting"))
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(error)
-            }
+        }
+        // Its exit (`reap`) schedules another try.
+        if closed {
+            greeter.phase = Phase::Failed;
         }
     }
 
@@ -469,14 +560,13 @@ impl Daemon {
         {
             return;
         }
-        let Ok((mut child, exit, mut stream)) = self.spawn_worker() else {
+        let Ok((child, exit, mut stream)) = self.spawn_worker() else {
             return;
         };
         if wire::send(&mut stream, &["auth-fingerprint", user]).is_err()
             || stream.set_nonblocking(true).is_err()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            self.retire(child, exit, Duration::ZERO);
             return;
         }
         self.fingerprint = Some(Login {
@@ -496,10 +586,35 @@ impl Daemon {
     /// The worker is blocked in `pam_fprintd` and reads nothing until it
     /// times out, so it is killed.
     fn cancel_fingerprint(&mut self) {
-        if let Some(mut login) = self.fingerprint.take() {
-            let _ = login.child.kill();
-            let _ = login.child.wait();
+        if let Some(login) = self.fingerprint.take() {
+            self.retire(login.child, login.exit, Duration::ZERO);
         }
+    }
+
+    /// Reaps a worker that is done or no longer wanted from the poll loop,
+    /// killing it after `grace`, so the daemon never waits on it here.
+    fn retire(&mut self, mut child: Child, exit: OwnedFd, grace: Duration) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let killed = grace.is_zero();
+        if killed {
+            let _ = child.kill();
+        }
+        self.dying.push(Dying {
+            child,
+            exit,
+            kill_at: Instant::now() + grace,
+            killed,
+        });
+    }
+
+    /// Ends a login worker that authenticated but starts no session: it
+    /// exits once told to cancel.
+    fn dismiss(&mut self, mut login: Login) {
+        let _ = wire::send(&mut login.stream, &["cancel"]);
+        drop(login.stream);
+        self.retire(login.child, login.exit, CANCEL_KILL_DELAY);
     }
 
     fn fingerprint_events(&mut self) {
@@ -531,9 +646,10 @@ impl Daemon {
                     self.cancel_fingerprint();
                     return;
                 }
-                ["authenticated"] => {
+                ["authenticated", account @ ..] => {
                     self.cancel_login();
-                    if let Some(login) = self.fingerprint.take() {
+                    if let Some(mut login) = self.fingerprint.take() {
+                        settle_account(&mut login, account.first().copied());
                         self.finish_login(login);
                     }
                     return;
@@ -547,72 +663,108 @@ impl Daemon {
     }
 
     fn cancel_login(&mut self) {
-        if let Some(mut login) = self.login.take() {
-            let _ = wire::send(&mut login.stream, &["cancel"]);
-            drop(login.stream);
-            if matches!(login.child.try_wait(), Ok(None)) {
-                self.dying.push(Dying {
-                    child: login.child,
-                    exit: login.exit,
-                    kill_at: Instant::now() + CANCEL_KILL_DELAY,
-                    killed: false,
-                });
-            }
+        if let Some(login) = self.login.take() {
+            self.dismiss(login);
         }
     }
 
     fn start_autologin_session(
         &mut self,
-        user: &User,
+        user: &str,
         session: &Session,
         vt: u16,
     ) -> Result<(), String> {
-        let (mut child, exit, mut worker_stream) =
-            self.spawn_worker().map_err(|e| e.to_string())?;
+        let (child, exit, mut worker_stream) = self.spawn_worker().map_err(|e| e.to_string())?;
         let vtnr = vt.to_string();
         let mut fields: Vec<&str> = vec![
             "autologin",
-            &user.name,
+            user,
             &vtnr,
             &session.id,
             &session.desktop_names,
         ];
         fields.extend(session.exec.iter().map(String::as_str));
-        wire::send(&mut worker_stream, &fields).map_err(|e| e.to_string())?;
-        let mut reader = wire::Reader::default();
-        match reader.read_one(&mut worker_stream) {
-            Ok(Some(reply)) if reply.first().map(String::as_str) == Some("started") => {
-                log(format_args!(
-                    "{} logged in on VT {vt} ({})",
-                    user.name, session.id
-                ));
-                self.sessions.push(Running {
-                    user: user.name.clone(),
-                    uid: user.uid,
-                    vt,
-                    child,
-                    exit,
-                    _worker: worker_stream,
-                });
-                Ok(())
+        if let Err(error) = wire::send(&mut worker_stream, &fields)
+            .and_then(|()| worker_stream.set_nonblocking(true))
+        {
+            self.retire(child, exit, Duration::ZERO);
+            return Err(error.to_string());
+        }
+        self.starting.push(Starting {
+            user: user.to_owned(),
+            vt,
+            session: session.id.clone(),
+            child,
+            exit,
+            stream: worker_stream,
+            reader: wire::Reader::default(),
+            deadline: Instant::now() + START_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    /// Hears from the workers starting sessions: each either runs, or
+    /// fails and the login screen comes back on its VT.
+    fn starting_events(&mut self) {
+        let mut index = 0;
+        while index < self.starting.len() {
+            let outcome = self.starting[index].poll();
+            if matches!(outcome, Started::Waiting) {
+                index += 1;
+                continue;
             }
-            Ok(Some(reply)) if reply.first().map(String::as_str) == Some("error") => {
-                let _ = child.wait();
-                Err(reply
-                    .get(1)
-                    .cloned()
-                    .unwrap_or_else(|| "session worker failed".into()))
-            }
-            Ok(_) => {
-                let _ = child.wait();
-                Err("session worker exited before starting".into())
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(error.to_string())
+            let starting = self.starting.swap_remove(index);
+            match outcome {
+                Started::Waiting => {}
+                Started::Running(name) => {
+                    let Ok(record) = crystal_sys::users::by_name(&name) else {
+                        // Not resolvable now: no `switch` from it is honoured.
+                        log(format_args!("{name} logged in but cannot be looked up"));
+                        self.run_session(starting, name, u32::MAX);
+                        continue;
+                    };
+                    self.run_session(starting, name, record.uid);
+                }
+                Started::Failed(error) => {
+                    log(format_args!(
+                        "cannot start {}'s session: {error}",
+                        starting.user
+                    ));
+                    let vt = starting.vt;
+                    drop(starting.stream);
+                    // A worker past its deadline is stuck in PAM: killed.
+                    let grace = if Instant::now() >= starting.deadline {
+                        Duration::ZERO
+                    } else {
+                        CANCEL_KILL_DELAY
+                    };
+                    self.retire(starting.child, starting.exit, grace);
+                    // The worker may have handed the VT over already.
+                    let _ = session::release_tty(&tty(vt));
+                    match &self.greeter {
+                        Some(greeter) => {
+                            let _ = session::activate_vt(greeter.vt);
+                        }
+                        None => self.open_greeter(vt, None),
+                    }
+                }
             }
         }
+    }
+
+    fn run_session(&mut self, starting: Starting, user: String, uid: u32) {
+        log(format_args!(
+            "{user} logged in on VT {} ({})",
+            starting.vt, starting.session
+        ));
+        self.sessions.push(Running {
+            user,
+            uid,
+            vt: starting.vt,
+            child: starting.child,
+            exit: starting.exit,
+            _worker: starting.stream,
+        });
     }
 
     fn autologin(&mut self) -> bool {
@@ -628,11 +780,7 @@ impl Daemon {
         let Some(session) = self.find_session(&session_id) else {
             return false;
         };
-        let result = (|| {
-            let record = crystal_sys::users::by_name(&user).map_err(|e| e.to_string())?;
-            self.start_autologin_session(&record, &session, self.config.vt)
-        })();
-        match result {
+        match self.start_autologin_session(&user, &session, self.config.vt) {
             Ok(()) => true,
             Err(error) => {
                 log(format_args!("automatic login of {user} failed: {error}"));
@@ -740,7 +888,7 @@ impl Daemon {
         self.send_prefs();
     }
 
-    fn greeter_message(&mut self, message: Vec<String>) {
+    fn greeter_message(&mut self, message: wire::Fields) {
         let fields: Vec<&str> = message.iter().map(String::as_str).collect();
         match fields.as_slice() {
             [kind, ..] if kind.starts_with("setup-") => {
@@ -750,8 +898,14 @@ impl Daemon {
                 }
                 let admin = self.crystal_home().join("crystal-admin");
                 if let Some(reply) = setup::apply(&fields, &admin) {
+                    let done = reply.first().is_some_and(|kind| kind == "setup-done");
                     let reply: Vec<&str> = reply.iter().map(String::as_str).collect();
                     self.send(&reply);
+                    // The login screen lists the new account: its picture.
+                    if done {
+                        self.stage_avatars();
+                        self.send_avatars();
+                    }
                 }
             }
             ["hello"] => {
@@ -809,17 +963,23 @@ impl Daemon {
                 self.send_prefs();
             }
             ["wifi", "toggle"] => self.toggle_wifi(),
-            ["login", user, session] if config::valid_user(user) => {
+            // The session is remembered in the state file, so it must be one
+            // installed (or none, for the first installed).
+            ["login", user, session]
+                if config::valid_user(user)
+                    && (session.is_empty()
+                        || session.len() <= 128
+                            && config::sessions().iter().any(|s| s.id == *session)) =>
+            {
                 self.cancel_login();
-                let Ok((mut child, exit, mut stream)) = self.spawn_worker() else {
+                let Ok((child, exit, mut stream)) = self.spawn_worker() else {
                     self.send(&["failed", "Cannot start the login worker"]);
                     return;
                 };
                 if wire::send(&mut stream, &["auth", user]).is_err()
                     || stream.set_nonblocking(true).is_err()
                 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    self.retire(child, exit, Duration::ZERO);
                     self.send(&["failed", "Cannot reach the login worker"]);
                     return;
                 }
@@ -876,18 +1036,21 @@ impl Daemon {
                 ["info", text] => self.send(&["info", text]),
                 ["error", text] => self.send(&["error", text]),
                 ["failed", reason] => {
-                    if let Some(mut login) = self.login.take() {
-                        let _ = login.child.wait();
+                    if let Some(login) = self.login.take() {
+                        let user = login.user.clone();
+                        // It exits after saying so.
+                        self.retire(login.child, login.exit, CANCEL_KILL_DELAY);
                         // The reader may have timed out meanwhile: offer it again.
                         if self.fingerprint.is_none() {
-                            self.start_fingerprint(&login.user);
+                            self.start_fingerprint(&user);
                         }
                     }
                     self.send(&["failed", reason]);
                     return;
                 }
-                ["authenticated"] => {
-                    if let Some(login) = self.login.take() {
+                ["authenticated", account @ ..] => {
+                    if let Some(mut login) = self.login.take() {
+                        settle_account(&mut login, account.first().copied());
                         self.finish_login(login);
                     }
                     return;
@@ -895,15 +1058,13 @@ impl Daemon {
                 _ => {}
             }
         }
-        if closed && let Some(mut login) = self.login.take() {
-            let _ = login.child.wait();
+        if closed && let Some(login) = self.login.take() {
+            self.retire(login.child, login.exit, CANCEL_KILL_DELAY);
             self.send(&["failed", "Login worker exited unexpectedly"]);
         }
     }
 
     fn finish_login(&mut self, mut login: Login) {
-        self.state.remember(&login.user, &login.session);
-        self.state.save();
         if let Some(vt) = self
             .sessions
             .iter()
@@ -911,71 +1072,48 @@ impl Daemon {
             .map(|s| s.vt)
         {
             // Already logged in: cancel the new PAM handle and return to that VT.
-            let _ = wire::send(&mut login.stream, &["cancel"]);
-            drop(login.stream);
-            let _ = login.child.wait();
+            self.dismiss(login);
             self.send(&["success"]);
             self.stop_greeter();
             let _ = session::activate_vt(vt);
             return;
         }
         let Some(session) = self.find_session(&login.session) else {
-            let _ = wire::send(&mut login.stream, &["cancel"]);
-            drop(login.stream);
-            let _ = login.child.wait();
+            self.dismiss(login);
             self.send(&["failed", "No session is installed to start"]);
             return;
         };
-        let Ok(record) = crystal_sys::users::by_name(&login.user) else {
-            let _ = wire::send(&mut login.stream, &["cancel"]);
-            drop(login.stream);
-            let _ = login.child.wait();
-            self.send(&["failed", "Unknown user"]);
-            return;
-        };
+        // What is saved is an installed session's ID, never the text the
+        // login screen sent.
+        self.state.remember(&login.user, &session.id);
+        self.state.save();
         self.send(&["success"]);
         let vt = self.greeter.as_ref().map_or(self.config.vt, |g| g.vt);
         self.stop_greeter();
-        let _ = login.stream.set_nonblocking(false);
         let vtnr = vt.to_string();
         let mut fields: Vec<&str> = vec!["start", &vtnr, &session.id, &session.desktop_names];
         fields.extend(session.exec.iter().map(String::as_str));
-        let started = wire::send(&mut login.stream, &fields)
-            .map_err(|e| e.to_string())
-            .and_then(|()| match login.reader.read_one(&mut login.stream) {
-                Ok(Some(reply)) if reply.first().map(String::as_str) == Some("started") => Ok(()),
-                Ok(Some(reply)) if reply.first().map(String::as_str) == Some("error") => Err(reply
-                    .get(1)
-                    .cloned()
-                    .unwrap_or_else(|| "session worker failed".into())),
-                Ok(_) => Err("session worker exited before starting".into()),
-                Err(error) => Err(error.to_string()),
-            });
-        match started {
-            Ok(()) => {
-                log(format_args!(
-                    "{} logged in on VT {vt} ({})",
-                    login.user, session.id
-                ));
-                self.sessions.push(Running {
-                    user: login.user,
-                    uid: record.uid,
-                    vt,
-                    child: login.child,
-                    exit: login.exit,
-                    _worker: login.stream,
-                });
-            }
-            Err(error) => {
-                drop(login.stream);
-                let _ = login.child.wait();
-                log(format_args!(
-                    "cannot start {}'s session: {error}",
-                    login.user
-                ));
-                self.open_greeter(vt, None);
-            }
+        // The worker's answer comes from the poll loop (`starting_events`).
+        if let Err(error) = wire::send(&mut login.stream, &fields) {
+            log(format_args!(
+                "cannot start {}'s session: {error}",
+                login.user
+            ));
+            drop(login.stream);
+            self.retire(login.child, login.exit, Duration::ZERO);
+            self.open_greeter(vt, None);
+            return;
         }
+        self.starting.push(Starting {
+            user: login.user,
+            vt,
+            session: session.id,
+            child: login.child,
+            exit: login.exit,
+            stream: login.stream,
+            reader: login.reader,
+            deadline: Instant::now() + START_TIMEOUT,
+        });
     }
 
     fn accept(&mut self) {
@@ -1071,6 +1209,9 @@ impl Daemon {
         for (user, vt) in ended {
             log(format_args!("{user} logged out"));
             let _ = session::release_tty(&tty(vt));
+            if !self.sessions.iter().any(|s| s.user == user) {
+                self.send(&["inactive", &user]);
+            }
             self.restarts = 0;
             match &self.greeter {
                 Some(greeter) => {
@@ -1110,15 +1251,24 @@ impl Daemon {
                 .filter(|d| !d.killed)
                 .map(|d| d.kill_at.saturating_duration_since(now))
                 .min();
-            let timeout = match (restart_wait, dying_wait) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let starting_wait = self
+                .starting
+                .iter()
+                .map(|s| s.deadline.saturating_duration_since(now))
+                .min();
+            let timeout = [restart_wait, dying_wait, starting_wait]
+                .into_iter()
+                .flatten()
+                .min();
             let mut fds = vec![PollFd::readable(self.listener.as_fd())];
             let mut kinds = vec![0usize];
             if let Some(greeter) = &self.greeter {
                 fds.push(PollFd::readable(greeter.exit.as_fd()));
                 kinds.push(1);
+                if greeter.phase == Phase::Starting {
+                    fds.push(PollFd::readable(greeter.worker.as_fd()));
+                    kinds.push(6);
+                }
                 if let Some(client) = &greeter.client {
                     fds.push(PollFd::readable(client.stream.as_fd()));
                     kinds.push(2);
@@ -1139,6 +1289,12 @@ impl Daemon {
             for running in &self.sessions {
                 fds.push(PollFd::readable(running.exit.as_fd()));
                 kinds.push(1);
+            }
+            for starting in &self.starting {
+                fds.push(PollFd::readable(starting.stream.as_fd()));
+                kinds.push(7);
+                fds.push(PollFd::readable(starting.exit.as_fd()));
+                kinds.push(7);
             }
             for dying in &self.dying {
                 if fds.len() < crystal_sys::poll::MAX_FDS {
@@ -1176,6 +1332,12 @@ impl Daemon {
             }
             if ready.contains(&0) {
                 self.accept();
+            }
+            if ready.contains(&6) {
+                self.greeter_worker_events();
+            }
+            if ready.contains(&7) || self.starting.iter().any(|s| Instant::now() >= s.deadline) {
+                self.starting_events();
             }
             if ready.contains(&2) {
                 let read = self
@@ -1230,6 +1392,14 @@ impl Daemon {
                 self.reap();
             }
         }
+    }
+}
+
+/// Takes the account PAM settled on (`PAM_USER`, which a module may map
+/// from the name typed) as the login's user.
+fn settle_account(login: &mut Login, account: Option<&str>) {
+    if let Some(account) = account.filter(|name| config::valid_user(name)) {
+        account.clone_into(&mut login.user);
     }
 }
 

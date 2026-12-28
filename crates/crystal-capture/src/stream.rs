@@ -2,9 +2,13 @@
 //! video node for screen sharing (`pipewiresink`, found by name and handed
 //! to the portal), or an encoder writing a recording.
 //!
-//! One thread pumps frames at a steady rate while the stream runs; a frame
-//! the compositor did not redraw is not copied again (`changed_only`), and
-//! the last one is sent instead. Nothing runs once the stream stops.
+//! One thread pumps frames while the stream runs. A screen share sends a
+//! frame only when the compositor draws one (at most [`RATE`] a second):
+//! the compositor holds the request while the screen is still, so a still
+//! screen wakes nothing. A recording needs a steady rate for its timing, so
+//! it asks [`RATE`] times a second; a frame the compositor did not redraw
+//! is neither read back nor copied (`changed_only`), and the last one is
+//! written again. Nothing runs once the stream stops.
 
 use crate::grab::Grabber;
 use crystal_sys::fd::{AsFd, BorrowedFd};
@@ -16,7 +20,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Frames per second shared and recorded.
+/// Frames per second recorded, and the most a share sends.
 pub const RATE: u32 = 15;
 /// How long a recording may make no progress (its file not growing) while it
 /// is finished before its encoder counts as stuck and is killed. A busy
@@ -184,6 +188,7 @@ impl Stream {
             .take()
             .ok_or_else(|| io::Error::other("no GStreamer input"))?;
         let (pump_stop, pump_ended) = (Arc::clone(&stop), Arc::clone(&ended));
+        let on_damage = matches!(sink, Sink::PipeWire(_));
         let spawned = std::thread::Builder::new()
             .name("capture-pump".into())
             .spawn(move || {
@@ -206,7 +211,23 @@ impl Stream {
                     if stopped {
                         break;
                     }
-                    match grabber.next(true, &mut bytes) {
+                    let frame = if on_damage {
+                        // Sleeps until the compositor draws, or a stop.
+                        match grabber.next_change(&mut bytes, &pump_stop) {
+                            Ok(None) => break,
+                            Ok(Some(size)) => {
+                                // A share's next frame is due a full
+                                // interval after this one, not after the
+                                // last one sent long ago.
+                                next = next.max(Instant::now());
+                                Ok(Some(size))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        grabber.next(true, &mut bytes)
+                    };
+                    match frame {
                         Ok(None) => {}
                         Ok(Some(size)) if size == (width, height) => {}
                         // The output changed size or went away.

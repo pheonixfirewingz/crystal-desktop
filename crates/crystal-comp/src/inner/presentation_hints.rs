@@ -1,7 +1,9 @@
 //! `wp_content_type_v1` and `wp_tearing_control_v1`: what a surface shows
 //! and whether its frames may tear. Both are double-buffered surface state.
 
-use super::{Connection, Message, Object, Reader, ensure_new_id, protocol_error};
+use super::{
+    Connection, Message, Object, Reader, ensure_new_id, error, protocol_error, protocol_error_code,
+};
 use crate::desktop::{ContentType, PresentationHints};
 use std::collections::HashMap;
 use std::io;
@@ -109,7 +111,10 @@ pub(super) fn dispatch(
                 )
             };
             if of_surface.contains_key(&surface) {
-                return Err(protocol_error("surface already has this presentation hint"));
+                return Err(protocol_error_code(
+                    error::PRESENTATION_HINT_EXISTS,
+                    "surface already has this presentation hint",
+                ));
             }
             of_surface.insert(surface, new_id);
             objects.insert(new_id, object);

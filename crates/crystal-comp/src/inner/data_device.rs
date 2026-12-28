@@ -5,8 +5,8 @@ use super::dispatch::toplevel_surface;
 use super::{
     ClientContext, ClipboardCapture, ClipboardEvent, ClipboardHub, DataSourceUse, DragDescriptor,
     DraggedToplevel, Object, PASSWORD_MANAGER_HINT, SECRET_CLIPBOARD_LIFETIME, SelectionDescriptor,
-    SurfaceKind, SurfaceRole, cancel_drag, ctrl_held, dnd_action, ensure_new_id, may_set_selection,
-    protocol_error, read_new_id, spawn_clipboard_capture,
+    SurfaceKind, SurfaceRole, cancel_drag, ctrl_held, dnd_action, ensure_new_id, error,
+    may_set_selection, protocol_error, protocol_error_code, read_new_id, spawn_clipboard_capture,
 };
 use crate::sync::Locked;
 use crystal_wayland::{Arguments, Connection, Message, Reader};
@@ -117,7 +117,10 @@ pub(super) fn dispatch(
                     || actions.is_some()
                     || *usage != DataSourceUse::Unused
                 {
-                    return Err(protocol_error("invalid data source actions"));
+                    return Err(protocol_error_code(
+                        error::DATA_SOURCE_INVALID_ACTION_MASK,
+                        "invalid data source actions",
+                    ));
                 }
                 *actions = Some(requested);
             }
@@ -135,14 +138,30 @@ pub(super) fn dispatch(
                 }
                 // A drag answers a press the client got on a surface the
                 // pointer is still over (a subsurface or popup of the same
-                // client counts). Anything else is refused, not fatal: the
-                // source is cancelled.
-                let pointer_here = context
-                    .input
-                    .locked()
-                    .pointer_focus
-                    .is_some_and(|(client, _)| client == context.client_id);
-                if !pointer_here || context.last_pointer_button_serial != Some(serial) {
+                // client counts), or a finger or pen tip it got and that is
+                // still down. Anything else is refused, not fatal: the
+                // source is cancelled. So is a second drag while one runs.
+                let (by_pointer, by_contact, copy) = {
+                    let hub = context.input.locked();
+                    let pointer_here = hub
+                        .pointer_focus
+                        .is_some_and(|(client, _)| client == context.client_id);
+                    let by_contact = context
+                        .last_contact_serial
+                        .filter(|&(down, _)| down == serial)
+                        .and_then(|(_, contact)| {
+                            super::input::contact_held_at(&hub, contact, context.client_id)
+                                .map(|at| (contact, at))
+                        });
+                    (
+                        pointer_here && context.last_pointer_button_serial == Some(serial),
+                        by_contact,
+                        ctrl_held(hub.depressed_modifiers),
+                    )
+                };
+                if (!by_pointer && by_contact.is_none())
+                    || context.clipboard.locked().drag.is_some()
+                {
                     if matches!(objects.get(&source), Some(Object::DataSource { .. })) {
                         connection.send(source, 2, Arguments::new())?;
                     }
@@ -153,7 +172,10 @@ pub(super) fn dispatch(
                         return Err(protocol_error("drag icon is not a client surface"));
                     };
                     if role.is_some() || icon == origin {
-                        return Err(protocol_error("drag icon already has a role"));
+                        return Err(protocol_error_code(
+                            error::DATA_DEVICE_ROLE,
+                            "drag icon already has a role",
+                        ));
                     }
                     *role = Some(SurfaceRole::DragIcon);
                     // An icon committed before the drag started was mapped
@@ -186,7 +208,10 @@ pub(super) fn dispatch(
                         || mime_types.is_empty()
                         || (*version >= 3 && actions.is_none())
                     {
-                        return Err(protocol_error("drag source was already used or is empty"));
+                        return Err(protocol_error_code(
+                            error::DATA_DEVICE_USED_SOURCE,
+                            "drag source was already used or is empty",
+                        ));
                     }
                     *usage = DataSourceUse::Drag;
                     Some(SelectionDescriptor {
@@ -214,7 +239,12 @@ pub(super) fn dispatch(
                     });
                 let mut clipboard = context.clipboard.locked();
                 if clipboard.drag.is_some() {
-                    return Err(protocol_error("another drag is already active"));
+                    // Another client's drag began meanwhile.
+                    drop(clipboard);
+                    if source != 0 {
+                        connection.send(source, 2, Arguments::new())?;
+                    }
+                    return Ok(());
                 }
                 clipboard.drag = Some(DragDescriptor {
                     source: descriptor,
@@ -225,9 +255,16 @@ pub(super) fn dispatch(
                     target: None,
                     dropped: false,
                     toplevel: attached_toplevel,
-                    copy: ctrl_held(context.input.locked().depressed_modifiers),
+                    copy,
                 });
+                drop(clipboard);
                 context.last_pointer_button_serial = None;
+                // A finger or pen tip takes the pointer's place, as when it
+                // moves a window: its motion moves the drag, lifting drops.
+                if !by_pointer && let Some((contact, at)) = by_contact {
+                    context.last_contact_serial = None;
+                    super::input::begin_contact_drag(&mut context.input.locked(), contact, at);
+                }
             }
             1 => {
                 let mut reader = Reader::new(&message.body);
@@ -249,7 +286,10 @@ pub(super) fn dispatch(
                     };
                     let previous_usage = *usage;
                     if previous_usage == DataSourceUse::Drag {
-                        return Err(protocol_error("selection source was already used"));
+                        return Err(protocol_error_code(
+                            error::DATA_DEVICE_USED_SOURCE,
+                            "selection source was already used",
+                        ));
                     }
                     if mime_types.is_empty() {
                         (None, None, previous_usage)
@@ -420,11 +460,18 @@ pub(super) fn dispatch(
             }
             2 => {
                 objects.remove(&message.sender_id);
-                context
-                    .clipboard
-                    .locked()
-                    .devices
-                    .remove(&context.client_id);
+                // The client stays a clipboard peer while it holds another
+                // data device (Firefox binds one per seat object).
+                if !objects
+                    .values()
+                    .any(|object| matches!(object, Object::DataDevice { .. }))
+                {
+                    context
+                        .clipboard
+                        .locked()
+                        .devices
+                        .remove(&context.client_id);
+                }
             }
             _ => return Err(protocol_error("invalid data device opcode")),
         },
@@ -457,7 +504,10 @@ pub(super) fn dispatch(
                     return Err(protocol_error("accepted MIME type was not offered"));
                 }
                 if *finished {
-                    return Err(protocol_error("data offer is already finished"));
+                    return Err(protocol_error_code(
+                        error::DATA_OFFER_INVALID_OFFER,
+                        "data offer is already finished",
+                    ));
                 }
                 *accepted = (!mime_type.is_empty()).then_some(mime_type.clone());
                 if *drag {
@@ -472,7 +522,10 @@ pub(super) fn dispatch(
             }
             1 => {
                 if *finished {
-                    return Err(protocol_error("data offer is already finished"));
+                    return Err(protocol_error_code(
+                        error::DATA_OFFER_INVALID_OFFER,
+                        "data offer is already finished",
+                    ));
                 }
                 let mime_type = Reader::new(&message.body).string()?.to_owned();
                 let fd = message
@@ -519,7 +572,10 @@ pub(super) fn dispatch(
                     || accepted.is_none()
                     || *chosen_action == 0
                 {
-                    return Err(protocol_error("data offer cannot be finished"));
+                    return Err(protocol_error_code(
+                        error::DATA_OFFER_INVALID_FINISH,
+                        "data offer cannot be finished",
+                    ));
                 }
                 *finished = true;
                 let mut clipboard = context.clipboard.locked();
@@ -528,7 +584,10 @@ pub(super) fn dispatch(
             }
             4 => {
                 if *version < 3 || !*drag || *finished {
-                    return Err(protocol_error("actions require an active drag offer"));
+                    return Err(protocol_error_code(
+                        error::DATA_OFFER_INVALID_OFFER,
+                        "actions require an active drag offer",
+                    ));
                 }
                 let mut reader = Reader::new(&message.body);
                 let actions = reader.uint()?;
@@ -537,7 +596,10 @@ pub(super) fn dispatch(
                     || (preferred != 0
                         && (!preferred.is_power_of_two() || preferred & actions == 0))
                 {
-                    return Err(protocol_error("invalid data offer actions"));
+                    return Err(protocol_error_code(
+                        error::DATA_OFFER_INVALID_ACTION_MASK,
+                        "invalid data offer actions",
+                    ));
                 }
                 *target_actions = actions;
                 *preferred_action = preferred;

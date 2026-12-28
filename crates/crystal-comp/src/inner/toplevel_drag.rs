@@ -1,7 +1,10 @@
 //! `xdg_toplevel_drag_manager_v1` and `xdg_toplevel_drag_v1` requests.
 
 use super::dispatch::{surface_mapped, toplevel_surface};
-use super::{ClientContext, DataSourceUse, DraggedToplevel, Object, ensure_new_id, protocol_error};
+use super::{
+    ClientContext, DataSourceUse, DraggedToplevel, Object, ensure_new_id, error, protocol_error,
+    protocol_error_code,
+};
 use crate::sync::Locked;
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
@@ -31,12 +34,17 @@ pub(super) fn dispatch(
                         usage: DataSourceUse::Unused,
                         ..
                     }) => {}
-                    _ => return Err(protocol_error("toplevel drag source is invalid")),
+                    _ => {
+                        return Err(protocol_error_code(
+                            error::TOPLEVEL_DRAG_MANAGER_INVALID_SOURCE,
+                            "toplevel drag source is invalid",
+                        ));
+                    }
                 }
                 if objects.values().any(
                     |object| matches!(object, Object::ToplevelDrag { source: used, .. } if *used == source),
                 ) {
-                    return Err(protocol_error("data source already has a toplevel drag"));
+                    return Err(protocol_error_code(error::TOPLEVEL_DRAG_MANAGER_INVALID_SOURCE, "data source already has a toplevel drag"));
                 }
                 connection.register_interface(id, "xdg_toplevel_drag_v1");
                 objects.insert(
@@ -59,7 +67,10 @@ pub(super) fn dispatch(
             match message.opcode {
                 0 => {
                     if drag_in_progress(context, source) {
-                        return Err(protocol_error("toplevel drag destroyed during its drag"));
+                        return Err(protocol_error_code(
+                            error::TOPLEVEL_DRAG_ONGOING_DRAG,
+                            "toplevel drag destroyed during its drag",
+                        ));
                     }
                     objects.remove(&message.sender_id);
                 }
@@ -77,7 +88,10 @@ pub(super) fn dispatch(
                         && toplevel_surface(objects, old)
                             .is_some_and(|old| surface_mapped(context, old))
                     {
-                        return Err(protocol_error("a mapped toplevel is already attached"));
+                        return Err(protocol_error_code(
+                            error::TOPLEVEL_DRAG_TOPLEVEL_ATTACHED,
+                            "a mapped toplevel is already attached",
+                        ));
                     }
                     if let Some(Object::ToplevelDrag { attached, .. }) =
                         objects.get_mut(&message.sender_id)

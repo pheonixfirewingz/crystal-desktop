@@ -97,7 +97,6 @@ impl Semantics {
         self
     }
 
-    #[cfg(test)]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self

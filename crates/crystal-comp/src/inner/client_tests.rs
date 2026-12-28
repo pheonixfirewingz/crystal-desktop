@@ -1930,6 +1930,19 @@ fn an_imported_toplevel_parents_another_clients_window_until_unexported() {
     importer
         .send(56, 1, Arguments::new().new_id(57).string(&handle))
         .unwrap();
+    // While the exported window is the importer's dialog, it cannot become
+    // the importer's parent: that would be a loop.
+    let transient = |parent| {
+        let mut input = server.input.locked();
+        input.wm.set_transient((APP, SURFACE), parent, false);
+    };
+    transient(Some((APP + 1, SURFACE)));
+    importer
+        .send(57, 1, Arguments::new().object(SURFACE))
+        .unwrap();
+    sync(&mut importer, 69);
+    assert_eq!(parent(&server), None);
+    transient(None);
     importer
         .send(57, 1, Arguments::new().object(SURFACE))
         .unwrap();
@@ -2351,4 +2364,304 @@ fn security_context_listeners_are_served_by_the_accept_loop_and_capped() {
     wait_until(|| server.sandbox.live() == 0);
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `wl_display.error` the server sent before closing: object, code,
+/// and message.
+fn display_error(client: &mut Connection) -> (u32, u32, String) {
+    loop {
+        let event = client.receive().unwrap();
+        if (event.sender_id, event.opcode) == (1, 0) {
+            let mut reader = Reader::new(&event.body);
+            return (
+                reader.uint().unwrap(),
+                reader.uint().unwrap(),
+                reader.string().unwrap().to_owned(),
+            );
+        }
+    }
+}
+
+/// A protocol error reaches the client before the connection closes: on
+/// the object, with its interface's code, or on `wl_display` as
+/// `invalid_method` naming the object when no code fits.
+#[test]
+fn protocol_errors_name_the_object_the_code_and_the_reason() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    client.send(SURFACE, 8, Arguments::new().int(0)).unwrap();
+    let error = display_error(&mut client);
+    assert_eq!(error, (SURFACE, 0, "invalid buffer scale".to_owned()));
+    assert!(thread.join().unwrap().is_err());
+
+    // wl_compositor 4: wl_surface.offset (version 5) does not exist.
+    let (mut client, thread) = app(&server, APP + 1);
+    client
+        .send(SURFACE, 10, Arguments::new().int(1).int(1))
+        .unwrap();
+    let (object, code, message) = display_error(&mut client);
+    assert_eq!((object, code), (1, error::DISPLAY_INVALID_METHOD));
+    assert!(message.starts_with("wl_surface@16: "), "{message}");
+    assert!(message.contains("needs version 5"), "{message}");
+    assert!(thread.join().unwrap().is_err());
+
+    // From version 5 an offset goes through wl_surface.offset.
+    let (mut client, thread) = app(&server, APP + 2);
+    bind_more(&mut client, &[("wl_compositor", 5, 100)]);
+    client.send(100, 0, Arguments::new().new_id(101)).unwrap();
+    client
+        .send(101, 1, Arguments::new().object(0).int(1).int(0))
+        .unwrap();
+    let (object, code, _) = display_error(&mut client);
+    assert_eq!((object, code), (101, error::SURFACE_INVALID_OFFSET));
+    assert!(thread.join().unwrap().is_err());
+}
+
+/// Firefox binds a data device per seat object: releasing one keeps the
+/// client's clipboard.
+#[test]
+fn releasing_one_data_device_keeps_the_clipboard_of_the_others() {
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    client
+        .send(DATA_MANAGER, 1, Arguments::new().new_id(100).object(SEAT))
+        .unwrap();
+    client.send(100, 2, Arguments::new()).unwrap();
+    sync(&mut client, 101);
+    assert!(server.clipboard.locked().devices.contains(&APP));
+    client.send(DATA_DEVICE, 2, Arguments::new()).unwrap();
+    sync(&mut client, 102);
+    assert!(!server.clipboard.locked().devices.contains(&APP));
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+/// A finger can drag data and ask for an activation token. A drag asked
+/// for while another runs is cancelled, not an error.
+#[test]
+fn a_touch_starts_drags_and_earns_activation_tokens() {
+    const SEAT_V9: u32 = 100;
+    const ACTIVATION: u32 = 101;
+    const TOUCH: u32 = 102;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    bind_through(
+        &mut client,
+        120,
+        &[
+            ("wl_seat", 9, SEAT_V9),
+            ("xdg_activation_v1", 1, ACTIVATION),
+        ],
+    );
+    server.set_touch_available(true);
+    client
+        .send(SEAT_V9, 2, Arguments::new().new_id(TOUCH))
+        .unwrap();
+    sync(&mut client, 122);
+    server.forward_input(InputEvent::TouchDown {
+        id: 5,
+        x: x + 1.0,
+        y: y + 1.0,
+    });
+    server.forward_input(InputEvent::TouchFrame);
+    let down = sync(&mut client, 123)
+        .into_iter()
+        .find(|e| (e.sender_id, e.opcode) == (TOUCH, 0))
+        .unwrap();
+    let serial = Reader::new(&down.body).uint().unwrap();
+
+    // The touch earns a token.
+    set_keyboard_focus(&mut server.input.locked(), Some((APP, SURFACE)));
+    client
+        .send(ACTIVATION, 1, Arguments::new().new_id(130))
+        .unwrap();
+    client
+        .send(130, 0, Arguments::new().uint(serial).object(SEAT))
+        .unwrap();
+    client.send(130, 3, Arguments::new()).unwrap();
+    let done = sync(&mut client, 131)
+        .into_iter()
+        .find(|e| (e.sender_id, e.opcode) == (130, 0))
+        .unwrap();
+    let token = Reader::new(&done.body).string().unwrap().to_owned();
+    assert!(server.input.locked().activation_tokens.contains_key(&token));
+
+    let source = |client: &mut Connection, id: u32| {
+        client
+            .send(DATA_MANAGER, 0, Arguments::new().new_id(id))
+            .unwrap();
+        client
+            .send(id, 0, Arguments::new().string("text/plain"))
+            .unwrap();
+        client.send(id, 2, Arguments::new().uint(1)).unwrap();
+    };
+    let start = |client: &mut Connection, id: u32| {
+        let args = Arguments::new()
+            .object(id)
+            .object(SURFACE)
+            .object(0)
+            .uint(serial);
+        client.send(DATA_DEVICE, 0, args).unwrap();
+    };
+    // Another drag runs: this one is cancelled, and the client stays.
+    server.clipboard.locked().drag = Some(DragDescriptor {
+        source: None,
+        origin_client: 9,
+        origin_surface: 1,
+        icon_surface: None,
+        icon_offset: (0, 0),
+        target: None,
+        dropped: false,
+        copy: false,
+        toplevel: None,
+    });
+    source(&mut client, 140);
+    start(&mut client, 140);
+    let events = sync(&mut client, 141);
+    assert!(events.iter().any(|e| (e.sender_id, e.opcode) == (140, 2)));
+    assert_eq!(
+        server
+            .clipboard
+            .locked()
+            .drag
+            .as_ref()
+            .unwrap()
+            .origin_client,
+        9
+    );
+    server.clipboard.locked().drag = None;
+
+    // The finger now drags the data: it moves the drag, lifting drops.
+    source(&mut client, 142);
+    start(&mut client, 142);
+    sync(&mut client, 143);
+    assert_eq!(
+        server
+            .clipboard
+            .locked()
+            .drag
+            .as_ref()
+            .map(|d| d.origin_client),
+        Some(APP)
+    );
+    assert_eq!(server.input.locked().contact_drag, Some(Contact::Touch(5)));
+    server.forward_input(InputEvent::TouchMotion {
+        id: 5,
+        x: x + 2.0,
+        y: y + 3.0,
+    });
+    let input = server.input.locked();
+    assert_eq!((input.pointer_x, input.pointer_y), (x + 2.0, y + 3.0));
+    drop(input);
+    server.forward_input(InputEvent::TouchUp { id: 5 });
+    assert!(server.input.locked().contact_drag.is_none());
+    assert!(
+        server
+            .clipboard
+            .locked()
+            .drag
+            .as_ref()
+            .is_none_or(|drag| drag.dropped)
+    );
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+/// `wp_cursor_shape_manager_v1.get_tablet_tool_v2` shapes the cursor while
+/// that pen is over the client's window.
+#[test]
+fn a_pen_shows_the_cursor_shape_its_window_asks_for() {
+    use crystal_renderer::icon::CursorShape;
+    use crystal_sys::input::{TabletAxes, TabletEvent, TabletTool, TabletToolKind};
+    const MANAGER: u32 = 100;
+    const TABLET_SEAT: u32 = 101;
+    const SHAPES: u32 = 102;
+    const DEVICE: u32 = 103;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    bind_through(
+        &mut client,
+        120,
+        &[
+            ("zwp_tablet_manager_v2", 2, MANAGER),
+            ("wp_cursor_shape_manager_v1", 2, SHAPES),
+        ],
+    );
+    server.forward_input(InputEvent::Tablet(TabletEvent::Added {
+        device: 3,
+        vendor: 0x056a,
+        product: 0x0357,
+    }));
+    client
+        .send(
+            MANAGER,
+            0,
+            Arguments::new().new_id(TABLET_SEAT).object(SEAT),
+        )
+        .unwrap();
+    sync(&mut client, 122);
+    let tool = TabletTool {
+        id: 1,
+        kind: TabletToolKind::Pen,
+        serial: 0x1234,
+        hardware_id: 0,
+        axes: 0,
+    };
+    let near = |dx: f64| TabletAxes {
+        x: x + dx,
+        y: y + 1.0,
+        ..TabletAxes::default()
+    };
+    server.forward_input(InputEvent::Tablet(TabletEvent::Proximity {
+        device: 3,
+        tool,
+        entered: true,
+        axes: near(1.0),
+    }));
+    let events = sync(&mut client, 123);
+    let added = events
+        .iter()
+        .find(|e| (e.sender_id, e.opcode) == (TABLET_SEAT, 1))
+        .unwrap();
+    let pen = Reader::new(&added.body).uint().unwrap();
+    let proximity = events
+        .iter()
+        .find(|e| (e.sender_id, e.opcode) == (pen, 6))
+        .unwrap();
+    let serial = Reader::new(&proximity.body).uint().unwrap();
+    client
+        .send(SHAPES, 2, Arguments::new().new_id(DEVICE).object(pen))
+        .unwrap();
+    // ew_resize.
+    client
+        .send(DEVICE, 1, Arguments::new().uint(serial).uint(26))
+        .unwrap();
+    sync(&mut client, 124);
+    assert_eq!(server.cursor_shape(), CursorShape::ResizeHorizontal);
+    // Out of range, the shape no longer shows.
+    server.forward_input(InputEvent::Tablet(TabletEvent::Proximity {
+        device: 3,
+        tool,
+        entered: false,
+        axes: near(1.0),
+    }));
+    assert_ne!(server.cursor_shape(), CursorShape::ResizeHorizontal);
+    drop(client);
+    let _ = thread.join().unwrap();
 }

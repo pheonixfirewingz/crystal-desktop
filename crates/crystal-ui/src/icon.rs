@@ -142,6 +142,7 @@ define_icons!(
     (VolumeOff, "volume-off"),
     (VolumeXmark, "volume-xmark"),
     (Wifi, "wifi"),
+    (WifiSlash, "wifi-slash"),
     (WindowRestore, "window-restore"),
     (Xmark, "xmark"),
 );

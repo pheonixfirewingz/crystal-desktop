@@ -90,6 +90,10 @@ struct Shared {
     password: Option<(u64, Result<bool, String>)>,
     fingerprint: Option<(u64, (bool, Duration))>,
     hint: Option<(u64, String)>,
+    /// The lock generation of the fingerprint worker holding the reader,
+    /// if one runs. It may outlive its lock (the password unlocked first);
+    /// a second worker would only find the reader taken.
+    fingerprint_busy: Option<u64>,
 }
 
 /// Stores a worker's result unless the slot already holds one from a newer
@@ -170,8 +174,9 @@ pub struct LockScreen {
     shared: Arc<Mutex<Shared>>,
     /// Bumped on every lock and unlock.
     generation: u64,
-    /// A fingerprint worker is waiting on the reader.
-    fingerprint_running: bool,
+    /// A fingerprint run waits for an earlier lock's worker to free the
+    /// reader.
+    fingerprint_wanted: bool,
     /// The reader and an enrolled finger exist (a run lasted long enough).
     fingerprint_usable: bool,
 }
@@ -194,7 +199,9 @@ impl LockScreen {
             xkb_compose: None,
             username: String::new(),
             avatar: None,
-            password: Vec::new(),
+            // Allocated once: growing it would leave copies of the prefix in
+            // freed memory.
+            password: Vec::with_capacity(MAX_PASSWORD_BYTES),
             checking: false,
             error: None,
             hint: None,
@@ -203,7 +210,7 @@ impl LockScreen {
             waker: Arc::new(Waker::new()?),
             shared: Arc::new(Mutex::new(Shared::default())),
             generation: 0,
-            fingerprint_running: false,
+            fingerprint_wanted: false,
             fingerprint_usable: false,
         };
         this.rebuild_xkb();
@@ -284,15 +291,27 @@ impl LockScreen {
         self.hint = None;
         self.generation += 1;
         self.active = true;
-        self.fingerprint_running = false;
         self.start_fingerprint();
     }
 
     /// Waits on the fingerprint reader through `pam_fprintd`, when the
     /// `crystal-fingerprint` PAM service is installed.
     fn start_fingerprint(&mut self) {
-        if self.fingerprint_running || !Path::new("/etc/pam.d").join(FINGERPRINT_SERVICE).exists() {
+        if !Path::new("/etc/pam.d").join(FINGERPRINT_SERVICE).exists() {
             return;
+        }
+        {
+            let mut shared = self.shared.locked();
+            match shared.fingerprint_busy {
+                Some(generation) if generation == self.generation => return,
+                // An earlier lock's worker still holds the reader: this
+                // lock's starts when it is done (`poll_auth`).
+                Some(_) => {
+                    self.fingerprint_wanted = true;
+                    return;
+                }
+                None => shared.fingerprint_busy = Some(self.generation),
+            }
         }
         let (username, generation) = (self.username.clone(), self.generation);
         let (shared, waker) = (Arc::clone(&self.shared), Arc::clone(&self.waker));
@@ -315,14 +334,16 @@ impl LockScreen {
                     })
                 }))
                 .unwrap_or(false);
-                publish(
-                    &mut shared.locked().fingerprint,
-                    generation,
-                    (ok, start.elapsed()),
-                );
+                {
+                    let mut shared = shared.locked();
+                    publish(&mut shared.fingerprint, generation, (ok, start.elapsed()));
+                    shared.fingerprint_busy = None;
+                }
                 waker.wake();
             });
-        self.fingerprint_running = started.is_ok();
+        if started.is_err() {
+            self.shared.locked().fingerprint_busy = None;
+        }
     }
 
     /// Processes a raw evdev key event while locked. Returns `true` if the
@@ -433,14 +454,20 @@ impl LockScreen {
     /// if the lock screen state changed (unlocked, error, or hint shown).
     pub fn poll_auth(&mut self) -> bool {
         let _ = self.waker.drain();
-        let (password, fingerprint, hint) = {
+        let (password, fingerprint, hint, reader_busy) = {
             let mut shared = self.shared.locked();
             (
                 shared.password.take(),
                 shared.fingerprint.take(),
                 shared.hint.take(),
+                shared.fingerprint_busy.is_some(),
             )
         };
+        // The earlier lock's worker let go of the reader: this lock's turn.
+        if self.active && self.fingerprint_wanted && !reader_busy {
+            self.fingerprint_wanted = false;
+            self.start_fingerprint();
+        }
         let current = |generation: &u64| *generation == self.generation;
         let mut changed = false;
         if let Some((_, text)) = hint.filter(|(g, _)| current(g)) {
@@ -448,7 +475,6 @@ impl LockScreen {
             self.hint = Some(text);
         }
         if let Some((_, (ok, took))) = fingerprint.filter(|(g, _)| current(g)) {
-            self.fingerprint_running = false;
             self.fingerprint_usable |= took >= FINGERPRINT_UNAVAILABLE;
             if ok && self.active {
                 self.unlock();
@@ -474,6 +500,7 @@ impl LockScreen {
 
     fn unlock(&mut self) {
         self.active = false;
+        self.fingerprint_wanted = false;
         self.avatar = None;
         self.error = None;
         self.hint = None;
@@ -587,7 +614,10 @@ impl LockScreen {
 
     fn start_verify(&mut self) {
         let username = self.username.clone();
-        let mut pw_bytes = std::mem::take(&mut self.password);
+        // The next attempt types into a buffer of its own, also allocated
+        // once.
+        let mut pw_bytes =
+            std::mem::replace(&mut self.password, Vec::with_capacity(MAX_PASSWORD_BYTES));
         self.checking = true;
         self.error = None;
         let generation = self.generation;
@@ -635,6 +665,11 @@ fn password_service() -> &'static str {
 /// Runs the password service. The first hidden prompt gets the typed
 /// password (or a security key's PIN, if that is what the stack asks for);
 /// a second one has no answer and fails the check.
+///
+/// `Ok(false)` only for a wrong password. A locked account (`pam_faillock`
+/// says so and fails like a wrong password), an expired or refused
+/// account, and an unavailable service are `Err` with what PAM said, so
+/// nobody keeps typing the right password into a locked account.
 fn verify(
     username: &str,
     password: &str,
@@ -645,22 +680,41 @@ fn verify(
     let mut pam = Pam::start(password_service(), username)
         .map_err(|error| format!("Authentication unavailable: {error}"))?;
     let mut answered = false;
+    let mut said: Option<String> = None;
     let mut converse = |message: Message<'_>| match message {
         Message::Secret(_) | Message::Visible(_) if !answered => {
             answered = true;
             Some(password.to_owned())
         }
-        Message::Info(text) | Message::Error(text) => {
+        Message::Info(text) => {
             report_hint(shared, waker, generation, text);
+            None
+        }
+        Message::Error(text) => {
+            report_hint(shared, waker, generation, text);
+            said = Some(text.trim().chars().take(120).collect());
             None
         }
         _ => None,
     };
-    if pam.authenticate(&mut converse).is_err() {
-        return Ok(false);
+    if let Err(reason) = pam.authenticate(&mut converse) {
+        return failure(pam.wrong_credentials(), said, reason);
     }
     // An expired password still unlocks; it is changed at the next login.
-    Ok(pam.account(&mut converse).is_ok())
+    match pam.account(&mut converse) {
+        Ok(_) => Ok(true),
+        Err(reason) => failure(false, said, reason),
+    }
+}
+
+/// How a failed check reads: a wrong password, unless PAM said something
+/// else (the account is locked) or failed for another reason.
+fn failure(wrong: bool, said: Option<String>, reason: String) -> Result<bool, String> {
+    match said.filter(|text| !text.is_empty()) {
+        Some(text) => Err(text),
+        None if wrong => Ok(false),
+        None => Err(reason),
+    }
 }
 
 #[cfg(test)]
@@ -706,6 +760,52 @@ mod tests {
         assert_eq!(slot, Some((2, Ok(false))));
         publish(&mut slot, 3, Ok(true));
         assert_eq!(slot, Some((3, Ok(true))));
+    }
+
+    #[test]
+    fn only_wrong_passwords_read_as_incorrect() {
+        assert_eq!(
+            failure(true, None, "Authentication failure".into()),
+            Ok(false)
+        );
+        let locked = "The account is locked due to 3 failed logins.";
+        assert_eq!(
+            failure(true, Some(locked.into()), "Authentication failure".into()),
+            Err(locked.into())
+        );
+        let unavailable = "Authentication service cannot retrieve authentication info";
+        assert_eq!(
+            failure(false, None, unavailable.into()),
+            Err(unavailable.into())
+        );
+    }
+
+    #[test]
+    fn the_password_buffer_never_moves() {
+        let mut lock = LockScreen::new().expect("lock screen");
+        lock.lock();
+        let buffer = lock.password.as_ptr();
+        for _ in 0..MAX_PASSWORD_BYTES + 4 {
+            lock.handle_key(30, true); // 'a'
+        }
+        assert_eq!(lock.password.len(), MAX_PASSWORD_BYTES);
+        assert_eq!(lock.password.as_ptr(), buffer);
+    }
+
+    #[test]
+    fn a_fingerprint_worker_from_an_earlier_lock_is_waited_for() {
+        let mut lock = LockScreen::new().expect("lock screen");
+        // As if the previous lock's worker still holds the reader.
+        lock.shared.locked().fingerprint_busy = Some(lock.generation);
+        lock.generation += 1;
+        lock.active = true;
+        let installed = Path::new("/etc/pam.d").join(FINGERPRINT_SERVICE).exists();
+        lock.start_fingerprint();
+        assert_eq!(lock.fingerprint_wanted, installed);
+        assert_eq!(
+            lock.shared.locked().fingerprint_busy,
+            Some(lock.generation - 1)
+        );
     }
 
     #[test]

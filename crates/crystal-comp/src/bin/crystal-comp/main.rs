@@ -506,6 +506,77 @@ fn apply_input_config<B: Backend>(
 /// Sends presentation feedback for the drawn frame once the backend
 /// shows it: at its flip, stamped by the display, or (a backend without
 /// flip events) when the frame is no longer pending.
+/// Capture requests waiting for the next frame (`FLAG_NEXT_CHANGE`).
+#[derive(Default)]
+struct HeldCaptures(Vec<crystal_comp::inner::CaptureRequest>);
+
+/// Requests held at once; past this the oldest is answered unchanged.
+const MAX_HELD_CAPTURES: usize = 8;
+
+impl HeldCaptures {
+    /// Whether a held request can be answered now: a frame its client has
+    /// not seen was drawn.
+    fn waiting_for(&self, frame: u64, seen: &std::collections::HashMap<u64, u64>) -> bool {
+        self.0
+            .iter()
+            .any(|request| seen.get(&request.client) != Some(&frame))
+    }
+}
+
+/// Answers capture requests. Unchanged ones are answered (or held, with
+/// `FLAG_NEXT_CHANGE`) before anything is read back, and the frame is read
+/// back once, only when a request needs its pixels: on DRM that is a GPU
+/// read-back of the whole output.
+fn serve_captures<B: Backend>(
+    inner: &InnerServer,
+    desktop: &crystal_comp::desktop::DesktopState,
+    backend: &mut B,
+    seen: &mut std::collections::HashMap<u64, u64>,
+    held: &mut HeldCaptures,
+) {
+    use crystal_comp::inner::capture_wire::{
+        FLAG_CHANGED_ONLY, FLAG_NEXT_CHANGE, STATUS_FAILED, STATUS_OK, STATUS_UNCHANGED,
+    };
+    let (width, height) = backend.size();
+    let frame = desktop.frame_count();
+    let mut requests = std::mem::take(&mut held.0);
+    requests.extend(inner.take_capture_requests());
+    let mut wanted = Vec::new();
+    for request in requests {
+        let unchanged =
+            request.flags & FLAG_CHANGED_ONLY != 0 && seen.get(&request.client) == Some(&frame);
+        if !unchanged {
+            wanted.push(request);
+        } else if request.flags & FLAG_NEXT_CHANGE != 0 {
+            held.0.push(request);
+        } else {
+            inner.complete_capture(request.client, request.id, width, height, STATUS_UNCHANGED);
+        }
+    }
+    while held.0.len() > MAX_HELD_CAPTURES {
+        let oldest = held.0.remove(0);
+        inner.complete_capture(oldest.client, oldest.id, width, height, STATUS_UNCHANGED);
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    let pixels = desktop.captured(backend);
+    for request in wanted {
+        if seen.len() >= 16 && !seen.contains_key(&request.client) {
+            seen.clear();
+        }
+        seen.insert(request.client, frame);
+        let status = match write_capture(request.fd, pixels, width, height) {
+            Ok(()) => STATUS_OK,
+            Err(error) => {
+                eprintln!("crystal-comp: capture failed: {error}");
+                STATUS_FAILED
+            }
+        };
+        inner.complete_capture(request.client, request.id, width, height, status);
+    }
+}
+
 fn report_shown<B: Backend>(backend: &mut B, inner: &InnerServer, awaiting: &mut Option<u64>) {
     let Some(frame) = *awaiting else {
         return;
@@ -752,6 +823,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     let mut bell_flash_until: Option<Instant> = None;
     // The frame each capture client last got, for changed-only captures.
     let mut capture_frames: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    // Next-change captures held until a new frame is drawn.
+    let mut capture_held = HeldCaptures::default();
     lock_screen.set_xkb_config(
         &config.current().keyboard_layout,
         &config.current().keyboard_variant,
@@ -1519,40 +1592,16 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 presented_generation = layers_generation;
                 inner.release_buffers(presented_generation);
             }
-            if inner.has_capture_requests() {
-                let requests = inner.take_capture_requests();
-                let (width, height) = backend.size();
-                let pixels = desktop.captured(&mut backend);
-                let frame = desktop.frame_count();
-                for request in requests {
-                    use crystal_comp::inner::capture_wire::{
-                        FLAG_CHANGED_ONLY, STATUS_FAILED, STATUS_OK, STATUS_UNCHANGED,
-                    };
-                    let unchanged = request.flags & FLAG_CHANGED_ONLY != 0
-                        && capture_frames.get(&request.client) == Some(&frame);
-                    if unchanged {
-                        inner.complete_capture(
-                            request.client,
-                            request.id,
-                            width,
-                            height,
-                            STATUS_UNCHANGED,
-                        );
-                        continue;
-                    }
-                    if capture_frames.len() >= 16 && !capture_frames.contains_key(&request.client) {
-                        capture_frames.clear();
-                    }
-                    capture_frames.insert(request.client, frame);
-                    let status = match write_capture(request.fd, pixels, width, height) {
-                        Ok(()) => STATUS_OK,
-                        Err(error) => {
-                            eprintln!("crystal-comp: capture failed: {error}");
-                            STATUS_FAILED
-                        }
-                    };
-                    inner.complete_capture(request.client, request.id, width, height, status);
-                }
+            if inner.has_capture_requests()
+                || capture_held.waiting_for(desktop.frame_count(), &capture_frames)
+            {
+                serve_captures(
+                    &inner,
+                    &desktop,
+                    &mut backend,
+                    &mut capture_frames,
+                    &mut capture_held,
+                );
             }
             if transition.is_fading() && !backend.frame_pending() && backend.output_active() {
                 transition_tick_at = Some(last_presented + frame_interval);

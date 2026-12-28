@@ -47,15 +47,10 @@ pub(super) fn with_a11y_surfaces<R>(
     result
 }
 
-/// Sends `wl_display.error` for an accessibility protocol error, then fails
-/// the connection.
-fn a11y_error(connection: &mut Connection, object: u32, code: u32, message: &str) -> io::Error {
-    let _ = connection.send(
-        1,
-        0,
-        Arguments::new().object(object).uint(code).string(message),
-    );
-    protocol_error(message)
+/// An accessibility protocol error on `object`; the request loop sends it as
+/// `wl_display.error` before closing the connection.
+fn a11y_error(object: u32, code: u32, message: &str) -> io::Error {
+    super::object_error(object, code, message)
 }
 
 /// `crystal_a11y_provider_v1` requests. Everything here is untrusted.
@@ -89,7 +84,6 @@ pub(super) fn dispatch_a11y_provider(
                 a11y::Answer::Expired => return Ok(()),
                 a11y::Answer::Bad => {
                     return Err(a11y_error(
-                        connection,
                         id,
                         PROVIDER_ERROR_BAD_SERIAL,
                         "a11y snapshot for a serial that is not pending",
@@ -114,7 +108,7 @@ pub(super) fn dispatch_a11y_provider(
                 hub.deliver_snapshot(&pending, rebuilt, surfaces);
             });
             if let Some((code, text)) = error {
-                return Err(a11y_error(connection, id, code, text));
+                return Err(a11y_error(id, code, text));
             }
         }
         PROVIDER_REQ_CHANGED => {
@@ -126,7 +120,6 @@ pub(super) fn dispatch_a11y_provider(
             *count += 1;
             if *count > a11y::FLOOD_LIMIT {
                 return Err(a11y_error(
-                    connection,
                     id,
                     PROVIDER_ERROR_FLOOD,
                     "a11y changed sent faster than the surface commits",
@@ -168,7 +161,6 @@ pub(super) fn dispatch_a11y_provider(
                 a11y::Answer::Expired => {}
                 a11y::Answer::Bad => {
                     return Err(a11y_error(
-                        connection,
                         id,
                         PROVIDER_ERROR_BAD_SERIAL,
                         "a11y performed for a serial that is not pending",
@@ -183,7 +175,6 @@ pub(super) fn dispatch_a11y_provider(
 
 /// `crystal_a11y_consumer_v1` requests (only on consumer connections).
 pub(super) fn dispatch_a11y_consumer(
-    connection: &mut Connection,
     message: &Message,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
@@ -197,16 +188,10 @@ pub(super) fn dispatch_a11y_consumer(
     if message.opcode == CONSUMER_REQ_HELLO {
         let claimed = reader.uint()?;
         if context.a11y.hello {
-            return Err(a11y_error(
-                connection,
-                id,
-                CONSUMER_ERROR_NO_HELLO,
-                "second a11y hello",
-            ));
+            return Err(a11y_error(id, CONSUMER_ERROR_NO_HELLO, "second a11y hello"));
         }
         if ConsumerKind::from_wire(claimed) != Some(kind) {
             return Err(a11y_error(
-                connection,
                 id,
                 CONSUMER_ERROR_KIND_MISMATCH,
                 "a11y hello names another consumer kind",
@@ -218,7 +203,6 @@ pub(super) fn dispatch_a11y_consumer(
     }
     if !context.a11y.hello {
         return Err(a11y_error(
-            connection,
             id,
             CONSUMER_ERROR_NO_HELLO,
             "a11y request before hello",
@@ -252,7 +236,6 @@ pub(super) fn dispatch_a11y_consumer(
             let value = reader.string()?;
             let Some(action) = crystal_wayland::a11y::Action::from_wire(code) else {
                 return Err(a11y_error(
-                    connection,
                     id,
                     CONSUMER_ERROR_BAD_ACTION,
                     "unknown a11y action",
@@ -262,7 +245,6 @@ pub(super) fn dispatch_a11y_consumer(
                 || (action != crystal_wayland::a11y::Action::SetValue && !value.is_empty())
             {
                 return Err(a11y_error(
-                    connection,
                     id,
                     CONSUMER_ERROR_BAD_VALUE,
                     "invalid a11y action value",

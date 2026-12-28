@@ -1289,13 +1289,41 @@ const MAX_HELD_KEYS: usize = 64;
 /// `BTN_LEFT`, which a finger or pen tip dragging a window releases.
 pub(super) const BTN_LEFT: u32 = 0x110;
 
+/// Where `contact` is down on a surface of `client`, if it is.
+pub(super) fn contact_held_at(hub: &InputHub, contact: Contact, client: u64) -> Option<(f64, f64)> {
+    match contact {
+        Contact::Touch(touch) => hub
+            .touch_points
+            .get(&touch)
+            .filter(|point| point.client == client)
+            .map(|point| point.at),
+        Contact::Tool(tool) => super::tablet::held_at(hub, tool, client),
+    }
+}
+
+/// A window drag or a drag and drop takes `contact`, down at `at`, over:
+/// it moves the pointer from now on ([`contact_drag_input`]), and its
+/// client sees it no more.
+pub(super) fn begin_contact_drag(hub: &mut InputHub, contact: Contact, at: (f64, f64)) {
+    (hub.pointer_x, hub.pointer_y) = at;
+    hub.contact_drag = Some(contact);
+    match contact {
+        Contact::Touch(touch) => {
+            hub.touch_points.remove(&touch);
+        }
+        Contact::Tool(tool) => super::tablet::lift_for_drag(hub, tool),
+    }
+}
+
 /// Input from the finger or pen tip moving or resizing a window for its
-/// client ([`InputHub::contact_drag`]) becomes what a mouse drag sees:
-/// motion moves the pointer, lifting it releases the button. Returns
-/// whether to release the drag first, and what is left to route.
+/// client, or dragging its data ([`InputHub::contact_drag`]), becomes what a
+/// mouse drag sees: motion moves the pointer, lifting it releases the
+/// button. `data_drag` says a drag and drop is running. Returns whether to
+/// release the drag first, and what is left to route.
 pub(super) fn contact_drag_input(
     hub: &mut InputHub,
     event: InputEvent,
+    data_drag: bool,
 ) -> (bool, Option<InputEvent>) {
     use crystal_sys::input::TabletEvent;
     enum Step {
@@ -1333,7 +1361,10 @@ pub(super) fn contact_drag_input(
         ) if tool.id == held => Step::Cancel,
         _ => return (false, Some(event)),
     };
-    let dragging = hub.dragging.is_some() || hub.resizing.is_some() || hub.swap_dragging.is_some();
+    let dragging = data_drag
+        || hub.dragging.is_some()
+        || hub.resizing.is_some()
+        || hub.swap_dragging.is_some();
     match step {
         Step::Move(x, y) if dragging => (false, Some(InputEvent::PointerMotion { x, y })),
         Step::Move(..) => {

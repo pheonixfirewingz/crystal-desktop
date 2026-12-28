@@ -503,8 +503,9 @@ of it lives in the core. The backend never matters.
   pidfd from the socket, reads the pid from `/proc/self/fdinfo`, resolves
   `/proc/<pid>/exe` through `process::launch_origin`, and then checks with
   `pidfd_send_signal(0)` that the pidfd's process still runs, so a reused
-  pid never lends its executable; older kernels fall back to the
-  `SO_PEERCRED` pid. The executable must sit in the compositor's own
+  pid never lends its executable. Older kernels have only the
+  `SO_PEERCRED` pid, which can be reused, so there no peer counts as a
+  Crystal app. The executable must sit in the compositor's own
   directory (`a11y::is_sibling`) and, like the compositor itself, be a
   root-owned install (`a11y::is_crystal_executable`). A compositor that is
   not a root-owned install has no Crystal directory at all
@@ -516,8 +517,8 @@ of it lives in the core. The backend never matters.
   - A process can connect and then `exec` a Crystal binary while a forked
     child keeps the socket: the pidfd then names a process that really runs
     the Crystal binary.
-  - Before Linux 6.5 the pid can be reused after the connecting process
-    exits.
+  - Before Linux 6.5 there is no pidfd to check, so no connection counts
+    as a Crystal app there.
   - Every root-owned file in the install directory counts, including
     helpers.
   - Bind mounts and mount namespaces can show a path other than the one
@@ -848,7 +849,7 @@ named here fail without the fix.
 | L3 | `denied` for hidden windows was an existence oracle | Windows outside the consumer's list answer `unknown` (subscribe: `window_removed`). `denied` remains only for visible windows it cannot act on, or ones that became blocked while it followed them | `a11y::tests::hidden_windows_are_indistinguishable_from_missing_ones`, `agent_policy_matrix` |
 | L4 | One serial counter for all apps leaked agent activity | Per-app serial counters; pending requests keyed by app and serial | `a11y::tests::serials_are_counted_per_app` |
 | L5 | `u32` window ids could be exhausted | 64-bit ids on the wire (`window_lo/hi`) | `a11y::tests::window_ids_go_past_u32`; `inner::a11y_tests::protocol_arguments_match_the_xml` |
-| L6 | `crystal_app` could be spoofed through pid reuse, exec, or bind mounts | Partly fixed. `net::peer_executable` uses `SO_PEERPIDFD` and checks the pidfd is still alive after reading the path, which closes pid reuse on Linux 6.5 and later; with H1, only root-owned installs count. `exec` after connect and older kernels remain, as listed under "Limits of `crystal_app`" | crystal-sys `peer_executable_names_the_connecting_process`, `process_descriptors_stop_naming_exited_processes` |
+| L6 | `crystal_app` could be spoofed through pid reuse, exec, or bind mounts | Partly fixed. `net::peer_executable` uses `SO_PEERPIDFD` and checks the pidfd is still alive after reading the path, which closes pid reuse on Linux 6.5 and later; older kernels get no Crystal apps at all; with H1, only root-owned installs count. `exec` after connect remains, as listed under "Limits of `crystal_app`" | crystal-sys `peer_executable_names_the_connecting_process`, `process_descriptors_stop_naming_exited_processes` |
 | L7 | Settings was readable by the agent by default | `crystal-refract` and `crystal-quartz`, recognised by executable, need an exact `allow_apps` entry; the lock screen and shell surfaces stay denied | `a11y::tests::sensitive_crystal_apps_need_an_explicit_allow` |
 | L8 | Under sustained input the main loop skipped the gate (`has_buffered_work` then `continue`), and the gate did not purge queued snapshots | `set_a11y_gate` now runs before that `continue`; purging as in M2 | The M2 tests. The main-loop ordering has no unit test because the loop needs a real backend |
 | fd 3 | Consumers could leak descriptor 3 and the `CRYSTAL_A11Y_*` variables to their children; `dup2(3, 3)` kept close-on-exec | `crystal_sys::net::take_a11y_consumer` (called first in `main`) hides the variables from every child started through `crystal_sys::process` and takes fd 3 close-on-exec. `spawn_with_fd` clears `FD_CLOEXEC` when source and target are the same | crystal-sys `a11y_consumer_variables_name_descriptor_3_and_a_consumer`, `spawn_with_fd_keeps_a_descriptor_already_at_its_target` |

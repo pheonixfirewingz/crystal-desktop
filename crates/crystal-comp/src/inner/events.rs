@@ -988,8 +988,8 @@ pub(super) fn send_pending_input(
         .filter_map(|(id, object)| matches!(object, Object::Keyboard { .. }).then_some(*id))
         .collect::<Vec<_>>();
     keyboards.sort_unstable();
-    // `zwp_input_timestamps_v1` objects and the pointer or keyboard each
-    // stamps; most clients have none.
+    // `zwp_input_timestamps_v1` objects and the pointer, keyboard, or
+    // touch each stamps; most clients have none.
     let stamps: Vec<(u32, u32)> = if context.timestamp_objects == 0 || events.is_empty() {
         Vec::new()
     } else {
@@ -1088,6 +1088,7 @@ pub(super) fn send_pending_input(
                 let serial = next_serial(context);
                 context.last_contact_serial = Some((serial, Contact::Touch(id)));
                 for touch in touches(objects) {
+                    stamp(connection, &stamps, touch, usec)?;
                     connection.send(
                         touch,
                         0,
@@ -1107,6 +1108,7 @@ pub(super) fn send_pending_input(
                 }
                 let (x, y) = to_buffer_space(context, Some(surface), x, y);
                 for touch in touches(objects) {
+                    stamp(connection, &stamps, touch, usec)?;
                     connection.send(
                         touch,
                         2,
@@ -1125,6 +1127,7 @@ pub(super) fn send_pending_input(
                 context.touch_ids.swap_remove(index);
                 let serial = next_serial(context);
                 for touch in touches(objects) {
+                    stamp(connection, &stamps, touch, usec)?;
                     connection.send(touch, 1, Arguments::new().uint(serial).uint(time).int(id))?;
                 }
             }

@@ -1285,6 +1285,9 @@ fn scan_tabs_notes(
     }
 }
 
+/// The open file chooser's folder or preview reader finished.
+const CHOOSER_SOURCE: u32 = 1;
+
 impl App for Beryl {
     type Msg = Message;
 
@@ -1673,6 +1676,28 @@ impl App for Beryl {
     fn on_clipboard(&mut self, text: String, _: &mut UpdateCx) -> Redraw {
         let result = self.active_field().paste(&text);
         self.edited(result)
+    }
+
+    fn sources(&self) -> crystal_ui::SourceSet<'_> {
+        match &self.overlay {
+            Some(Overlay::Open(chooser)) => chooser
+                .source()
+                .map_or_else(crystal_ui::SourceSet::new, |fd| {
+                    crystal_ui::SourceSet::single(crystal_ui::Source::new(CHOOSER_SOURCE, fd))
+                }),
+            _ => crystal_ui::SourceSet::new(),
+        }
+    }
+
+    fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+        let Some(Overlay::Open(chooser)) = &mut self.overlay else {
+            return Redraw::None;
+        };
+        if id != CHOOSER_SOURCE {
+            return Redraw::None;
+        }
+        let event = chooser.poll();
+        self.handle_chooser_event(event, cx)
     }
 
     fn next_deadline(&self) -> Option<Instant> {
