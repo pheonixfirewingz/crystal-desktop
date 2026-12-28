@@ -1936,7 +1936,14 @@ impl DesktopState {
                 if layer.opaque_content() && full_buffer {
                     offer(Some(band(bounds, radius)));
                 }
-                if blur && !has_non_wallpaper_underneath(&self.layers, index, bounds) {
+                if blur
+                    && !has_non_wallpaper_underneath(
+                        &self.layers,
+                        index,
+                        bounds,
+                        self.output_scale_120,
+                    )
+                {
                     let mut solid = Vec::new();
                     for region in layer.glass_regions.iter() {
                         let global = Rect {
@@ -2004,7 +2011,14 @@ impl DesktopState {
                         self.output_scale_120,
                     )
                     .titlebar;
-                    if !cache_valid || has_non_wallpaper_underneath(&self.layers, idx, titlebar) {
+                    if !cache_valid
+                        || has_non_wallpaper_underneath(
+                            &self.layers,
+                            idx,
+                            titlebar,
+                            self.output_scale_120,
+                        )
+                    {
                         regions.push(titlebar);
                     }
                 }
@@ -2013,7 +2027,13 @@ impl DesktopState {
                 LayerKind::Panel | LayerKind::Overlay | LayerKind::Notification
             ) && layer.argb
                 && layer.glass_regions.is_empty()
-                && (!cache_valid || has_non_wallpaper_underneath(&self.layers, idx, bounds))
+                && (!cache_valid
+                    || has_non_wallpaper_underneath(
+                        &self.layers,
+                        idx,
+                        bounds,
+                        self.output_scale_120,
+                    ))
             {
                 regions.push(bounds);
             }
@@ -2025,7 +2045,13 @@ impl DesktopState {
                     height: region.rect.height,
                 };
                 if let Some(clipped) = global.intersect(bounds)
-                    && (!cache_valid || has_non_wallpaper_underneath(&self.layers, idx, clipped))
+                    && (!cache_valid
+                        || has_non_wallpaper_underneath(
+                            &self.layers,
+                            idx,
+                            clipped,
+                            self.output_scale_120,
+                        ))
                 {
                     regions.push(clipped);
                 }
@@ -2033,7 +2059,14 @@ impl DesktopState {
         }
         if let Some((_, ref text)) = self.osd_pill {
             let pill = self.osd_pill_rect(text);
-            if !cache_valid || has_non_wallpaper_underneath(&self.layers, self.layers.len(), pill) {
+            if !cache_valid
+                || has_non_wallpaper_underneath(
+                    &self.layers,
+                    self.layers.len(),
+                    pill,
+                    self.output_scale_120,
+                )
+            {
                 regions.push(pill);
             }
         }
@@ -2119,10 +2152,14 @@ impl DesktopState {
                     width: available as u32,
                     height: decoration.titlebar.height,
                 };
-                let visible: Vec<Rect> = uncovered(&self.layers[idx + 1..], decoration.titlebar)
-                    .into_iter()
-                    .filter_map(|piece| piece.intersect(column))
-                    .collect();
+                let visible: Vec<Rect> = uncovered(
+                    &self.layers[idx + 1..],
+                    decoration.titlebar,
+                    self.output_scale_120,
+                )
+                .into_iter()
+                .filter_map(|piece| piece.intersect(column))
+                .collect();
                 if visible.is_empty() {
                     return None;
                 }
@@ -2271,8 +2308,12 @@ impl DesktopState {
                     );
                 }
                 if metadata.has_chrome() {
-                    let titlebar_under =
-                        has_non_wallpaper_underneath(&self.layers, idx, decoration.titlebar);
+                    let titlebar_under = has_non_wallpaper_underneath(
+                        &self.layers,
+                        idx,
+                        decoration.titlebar,
+                        self.output_scale_120,
+                    );
                     draw_window_chrome(
                         painter,
                         cover,
@@ -2331,8 +2372,12 @@ impl DesktopState {
                                 },
                             );
                             let mask = Mask::Corners(radii);
-                            if !has_non_wallpaper_underneath(&self.layers, idx, target)
-                                && self.glass_cache.is_valid()
+                            if !has_non_wallpaper_underneath(
+                                &self.layers,
+                                idx,
+                                target,
+                                self.output_scale_120,
+                            ) && self.glass_cache.is_valid()
                             {
                                 if cached.iter().any(|outer| contains(*outer, target)) {
                                     continue;
@@ -2424,8 +2469,12 @@ impl DesktopState {
                         };
                         if let Some(target) = global.intersect(rect) {
                             let mask = Mask::Corners(CornerRadii::uniform(region.radius as f32));
-                            if !has_non_wallpaper_underneath(&self.layers, idx, target)
-                                && self.glass_cache.is_valid()
+                            if !has_non_wallpaper_underneath(
+                                &self.layers,
+                                idx,
+                                target,
+                                self.output_scale_120,
+                            ) && self.glass_cache.is_valid()
                             {
                                 painter.glass_from_cache(target, mask, &mut self.glass_cache);
                             } else {
@@ -2444,7 +2493,7 @@ impl DesktopState {
                 ) && layer.argb
                 {
                     let mask = Mask::Surface(layer);
-                    if !has_non_wallpaper_underneath(&self.layers, idx, rect)
+                    if !has_non_wallpaper_underneath(&self.layers, idx, rect, self.output_scale_120)
                         && self.glass_cache.is_valid()
                     {
                         painter.glass_from_cache(rect, mask, &mut self.glass_cache);
@@ -2522,8 +2571,12 @@ impl DesktopState {
                 let radii = CornerRadii::uniform(Theme::POPOVER_RADIUS as f32);
                 if blur {
                     let mask = Mask::Corners(radii);
-                    if !has_non_wallpaper_underneath(&self.layers, self.layers.len(), pill)
-                        && self.glass_cache.is_valid()
+                    if !has_non_wallpaper_underneath(
+                        &self.layers,
+                        self.layers.len(),
+                        pill,
+                        self.output_scale_120,
+                    ) && self.glass_cache.is_valid()
                     {
                         painter.glass_from_cache(pill, mask, &mut self.glass_cache);
                     } else {
@@ -3239,16 +3292,23 @@ fn osd_pill_damage(pill: Rect) -> Rect {
 /// popup lies underneath. The wallpaper and the desktop-icon layer (icons
 /// and labels drawn straight on the wallpaper) use the cached wallpaper
 /// blur: per the spec, live blur is only for windows underneath.
-fn has_non_wallpaper_underneath(layers: &[SurfaceLayer], layer_idx: usize, region: Rect) -> bool {
+fn has_non_wallpaper_underneath(
+    layers: &[SurfaceLayer],
+    layer_idx: usize,
+    region: Rect,
+    scale_120: u32,
+) -> bool {
     layers[..layer_idx].iter().any(|under| {
         !matches!(under.kind, LayerKind::Wallpaper | LayerKind::Desktop)
-            && layer_damage(under).intersect(region).is_some()
+            && layer_damage_scaled(under, scale_120)
+                .intersect(region)
+                .is_some()
     })
 }
 
 /// The parts of `region` that none of `above` covers. A window with
 /// server chrome covers its whole frame; any other layer its buffer.
-fn uncovered(above: &[SurfaceLayer], region: Rect) -> Vec<Rect> {
+fn uncovered(above: &[SurfaceLayer], region: Rect, scale_120: u32) -> Vec<Rect> {
     let mut visible = vec![region];
     for layer in above {
         if matches!(layer.kind, LayerKind::Wallpaper | LayerKind::Desktop) {
@@ -3256,13 +3316,14 @@ fn uncovered(above: &[SurfaceLayer], region: Rect) -> Vec<Rect> {
         }
         let cover = match &layer.decoration {
             Some(metadata) if layer.kind == LayerKind::Application && metadata.has_chrome() => {
-                DecorationLayout::for_window(
+                DecorationLayout::for_window_scaled(
                     layer_rect(layer),
                     WindowState {
                         maximized: metadata.maximized,
                         tiled: metadata.tiled,
                         ..WindowState::FLOATING
                     },
+                    scale_120,
                 )
                 .frame
             }
@@ -6139,18 +6200,18 @@ mod tests {
             width: 200,
             height: 30,
         };
-        assert_eq!(uncovered(&[], titlebar), vec![titlebar]);
+        assert_eq!(uncovered(&[], titlebar, 120), vec![titlebar]);
         assert!(
-            uncovered(&[window(-10, -10)], titlebar)
+            uncovered(&[window(-10, -10)], titlebar, 120)
                 .iter()
                 .all(|piece| piece.x >= 90)
         );
         let mut wallpaper = window(0, 0);
         wallpaper.kind = LayerKind::Wallpaper;
-        assert_eq!(uncovered(&[wallpaper], titlebar), vec![titlebar]);
+        assert_eq!(uncovered(&[wallpaper], titlebar, 120), vec![titlebar]);
         let mut wide = window(-10, -10);
         wide.width = 300;
-        assert!(uncovered(&[wide], titlebar).is_empty());
+        assert!(uncovered(&[wide], titlebar, 120).is_empty());
     }
 
     #[test]

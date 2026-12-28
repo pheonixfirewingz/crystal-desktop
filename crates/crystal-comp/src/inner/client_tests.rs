@@ -2277,7 +2277,8 @@ fn per_surface_objects_die_with_their_surface() {
     client
         .send(70, 2, Arguments::new().int(10).int(10))
         .unwrap();
-    client.send(1, 0, Arguments::new().new_id(93)).unwrap();
+    // The server may already have closed the connection over it.
+    let _ = client.send(1, 0, Arguments::new().new_id(93));
     while let Ok(event) = client.receive() {
         assert_ne!(event.sender_id, 93, "the inert viewport was used");
     }

@@ -51,6 +51,10 @@ pub struct NestedBackend {
     keyboard: Option<u32>,
     host_keymap: Option<Keymap>,
     frame_callback: Option<u32>,
+    /// Damage of a frame drawn while the host held every buffer. It is
+    /// sent when the host releases one (read in the poll set);
+    /// `frame_pending` holds rendering until then.
+    held_damage: Option<Vec<Rect>>,
     fullscreen: bool,
     inhibit_manager: bool,
     inhibitor: Option<u32>,
@@ -264,6 +268,7 @@ impl NestedBackend {
             keyboard: None,
             host_keymap: None,
             frame_callback: None,
+            held_damage: None,
             fullscreen: false,
             inhibit_manager: has_inhibit,
             inhibitor: None,
@@ -456,6 +461,9 @@ impl NestedBackend {
             (id, 0) => {
                 if let Some(buffer) = self.buffers.iter_mut().find(|b| b.id == id) {
                     buffer.busy = false;
+                    if let Some(held) = self.held_damage.take() {
+                        self.present(&held, Duration::ZERO)?;
+                    }
                 }
             }
             _ => {}
@@ -640,16 +648,25 @@ impl Backend for NestedBackend {
         {
             self.allocate_buffers()?;
         }
-        let index = loop {
-            if let Some(index) = self
-                .buffers
-                .iter()
-                .position(|b| !b.busy && b.width == self.width && b.height == self.height)
-            {
-                break index;
+        // Never wait for the host here: a host that keeps both buffers
+        // would stall the compositor outside its poll set.
+        let Some(index) = self
+            .buffers
+            .iter()
+            .position(|b| !b.busy && b.width == self.width && b.height == self.height)
+        else {
+            let held = self.held_damage.get_or_insert_with(Vec::new);
+            held.extend_from_slice(damage);
+            if held.len() > 16 {
+                held.clear();
+                held.push(Rect {
+                    x: 0,
+                    y: 0,
+                    width: self.width,
+                    height: self.height,
+                });
             }
-            let message = self.connection.receive()?;
-            self.handle_message(message)?;
+            return Ok(());
         };
         self.frame_number = self.frame_number.saturating_add(1);
         let previous_frame = self.buffers[index].last_presented;
@@ -717,7 +734,7 @@ impl Backend for NestedBackend {
         !self.events.is_empty() || self.connection.has_buffered_message()
     }
     fn frame_pending(&self) -> bool {
-        self.frame_callback.is_some()
+        self.frame_callback.is_some() || self.held_damage.is_some()
     }
     fn take_keymap(&mut self) -> Option<Keymap> {
         self.host_keymap.take()
