@@ -350,7 +350,10 @@ impl<'a, M, Msg: Clone> FindView<'a, M, Msg> {
         ));
 
         let row = |children| {
-            Node::row(Row::new(children).with_gap(GAP).with_align(Align::Center))
+            Row::new(children)
+                .with_gap(GAP)
+                .with_align(Align::Center)
+                .node()
                 .fill_width()
                 .height_px(ROW_HEIGHT)
         };
@@ -371,7 +374,7 @@ impl<'a, M, Msg: Clone> FindView<'a, M, Msg> {
             ]));
         }
 
-        let panel = PanelBox::new(Node::column(Column::new(rows).with_gap(GAP)).fill_width())
+        let panel = PanelBox::new(Column::new(rows).with_gap(GAP).node().fill_width())
             .with_padding(Insets::xy(10.0, PADDING_Y));
         let panel = if self.inline {
             panel.with_background(ColorToken::Hover)

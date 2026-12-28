@@ -525,7 +525,7 @@ impl ContextMenu {
                     .rows(level)
                     .map(|(i, item)| menu_row(state, level, i, item, false, send)),
             );
-            let mut body = Node::column(Column::new(content)).fill_width();
+            let mut body = Node::column(content).fill_width();
             if height < natural_height {
                 body = Node::scroll(Scroll::vertical(body).with_reveal(state.reveal(level, false)))
                     .fill_width();
@@ -557,7 +557,7 @@ impl ContextMenu {
             }
         }
         // Stable, zero-size slots keep hover changes from invalidating the viewport.
-        let empty = || placed(Node::column(Column::new(Vec::new())), 0.0, 0.0);
+        let empty = || placed(Node::column(Vec::new()), 0.0, 0.0);
         for level in state.path.len() + 1..MAX_LEVELS {
             layers.push(empty().key(format!("context-{level}").as_str()));
         }
@@ -590,14 +590,13 @@ impl ActionSheet {
             };
             content.push(
                 control(
-                    Node::row(
-                        Row::new(vec![
-                            glyph(IconName::ChevronLeft, 14.0, ColorToken::Accent),
-                            text(label, 16.0, ColorToken::Accent),
-                        ])
-                        .with_gap(10.0)
-                        .with_align(Align::Center),
-                    ),
+                    Row::new(vec![
+                        glyph(IconName::ChevronLeft, 14.0, ColorToken::Accent),
+                        text(label, 16.0, ColorToken::Accent),
+                    ])
+                    .with_gap(10.0)
+                    .with_align(Align::Center)
+                    .node(),
                     SHEET_ROW,
                     0.0,
                     Insets::xy(18.0, 0.0),
@@ -622,11 +621,12 @@ impl ActionSheet {
                 + 20.0
                 + 8.0 * buttons.len().saturating_sub(1) as f32
                 + 1.0;
-            content.push(Node::column(
+            content.push(
                 Column::new(buttons)
                     .with_gap(8.0)
-                    .with_padding(Insets::xy(12.0, 10.0)),
-            ));
+                    .with_padding(Insets::xy(12.0, 10.0))
+                    .node(),
+            );
             content.push(Node::divider(Divider::horizontal()));
         }
         let mut group_start = true;
@@ -664,7 +664,7 @@ impl ActionSheet {
         };
         let card = glass(
             Node::scroll(
-                Scroll::vertical(Node::column(Column::new(content)).fill_width())
+                Scroll::vertical(Node::column(content).fill_width())
                     .with_reveal(state.reveal(level, true)),
             )
             .fill_width(),
@@ -744,11 +744,9 @@ fn row_height<Msg>(item: &MenuItem<Msg>, compact: bool) -> f32 {
 }
 
 fn group_band<M>() -> Node<M> {
-    Node::panel_box(
-        PanelBox::new(Node::column(Column::new(Vec::new()))).with_background(ColorToken::Hover),
-    )
-    .height_px(6.0)
-    .fill_width()
+    Node::panel_box(PanelBox::new(Node::column(Vec::new())).with_background(ColorToken::Hover))
+        .height_px(6.0)
+        .fill_width()
 }
 
 fn action_color<Msg>(action: &MenuAction<Msg>) -> ColorToken {
@@ -788,12 +786,13 @@ fn strip_rows<Msg: Clone, M: Clone>(
                     let mut button = if compact {
                         let children = vec![icon, text(&action.label, 12.0, color)];
                         Node::panel_box(
-                            PanelBox::new(Node::column(
+                            PanelBox::new(
                                 Column::new(children)
                                     .with_align(Align::Center)
                                     .with_justify(Justify::Center)
-                                    .with_gap(6.0),
-                            ))
+                                    .with_gap(6.0)
+                                    .node(),
+                            )
                             .with_radii(Radii::uniform(12.0))
                             .with_border(ColorToken::Edge)
                             .with_background(ColorToken::WindowPanel),
@@ -827,16 +826,15 @@ fn strip_rows<Msg: Clone, M: Clone>(
                     if compact { button.grow(1.0) } else { button }
                 })
                 .collect();
-            Node::row(
-                Row::new(buttons)
-                    .with_gap(if compact { 8.0 } else { 2.0 })
-                    .with_justify(if compact {
-                        Justify::Start
-                    } else {
-                        Justify::SpaceBetween
-                    }),
-            )
-            .fill_width()
+            Row::new(buttons)
+                .with_gap(if compact { 8.0 } else { 2.0 })
+                .with_justify(if compact {
+                    Justify::Start
+                } else {
+                    Justify::SpaceBetween
+                })
+                .node()
+                .fill_width()
         })
         .collect()
 }
@@ -901,7 +899,7 @@ fn menu_row<Msg: Clone, M: Clone>(
     let mut children = Vec::new();
     if !compact {
         children.push(icon.map_or_else(
-            || Node::column(Column::new(Vec::new())).width_px(16.0),
+            || Node::column(Vec::new()).width_px(16.0),
             |name| glyph(name, 16.0, color),
         ));
     }
@@ -919,9 +917,12 @@ fn menu_row<Msg: Clone, M: Clone>(
     } else if let Some(shortcut) = shortcut {
         children.push(text(shortcut, SHORTCUT_SIZE, hint_color));
     }
-    let mut panel = PanelBox::new(Node::row(
-        Row::new(children).with_gap(10.0).with_align(Align::Center),
-    ))
+    let mut panel = PanelBox::new(
+        Row::new(children)
+            .with_gap(10.0)
+            .with_align(Align::Center)
+            .node(),
+    )
     .with_padding(Insets::xy(if compact { 18.0 } else { 10.0 }, 0.0))
     .with_radii(Radii::uniform(if compact { 0.0 } else { 8.0 }));
     if !disabled {
@@ -955,7 +956,7 @@ fn focus_box<M>(node: Node<M>, radius: f32, focused: bool) -> Node<M> {
             vec![
                 node,
                 Node::panel_box(
-                    PanelBox::new(Node::column(Column::new(Vec::new())))
+                    PanelBox::new(Node::column(Vec::new()))
                         .with_radii(Radii::uniform(radius))
                         .with_border(ColorToken::Accent),
                 ),
@@ -1000,8 +1001,12 @@ pub(super) fn header<M>(title: &str, subtitle: Option<&str>, icon: Option<IconNa
                 .with_color(ColorToken::Accent),
         ));
     }
-    children.push(Node::column(Column::new(labels)).grow(1.0));
-    Node::row(Row::new(children).with_gap(12.0).with_align(Align::Center)).fill_width()
+    children.push(Node::column(labels).grow(1.0));
+    Row::new(children)
+        .with_gap(12.0)
+        .with_align(Align::Center)
+        .node()
+        .fill_width()
 }
 
 pub(super) fn control<M>(

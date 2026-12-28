@@ -8,7 +8,6 @@ use crystal_sys::poll::{PollFd, Waker};
 use crystal_ui::a11y::{Role, Semantics, StateFlags};
 use crystal_ui::client::{SurfaceSpec, protocol};
 use crystal_ui::geom::{Point, Scale};
-use crystal_ui::layout::Column;
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::{Button, Label, TextField};
 use crystal_ui::{App, Redraw, RunOptions, RunStats, Source, SourceSet, UpdateCx, ViewCx};
@@ -43,7 +42,7 @@ impl App for TestApp {
 
     fn view(&self, _cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
         let field = |_: Point| Msg::Field;
-        Node::column(Column::new(vec![
+        Node::column(vec![
             Node::label(Label::new(format!(
                 "Clicked {}",
                 self.clicks.load(Ordering::Relaxed)
@@ -54,7 +53,7 @@ impl App for TestApp {
                 .key("password")
                 .semantics(Semantics::new().with_label("Password")),
             Node::button(Button::new("Off").disabled(true).on_click(Msg::Clicked)).key("off"),
-        ]))
+        ])
     }
 
     fn update(&mut self, msg: Msg, _cx: &mut UpdateCx) -> Redraw {

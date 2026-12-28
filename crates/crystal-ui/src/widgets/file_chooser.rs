@@ -705,14 +705,15 @@ impl FileChooser {
                     ColorToken::Text
                 };
                 Node::panel_box(
-                    PanelBox::new(Node::row(
+                    PanelBox::new(
                         Row::new(vec![
                             Node::icon(Icon::sized(*glyph, 14.0, color)),
                             Node::label(Label::new(name).with_color(color).ellipsis(true)),
                         ])
                         .with_gap(8.0)
-                        .with_align(Align::Center),
-                    ))
+                        .with_align(Align::Center)
+                        .node(),
+                    )
                     .with_padding(Insets::xy(8.0, 0.0))
                     .with_radii(Radii::uniform(8.0))
                     .pressable(if selected {
@@ -727,17 +728,18 @@ impl FileChooser {
             .map(|row| if compact { row } else { row.fill_width() })
             .collect::<Vec<_>>();
         if compact {
-            Node::scroll(Scroll::horizontal(Node::row(
-                Row::new(rows).with_gap(4.0).with_align(Align::Center),
-            )))
+            Node::scroll(Scroll::horizontal(
+                Row::new(rows)
+                    .with_gap(4.0)
+                    .with_align(Align::Center)
+                    .node(),
+            ))
             .fill_width()
             .height_px(36.0)
         } else {
-            Node::scroll(Scroll::vertical(Node::column(
-                Column::new(rows).with_gap(2.0),
-            )))
-            .width_px(150.0)
-            .fill_height()
+            Node::scroll(Scroll::vertical(Column::new(rows).with_gap(2.0).node()))
+                .width_px(150.0)
+                .fill_height()
         }
     }
 
@@ -761,7 +763,7 @@ impl FileChooser {
             format_bytes(entry.size)
         };
         let mut node = Node::panel_box(
-            PanelBox::new(Node::row(
+            PanelBox::new(
                 Row::new(vec![
                     Node::icon(Icon::sized(glyph, 16.0, color)),
                     Node::label(Label::new(&entry.name).ellipsis(true)).grow(1.0),
@@ -772,8 +774,9 @@ impl FileChooser {
                     ),
                 ])
                 .with_gap(10.0)
-                .with_align(Align::Center),
-            ))
+                .with_align(Align::Center)
+                .node(),
+            )
             .with_padding(Insets::xy(10.0, 0.0))
             .with_radii(Radii::uniform(8.0))
             .pressable(PressStyle::Selection)
@@ -786,9 +789,7 @@ impl FileChooser {
         if !entry.directory {
             node = node.on_double_click(M::from(FileChooserMsg::Activate(index)));
         }
-        Node::column(Column::new(vec![node]))
-            .fill_width()
-            .height_px(ROW_HEIGHT)
+        Node::column(vec![node]).fill_width().height_px(ROW_HEIGHT)
     }
 
     /// The clamped scroll offset and the range of rows built for a list
@@ -815,28 +816,26 @@ impl FileChooser {
             } else {
                 "No folders or matching files"
             };
-            return Node::column(
-                Column::new(vec![empty_state(IconName::Folder, text)])
-                    .with_align(Align::Center)
-                    .with_justify(Justify::Center),
-            )
-            .key("chooser-empty")
-            .fill_width()
-            .fill_height();
+            return Column::new(vec![empty_state(IconName::Folder, text)])
+                .with_align(Align::Center)
+                .with_justify(Justify::Center)
+                .node()
+                .key("chooser-empty")
+                .fill_width()
+                .fill_height();
         }
         // Only the visible rows are built, as in Lattice.
         let count = self.entries.len();
         let (offset, first, last) = self.rows(height);
         let rows = (first..last).map(|i| self.row(i)).collect();
-        let space =
-            |rows: usize| Node::column(Column::new(vec![])).height_px(rows as f32 * ROW_HEIGHT);
+        let space = |rows: usize| Node::column(vec![]).height_px(rows as f32 * ROW_HEIGHT);
         Node::scroll(
             Scroll::vertical(
-                Node::column(Column::new(vec![
+                Node::column(vec![
                     space(first),
-                    Node::column(Column::new(rows)).fill_width(),
+                    Node::column(rows).fill_width(),
                     space(count - last),
-                ]))
+                ])
                 .fill_width(),
             )
             .with_offset(offset),
@@ -899,7 +898,10 @@ impl FileChooser {
                 .wrap(Some(3)),
             )),
         }
-        Node::column(Column::new(children).with_gap(8.0)).width_px(PREVIEW_WIDTH)
+        Column::new(children)
+            .with_gap(8.0)
+            .node()
+            .width_px(PREVIEW_WIDTH)
     }
 
     fn footer<M: Clone + From<FileChooserMsg>>(&self, compact: bool) -> Node<M> {
@@ -919,20 +921,19 @@ impl FileChooser {
             Label::new(self.filter.name).secondary()
         };
         let ready = self.accept_ready();
-        Node::row(
-            Row::new(vec![
-                Node::label(status.ellipsis(true).with_style(TextStyle::caption())).grow(1.0),
-                Node::button(Button::new("Cancel").on_click(M::from(FileChooserMsg::Cancel))),
-                Node::button(
-                    Button::new(self.accept.as_str())
-                        .primary()
-                        .disabled(!ready)
-                        .on_click(M::from(FileChooserMsg::Confirm)),
-                ),
-            ])
-            .with_gap(8.0)
-            .with_align(Align::Center),
-        )
+        Row::new(vec![
+            Node::label(status.ellipsis(true).with_style(TextStyle::caption())).grow(1.0),
+            Node::button(Button::new("Cancel").on_click(M::from(FileChooserMsg::Cancel))),
+            Node::button(
+                Button::new(self.accept.as_str())
+                    .primary()
+                    .disabled(!ready)
+                    .on_click(M::from(FileChooserMsg::Confirm)),
+            ),
+        ])
+        .with_gap(8.0)
+        .with_align(Align::Center)
+        .node()
         .fill_width()
         .height_px(36.0)
     }
@@ -960,13 +961,12 @@ impl FileChooser {
         let compact = breakpoint == Breakpoint::Compact;
         let close = Node::icon_button(IconButton::new(IconName::Xmark, "Cancel").with_size(28.0))
             .on_click(M::from(FileChooserMsg::Cancel));
-        let title = Node::row(
-            Row::new(vec![
-                header(&self.title, None, Some(IconName::Folder)).grow(1.0),
-                close,
-            ])
-            .with_align(Align::Center),
-        )
+        let title = Row::new(vec![
+            header(&self.title, None, Some(IconName::Folder)).grow(1.0),
+            close,
+        ])
+        .with_align(Align::Center)
+        .node()
         .fill_width()
         .height_px(36.0);
         let up = Node::icon_button(
@@ -977,13 +977,12 @@ impl FileChooser {
         .on_click(M::from(FileChooserMsg::Go(
             self.dir.parent().unwrap_or(&self.dir).to_path_buf(),
         )));
-        let toolbar = Node::row(
-            Row::new(vec![up, self.crumbs::<M>(compact).grow(1.0)])
-                .with_gap(8.0)
-                .with_align(Align::Center),
-        )
-        .fill_width()
-        .height_px(32.0);
+        let toolbar = Row::new(vec![up, self.crumbs::<M>(compact).grow(1.0)])
+            .with_gap(8.0)
+            .with_align(Align::Center)
+            .node()
+            .fill_width()
+            .height_px(32.0);
         let (width, height, padding, gap) = if compact {
             (viewport.width, viewport.height, 12.0, 10.0)
         } else {
@@ -1014,23 +1013,21 @@ impl FileChooser {
             children.push(self.places::<M>(true));
             list
         } else {
-            Node::row(
-                Row::new(vec![self.places::<M>(false), list, self.preview_pane()])
-                    .with_gap(12.0)
-                    .with_align(Align::Stretch),
-            )
+            Row::new(vec![self.places::<M>(false), list, self.preview_pane()])
+                .with_gap(12.0)
+                .with_align(Align::Stretch)
+                .node()
         };
         children.push(body.fill_width().height_px(body_height));
         if let Some(name) = name {
             children.push(
-                Node::row(
-                    Row::new(vec![
-                        Node::label(Label::new("Name").secondary().with_style(TextStyle::body())),
-                        name.grow(1.0),
-                    ])
-                    .with_gap(10.0)
-                    .with_align(Align::Center),
-                )
+                Row::new(vec![
+                    Node::label(Label::new("Name").secondary().with_style(TextStyle::body())),
+                    name.grow(1.0),
+                ])
+                .with_gap(10.0)
+                .with_align(Align::Center)
+                .node()
                 .fill_width()
                 .height_px(36.0),
             );
@@ -1038,7 +1035,7 @@ impl FileChooser {
         children.push(self.footer(compact));
         let radius = if compact { 0.0 } else { 18.0 };
         let card = Node::panel_box(
-            PanelBox::new(Node::column(Column::new(children).with_gap(gap)))
+            PanelBox::new(Column::new(children).with_gap(gap).node())
                 .with_glass(WidgetGlass::Glass { floating: !compact })
                 .with_radii(Radii::uniform(radius))
                 .with_padding(Insets::all(padding)),

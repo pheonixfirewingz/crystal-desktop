@@ -223,11 +223,7 @@ impl<Msg: Clone> Tabs<Msg> {
                     row_children.push(close_btn);
                 } else {
                     // Reserve close-button width so hovering never resizes pills.
-                    row_children.push(
-                        Node::row(Row::new(Vec::new()))
-                            .width_px(close_sz)
-                            .height_px(close_sz),
-                    );
+                    row_children.push(Node::row(Vec::new()).width_px(close_sz).height_px(close_sz));
                 }
             }
 
@@ -238,11 +234,12 @@ impl<Msg: Clone> Tabs<Msg> {
                 12.0,
             );
             let is_drop_target = self.drop_target == Some(idx);
-            let panel = PanelBox::new(Node::row(
+            let panel = PanelBox::new(
                 Row::new(row_children)
                     .with_gap(6.0)
-                    .with_align(Align::Center),
-            ))
+                    .with_align(Align::Center)
+                    .node(),
+            )
             .pressable(if attached {
                 PressStyle::Hover
             } else {
@@ -309,12 +306,11 @@ impl<Msg: Clone> Tabs<Msg> {
             pills.push(add_pill);
         }
 
-        let row = Node::row(
-            Row::new(pills)
-                .with_gap(6.0)
-                .with_padding(pad)
-                .with_align(if attached { Align::End } else { Align::Center }),
-        );
+        let row = Row::new(pills)
+            .with_gap(6.0)
+            .with_padding(pad)
+            .with_align(if attached { Align::End } else { Align::Center })
+            .node();
         Some(
             Node::scroll(Scroll::horizontal(row))
                 .fill_width()

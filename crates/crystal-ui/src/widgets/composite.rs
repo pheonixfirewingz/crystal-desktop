@@ -33,19 +33,18 @@ pub fn popover<Msg>(child: Node<Msg>, padding: f32) -> Node<Msg> {
 /// screen (never under 260px), and centred in a `viewport`-sized node.
 pub fn dialog_card<Msg>(rows: Vec<Node<Msg>>, gap: f32, width: f32, viewport: Size) -> Node<Msg> {
     let card = Node::panel_box(
-        PanelBox::new(Node::column(Column::new(rows).with_gap(gap)).fill_width())
+        PanelBox::new(Column::new(rows).with_gap(gap).node().fill_width())
             .with_glass(WidgetGlass::Glass { floating: true })
             .with_radii(Radii::uniform(16.0))
             .with_padding(Insets::all(20.0)),
     )
     .width_px(width.min((viewport.width - 32.0).max(260.0)));
-    Node::column(
-        Column::new(vec![card])
-            .with_align(Align::Center)
-            .with_justify(Justify::Center),
-    )
-    .width_px(viewport.width)
-    .height_px(viewport.height)
+    Column::new(vec![card])
+        .with_align(Align::Center)
+        .with_justify(Justify::Center)
+        .node()
+        .width_px(viewport.width)
+        .height_px(viewport.height)
 }
 
 /// A 6px progress bar `width` wide: an `accent` fill for `fraction`
@@ -56,7 +55,7 @@ pub fn progress_bar<Msg>(fraction: f32, width: f32) -> Node<Msg> {
     Node::panel_box(
         PanelBox::new(
             Node::panel_box(
-                PanelBox::new(Node::column(Column::new(vec![])))
+                PanelBox::new(Node::column(vec![]))
                     .with_background(ColorToken::Accent)
                     .with_radii(Radii::uniform(3.0)),
             )
@@ -100,7 +99,7 @@ pub fn toggle_tile<Msg>(icon: IconName, label: &str, state: &str, on: bool, msg:
     )
     .width_px(30.0)
     .height_px(30.0);
-    let text = Node::column(Column::new(vec![
+    let text = Node::column(vec![
         Node::label(
             Label::new(label).with_style(TextStyle::small().with_weight(FontWeight::Semibold)),
         ),
@@ -109,14 +108,15 @@ pub fn toggle_tile<Msg>(icon: IconName, label: &str, state: &str, on: bool, msg:
                 .with_style(TextStyle::caption().with_ellipsis(true))
                 .secondary(),
         ),
-    ]))
+    ])
     .grow(1.0);
     Node::panel_box(
-        PanelBox::new(Node::row(
+        PanelBox::new(
             Row::new(vec![chip, text])
                 .with_gap(10.0)
-                .with_align(Align::Center),
-        ))
+                .with_align(Align::Center)
+                .node(),
+        )
         .pressable(PressStyle::Field)
         .with_radii(Radii::uniform(14.0))
         .with_padding(Insets::xy(12.0, 10.0)),
@@ -154,7 +154,7 @@ pub fn media_card<Msg>(controls: MediaControls<Msg>) -> Node<Msg> {
     )
     .width_px(30.0)
     .height_px(30.0);
-    let text = Node::column(Column::new(vec![
+    let text = Node::column(vec![
         Node::label(
             Label::new(controls.line).with_style(
                 TextStyle::small()
@@ -167,7 +167,7 @@ pub fn media_card<Msg>(controls: MediaControls<Msg>) -> Node<Msg> {
                 .with_style(TextStyle::caption().with_ellipsis(true))
                 .secondary(),
         ),
-    ]))
+    ])
     .grow(1.0);
     let button = |icon: IconName, label: &str, msg: Option<Msg>| {
         let disabled = msg.is_none();
@@ -185,7 +185,7 @@ pub fn media_card<Msg>(controls: MediaControls<Msg>) -> Node<Msg> {
         (IconName::Play, "Play")
     };
     Node::panel_box(
-        PanelBox::new(Node::row(
+        PanelBox::new(
             Row::new(vec![
                 chip,
                 text,
@@ -194,8 +194,9 @@ pub fn media_card<Msg>(controls: MediaControls<Msg>) -> Node<Msg> {
                 button(IconName::ForwardStep, "Next track", controls.next),
             ])
             .with_gap(6.0)
-            .with_align(Align::Center),
-        ))
+            .with_align(Align::Center)
+            .node(),
+        )
         .with_background(ColorToken::GlassHi)
         .with_border(ColorToken::Edge)
         .with_radii(Radii::uniform(14.0))
@@ -223,36 +224,34 @@ pub fn month_grid<Msg: Clone>(
     previous: Msg,
     next: Msg,
 ) -> Node<Msg> {
-    let head = Node::row(
-        Row::new(vec![
-            Node::icon_button(
-                crate::widgets::IconButton::new(IconName::ChevronLeft, "Previous month")
-                    .with_icon_size(12.0)
-                    .on_click(previous),
-            ),
-            Node::label(
-                Label::new(title)
-                    .with_style(TextStyle::label().with_align(crate::text::TextAlign::Center))
-                    .align(crate::text::TextAlign::Center),
-            )
-            .grow(1.0),
-            Node::icon_button(
-                crate::widgets::IconButton::new(IconName::ChevronRight, "Next month")
-                    .with_icon_size(12.0)
-                    .on_click(next),
-            ),
-        ])
-        .with_align(Align::Center),
-    )
+    let head = Row::new(vec![
+        Node::icon_button(
+            crate::widgets::IconButton::new(IconName::ChevronLeft, "Previous month")
+                .with_icon_size(12.0)
+                .on_click(previous),
+        ),
+        Node::label(
+            Label::new(title)
+                .with_style(TextStyle::label().with_align(crate::text::TextAlign::Center))
+                .align(crate::text::TextAlign::Center),
+        )
+        .grow(1.0),
+        Node::icon_button(
+            crate::widgets::IconButton::new(IconName::ChevronRight, "Next month")
+                .with_icon_size(12.0)
+                .on_click(next),
+        ),
+    ])
+    .with_align(Align::Center)
+    .node()
     .fill_width();
     let cell = |child: Node<Msg>| {
-        Node::column(
-            Column::new(vec![child])
-                .with_align(Align::Center)
-                .with_justify(crate::layout::Justify::Center),
-        )
-        .height_px(28.0)
-        .fill_width()
+        Column::new(vec![child])
+            .with_align(Align::Center)
+            .with_justify(crate::layout::Justify::Center)
+            .node()
+            .height_px(28.0)
+            .fill_width()
     };
     let caption = TextStyle::caption().with_tabular(true);
     let mut cells: Vec<Node<Msg>> = weekdays
@@ -262,7 +261,7 @@ pub fn month_grid<Msg: Clone>(
     for week in weeks {
         for day in week {
             let Some(day) = day else {
-                cells.push(cell(Node::column(Column::new(Vec::new()))));
+                cells.push(cell(Node::column(Vec::new())));
                 continue;
             };
             let mut style = TextStyle::small().with_tabular(true);
@@ -282,13 +281,12 @@ pub fn month_grid<Msg: Clone>(
             cells.push(cell(if day.today {
                 Node::panel_box(
                     PanelBox::new(
-                        Node::column(
-                            Column::new(vec![label])
-                                .with_align(Align::Center)
-                                .with_justify(crate::layout::Justify::Center),
-                        )
-                        .width_px(26.0)
-                        .height_px(26.0),
+                        Column::new(vec![label])
+                            .with_align(Align::Center)
+                            .with_justify(crate::layout::Justify::Center)
+                            .node()
+                            .width_px(26.0)
+                            .height_px(26.0),
                     )
                     .with_background(ColorToken::Accent)
                     .with_radii(Radii::uniform(13.0)),
@@ -298,13 +296,12 @@ pub fn month_grid<Msg: Clone>(
             }));
         }
     }
-    Node::column(
-        Column::new(vec![
-            head,
-            Node::grid(Grid::fixed(7, cells).with_gap(2.0)).fill_width(),
-        ])
-        .with_gap(6.0),
-    )
+    Column::new(vec![
+        head,
+        Node::grid(Grid::fixed(7, cells).with_gap(2.0)).fill_width(),
+    ])
+    .with_gap(6.0)
+    .node()
     .fill_width()
 }
 
@@ -312,19 +309,18 @@ pub fn month_grid<Msg: Clone>(
 /// The icon is not text, so `name` labels the slider for assistive
 /// technology.
 pub fn slider_row<Msg>(icon: IconName, name: &str, slider: Slider<Msg>) -> Node<Msg> {
-    Node::row(
-        Row::new(vec![
-            Node::icon(
-                Icon::new(icon)
-                    .with_size(14.0)
-                    .with_box_size(16.0)
-                    .with_color(ColorToken::Text2),
-            ),
-            Node::slider(slider).named(name).grow(1.0),
-        ])
-        .with_gap(10.0)
-        .with_align(Align::Center),
-    )
+    Row::new(vec![
+        Node::icon(
+            Icon::new(icon)
+                .with_size(14.0)
+                .with_box_size(16.0)
+                .with_color(ColorToken::Text2),
+        ),
+        Node::slider(slider).named(name).grow(1.0),
+    ])
+    .with_gap(10.0)
+    .with_align(Align::Center)
+    .node()
 }
 
 /// Layout radio cards (`.layout-radio`): side-by-side 14px-radius fields,
@@ -340,7 +336,7 @@ pub fn radio_cards<Msg>(options: Vec<(DiagramKind, &str, bool, Msg)>) -> Node<Ms
                 ColorToken::Text2
             };
             Node::panel_box(
-                PanelBox::new(Node::column(
+                PanelBox::new(
                     Column::new(vec![
                         Node::diagram(Diagram::mini(kind, selected)),
                         Node::label(
@@ -350,8 +346,9 @@ pub fn radio_cards<Msg>(options: Vec<(DiagramKind, &str, bool, Msg)>) -> Node<Ms
                         ),
                     ])
                     .with_gap(8.0)
-                    .with_align(Align::Center),
-                ))
+                    .with_align(Align::Center)
+                    .node(),
+                )
                 .pressable(PressStyle::Field)
                 .selected(selected)
                 .with_radii(Radii::uniform(14.0))
@@ -373,14 +370,15 @@ pub fn tile_grid<Msg>(columns: usize, tiles: Vec<Node<Msg>>) -> Node<Msg> {
 /// selected.
 pub fn app_tile<Msg>(icon: &AppIcon, label: &str, selected: bool, msg: Msg) -> Node<Msg> {
     Node::panel_box(
-        PanelBox::new(Node::column(
+        PanelBox::new(
             Column::new(vec![
                 icon.view(30.0, 36.0, 44.0),
                 Node::label(Label::new(label).with_style(TextStyle::small().with_ellipsis(true))),
             ])
             .with_gap(6.0)
-            .with_align(Align::Center),
-        ))
+            .with_align(Align::Center)
+            .node(),
+        )
         .pressable(PressStyle::Hover)
         .selected(selected)
         .with_radii(Radii::uniform(12.0))
@@ -446,11 +444,10 @@ pub fn folder_icon_with_halo<Msg>(
     Node::stack(
         Stack::new(vec![
             folder,
-            Node::column(
-                Column::new(vec![emblem])
-                    .with_align(Align::Center)
-                    .with_padding(Insets::new((size / 8.0).round(), 0.0, 0.0, 0.0)),
-            ),
+            Column::new(vec![emblem])
+                .with_align(Align::Center)
+                .with_padding(Insets::new((size / 8.0).round(), 0.0, 0.0, 0.0))
+                .node(),
         ])
         .with_align(Align::Center, Align::Center),
     )
@@ -479,7 +476,7 @@ pub fn list_row<Msg>(
     selected: bool,
     msg: Msg,
 ) -> Node<Msg> {
-    let meta = Node::column(Column::new(vec![
+    let meta = Node::column(vec![
         Node::label(
             Label::new(title).with_style(
                 TextStyle::body()
@@ -492,14 +489,15 @@ pub fn list_row<Msg>(
                 .with_style(TextStyle::caption().with_ellipsis(true))
                 .secondary(),
         ),
-    ]))
+    ])
     .grow(1.0);
     Node::panel_box(
-        PanelBox::new(Node::row(
+        PanelBox::new(
             Row::new(vec![leading, meta])
                 .with_gap(10.0)
-                .with_align(Align::Center),
-        ))
+                .with_align(Align::Center)
+                .node(),
+        )
         .pressable(PressStyle::Hover)
         .selected(selected)
         .with_radii(Radii::uniform(10.0))
@@ -518,7 +516,7 @@ pub fn section_header<Msg>(title: &str, note: Option<&str>) -> Node<Msg> {
             Label::new(note).with_style(TextStyle::small()).secondary(),
         ));
     }
-    Node::row(Row::new(children).with_align(Align::End))
+    Row::new(children).with_align(Align::End).node()
 }
 
 /// A taskbar button (`.tb-btn`): 40px high, 10px radius, `hover` on hover
@@ -604,7 +602,7 @@ pub fn workspace_pill<Msg>(number: u32, active: bool, occupied: bool, msg: Msg) 
     if occupied && !active {
         children.push(
             Node::panel_box(
-                PanelBox::new(Node::row(Row::new(Vec::new())))
+                PanelBox::new(Node::row(Vec::new()))
                     .with_background(ColorToken::Text2)
                     .with_radii(Radii::uniform(2.0)),
             )
@@ -618,12 +616,13 @@ pub fn workspace_pill<Msg>(number: u32, active: bool, occupied: bool, msg: Msg) 
         PressStyle::Hover
     };
     let mut pill = Node::panel_box(
-        PanelBox::new(Node::row(
+        PanelBox::new(
             Row::new(children)
                 .with_gap(4.0)
                 .with_align(Align::Center)
-                .with_justify(Justify::Center),
-        ))
+                .with_justify(Justify::Center)
+                .node(),
+        )
         .pressable(style)
         .with_radii(Radii::uniform(12.0))
         .with_padding(Insets::xy(7.0, 0.0)),
@@ -640,12 +639,11 @@ pub fn workspace_pill<Msg>(number: u32, active: bool, occupied: bool, msg: Msg) 
 pub fn status_strip<Msg>(left: Node<Msg>, right: Node<Msg>) -> Node<Msg> {
     Node::panel_box(
         PanelBox::new(
-            Node::row(
-                Row::new(vec![left, right])
-                    .with_align(Align::Center)
-                    .with_justify(Justify::SpaceBetween),
-            )
-            .fill_width(),
+            Row::new(vec![left, right])
+                .with_align(Align::Center)
+                .with_justify(Justify::SpaceBetween)
+                .node()
+                .fill_width(),
         )
         .with_radii(Radii::ZERO)
         .with_padding(Insets::xy(22.0, 0.0))

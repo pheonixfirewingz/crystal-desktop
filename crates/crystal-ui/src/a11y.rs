@@ -780,7 +780,7 @@ mod tests {
     use crate::event::InputState;
     use crate::geom::{Constraints, Point, Scale, Size};
     use crate::icon::{IconCache, IconName};
-    use crate::layout::{Column, PanelBox, PressStyle, Row};
+    use crate::layout::{PanelBox, PressStyle};
     use crate::text::TextEngine;
     use crate::theme::Theme;
     use crate::tree::{Node, WidgetId, WidgetState};
@@ -867,7 +867,7 @@ mod tests {
     }
 
     fn controls() -> Node<Msg> {
-        Node::column(Column::new(vec![
+        Node::column(vec![
             Node::label(Label::new("Display")),
             Node::button(Button::new("Save").on_click(Msg::Save)).key("save"),
             Node::icon_button(IconButton::new(IconName::Gear, "Settings").on_click(Msg::Open))
@@ -880,13 +880,13 @@ mod tests {
             Node::search_field(SearchField::new("cats", "Search")),
             Node::custom(Arc::new(Swatch(Some("Blue swatch")))),
             Node::custom(Arc::new(Swatch(None))),
-        ]))
+        ])
     }
 
     #[test]
     fn settings_rows_name_their_switches_and_sliders() {
         use crate::widgets::settings;
-        let tree = tree_of(Node::column(Column::new(vec![
+        let tree = tree_of(Node::column(vec![
             settings::row("Bluetooth", settings::switch(true, Msg::Wifi)),
             settings::stacked_row("Text size", Node::slider(Slider::new(0.4))),
             settings::row(
@@ -894,7 +894,7 @@ mod tests {
                 settings::switch(false, Msg::Wifi)
                     .semantics(Semantics::role(Role::Toggle).with_label("Dark theme")),
             ),
-        ])));
+        ]));
         let snapshot = snapshot(&tree);
         let control = |role: Role, label: &str| {
             snapshot
@@ -991,11 +991,11 @@ mod tests {
     #[test]
     fn clickable_panels_fold_their_text_and_overrides_apply() {
         let tile = Node::panel_box(
-            PanelBox::new(Node::row(Row::new(vec![
+            PanelBox::new(Node::row(vec![
                 Node::icon(Icon::new(IconName::Wifi)),
                 Node::label(Label::new("Wi-Fi")),
                 Node::label(Label::new("Home")),
-            ])))
+            ]))
             .pressable(PressStyle::Field),
         )
         .on_click(Msg::Tile)
@@ -1007,9 +1007,7 @@ mod tests {
                 .with_description("Connected"),
         );
         let status = Node::label(Label::new("Saved")).semantics(Semantics::new().with_live(true));
-        let snapshot = snapshot(&tree_of(Node::column(Column::new(vec![
-            tile, toggle, status,
-        ]))));
+        let snapshot = snapshot(&tree_of(Node::column(vec![tile, toggle, status])));
         let tile = by_label(&snapshot, "Wi-Fi Home");
         assert_eq!(tile.role, Role::Button);
         assert!(tile.children.is_empty(), "labels fold into the button");
@@ -1043,7 +1041,7 @@ mod tests {
         )
         .build(Breakpoint::Desktop)
         .unwrap();
-        let tree = tree_of(Node::column(Column::new(vec![
+        let tree = tree_of(Node::column(vec![
             MenuState::new(
                 MenuSpec::new(vec![
                     MenuAction::new("Copy", Some(IconName::Gear), Msg::Save)
@@ -1058,7 +1056,7 @@ mod tests {
             .view(Size::new(400.0, 300.0), |_| Msg::Open),
             tabs,
             settings::switch(true, Msg::Wifi),
-        ])));
+        ]));
         let snapshot = snapshot(&tree);
         let menu = snapshot
             .nodes
@@ -1089,7 +1087,7 @@ mod tests {
     }
 
     fn login(password: &TextField, notes: &TextArea) -> Node<Msg> {
-        Node::column(Column::new(vec![
+        Node::column(vec![
             password
                 .node(Msg::Press, Msg::Drag, Msg::Up, Msg::Down)
                 .key("password")
@@ -1097,14 +1095,14 @@ mod tests {
             notes
                 .node(Msg::Press, Msg::Drag, Msg::Up, Msg::Down)
                 .key("notes"),
-            Node::panel_box(PanelBox::new(Node::column(Column::new(vec![
+            Node::panel_box(PanelBox::new(Node::column(vec![
                 Node::label(Label::new("recovery-7731-alpha")),
                 Node::slider(Slider::new(0.5).on_change(Msg::Volume)).key("secret-slider"),
                 Node::button(Button::new("Unlock").on_click(Msg::Unlock)).key("unlock"),
-            ]))))
+            ])))
             .key("vault")
             .semantics(Semantics::secret().with_label("Recovery codes")),
-        ]))
+        ])
     }
 
     #[test]
@@ -1147,11 +1145,11 @@ mod tests {
     #[test]
     fn editors_export_the_caret_and_selection_but_masked_ones_do_not() {
         let view = |editor: &TextArea| {
-            Node::column(Column::new(vec![
+            Node::column(vec![
                 editor
                     .node(Msg::Press, Msg::Drag, Msg::Up, Msg::Down)
                     .key("editor"),
-            ]))
+            ])
         };
         let notes = TextArea::new("shopping list".into(), 1024);
         let _ = notes.set_selection(0, 8);
@@ -1193,10 +1191,10 @@ mod tests {
     fn private_subtrees_are_flagged_all_the_way_down() {
         let tree = tree_of(
             Node::panel_box(
-                PanelBox::new(Node::column(Column::new(vec![
+                PanelBox::new(Node::column(vec![
                     Node::label(Label::new("Inbox: 3 unread")),
                     Node::button(Button::new("Reply").on_click(Msg::Save)),
-                ])))
+                ]))
                 .with_glass(WidgetGlass::Read),
             )
             .semantics(Semantics::private()),
@@ -1224,11 +1222,11 @@ mod tests {
 
     #[test]
     fn limits_truncate_instead_of_failing() {
-        let many = Node::column(Column::new(
+        let many = Node::column(
             (0..MAX_NODES + 100)
                 .map(|i| Node::label(Label::new(format!("row {i}"))))
                 .collect(),
-        ));
+        );
         let snapshot = snapshot(&tree_of(many));
         assert_eq!(snapshot.nodes.len(), MAX_NODES);
         assert!(snapshot.truncated);
@@ -1240,11 +1238,11 @@ mod tests {
         assert_eq!(label.len(), MAX_STRING_BYTES);
         assert!(snapshot.truncated);
 
-        let big = Node::column(Column::new(
+        let big = Node::column(
             (0..400)
                 .map(|i| Node::label(Label::new(format!("{i}{}", "x".repeat(4000)))))
                 .collect(),
-        ));
+        );
         let tree = tree_of(big);
         let snapshot = super::snapshot(&tree);
         assert!(snapshot.truncated);
@@ -1298,7 +1296,7 @@ mod tests {
                 .on_long_press(Msg::SaveHeld),
         )
         .key("hold");
-        let tree = tree_of(Node::column(Column::new(vec![controls(), held])));
+        let tree = tree_of(Node::column(vec![controls(), held]));
         let id = |key: &str| WidgetId::from_str(key).0;
         assert_eq!(
             perform(&tree, id("save"), Action::Activate, None),
@@ -1327,10 +1325,7 @@ mod tests {
     fn perform_refuses_what_the_node_does_not_allow() {
         let password = TextField::password();
         let notes = TextArea::new(String::new(), 64);
-        let tree = tree_of(Node::column(Column::new(vec![
-            controls(),
-            login(&password, &notes),
-        ])));
+        let tree = tree_of(Node::column(vec![controls(), login(&password, &notes)]));
         let id = |key: &str| WidgetId::from_str(key).0;
         assert_eq!(
             perform(&tree, id("delete"), Action::Activate, None),
@@ -1389,10 +1384,10 @@ mod tests {
         );
         // A repeated key goes to the first node only; the tree gives the
         // second its own id, so the key never names two nodes.
-        let twins = tree_of(Node::column(Column::new(vec![
+        let twins = tree_of(Node::column(vec![
             Node::button(Button::new("A").on_click(Msg::Save)).key("twin"),
             Node::button(Button::new("B").on_click(Msg::Open)).key("twin"),
-        ])));
+        ]));
         assert_eq!(
             perform(&twins, id("twin"), Action::Activate, None),
             Ok(Some(Msg::Save))
@@ -1407,12 +1402,12 @@ mod tests {
         // Editors without a layout repaint on every rebuild; one field per
         // tree keeps the other out of the count.
         let field = |editor: &TextField| {
-            Node::column(Column::new(vec![
+            Node::column(vec![
                 Node::label(Label::new("Sign in")),
                 editor
                     .node(Msg::Press, Msg::Drag, Msg::Up, Msg::Down)
                     .key("field"),
-            ]))
+            ])
         };
         let password = TextField::password();
         let mut tree = tree_of(field(&password));
@@ -1435,11 +1430,11 @@ mod tests {
         let vault = |code: &str, rows: usize| {
             let mut children = vec![Node::label(Label::new(code))];
             children.extend((0..rows).map(|i| Node::label(Label::new(format!("row {i}")))));
-            Node::column(Column::new(vec![
+            Node::column(vec![
                 Node::label(Label::new("Public")),
-                Node::panel_box(PanelBox::new(Node::column(Column::new(children))))
+                Node::panel_box(PanelBox::new(Node::column(children)))
                     .semantics(Semantics::secret().with_label("Codes")),
-            ]))
+            ])
         };
         let mut tree = tree_of(vault("1111", 1));
         let start = tree.semantic_revision();
@@ -1461,9 +1456,9 @@ mod tests {
             perform_at(&tree, generation, save, Action::Activate, None),
             Ok(Some(Msg::Save))
         ));
-        tree.reconcile(Node::column(Column::new(vec![
+        tree.reconcile(Node::column(vec![
             Node::button(Button::new("Delete everything").on_click(Msg::Unlock)).key("save"),
-        ])));
+        ]));
         assert_eq!(
             perform_at(&tree, generation, save, Action::Activate, None),
             Err(Refusal::Stale)
