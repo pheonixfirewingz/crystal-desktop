@@ -635,32 +635,45 @@ pub(super) fn dispatch(
         | Object::VirtualKeyboard { .. } => {
             input_method::dispatch(connection, objects, message, context)?;
         }
-        Object::FractionalScaleManager
-        | Object::FractionalScale { .. }
-        | Object::SinglePixelBufferManager
-        | Object::CursorShapeManager { .. }
-        | Object::CursorShapeDevice { .. }
-        | Object::XdgActivation
-        | Object::XdgActivationToken { .. }
-        | Object::PrimarySelectionManager
+        Object::FractionalScaleManager | Object::FractionalScale { .. } => {
+            dispatch_fractional_scale(connection, objects, message, context)?;
+        }
+        Object::SinglePixelBufferManager => {
+            dispatch_single_pixel_buffer(connection, objects, message)?;
+        }
+        Object::CursorShapeManager { .. } | Object::CursorShapeDevice { .. } => {
+            dispatch_cursor_shape(connection, objects, message, context)?;
+        }
+        Object::XdgActivation | Object::XdgActivationToken { .. } => {
+            dispatch_activation(connection, objects, message, context)?;
+        }
+        Object::PrimarySelectionManager
         | Object::PrimarySelectionSource { .. }
         | Object::PrimarySelectionDevice
-        | Object::PrimarySelectionOffer { .. }
-        | Object::IdleInhibitManager
-        | Object::IdleInhibitor { .. }
-        | Object::RelativePointerManager
-        | Object::RelativePointer
-        | Object::PointerConstraints
+        | Object::PrimarySelectionOffer { .. } => {
+            dispatch_primary_selection(connection, objects, message, context)?;
+        }
+        Object::SecurityContextManager | Object::SecurityContext { .. } => {
+            dispatch_security_context(connection, objects, message, context)?;
+        }
+        Object::IdleInhibitManager | Object::IdleInhibitor { .. } => {
+            dispatch_idle_inhibit(connection, objects, message, context)?;
+        }
+        Object::RelativePointerManager | Object::RelativePointer => {
+            dispatch_relative_pointer(connection, objects, message)?;
+        }
+        Object::PointerConstraints
         | Object::LockedPointer { .. }
-        | Object::ConfinedPointer { .. }
-        | Object::KeyboardShortcutsInhibitManager
-        | Object::KeyboardShortcutsInhibitor { .. }
-        | Object::LinuxDrmSyncobjManager
+        | Object::ConfinedPointer { .. } => {
+            dispatch_pointer_constraints(connection, objects, message, context)?;
+        }
+        Object::KeyboardShortcutsInhibitManager | Object::KeyboardShortcutsInhibitor { .. } => {
+            dispatch_shortcuts_inhibit(connection, objects, message, context)?;
+        }
+        Object::LinuxDrmSyncobjManager
         | Object::SyncobjSurface { .. }
-        | Object::SyncobjTimeline(_)
-        | Object::SecurityContextManager
-        | Object::SecurityContext { .. } => {
-            dispatch_extension(connection, objects, message, context)?;
+        | Object::SyncobjTimeline(_) => {
+            dispatch_syncobj(connection, objects, message, context)?;
         }
     }
     // Wayland requires wl_display.delete_id for every client-allocated object
@@ -741,16 +754,16 @@ fn cursor_shape_from_protocol(shape: u32) -> CursorShape {
     }
 }
 
-fn dispatch_extension(
+/// `wp_fractional_scale_manager_v1` and `wp_fractional_scale_v1`.
+fn dispatch_fractional_scale(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    mut message: Message,
+    message: Message,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
     match (objects.get(&id), message.opcode) {
-        // wp_fractional_scale_manager_v1
         (Some(Object::FractionalScaleManager), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -777,8 +790,20 @@ fn dispatch_extension(
             objects.remove(&id);
             connection.unregister_interface(id);
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // wp_single_pixel_buffer_manager_v1
+/// `wp_single_pixel_buffer_manager_v1`.
+fn dispatch_single_pixel_buffer(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    message: Message,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::SinglePixelBufferManager), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -804,8 +829,21 @@ fn dispatch_extension(
             );
             connection.register_interface(new_id, "wl_buffer");
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // wp_cursor_shape_manager_v1 & wp_cursor_shape_device_v1
+/// `wp_cursor_shape_manager_v1` and `wp_cursor_shape_device_v1`.
+fn dispatch_cursor_shape(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::CursorShapeManager { .. }), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -876,8 +914,21 @@ fn dispatch_extension(
                 hub.client_cursor = None;
             }
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // xdg_activation_v1 & xdg_activation_token_v1
+/// `xdg_activation_v1` and `xdg_activation_token_v1`.
+fn dispatch_activation(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::XdgActivation), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -1052,8 +1103,22 @@ fn dispatch_extension(
             objects.remove(&id);
             connection.unregister_interface(id);
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // zwp_primary_selection_device_manager_v1 & friends
+/// `zwp_primary_selection_device_manager_v1` and its sources, devices,
+/// and offers.
+fn dispatch_primary_selection(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    mut message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::PrimarySelectionManager), 0) => {
             let new_id = reader.uint()?;
             ensure_new_id(objects, new_id)?;
@@ -1250,8 +1315,21 @@ fn dispatch_extension(
             objects.remove(&id);
             connection.unregister_interface(id);
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // wp_security_context_manager_v1 & wp_security_context_v1
+/// `wp_security_context_manager_v1` and `wp_security_context_v1`.
+fn dispatch_security_context(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    mut message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::SecurityContextManager), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -1348,8 +1426,21 @@ fn dispatch_extension(
                 .add(context.client_id, listener, close_fd, sec_ctx)
                 .map_err(protocol_error)?;
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // zwp_idle_inhibit_manager_v1 & zwp_idle_inhibitor_v1
+/// `zwp_idle_inhibit_manager_v1` and `zwp_idle_inhibitor_v1`.
+fn dispatch_idle_inhibit(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::IdleInhibitManager), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -1378,8 +1469,20 @@ fn dispatch_extension(
                 .idle_inhibitors
                 .retain(|&(c, obj, _)| !(c == context.client_id && obj == id));
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // zwp_relative_pointer_manager_v1 & zwp_relative_pointer_v1
+/// `zwp_relative_pointer_manager_v1` and `zwp_relative_pointer_v1`.
+fn dispatch_relative_pointer(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    message: Message,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::RelativePointerManager), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -1400,8 +1503,21 @@ fn dispatch_extension(
             objects.remove(&id);
             connection.unregister_interface(id);
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // zwp_pointer_constraints_v1 & locked/confined pointer
+/// `zwp_pointer_constraints_v1` and the locked and confined pointers.
+fn dispatch_pointer_constraints(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::PointerConstraints), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -1514,8 +1630,21 @@ fn dispatch_extension(
                 pending.region = Some(region);
             }
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // zwp_keyboard_shortcuts_inhibit_manager_v1 & inhibitor
+/// `zwp_keyboard_shortcuts_inhibit_manager_v1` and its inhibitors.
+fn dispatch_shortcuts_inhibit(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::KeyboardShortcutsInhibitManager), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -1555,8 +1684,21 @@ fn dispatch_extension(
                 .shortcut_inhibitors
                 .remove(&(context.client_id, surface));
         }
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
+    }
+    Ok(())
+}
 
-        // wp_linux_drm_syncobj_manager_v1, surface, timeline
+/// `wp_linux_drm_syncobj_manager_v1` and its surfaces and timelines.
+fn dispatch_syncobj(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    mut message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
         (Some(Object::LinuxDrmSyncobjManager), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
@@ -1645,7 +1787,6 @@ fn dispatch_extension(
             objects.remove(&id);
             connection.unregister_interface(id);
         }
-
         _ => return Err(protocol_error("invalid extension protocol opcode")),
     }
     Ok(())
