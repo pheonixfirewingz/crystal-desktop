@@ -623,6 +623,9 @@ pub struct DesktopState {
     snap_preview: Option<Rect>,
     snap_popup: Option<crate::wm::SnapLayoutPopup>,
     osd_pill: Option<(OsdKind, String)>,
+    /// The label lists `render` refills each frame, kept for their
+    /// allocations.
+    labels: Labels,
     /// The pill text's measured width in physical pixels.
     osd_text_width: u32,
     /// Dims everything below the shell's popovers (notification centre).
@@ -780,6 +783,7 @@ impl DesktopState {
             transition_veil: 0,
             bell_flash: false,
             osd_pill: None,
+            labels: Labels::default(),
             osd_text_width: 0,
             scrim: false,
             power_saver: false,
@@ -1499,9 +1503,10 @@ impl DesktopState {
         let live_blur_regions = self.collect_live_blur_regions();
         let damage = coalesce_damage(std::mem::take(&mut self.pending_damage), w, h);
         let buffer_age = backend.buffer_age();
-        let labels = self.decoration_labels();
-        let switcher_labels = self.switcher_labels();
-        let lock_labels = self.lock_screen_labels();
+        let mut labels = std::mem::take(&mut self.labels);
+        self.decoration_labels(&mut labels.titles);
+        self.switcher_labels(&mut labels.switcher);
+        self.lock_screen_labels(&mut labels.lock);
         let osd_label = self.osd_pill.as_ref().map(|(_, text)| {
             let pill = self.osd_pill_rect();
             (
@@ -1581,27 +1586,15 @@ impl DesktopState {
         let title_size = self.scale_u32(u32::from(TITLE_SIZE)).max(1) as u16;
         let osd_size = self.scale_u32(14).max(1) as u16;
         if let Some(font) = self.font.as_mut() {
-            let switcher_labels: Vec<_> = switcher_labels
-                .into_iter()
-                .map(|(x, y, text, color, size, width)| {
-                    (x, y, fit_text(font, &text, size, width.max(1)), color, size)
-                })
-                .collect();
-            // Fit titles once per frame, not once per damage rectangle.
-            let labels: Vec<_> = labels
-                .into_iter()
-                .map(|(x, y, title, width, color, visible)| {
-                    (
-                        x,
-                        y,
-                        fit_text(font, &title, title_size, width),
-                        color,
-                        visible,
-                    )
-                })
-                .collect();
+            // Fit texts once per frame, not once per damage rectangle.
+            for (_, _, text, _, size, width) in &mut labels.switcher {
+                fit_text_in_place(font, text, *size, (*width).max(1));
+            }
+            for (_, _, title, width, _, _) in &mut labels.titles {
+                fit_text_in_place(font, title, title_size, *width);
+            }
             for rect in &damage {
-                for (x, y, title, color, visible) in &labels {
+                for (x, y, title, _, color, visible) in &labels.titles {
                     for piece in visible {
                         if let Some(clip) = rect.intersect(*piece) {
                             painter.text(font, clip, *x, *y, title, *color, title_size);
@@ -1611,11 +1604,11 @@ impl DesktopState {
                 if let Some((x, y, ref text, color)) = osd_label {
                     painter.text(font, *rect, x, y, text, color, osd_size);
                 }
-                for (x, y, text, color, size) in &switcher_labels {
+                for (x, y, text, color, size, _) in &labels.switcher {
                     let x = x.unwrap_or_else(|| (w as i32 - font.measure(text, *size)) / 2);
                     painter.text(font, *rect, x, *y, text, *color, *size);
                 }
-                for (x, y, text, color, size) in &lock_labels {
+                for (x, y, text, color, size) in &labels.lock {
                     let x = x.unwrap_or_else(|| (w as i32 - font.measure(text, *size)) / 2);
                     painter.text(font, *rect, x, *y, text, *color, *size);
                 }
@@ -1689,6 +1682,7 @@ impl DesktopState {
             }
         }
         drop(painter);
+        self.labels = labels;
         self.blur_cache.end_frame(&damage);
         let text_time = compose_started.elapsed() - compose_time;
         let timestamp = backend.monotonic();
@@ -2106,25 +2100,22 @@ impl DesktopState {
     /// Card names and the scene's texts on the output: `(x, y, text,
     /// color, size, max_width)`, where `x` is `None` for horizontally
     /// centred text.
-    fn switcher_labels(&self) -> Vec<(Option<i32>, i32, String, u32, u16, i32)> {
+    fn switcher_labels(&self, labels: &mut Vec<SwitcherLabel>) {
+        labels.clear();
         let Some(scene) = self.switcher.as_ref() else {
-            return Vec::new();
+            return;
         };
         let size = |size: u16| self.scale_u32(u32::from(size)).max(1) as u16;
-        let mut labels: Vec<_> = scene
-            .cards
-            .iter()
-            .map(|card| {
-                (
-                    Some(self.scale_i32(card.rect.x + 4 + 16 + 8)),
-                    self.scale_i32(card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT),
-                    card.name.clone(),
-                    self.tokens.text,
-                    size(13),
-                    self.scale_i32(card.rect.width as i32 - 28),
-                )
-            })
-            .collect();
+        labels.extend(scene.cards.iter().map(|card| {
+            (
+                Some(self.scale_i32(card.rect.x + 4 + 16 + 8)),
+                self.scale_i32(card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT),
+                card.name.clone(),
+                self.tokens.text,
+                size(13),
+                self.scale_i32(card.rect.width as i32 - 28),
+            )
+        }));
         labels.extend(scene.texts.iter().map(|text| {
             (
                 text.x.map(|x| self.scale_i32(x)),
@@ -2139,18 +2130,19 @@ impl DesktopState {
                 self.scale_i32(text.max_width as i32),
             )
         }));
-        labels
     }
 
     /// Window titles as `(x, y, text, color, visible)`, where `visible` is
     /// the part of the title bar no higher layer covers. Titles are drawn
     /// after the layers, so without it a lower window's title would show
     /// through the windows above it.
-    fn decoration_labels(&self) -> Vec<(i32, i32, String, i32, u32, Vec<Rect>)> {
+    fn decoration_labels(&self, labels: &mut Vec<TitleLabel>) {
+        labels.clear();
         if self.switcher.is_some() || self.lock_screen.is_some() {
-            return Vec::new();
+            return;
         }
-        self.layers
+        let titles = self
+            .layers
             .iter()
             .enumerate()
             .filter(|(_, layer)| layer.kind == LayerKind::Application)
@@ -2207,8 +2199,8 @@ impl DesktopState {
                     },
                     visible,
                 ))
-            })
-            .collect()
+            });
+        labels.extend(titles);
     }
 
     /// Draws the whole scene, limited by the canvas clip. Layers below
@@ -2874,13 +2866,13 @@ impl DesktopState {
         }
     }
 
-    fn lock_screen_labels(&self) -> Vec<(Option<i32>, i32, String, u32, u16)> {
+    fn lock_screen_labels(&self, labels: &mut Vec<LockLabel>) {
+        labels.clear();
         let Some(lock) = self.lock_screen.as_ref() else {
-            return Vec::new();
+            return;
         };
         let card = self.lock_card_rect();
         let tokens = self.tokens;
-        let mut labels = Vec::with_capacity(5);
         labels.push((
             None,
             card.y + self.scale_i32(24),
@@ -2962,7 +2954,6 @@ impl DesktopState {
                 ));
             }
         }
-        labels
     }
 
     /// Built-in lock screen: blurred wallpaper backdrop and a centered glass
@@ -4465,15 +4456,42 @@ pub fn render_desktop<B: Backend>(backend: &mut B) -> io::Result<()> {
 /// Pixel size of server-drawn window titles.
 const TITLE_SIZE: u16 = 13;
 
+/// A window title: `(x, y, text, max_width, color, visible)`.
+type TitleLabel = (i32, i32, String, i32, u32, Vec<Rect>);
+/// A switcher text: `(x, y, text, color, size, max_width)`, `x` `None`
+/// when centred.
+type SwitcherLabel = (Option<i32>, i32, String, u32, u16, i32);
+/// A lock screen text: `(x, y, text, color, size)`, `x` `None` when
+/// centred.
+type LockLabel = (Option<i32>, i32, String, u32, u16);
+
+/// The texts drawn over the composed frame.
+#[derive(Default)]
+struct Labels {
+    titles: Vec<TitleLabel>,
+    switcher: Vec<SwitcherLabel>,
+    lock: Vec<LockLabel>,
+}
+
 /// `text` cut on a character boundary with an ellipsis so it measures at
 /// most `width` pixels at `size`.
+#[cfg(test)]
 fn fit_text(font: &mut SoftwareFont, text: &str, size: u16, width: i32) -> String {
+    let mut text = text.to_owned();
+    fit_text_in_place(font, &mut text, size, width);
+    text
+}
+
+/// Cuts `text` on a character boundary, with an ellipsis, so it measures
+/// at most `width` pixels at `size`. Text that fits is left as it is.
+fn fit_text_in_place(font: &mut SoftwareFont, text: &mut String, size: u16, width: i32) {
     if font.measure(text, size) <= width {
-        return text.to_owned();
+        return;
     }
     let room = width - font.measure("…", size);
     if room <= 0 {
-        return String::new();
+        text.clear();
+        return;
     }
     // The longest prefix that fits, by binary search over char boundaries.
     let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
@@ -4487,9 +4505,12 @@ fn fit_text(font: &mut SoftwareFont, text: &str, size: u16, width: i32) -> Strin
         }
     }
     if low == 0 {
-        return String::new();
+        text.clear();
+        return;
     }
-    format!("{}…", text[..ends[low - 1]].trim_end())
+    let end = text[..ends[low - 1]].trim_end().len();
+    text.truncate(end);
+    text.push('…');
 }
 
 #[cfg(test)]
