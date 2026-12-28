@@ -35,6 +35,7 @@ const REGISTRY_EVENT_GLOBAL_REMOVE: u8 = 1;
 const NODE_METHOD_SUBSCRIBE_PARAMS: u8 = 1;
 const NODE_METHOD_ENUM_PARAMS: u8 = 2;
 const NODE_METHOD_SET_PARAM: u8 = 3;
+const NODE_EVENT_INFO: u8 = 0;
 const NODE_EVENT_PARAM: u8 = 1;
 
 const DEVICE_METHOD_SUBSCRIBE_PARAMS: u8 = 1;
@@ -63,6 +64,7 @@ const SPA_TYPE_OBJECT: u32 = 15;
 
 const SPA_TYPE_OBJECT_PROPS: u32 = 0x40002;
 const SPA_TYPE_OBJECT_PARAM_PROFILE: u32 = 0x40007;
+const SPA_TYPE_OBJECT_PARAM_ROUTE: u32 = 0x40009;
 
 const SPA_PARAM_PROPS: u32 = 2;
 const SPA_PARAM_ENUM_PROFILE: u32 = 8;
@@ -75,6 +77,11 @@ const SPA_PROP_CHANNEL_VOLUMES: u32 = 0x10008;
 const SPA_PROP_CHANNEL_MAP: u32 = 0x1000b;
 const SPA_PROP_SOFT_MUTE: u32 = 0x1000f;
 const SPA_PROP_SOFT_VOLUMES: u32 = 0x10010;
+
+const SPA_PARAM_ROUTE_INDEX: u32 = 1;
+const SPA_PARAM_ROUTE_DEVICE: u32 = 3;
+const SPA_PARAM_ROUTE_PROPS: u32 = 10;
+const SPA_PARAM_ROUTE_SAVE: u32 = 13;
 
 const SPA_PARAM_PROFILE_INDEX: u32 = 1;
 const SPA_PARAM_PROFILE_NAME: u32 = 2;
@@ -988,35 +995,147 @@ pub fn read_default_sink() -> io::Result<SinkState> {
     })
 }
 
-pub fn set_node_volumes(node_id: u32, volumes: &[u32]) -> io::Result<()> {
-    let mut conn = PwConn::connect()?;
-    let proxy = conn.bind_global(node_id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
-    let linear: Vec<f32> = volumes.iter().map(|&v| pa_volume_to_linear(v)).collect();
+/// A volume or mute change for one sink, source, or stream.
+#[derive(Clone, Debug, PartialEq)]
+enum VolumeChange {
+    /// Linear (cubic-mapped) channel volumes.
+    Volumes(Vec<f32>),
+    Mute(bool),
+}
+
+impl VolumeChange {
+    /// Writes the change as `Props` object properties.
+    fn write_props(&self, w: &mut PodWriter) {
+        match self {
+            Self::Volumes(linear) => w.prop(SPA_PROP_CHANNEL_VOLUMES, |w| w.array_f32(linear)),
+            Self::Mute(muted) => w.prop(SPA_PROP_MUTE, |w| w.bool(*muted)),
+        }
+    }
+}
+
+/// `pw_node.set_param(Props)`: the node's own volume. Used for streams and
+/// for nodes with no device route.
+fn encode_node_props(change: &VolumeChange) -> Vec<u8> {
     let mut w = PodWriter::new();
     w.struct_pod(|w| {
         w.id(SPA_PARAM_PROPS);
         w.int(0);
         w.object_pod(SPA_TYPE_OBJECT_PROPS, SPA_PARAM_PROPS, |w| {
-            w.prop(SPA_PROP_CHANNEL_VOLUMES, |w| w.array_f32(&linear));
+            change.write_props(w);
         });
     });
-    conn.send(proxy, NODE_METHOD_SET_PARAM, &w.finish())?;
-    conn.sync_until(1, |_| {})
+    w.finish()
+}
+
+/// `pw_device.set_param(Route)` with the change in the route's props and
+/// `save` set, as pipewire-pulse and wpctl do: the session manager stores
+/// a route's volume per port, so it survives restarts and replugging.
+fn encode_route_props(route_index: i32, route_device: i32, change: &VolumeChange) -> Vec<u8> {
+    let mut w = PodWriter::new();
+    w.struct_pod(|w| {
+        w.id(SPA_PARAM_ROUTE);
+        w.int(0);
+        w.object_pod(SPA_TYPE_OBJECT_PARAM_ROUTE, SPA_PARAM_ROUTE, |w| {
+            w.prop(SPA_PARAM_ROUTE_INDEX, |w| w.int(route_index));
+            w.prop(SPA_PARAM_ROUTE_DEVICE, |w| w.int(route_device));
+            w.prop(SPA_PARAM_ROUTE_PROPS, |w| {
+                w.object_pod(SPA_TYPE_OBJECT_PROPS, SPA_PARAM_ROUTE, |w| {
+                    change.write_props(w);
+                });
+            });
+            w.prop(SPA_PARAM_ROUTE_SAVE, |w| w.bool(true));
+        });
+    });
+    w.finish()
+}
+
+/// The `(index, device)` of an active `Route` param.
+fn parse_route(param: Pod<'_>) -> Option<(i32, i32)> {
+    let obj = param.object_props()?;
+    if obj.obj_type != SPA_TYPE_OBJECT_PARAM_ROUTE {
+        return None;
+    }
+    let mut index = None;
+    let mut device = None;
+    for (key, value) in obj.props {
+        match key {
+            SPA_PARAM_ROUTE_INDEX => index = value.as_int(),
+            SPA_PARAM_ROUTE_DEVICE => device = value.as_int(),
+            _ => {}
+        }
+    }
+    Some((index?, device?))
+}
+
+/// The properties dictionary of a `pw_node.info` event.
+fn parse_node_info_props(body: &[u8]) -> Option<HashMap<String, String>> {
+    let (pod, _) = read_pod(body)?;
+    let dict = pod.struct_fields().get(8)?.struct_fields();
+    let mut props = HashMap::new();
+    for pair in dict.get(1..)?.chunks_exact(2) {
+        if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {
+            props.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    Some(props)
+}
+
+/// The node's device and its card-profile device number, from the node's
+/// `device.id` and `card.profile.device` properties (in the node's info;
+/// the registry does not carry the second). Sinks and sources of a sound
+/// card have them; streams and virtual nodes do not.
+fn node_device_route(props: &HashMap<String, String>) -> Option<(u32, i32)> {
+    let device = props.get("device.id")?.parse().ok()?;
+    let route_device = props.get("card.profile.device")?.parse().ok()?;
+    Some((device, route_device))
+}
+
+/// Applies `change` to node `node_id`: through its device's active route
+/// when it has one, otherwise through the node's own `Props`.
+fn set_node_volume_change(node_id: u32, change: &VolumeChange) -> io::Result<()> {
+    let mut conn = PwConn::connect()?;
+    let node = conn.bind_global(node_id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
+    let mut route = None;
+    conn.sync_until(1, |msg| {
+        if msg.id == node
+            && msg.opcode == NODE_EVENT_INFO
+            && let Some(props) = parse_node_info_props(&msg.body)
+        {
+            route = node_device_route(&props);
+        }
+    })?;
+    if let Some((device_id, route_device)) = route {
+        let proxy = conn.bind_global(device_id, "PipeWire:Interface:Device", PW_VERSION_DEVICE)?;
+        conn.enum_params(proxy, DEVICE_METHOD_ENUM_PARAMS, SPA_PARAM_ROUTE)?;
+        let mut route_index = None;
+        conn.sync_until(2, |msg| {
+            if msg.id == proxy
+                && msg.opcode == DEVICE_EVENT_PARAM
+                && let Some((pod, _)) = read_pod(&msg.body)
+                && let Some(param) = pod.struct_fields().get(4)
+                && let Some((index, device)) = parse_route(*param)
+                && device == route_device
+            {
+                route_index = Some(index);
+            }
+        })?;
+        if let Some(index) = route_index {
+            let body = encode_route_props(index, route_device, change);
+            conn.send(proxy, DEVICE_METHOD_SET_PARAM, &body)?;
+            return conn.sync_until(3, |_| {});
+        }
+    }
+    conn.send(node, NODE_METHOD_SET_PARAM, &encode_node_props(change))?;
+    conn.sync_until(3, |_| {})
+}
+
+pub fn set_node_volumes(node_id: u32, volumes: &[u32]) -> io::Result<()> {
+    let linear = volumes.iter().map(|&v| pa_volume_to_linear(v)).collect();
+    set_node_volume_change(node_id, &VolumeChange::Volumes(linear))
 }
 
 pub fn set_node_muted(node_id: u32, muted: bool) -> io::Result<()> {
-    let mut conn = PwConn::connect()?;
-    let proxy = conn.bind_global(node_id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
-    let mut w = PodWriter::new();
-    w.struct_pod(|w| {
-        w.id(SPA_PARAM_PROPS);
-        w.int(0);
-        w.object_pod(SPA_TYPE_OBJECT_PROPS, SPA_PARAM_PROPS, |w| {
-            w.prop(SPA_PROP_MUTE, |w| w.bool(muted));
-        });
-    });
-    conn.send(proxy, NODE_METHOD_SET_PARAM, &w.finish())?;
-    conn.sync_until(1, |_| {})
+    set_node_volume_change(node_id, &VolumeChange::Mute(muted))
 }
 
 pub fn set_default(key: &str, name: &str) -> io::Result<()> {
@@ -1407,6 +1526,131 @@ mod tests {
             }
         }
         changes
+    }
+
+    /// The `set_param` body's param id and object.
+    fn set_param_object(body: &[u8]) -> (u32, ObjectPod<'_>) {
+        let (pod, rest) = read_pod(body).expect("set_param struct");
+        assert!(rest.is_empty());
+        assert_eq!(pod.kind, SPA_TYPE_STRUCT);
+        let fields = pod.struct_fields();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[1].as_int(), Some(0), "flags");
+        let object = fields[2].object_props().expect("param object");
+        (fields[0].as_id().expect("param id"), object)
+    }
+
+    #[test]
+    fn route_volume_sets_the_route_props_and_saves() {
+        let change = VolumeChange::Volumes(vec![0.25, 0.5]);
+        let body = encode_route_props(7, 3, &change);
+        let (id, route) = set_param_object(&body);
+        assert_eq!(id, SPA_PARAM_ROUTE);
+        assert_eq!(route.obj_type, SPA_TYPE_OBJECT_PARAM_ROUTE);
+        let keys: Vec<u32> = route.props.iter().map(|(key, _)| *key).collect();
+        assert_eq!(
+            keys,
+            [
+                SPA_PARAM_ROUTE_INDEX,
+                SPA_PARAM_ROUTE_DEVICE,
+                SPA_PARAM_ROUTE_PROPS,
+                SPA_PARAM_ROUTE_SAVE
+            ]
+        );
+        assert_eq!(route.props[0].1.as_int(), Some(7));
+        assert_eq!(route.props[1].1.as_int(), Some(3));
+        assert_eq!(route.props[3].1.as_bool(), Some(true));
+        let props = route.props[2].1.object_props().expect("route props");
+        assert_eq!(props.obj_type, SPA_TYPE_OBJECT_PROPS);
+        assert_eq!(props.props.len(), 1);
+        assert_eq!(props.props[0].0, SPA_PROP_CHANNEL_VOLUMES);
+        assert_eq!(props.props[0].1.as_f32_array(), Some(vec![0.25, 0.5]));
+        // The route props object carries the Route param id, as
+        // pipewire-pulse builds it.
+        let inner = route.props[2].1;
+        assert_eq!(
+            u32::from_ne_bytes(inner.body[4..8].try_into().unwrap()),
+            SPA_PARAM_ROUTE
+        );
+        // The route parses back to its index and device.
+        let (pod, _) = read_pod(&body).unwrap();
+        assert_eq!(parse_route(pod.struct_fields()[2]), Some((7, 3)));
+    }
+
+    #[test]
+    fn route_mute_and_node_fallback_encode_the_same_props() {
+        let mute = VolumeChange::Mute(true);
+        let body = encode_route_props(0, 1, &mute);
+        let (_, route) = set_param_object(&body);
+        let props = route.props[2].1.object_props().unwrap();
+        assert_eq!(props.props[0].0, SPA_PROP_MUTE);
+        assert_eq!(props.props[0].1.as_bool(), Some(true));
+
+        let body = encode_node_props(&mute);
+        let (id, node) = set_param_object(&body);
+        assert_eq!(id, SPA_PARAM_PROPS);
+        assert_eq!(node.obj_type, SPA_TYPE_OBJECT_PROPS);
+        assert_eq!(node.props.len(), 1);
+        assert_eq!(node.props[0].0, SPA_PROP_MUTE);
+        assert_eq!(node.props[0].1.as_bool(), Some(true));
+
+        let volumes = VolumeChange::Volumes(vec![1.0]);
+        let body = encode_node_props(&volumes);
+        let (_, node) = set_param_object(&body);
+        assert_eq!(node.props[0].0, SPA_PROP_CHANNEL_VOLUMES);
+        assert_eq!(node.props[0].1.as_f32_array(), Some(vec![1.0]));
+    }
+
+    #[test]
+    fn only_card_nodes_have_a_device_route() {
+        // A `pw_node.info` event as the server sends it on bind.
+        let info = |props: &[(&str, &str)]| {
+            let mut w = PodWriter::new();
+            w.struct_pod(|w| {
+                w.int(40); // id
+                w.int(0); // max input ports
+                w.int(1); // max output ports
+                w.push_header(8, 7); // change mask (Long)
+                w.buf.extend_from_slice(&u64::MAX.to_ne_bytes());
+                w.int(0);
+                w.int(1);
+                w.id(3); // state
+                w.none(); // error
+                w.struct_pod(|w| {
+                    w.int(props.len() as i32);
+                    for (key, value) in props {
+                        w.string(key);
+                        w.string(value);
+                    }
+                });
+                w.struct_pod(|w| w.int(0)); // params
+            });
+            parse_node_info_props(&w.finish()).expect("node info props")
+        };
+        let sink = info(&[
+            ("node.name", "alsa_output.analog-stereo"),
+            ("device.id", "35"),
+            ("card.profile.device", "4"),
+        ]);
+        assert_eq!(sink.len(), 3);
+        assert_eq!(node_device_route(&sink), Some((35, 4)));
+        // A stream, a virtual sink, or a node missing either key keeps
+        // its own Props.
+        assert_eq!(node_device_route(&info(&[])), None);
+        assert_eq!(node_device_route(&info(&[("device.id", "35")])), None);
+        assert_eq!(
+            node_device_route(&info(&[("card.profile.device", "4")])),
+            None
+        );
+        // A route of another type is not a route.
+        let mut w = PodWriter::new();
+        w.object_pod(SPA_TYPE_OBJECT_PARAM_PROFILE, SPA_PARAM_PROFILE, |w| {
+            w.prop(SPA_PARAM_ROUTE_INDEX, |w| w.int(1));
+            w.prop(SPA_PARAM_ROUTE_DEVICE, |w| w.int(2));
+        });
+        let bytes = w.finish();
+        let (pod, _) = read_pod(&bytes).unwrap();
+        assert_eq!(parse_route(pod), None);
     }
 
     #[test]
