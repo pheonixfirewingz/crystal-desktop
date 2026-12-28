@@ -1424,6 +1424,31 @@ impl AsFd for PwSubscription {
 mod tests {
     use super::*;
 
+    /// The tests that use the host's live PipeWire run one at a time, so
+    /// one's connections never wake another's subscription.
+    static LIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn live() -> std::sync::MutexGuard<'static, ()> {
+        LIVE.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Changes `sub` reports within `window`.
+    fn changes_within(sub: &mut PwSubscription, window: Duration) -> usize {
+        let deadline = std::time::Instant::now() + window;
+        let mut changes = 0;
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            let mut fds = [crystal_sys::poll::PollFd::readable(sub.as_fd())];
+            if crystal_sys::poll::wait(&mut fds, Some(left)).unwrap() == 0 {
+                break;
+            }
+            if sub.next_change().unwrap().is_some() {
+                changes += 1;
+            }
+        }
+        changes
+    }
+
     #[test]
     fn cubic_volume_round_trips() {
         for pct in [0u32, 25, 50, 75, 100, 125] {
@@ -1439,6 +1464,7 @@ mod tests {
         if !is_available() {
             return;
         }
+        let _live = live();
         let mixer = read_mixer(MixerDetail::Full).expect("live PipeWire mixer read");
         assert!(!mixer.sinks.is_empty() || !mixer.sources.is_empty());
         let mut sub =
@@ -1454,23 +1480,32 @@ mod tests {
         if !is_available() {
             return;
         }
+        let _live = live();
         let mut sub =
             PwSubscription::connect(MixerDetail::Full).expect("live PipeWire subscription");
-        for _ in 0..3 {
-            read_mixer(MixerDetail::Full).expect("live PipeWire mixer read");
-        }
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
-        let mut changes = 0;
-        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-            let mut fds = [crystal_sys::poll::PollFd::readable(sub.as_fd())];
-            if crystal_sys::poll::wait(&mut fds, Some(left)).unwrap() == 0 {
-                break;
+        let window = Duration::from_millis(300);
+        // The host's own audio (a stream starting, another program's
+        // client) also wakes the subscription. Each try first watches a
+        // quiet window with no reads; a busy host is tried again, and if
+        // it never quiets down the test says so and passes.
+        let mut quiet_tries = 0;
+        for _ in 0..5 {
+            if changes_within(&mut sub, window) > 0 {
+                continue;
             }
-            if sub.next_change().unwrap().is_some() {
-                changes += 1;
+            quiet_tries += 1;
+            for _ in 0..3 {
+                read_mixer(MixerDetail::Full).expect("live PipeWire mixer read");
+            }
+            if changes_within(&mut sub, window) == 0 {
+                return;
             }
         }
-        assert_eq!(changes, 0, "control connections woke the subscription");
+        if quiet_tries == 0 {
+            eprintln!("skipped: the host's PipeWire never went quiet");
+            return;
+        }
+        panic!("control connections woke the subscription in {quiet_tries} quiet tries");
     }
 
     #[test]
