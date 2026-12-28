@@ -23,8 +23,12 @@ pub const ALT_TAB_DELAY: Duration = Duration::from_millis(120);
 pub const ALT_TAB_REVEAL: Duration = Duration::from_millis(Theme::ANIMATION_FAST_MS);
 /// Duration of the overview open animation when animations are enabled.
 pub const OVERVIEW_OPEN: Duration = Duration::from_millis(Theme::ANIMATION_BASE_MS);
-/// The most windows either view builds thumbnails for.
-pub const MAX_WINDOWS: usize = 24;
+/// The most windows either view lists. Only cards on screen hold a
+/// thumbnail, so memory is bounded by the screen, not by this.
+pub const MAX_WINDOWS: usize = 128;
+/// A window that keeps drawing has its thumbnail cut again at most this
+/// often (a playing video would otherwise be rescaled every frame).
+const THUMB_INTERVAL: Duration = Duration::from_millis(100);
 /// Most workspaces (`wm::WORKSPACE_COUNT`).
 const WORKSPACES: u8 = 9;
 /// Height of the glyph-and-name label above each card, and its gap.
@@ -86,6 +90,10 @@ struct Thumb {
     dmabuf: Option<CardDmabuf>,
     pixels: Arc<[u32]>,
     size: (u32, u32),
+    /// The window drew since `pixels` were cut.
+    stale: bool,
+    /// When `pixels` were last cut again for a new frame.
+    recut_at: Option<Instant>,
 }
 
 impl Thumb {
@@ -103,6 +111,8 @@ impl Thumb {
             dmabuf: window.dmabuf.clone(),
             pixels: Arc::from(Vec::new()),
             size: (0, 0),
+            stale: false,
+            recut_at: None,
         }
     }
 
@@ -129,15 +139,45 @@ impl Thumb {
             changed = true;
         }
         if !Arc::ptr_eq(&self.source, window.pixels) || self.source_size != window.buffer_size {
+            let resized = self.source_size != window.buffer_size;
             self.source = Arc::clone(window.pixels);
             self.source_size = window.buffer_size;
             self.argb = window.argb;
-            let size = self.size;
-            self.size = (0, 0);
-            self.cut(size);
-            changed = true;
+            // A new frame is cut by `recut`, at most every
+            // `THUMB_INTERVAL`; a new size may change the card's aspect,
+            // so it is cut when the view lays out again.
+            if resized {
+                let size = self.size;
+                self.size = (0, 0);
+                self.cut(size);
+                changed = true;
+            } else {
+                self.stale = true;
+            }
         }
         changed
+    }
+
+    /// When the stale thumbnail may be cut again, if it is stale and shown.
+    fn recut_due(&self) -> Option<Instant> {
+        (self.stale && self.size != (0, 0) && self.dmabuf.is_none()).then(|| {
+            self.recut_at
+                .map_or(Instant::now(), |at| at + THUMB_INTERVAL)
+        })
+    }
+
+    /// Cuts a stale thumbnail from the window's latest frame once
+    /// `THUMB_INTERVAL` has passed. Returns whether its pixels changed.
+    fn recut(&mut self, now: Instant) -> bool {
+        let waiting = self.recut_at.is_some_and(|at| now < at + THUMB_INTERVAL);
+        if self.recut_due().is_none() || waiting {
+            return false;
+        }
+        let size = self.size;
+        self.size = (0, 0);
+        self.cut(size);
+        self.recut_at = Some(now);
+        true
     }
 
     /// Scales the source to `size` unless it already is that size. A
@@ -148,6 +188,7 @@ impl Thumb {
             return;
         }
         self.size = size;
+        self.stale = false;
         let (width, height) = self.source_size;
         self.pixels = if self.dmabuf.is_some()
             || size.0 == 0
@@ -206,6 +247,18 @@ fn sync_thumbs(thumbs: &mut Vec<Thumb>, windows: &[WindowSource<'_>], adopt: boo
         }
     }
     changed
+}
+
+/// Cuts the stale thumbnails that are due. Returns whether any changed.
+fn recut_thumbs(thumbs: &mut [Thumb], now: Instant) -> bool {
+    thumbs
+        .iter_mut()
+        .fold(false, |changed, thumb| thumb.recut(now) | changed)
+}
+
+/// The earliest stale thumbnail's due time.
+fn next_recut(thumbs: &[Thumb]) -> Option<Instant> {
+    thumbs.iter().filter_map(Thumb::recut_due).min()
 }
 
 fn contains(rect: Rect, x: f64, y: f64) -> bool {
@@ -338,11 +391,13 @@ impl AltTab {
         self.thumbs.is_empty()
     }
 
-    /// Moves the selection by one, wrapping around.
+    /// Moves the selection by one, wrapping around. The row scrolls to
+    /// keep it on screen, so cards that come into view are cut.
     pub fn step(&mut self, delta: i32) {
         if self.thumbs.len() > 1 && delta != 0 {
             let len = self.thumbs.len() as i32;
             self.selected = (self.selected as i32 + delta.signum()).rem_euclid(len) as usize;
+            self.cut();
         }
     }
 
@@ -363,7 +418,8 @@ impl AltTab {
         ease_out((elapsed.as_secs_f32() / ALT_TAB_REVEAL.as_secs_f32()).clamp(0.0, 1.0))
     }
 
-    /// When the next animation frame or reveal is due, if any.
+    /// When the next animation frame, reveal, or thumbnail cut is due, if
+    /// any.
     pub fn wake_at(&self, now: Instant) -> Option<Instant> {
         if !self.revealed {
             return Some((self.opened + ALT_TAB_DELAY).max(now));
@@ -371,7 +427,7 @@ impl AltTab {
         if !self.settled {
             return Some((now + FRAME_INTERVAL).min(self.reveal_end()));
         }
-        None
+        next_recut(&self.thumbs).map(|due| due.max(now))
     }
 
     /// Advances the reveal timer and animation. Returns whether the scene
@@ -393,7 +449,7 @@ impl AltTab {
             }
             return true;
         }
-        false
+        recut_thumbs(&mut self.thumbs, now)
     }
 
     /// Card width at full height, by the window's aspect.
@@ -446,19 +502,26 @@ impl AltTab {
         rects
     }
 
-    /// Cuts every thumbnail at its card size.
+    /// Cuts the thumbnails on screen at their card size and drops the
+    /// pixels of those scrolled off it.
     fn cut(&mut self) {
         let rects = self.layout();
+        let width = self.output.0 as i32;
         for (thumb, rect) in self.thumbs.iter_mut().zip(rects) {
-            thumb.cut((rect.width, rect.height));
+            let shown = rect.x < width && rect.x + rect.width as i32 > 0;
+            thumb.cut(if shown {
+                (rect.width, rect.height)
+            } else {
+                (0, 0)
+            });
         }
     }
 
     /// Takes the windows' current frames and titles; windows that went
     /// away lose their card. Returns whether the scene changed.
-    pub fn refresh(&mut self, windows: &[WindowSource<'_>]) -> bool {
+    pub fn refresh(&mut self, windows: &[WindowSource<'_>], now: Instant) -> bool {
         let selected = self.selected();
-        let changed = sync_thumbs(&mut self.thumbs, windows, false);
+        let mut changed = sync_thumbs(&mut self.thumbs, windows, false);
         if changed {
             self.selected = selected
                 .and_then(|id| self.thumbs.iter().position(|t| t.id == id))
@@ -466,6 +529,7 @@ impl AltTab {
                 .min(self.thumbs.len().saturating_sub(1));
             self.cut();
         }
+        changed |= recut_thumbs(&mut self.thumbs, now);
         changed
     }
 
@@ -609,11 +673,32 @@ struct Layout {
     columns: usize,
 }
 
+impl Layout {
+    const NOWHERE: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+    /// Before the first layout.
+    const EMPTY: Self = Self {
+        tiles: Vec::new(),
+        band: Self::NOWHERE,
+        search: None,
+        grid: Self::NOWHERE,
+        cards: Vec::new(),
+        columns: 1,
+    };
+}
+
 /// The overview: every workspace along the top, a search field, and the
 /// windows of the active workspace (or every window that matches the
 /// search) in a grid below.
 pub struct Overview {
     thumbs: Vec<Thumb>,
+    /// Laid out again only when what it depends on changes (windows,
+    /// search, workspaces), not on every motion.
+    layout: Layout,
     active: u8,
     occupancy: u16,
     output: (u32, u32),
@@ -639,6 +724,7 @@ impl Overview {
     ) -> Self {
         let mut this = Self {
             thumbs: Vec::new(),
+            layout: Layout::EMPTY,
             active,
             occupancy,
             output,
@@ -667,15 +753,19 @@ impl Overview {
         ease_out((elapsed.as_secs_f32() / OVERVIEW_OPEN.as_secs_f32()).clamp(0.0, 1.0))
     }
 
-    /// When the next animation frame is due, if the open animation is running.
+    /// When the next animation frame or thumbnail cut is due, if any.
     pub fn wake_at(&self, now: Instant) -> Option<Instant> {
-        (!self.settled).then(|| (now + FRAME_INTERVAL).min(self.open_end()))
+        if !self.settled {
+            return Some((now + FRAME_INTERVAL).min(self.open_end()));
+        }
+        next_recut(&self.thumbs).map(|due| due.max(now))
     }
 
-    /// Advances the open animation. Returns whether the scene changed.
+    /// Advances the open animation and cuts due thumbnails. Returns
+    /// whether the scene changed.
     pub fn tick(&mut self, now: Instant) -> bool {
         if self.settled {
-            return false;
+            return recut_thumbs(&mut self.thumbs, now);
         }
         if now >= self.open_end() {
             self.settled = true;
@@ -689,7 +779,13 @@ impl Overview {
 
     /// Takes the windows' current state, the active workspace, and the
     /// occupied workspaces. Returns whether the scene changed.
-    pub fn refresh(&mut self, windows: &[WindowSource<'_>], active: u8, occupancy: u16) -> bool {
+    pub fn refresh(
+        &mut self,
+        windows: &[WindowSource<'_>],
+        active: u8,
+        occupancy: u16,
+        now: Instant,
+    ) -> bool {
         let shown = self.shown_ids();
         let mut changed = sync_thumbs(&mut self.thumbs, windows, true);
         if self.active != active || self.occupancy != occupancy {
@@ -704,6 +800,7 @@ impl Overview {
             }
             self.cut();
         }
+        changed |= recut_thumbs(&mut self.thumbs, now);
         changed
     }
 
@@ -748,7 +845,11 @@ impl Overview {
             && self.tile_workspaces().last() == Some(&ws)
     }
 
-    fn layout(&self) -> Layout {
+    fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    fn compute_layout(&self) -> Layout {
         let (out_w, out_h) = self.output;
         let workspaces = self.tile_workspaces();
         let tile_height = (out_h / 8).clamp(TILE_MIN_HEIGHT, TILE_MAX_HEIGHT);
@@ -857,10 +958,11 @@ impl Overview {
         (cards, columns as usize)
     }
 
-    /// Cuts the shown thumbnails at their card size and drops the pixels
-    /// of hidden ones.
+    /// Lays out again, cuts the shown thumbnails at their card size, and
+    /// drops the pixels of hidden ones.
     fn cut(&mut self) {
-        let layout = self.layout();
+        self.layout = self.compute_layout();
+        let layout = &self.layout;
         for (index, thumb) in self.thumbs.iter_mut().enumerate() {
             match layout.cards.iter().find(|(i, _)| *i == index) {
                 Some((_, rect)) => thumb.cut((rect.width, rect.height)),
@@ -917,7 +1019,7 @@ impl Overview {
             y: layout.band.y + band_dy,
             ..layout.band
         };
-        let target = self.drop_target(&layout);
+        let target = self.drop_target(layout);
         let workspaces = layout
             .tiles
             .iter()
@@ -1082,7 +1184,7 @@ impl Overview {
 
     pub fn release(&mut self) -> ViewAction {
         let layout = self.layout();
-        let target = self.drop_target(&layout);
+        let target = self.drop_target(layout);
         let Some(press) = self.press.take() else {
             return ViewAction::None;
         };
@@ -1102,9 +1204,8 @@ impl Overview {
     /// Navigation keys (evdev codes). Typed text comes in through
     /// [`Self::type_text`].
     pub fn key(&mut self, key: u32) -> ViewAction {
-        let layout = self.layout();
-        let count = layout.cards.len();
-        let columns = layout.columns;
+        let count = self.layout.cards.len();
+        let columns = self.layout.columns;
         let mut moved = |delta: isize| {
             if count == 0 {
                 return;
@@ -1136,12 +1237,16 @@ impl Overview {
             KEY_DOWN => moved(columns as isize),
             KEY_ENTER | KEY_KPENTER => {
                 let index = self.selected.unwrap_or(0);
-                return layout.cards.get(index).map_or(ViewAction::None, |&(i, _)| {
-                    ViewAction::Activate(self.thumbs[i].id)
-                });
+                return self
+                    .layout
+                    .cards
+                    .get(index)
+                    .map_or(ViewAction::None, |&(i, _)| {
+                        ViewAction::Activate(self.thumbs[i].id)
+                    });
             }
             KEY_DELETE => {
-                if let Some(&(i, _)) = self.selected.and_then(|n| layout.cards.get(n)) {
+                if let Some(&(i, _)) = self.selected.and_then(|n| self.layout.cards.get(n)) {
                     return ViewAction::CloseWindow(self.thumbs[i].id);
                 }
             }
@@ -1152,8 +1257,14 @@ impl Overview {
 
     /// Adds typed text to the search. Returns whether it changed.
     pub fn type_text(&mut self, text: &str) -> bool {
-        let printable: String = text.chars().filter(|c| !c.is_control()).collect();
-        if printable.is_empty() || self.query.chars().count() >= MAX_QUERY {
+        // A paste is cut at `MAX_QUERY` characters too.
+        let room = MAX_QUERY.saturating_sub(self.query.chars().count());
+        let printable: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(room)
+            .collect();
+        if printable.is_empty() {
             return false;
         }
         self.settled = true;
@@ -1242,8 +1353,9 @@ mod tests {
         let mut fixture = Fixture::new(2);
         let now = Instant::now() - ALT_TAB_DELAY;
         let mut view = AltTab::open(&fixture.sources(&[0, 0]), OUTPUT, false, false, now);
+        assert!(view.tick(Instant::now()), "the row is revealed");
         let first = view.scene(Instant::now()).unwrap();
-        assert!(!view.refresh(&fixture.sources(&[0, 0])));
+        assert!(!view.refresh(&fixture.sources(&[0, 0]), Instant::now()));
         let same = view.scene(Instant::now()).unwrap();
         assert!(first == same);
         assert!(Arc::ptr_eq(&first.cards[0].pixels, &same.cards[0].pixels));
@@ -1253,14 +1365,24 @@ mod tests {
         );
         // The second window commits a new frame: only its card changes.
         fixture.pixels[1] = Arc::from(vec![0xffff_ffff; 64 * 40]);
-        assert!(view.refresh(&fixture.sources(&[0, 0])));
+        assert!(view.refresh(&fixture.sources(&[0, 0]), Instant::now()));
         let live = view.scene(Instant::now()).unwrap();
         assert!(Arc::ptr_eq(&first.cards[0].pixels, &live.cards[0].pixels));
         assert!(!Arc::ptr_eq(&first.cards[1].pixels, &live.cards[1].pixels));
         assert_eq!(live.cards[1].pixels[0], 0xffff_ffff);
+        // It keeps drawing: the next frame waits out `THUMB_INTERVAL`, and
+        // the view wakes once to cut it.
+        fixture.pixels[1] = Arc::from(vec![0xff00_ff00; 64 * 40]);
+        let drawn = Instant::now();
+        assert!(!view.refresh(&fixture.sources(&[0, 0]), drawn));
+        let due = view.wake_at(drawn).expect("a stale thumbnail is due");
+        assert!(due > drawn && due <= drawn + THUMB_INTERVAL);
+        assert!(view.tick(due));
+        assert_eq!(view.scene(due).unwrap().cards[1].pixels[0], 0xff00_ff00);
+        assert_eq!(view.wake_at(due), None);
         // A window that closed loses its card.
         let sources = fixture.sources(&[0, 0]);
-        assert!(view.refresh(&sources[..1]));
+        assert!(view.refresh(&sources[..1], Instant::now()));
         assert_eq!(view.len(), 1);
     }
 
@@ -1322,7 +1444,7 @@ mod tests {
         let fixture = Fixture::new(2);
         let now = Instant::now();
         let mut view = Overview::open(&fixture.sources(&[0, 0]), 0, 0b1, OUTPUT, false, now);
-        let layout = view.layout();
+        let layout = view.compute_layout();
         let (_, card) = layout.cards[0];
         let (_, tile) = layout.tiles[1];
         let start = (f64::from(card.x + 10), f64::from(card.y + 10));
@@ -1356,12 +1478,12 @@ mod tests {
         let mut view = Overview::open(&fixture.sources(&[0, 1]), 0, 0b11, OUTPUT, false, now);
         assert!(!view.thumbs[0].pixels.is_empty());
         assert!(view.thumbs[1].pixels.is_empty());
-        assert!(view.refresh(&fixture.sources(&[0, 1]), 1, 0b11));
+        assert!(view.refresh(&fixture.sources(&[0, 1]), 1, 0b11, Instant::now()));
         assert!(view.thumbs[0].pixels.is_empty());
         assert!(!view.thumbs[1].pixels.is_empty());
-        assert!(!view.refresh(&fixture.sources(&[0, 1]), 1, 0b11));
+        assert!(!view.refresh(&fixture.sources(&[0, 1]), 1, 0b11, Instant::now()));
         // A high occupied workspace adds cards up to a new one past it.
-        assert!(view.refresh(&fixture.sources(&[0, 6]), 1, 0b100_0001));
+        assert!(view.refresh(&fixture.sources(&[0, 6]), 1, 0b100_0001, Instant::now()));
         assert_eq!(view.scene(now).workspaces.len(), 8);
         assert!(view.scene(now).workspaces[7].new);
         assert!(!view.scene(now).workspaces[2].new);
@@ -1381,7 +1503,7 @@ mod tests {
         assert_eq!(view.key(KEY_RIGHT), ViewAction::None);
         assert_eq!(view.selected, Some(0));
         view.key(KEY_DOWN);
-        let layout = view.layout();
+        let layout = view.compute_layout();
         let columns = layout.columns;
         assert!(columns > 1);
         assert_eq!(view.selected, Some(columns.min(5)));
@@ -1504,12 +1626,21 @@ mod tests {
         assert!(first.cards[0].dmabuf.is_some());
         assert!(!first.cards[1].pixels.is_empty());
         assert!(first.cards[1].dmabuf.is_none());
-        assert!(!view.refresh(&make_sources(&buf1, &history), 0, 0b1));
+        assert!(!view.refresh(&make_sources(&buf1, &history), 0, 0b1, Instant::now()));
 
         // New dma-buf commit: only card 0 reports a pixel change.
-        assert!(view.refresh(&make_sources(&buf2, &history), 0, 0b1));
+        assert!(view.refresh(&make_sources(&buf2, &history), 0, 0b1, Instant::now()));
         let updated = view.scene(now);
         let changed = updated.pixel_changes(&first).unwrap();
         assert_eq!(changed, vec![updated.cards[0].rect]);
+    }
+
+    #[test]
+    fn a_paste_is_cut_at_the_query_limit() {
+        let fixture = Fixture::new(1);
+        let mut view = Overview::open(&fixture.sources(&[0]), 0, 1, OUTPUT, false, Instant::now());
+        assert!(view.type_text(&"x".repeat(200)));
+        assert_eq!(view.query().chars().count(), MAX_QUERY);
+        assert!(!view.type_text("y"));
     }
 }

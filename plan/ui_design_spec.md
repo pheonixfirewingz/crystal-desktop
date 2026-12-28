@@ -822,10 +822,12 @@ their window frames into the grid and the desktop band slides up over
 Both views hold the windows' pixels, so the compositor draws them, not the
 shell. **Thumbnails are live but cost nothing idle:** SHM thumbnails are
 cut once when the view opens and again only when their window commits a
-new frame; GPU (dma-buf) windows are sampled directly from their imported
+new frame, at most ten times a second; GPU (dma-buf) windows are sampled directly from their imported
 textures on the GPU (falling back to their glyph on a plain card on
 software renderers). In both cases, only the updated card repaints, and
-every thumbnail and buffer reference is freed when the view closes.
+every thumbnail and buffer reference is freed when the view closes. Both
+list up to 128 windows; only cards on screen hold a thumbnail, and the
+Alt+Tab row scrolls to keep the selection on screen.
 
 ## Keyboard shortcuts
 
@@ -1100,8 +1102,10 @@ direct feedback without an animation running on its own.
 - From the keyboard: arrows move between cards, Enter opens, Delete closes.
 - When the last card closes, the switcher goes home.
 - **Cards are snapshots.** Each shows the app's last presented frame,
-  scaled once when the switcher opens. Nothing in the switcher redraws
-  live, and every snapshot is freed when it closes.
+  scaled once when it comes within two cards of the selection. Cards
+  further away hold no snapshot, so up to 64 apps stay reachable with five
+  snapshots at most. Nothing in the switcher redraws live, and every
+  snapshot is freed when it closes.
 - Closing an app from inside the app (not from the switcher) returns home,
   as on iOS.
 

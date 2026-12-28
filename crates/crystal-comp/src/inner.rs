@@ -1424,10 +1424,10 @@ impl InnerServer {
         }
     }
     /// Publishes per-surface adaptive theme overrides only when they change.
-    pub fn set_surface_themes(&self, states: HashMap<(u64, u32), ThemeWire>) {
+    pub fn set_surface_themes(&self, states: &HashMap<(u64, u32), ThemeWire>) {
         let mut theme = self.theme.locked();
-        if theme.surfaces != states {
-            theme.surfaces = states;
+        if theme.surfaces != *states {
+            theme.surfaces.clone_from(states);
             drop(theme);
             self.bell.ring_clients();
         }
@@ -1937,7 +1937,18 @@ impl InnerServer {
                 changed = true;
             }
         }
-        drop(hub);
+        if hub
+            .switcher
+            .as_ref()
+            .is_some_and(phone::Switcher::wants_snapshots)
+        {
+            // Lock order: surfaces before input.
+            drop(hub);
+            let surfaces = self.surfaces.locked();
+            changed |= input::refresh_switcher_snapshots(&mut self.input.locked(), &surfaces);
+        } else {
+            drop(hub);
+        }
         if changed {
             // A glide or slide frame moves windows, which only the
             // compositor draws; peers wake when it changed what they read.
@@ -1989,7 +2000,7 @@ impl InnerServer {
         if hub.alt_tab.is_none() && hub.overview.is_none() {
             return None;
         }
-        refresh_views(&mut hub, &surfaces);
+        refresh_views(&mut hub, &surfaces, now);
         if let Some(view) = hub.alt_tab.as_ref() {
             return view.scene(now);
         }
@@ -2552,6 +2563,68 @@ impl InnerServer {
         (hub.wm.layout_mode() == LayoutMode::Tiling).hash(&mut hasher);
         hub.wm.phone_front().hash(&mut hasher);
         hub.wm.workspace_occupancy().hash(&mut hasher);
+        hasher.finish()
+    }
+    /// What the layer snapshots ([`Self::surfaces`]) and the scene around
+    /// them read that pointer motion can change, hashed: motion that
+    /// leaves it alone needs no new snapshots. While a button is held, a
+    /// drag or resize runs, or a switcher is open, every motion counts.
+    pub fn layers_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.motion_view().hash(&mut hasher);
+        let now = Instant::now();
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let surfaces = self.surfaces.locked();
+        let hub = self.input.locked();
+        let busy = hub.switcher.is_some()
+            || hub.alt_tab.is_some()
+            || hub.overview.is_some()
+            || hub.resizing.is_some()
+            || hub.wm.phone_drag().is_some()
+            || hub.held_keys.iter().any(|key| (0x110..0x120).contains(key))
+            || self.clipboard.locked().drag.is_some();
+        if busy {
+            (hub.pointer_x.to_bits(), hub.pointer_y.to_bits()).hash(&mut hasher);
+        }
+        hub.wm
+            .snap_preview()
+            .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+            .hash(&mut hasher);
+        hub.snap_popup.is_some().hash(&mut hasher);
+        hub.resize_hover.is_some().hash(&mut hasher);
+        let (pointer_x, pointer_y) = (hub.pointer_x as i32, hub.pointer_y as i32);
+        for surface in surfaces.iter() {
+            let id = (surface.client_id, surface.surface_id);
+            let rect = hub
+                .wm
+                .display_content_rect_at(id, output.0, now)
+                .unwrap_or(Rect {
+                    x: surface.x,
+                    y: surface.y,
+                    width: surface.width,
+                    height: surface.height,
+                });
+            (rect.x, rect.y, rect.width, rect.height).hash(&mut hasher);
+            // The title bar control under the pointer (`decoration_hover`).
+            if surface.kind == SurfaceKind::Application
+                && !surface.fullscreen
+                && !surface.client_decorated
+                && !hub.wm.is_phone()
+            {
+                let tiled = hub.wm.is_window_tiled(id);
+                DecorationLayout::for_window(
+                    rect,
+                    WindowState {
+                        maximized: surface.maximized && !tiled,
+                        tiled,
+                        ..WindowState::FLOATING
+                    },
+                )
+                .control_at(pointer_x, pointer_y)
+                .hash(&mut hasher);
+            }
+        }
         hasher.finish()
     }
     /// The lock screen takes the keyboard and pointer, or gives them back.

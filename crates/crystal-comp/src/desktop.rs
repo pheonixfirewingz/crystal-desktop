@@ -912,8 +912,8 @@ impl DesktopState {
             self.recompute_theme();
         }
     }
-    pub fn surface_theme_wires(&self) -> HashMap<(u64, u32), ThemeWire> {
-        self.surface_wires.clone()
+    pub fn surface_theme_wires(&self) -> &HashMap<(u64, u32), ThemeWire> {
+        &self.surface_wires
     }
     pub fn wallpaper_luma(&self) -> Option<(u32, u32, Arc<[u8]>)> {
         self.wallpaper_luma.clone()

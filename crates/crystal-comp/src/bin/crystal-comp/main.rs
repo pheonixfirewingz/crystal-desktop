@@ -1016,7 +1016,15 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                     None => break,
                 },
             };
-            surfaces_changed = true;
+            // Pointer motion usually changes no layer: it is checked against
+            // `layers_key` below instead of rebuilding every snapshot.
+            let motion = matches!(
+                event,
+                InputEvent::PointerMotion { .. } | InputEvent::PointerDelta { .. }
+            );
+            if !motion {
+                surfaces_changed = true;
+            }
             if options.deterministic {
                 running &= event != InputEvent::Close;
                 continue;
@@ -1083,6 +1091,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 }
                 continue;
             }
+            let layers_before = (!surfaces_changed).then(|| inner.layers_key());
             match event {
                 // Only a host window keeps F11 and F12; elsewhere apps get
                 // them.
@@ -1126,6 +1135,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                     });
                 }
                 event => inner.forward_input(event),
+            }
+            if let Some(before) = layers_before {
+                surfaces_changed |= inner.layers_key() != before;
             }
             let locked = inner.pointer_locked();
             backend.set_pointer_locked(locked);
