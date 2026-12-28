@@ -250,39 +250,63 @@ fn keep_rollups(next: HashMap<u32, Rollup>) {
     }
 }
 
-/// The calling user's processes. Bounded: a sample never reads more than
-/// `MAX_PROCESSES` entries, and processes that exit mid-scan are skipped.
-pub fn processes() -> io::Result<Vec<ProcessUsage>> {
-    let uid = super::process::user_id().to_string();
+/// One process a [`walk_processes`] visits.
+struct Proc<'a> {
+    pid: u32,
+    /// `/proc/<pid>`.
+    path: &'a Path,
+    /// Real user id.
+    uid: u32,
+    /// Whether [`Proc::uid`] is the calling user's.
+    own: bool,
+    memory_kib: u64,
+    stat: crate::system::ProcessStat,
+    /// The start of `cmdline` (at most 256 bytes); empty when unreadable.
+    cmdline: &'a [u8],
+}
+
+/// Walks `/proc` and collects what `each` makes of every process that has
+/// memory (not a kernel thread); with `own_only`, only the calling user's.
+/// Bounded: a walk never reads more than `MAX_PROCESSES` entries, and
+/// processes that exit mid-scan are skipped. Scratch buffers are reused
+/// across entries.
+fn walk_processes<T>(
+    own_only: bool,
+    mut each: impl FnMut(Proc<'_>) -> Option<T>,
+) -> io::Result<Vec<T>> {
+    let my_uid = super::process::user_id();
     let mut list = Vec::new();
-    let mut buf = String::with_capacity(2048);
+    let mut status_buf = String::with_capacity(2048);
     let mut stat_buf = String::with_capacity(512);
-    let mut rollup_buf = String::with_capacity(512);
+    let mut rollup_buf = String::with_capacity(1024);
     let mut cmd_bytes = Vec::with_capacity(256);
     let (last, mut next) = take_rollups();
 
     for (pid, path) in proc_dirs()? {
-        if read_into_string(&path.join("status"), &mut buf).is_err() {
+        if read_into_string(&path.join("status"), &mut status_buf).is_err() {
             continue;
         }
-        let field = |key: &str| buf.lines().find_map(|line| line.strip_prefix(key));
-        // Real UID first.
-        if field("Uid:").and_then(|uids| uids.split_whitespace().next()) != Some(uid.as_str()) {
-            continue;
-        }
+        let field = |key: &str| status_buf.lines().find_map(|line| line.strip_prefix(key));
         // Kernel threads have no VmRSS line.
         if field("VmRSS:").is_none() {
             continue;
         }
-        // Skip Type 2 AppImage FUSE mount helpers so the mount daemon is not
-        // listed as a standalone running app in the system tray usage panel.
-        if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok()
-            && is_appimage_fuse_helper(&cmd_bytes)
-        {
+        // Real UID first.
+        let uid = field("Uid:")
+            .and_then(|uids| uids.split_whitespace().next())
+            .and_then(|u| u.parse::<u32>().ok())
+            .unwrap_or(0);
+        let own = uid == my_uid;
+        if own_only && !own {
             continue;
         }
-        let Some(memory_kib) = own_private_kib(pid, &path, &buf, &mut rollup_buf, &last, &mut next)
-        else {
+        // Other users' smaps_rollup is unreadable: skip the failing open.
+        let memory_kib = if own {
+            own_private_kib(pid, &path, &status_buf, &mut rollup_buf, &last, &mut next)
+        } else {
+            crate::system::parse_private_kib(None, &status_buf)
+        };
+        let Some(memory_kib) = memory_kib else {
             continue;
         };
         if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
@@ -291,18 +315,41 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         let Some(stat) = parse_process_stat(&stat_buf) else {
             continue;
         };
-        list.push(ProcessUsage {
+        if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_err() {
+            cmd_bytes.clear();
+        }
+        let Some(item) = each(Proc {
             pid,
-            name: stat.name,
-            cpu_ticks: stat.cpu_ticks,
+            path: &path,
+            uid,
+            own,
             memory_kib,
-        });
+            stat,
+            cmdline: &cmd_bytes,
+        }) else {
+            continue;
+        };
+        list.push(item);
         if list.len() == MAX_PROCESSES {
             break;
         }
     }
     keep_rollups(next);
     Ok(list)
+}
+
+/// The calling user's processes, without AppImage FUSE mount helpers (so
+/// the mount daemon is not listed as a standalone running app in the
+/// system tray usage panel).
+pub fn processes() -> io::Result<Vec<ProcessUsage>> {
+    walk_processes(true, |p| {
+        (!is_appimage_fuse_helper(p.cmdline)).then_some(ProcessUsage {
+            pid: p.pid,
+            name: p.stat.name,
+            cpu_ticks: p.stat.cpu_ticks,
+            memory_kib: p.memory_kib,
+        })
+    })
 }
 
 /// A NUL-separated `/proc/PID/cmdline` as one space-separated line of at
@@ -324,81 +371,28 @@ fn format_cmdline(bytes: &[u8]) -> String {
     text
 }
 
-/// Detailed process table for Quartz (Task Manager) and the usage panel. Reuses scratch buffers
-/// across `/proc` entries and only opens `/proc/<pid>/io` for the current
+/// Detailed process table for Quartz (Task Manager) and the usage panel.
+/// Only opens `/proc/<pid>/io` and the descriptor table for the current
 /// user's processes (avoiding hundreds of guaranteed `EACCES` syscalls).
 pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
-    let my_uid = super::process::user_id();
-    let mut list = Vec::with_capacity(256);
-    let mut status_buf = String::with_capacity(2048);
-    let mut stat_buf = String::with_capacity(512);
     let mut io_buf = String::with_capacity(256);
-    let mut rollup_buf = String::with_capacity(1024);
     let mut cgroup_buf = String::with_capacity(128);
-    let mut cmd_bytes = Vec::with_capacity(256);
-    let (last, mut next) = take_rollups();
     let mut own_gpu_kib = 0;
 
-    for (pid, path) in proc_dirs()? {
-        if read_into_string(&path.join("status"), &mut status_buf).is_err() {
-            continue;
-        }
-        let field = |key: &str| status_buf.lines().find_map(|line| line.strip_prefix(key));
-        // Skip kernel threads (no VmRSS).
-        if field("VmRSS:").is_none() {
-            continue;
-        }
-        let uid = field("Uid:")
-            .and_then(|uids| uids.split_whitespace().next())
-            .and_then(|u| u.parse::<u32>().ok())
-            .unwrap_or(0);
-        // Other users' smaps_rollup is unreadable: skip the failing open.
-        let memory_kib = if uid == my_uid {
-            own_private_kib(pid, &path, &status_buf, &mut rollup_buf, &last, &mut next)
-        } else {
-            crate::system::parse_private_kib(None, &status_buf)
-        };
-        let Some(memory_kib) = memory_kib else {
-            continue;
-        };
-        let gpu_kib = if uid == my_uid {
-            process_gpu_kib(&path, &mut cgroup_buf)
+    let list = walk_processes(false, |p| {
+        let gpu_kib = if p.own {
+            process_gpu_kib(p.path, &mut cgroup_buf)
         } else {
             0
         };
         own_gpu_kib += gpu_kib;
-        let cgroup = if read_into_string(&path.join("cgroup"), &mut cgroup_buf).is_ok() {
+        let cgroup = if read_into_string(&p.path.join("cgroup"), &mut cgroup_buf).is_ok() {
             parse_cgroup_path(&cgroup_buf).unwrap_or("").to_owned()
         } else {
             String::new()
         };
-        if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
-            continue;
-        }
-        let Some(crate::system::ProcessStat {
-            name,
-            state,
-            ppid,
-            cpu_ticks,
-            threads,
-            start_ticks,
-        }) = parse_process_stat(&stat_buf)
-        else {
-            continue;
-        };
-
-        let (cmdline, appimage_mount) =
-            if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok() {
-                (
-                    format_cmdline(&cmd_bytes),
-                    is_appimage_fuse_helper(&cmd_bytes),
-                )
-            } else {
-                (String::new(), false)
-            };
-
         let (read_bytes, write_bytes) =
-            if uid == my_uid && read_into_string(&path.join("io"), &mut io_buf).is_ok() {
+            if p.own && read_into_string(&p.path.join("io"), &mut io_buf).is_ok() {
                 let mut r = 0;
                 let mut w = 0;
                 for line in io_buf.lines() {
@@ -412,29 +406,32 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             } else {
                 (0, 0)
             };
-
-        list.push(ProcessInfo {
-            pid,
-            ppid,
-            uid,
+        let crate::system::ProcessStat {
             name,
-            cmdline,
+            state,
+            ppid,
+            cpu_ticks,
+            threads,
+            start_ticks,
+        } = p.stat;
+        Some(ProcessInfo {
+            pid: p.pid,
+            ppid,
+            uid: p.uid,
+            name,
+            cmdline: format_cmdline(p.cmdline),
             state,
             cpu_ticks,
-            memory_kib,
+            memory_kib: p.memory_kib,
             threads,
             read_bytes,
             write_bytes,
             cgroup,
-            appimage_mount,
+            appimage_mount: is_appimage_fuse_helper(p.cmdline),
             gpu_kib,
             start_ticks,
-        });
-        if list.len() == MAX_PROCESSES {
-            break;
-        }
-    }
-    keep_rollups(next);
+        })
+    })?;
     if let Ok(mut last) = LAST_GPU_KIB.lock() {
         *last = Some((std::time::Instant::now(), own_gpu_kib));
     }
@@ -874,6 +871,19 @@ mod tests {
         assert_eq!(sample(&status(500), &last, &mut buf).0, Some(300));
         assert_eq!(next.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn both_process_lists_include_this_process() {
+        let me = std::process::id();
+        let own = super::processes().unwrap();
+        let mine = own.iter().find(|p| p.pid == me).expect("in processes()");
+        assert!(mine.memory_kib > 0 && !mine.name.is_empty());
+        let all = super::detailed_processes().unwrap();
+        let mine = all.iter().find(|p| p.pid == me).expect("in detailed");
+        assert_eq!(mine.uid, crate::linux::process::user_id());
+        assert!(mine.memory_kib > 0 && mine.threads >= 1 && !mine.cmdline.is_empty());
+        assert!(all.len() >= own.len());
     }
 
     #[test]

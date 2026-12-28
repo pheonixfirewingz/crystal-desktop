@@ -132,7 +132,8 @@ fn device_icon(kind: &str) -> IconName {
 }
 
 impl Refract {
-    fn flag(&self, c: &Config, label: &str, key: &'static str, default: bool) -> Item {
+    /// A switch for the `on`/`off` preference `key`.
+    pub(crate) fn flag(&self, c: &Config, label: &str, key: &'static str, default: bool) -> Item {
         self.toggle_row(
             label,
             key,

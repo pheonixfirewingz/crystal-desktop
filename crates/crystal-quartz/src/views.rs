@@ -6,7 +6,7 @@
 //! and `crystal-ui` widgets.
 
 use crate::telemetry::{
-    AppHistoryRow, DiskTelemetry, GpuTelemetry, HISTORY_LEN, NetTelemetry, PowerImpact,
+    AppHistoryRow, DiskTelemetry, Flow, GpuTelemetry, HISTORY_LEN, NetTelemetry, PowerImpact,
     PowerTelemetry, ProcessGroup, ProcessKind, ProcessRow, SortColumn, StartupStatus, format_bytes,
     format_cpu_ticks, format_disk_rate, format_kib, format_kib_pair, format_net_rate,
     format_uptime, format_watts, format_wh, subprocess_label,
@@ -679,11 +679,6 @@ fn process_group_row(
     expanded: bool,
     content_width: f32,
 ) -> Node<Msg> {
-    let show_status = content_width >= 540.0;
-    let show_disk = content_width >= 680.0;
-    let show_power = content_width >= 760.0;
-    let show_threads = content_width >= 620.0;
-
     let selected = if expanded {
         selected_pid == Some(g.primary_pid)
     } else {
@@ -757,59 +752,28 @@ fn process_group_row(
         .grow(1.0),
     ];
 
-    if show_status {
-        cells.push(
-            Node::label(
-                Label::new(g.state.label())
-                    .with_color(status_color(g.state, selected))
-                    .with_style(TextStyle::small()),
-            )
-            .width_px(86.0),
-        );
-    }
+    push_metric_cells(
+        &mut cells,
+        &RowMetrics {
+            state: g.state,
+            cpu_percent: g.cpu_percent,
+            memory_kib: g.memory_kib,
+            gpu_kib: g.gpu_kib,
+            disk_bps: g.disk_bps,
+            threads: g.threads,
+        },
+        MetricStyle {
+            cpu: cpu_color,
+            memory: mem_color,
+            detail: fg2,
+            label: TextStyle::small(),
+            selected,
+        },
+        content_width,
+    );
 
-    cells.push(tabular_cell(
-        format!("{:.1}%", g.cpu_percent),
-        cpu_color,
-        68.0,
-    ));
-    cells.push(tabular_cell(format_kib(g.memory_kib), mem_color, 94.0));
-    if content_width >= GPU_COLUMN_WIDTH {
-        cells.push(tabular_cell(format_gpu_kib(g.gpu_kib), fg2, 94.0));
-    }
-    if show_disk {
-        cells.push(tabular_cell(format_disk_rate(g.disk_bps), fg2, 86.0));
-    }
-    if show_power {
-        let impact = PowerImpact::from_usage(g.cpu_percent, g.disk_bps);
-        cells.push(
-            Node::label(
-                Label::new(impact.label())
-                    .with_color(power_impact_color(impact, selected))
-                    .with_style(TextStyle::small()),
-            )
-            .width_px(78.0),
-        );
-    }
-    if show_threads {
-        cells.push(tabular_cell(g.threads.to_string(), fg2, 64.0));
-    }
-
-    let mut row = Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(cells).with_gap(6.0).with_align(Align::Center),
-        ))
-        .pressable(if selected {
-            PressStyle::Accent
-        } else {
-            PressStyle::Hover
-        })
-        .with_padding(Insets::xy(8.0, 5.0))
-        .with_radii(Radii::uniform(8.0)),
-    )
-    .height_px(32.0)
-    .fill_width()
-    .on_click(Msg::SelectPid(g.primary_pid));
+    let mut row =
+        process_row_box(cells, selected, 5.0, 8.0, 32.0).on_click(Msg::SelectPid(g.primary_pid));
     if g.count > 1 {
         row = row.on_double_click(Msg::ToggleGroup(g.name.clone()));
     }
@@ -822,11 +786,6 @@ fn subprocess_row(
     selected_pid: Option<u32>,
     content_width: f32,
 ) -> Node<Msg> {
-    let show_status = content_width >= 540.0;
-    let show_disk = content_width >= 680.0;
-    let show_power = content_width >= 760.0;
-    let show_threads = content_width >= 620.0;
-
     let selected = selected_pid == Some(p.pid);
     let (fg, fg2) = selection_colors(selected);
 
@@ -847,40 +806,108 @@ fn subprocess_row(
         .grow(1.0),
     ];
 
-    if show_status {
+    push_metric_cells(
+        &mut cells,
+        &RowMetrics {
+            state: p.state,
+            cpu_percent: p.cpu_percent,
+            memory_kib: p.memory_kib,
+            gpu_kib: p.gpu_kib,
+            disk_bps: p.disk_bps,
+            threads: p.threads,
+        },
+        MetricStyle {
+            cpu: fg,
+            memory: fg,
+            detail: fg2,
+            label: TextStyle::note(),
+            selected,
+        },
+        content_width,
+    );
+
+    process_row_box(cells, selected, 3.0, 6.0, 26.0).on_click(Msg::SelectPid(p.pid))
+}
+
+/// What a process or group row shows after its name.
+struct RowMetrics {
+    state: ProcessState,
+    cpu_percent: f32,
+    memory_kib: u64,
+    gpu_kib: u64,
+    disk_bps: u64,
+    threads: u32,
+}
+
+/// Colours and label style of a row's metric columns.
+struct MetricStyle {
+    cpu: ColorToken,
+    memory: ColorToken,
+    /// GPU, disk, and thread columns.
+    detail: ColorToken,
+    /// Status and power impact labels.
+    label: TextStyle,
+    selected: bool,
+}
+
+/// Pushes the status, CPU, memory, GPU, disk, power impact, and thread
+/// columns that fit `content_width`, matching the header's columns.
+fn push_metric_cells(
+    cells: &mut Vec<Node<Msg>>,
+    m: &RowMetrics,
+    style: MetricStyle,
+    content_width: f32,
+) {
+    if content_width >= 540.0 {
         cells.push(
             Node::label(
-                Label::new(p.state.label())
-                    .with_color(status_color(p.state, selected))
-                    .with_style(TextStyle::note()),
+                Label::new(m.state.label())
+                    .with_color(status_color(m.state, style.selected))
+                    .with_style(style.label),
             )
             .width_px(86.0),
         );
     }
-
-    cells.push(tabular_cell(format!("{:.1}%", p.cpu_percent), fg, 68.0));
-    cells.push(tabular_cell(format_kib(p.memory_kib), fg, 94.0));
+    cells.push(tabular_cell(
+        format!("{:.1}%", m.cpu_percent),
+        style.cpu,
+        68.0,
+    ));
+    cells.push(tabular_cell(format_kib(m.memory_kib), style.memory, 94.0));
     if content_width >= GPU_COLUMN_WIDTH {
-        cells.push(tabular_cell(format_gpu_kib(p.gpu_kib), fg2, 94.0));
+        cells.push(tabular_cell(format_gpu_kib(m.gpu_kib), style.detail, 94.0));
     }
-    if show_disk {
-        cells.push(tabular_cell(format_disk_rate(p.disk_bps), fg2, 86.0));
+    if content_width >= 680.0 {
+        cells.push(tabular_cell(
+            format_disk_rate(m.disk_bps),
+            style.detail,
+            86.0,
+        ));
     }
-    if show_power {
-        let impact = PowerImpact::from_usage(p.cpu_percent, p.disk_bps);
+    if content_width >= 760.0 {
+        let impact = PowerImpact::from_usage(m.cpu_percent, m.disk_bps);
         cells.push(
             Node::label(
                 Label::new(impact.label())
-                    .with_color(power_impact_color(impact, selected))
-                    .with_style(TextStyle::note()),
+                    .with_color(power_impact_color(impact, style.selected))
+                    .with_style(style.label),
             )
             .width_px(78.0),
         );
     }
-    if show_threads {
-        cells.push(tabular_cell(p.threads.to_string(), fg2, 64.0));
+    if content_width >= 620.0 {
+        cells.push(tabular_cell(m.threads.to_string(), style.detail, 64.0));
     }
+}
 
+/// A process table row: `cells` in a pressable box, accented when selected.
+fn process_row_box(
+    cells: Vec<Node<Msg>>,
+    selected: bool,
+    padding_y: f32,
+    radius: f32,
+    height: f32,
+) -> Node<Msg> {
     Node::panel_box(
         PanelBox::new(Node::row(
             Row::new(cells).with_gap(6.0).with_align(Align::Center),
@@ -890,12 +917,11 @@ fn subprocess_row(
         } else {
             PressStyle::Hover
         })
-        .with_padding(Insets::xy(8.0, 3.0))
-        .with_radii(Radii::uniform(6.0)),
+        .with_padding(Insets::xy(8.0, padding_y))
+        .with_radii(Radii::uniform(radius)),
     )
-    .height_px(26.0)
+    .height_px(height)
     .fill_width()
-    .on_click(Msg::SelectPid(p.pid))
 }
 
 fn selected_process_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
@@ -994,11 +1020,11 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             &format!("{:.0}%", disk.active_percent),
             &format!(
                 "R {} · W {}",
-                format_disk_rate(disk.read_bps),
-                format_disk_rate(disk.write_bps)
+                format_disk_rate(disk.read.bps),
+                format_disk_rate(disk.write.bps)
             ),
-            LineGraph::sparkline(disk.read_history.to_vec(), HISTORY_LEN, ColorToken::Ok)
-                .with_secondary(disk.write_history.to_vec(), ColorToken::Warn),
+            LineGraph::sparkline(disk.read.history.to_vec(), HISTORY_LEN, ColorToken::Ok)
+                .with_secondary(disk.write.history.to_vec(), ColorToken::Warn),
             app.perf_target == PerfTarget::Disk(idx),
             Msg::SelectPerf(PerfTarget::Disk(idx)),
         ));
@@ -1011,11 +1037,11 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             if net.up { "Up" } else { "Down" },
             &format!(
                 "S {} · R {}",
-                format_net_rate(net.tx_bps),
-                format_net_rate(net.rx_bps)
+                format_net_rate(net.tx.bps),
+                format_net_rate(net.rx.bps)
             ),
-            LineGraph::sparkline(net.rx_history.to_vec(), HISTORY_LEN, TEAL_ICON)
-                .with_secondary(net.tx_history.to_vec(), ColorToken::Accent),
+            LineGraph::sparkline(net.rx.history.to_vec(), HISTORY_LEN, TEAL_ICON)
+                .with_secondary(net.tx.history.to_vec(), ColorToken::Accent),
             app.perf_target == PerfTarget::Net(idx),
             Msg::SelectPerf(PerfTarget::Net(idx)),
         ));
@@ -1424,6 +1450,20 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     Node::column(Column::new(vec![header, graph, composition, stats]).with_gap(14.0)).fill_width()
 }
 
+/// A detail page's graph of a device's two flows.
+fn detail_graph(
+    first: &Flow,
+    first_color: ColorToken,
+    second: &Flow,
+    second_color: ColorToken,
+) -> Node<Msg> {
+    LineGraph::new(first.history.to_vec(), HISTORY_LEN, first_color)
+        .with_secondary(second.history.to_vec(), second_color)
+        .with_height(200.0)
+        .node()
+        .fill_width()
+}
+
 fn perf_disk_detail(idx: usize, disk: &DiskTelemetry) -> Node<Msg> {
     let header = Node::row(
         Row::new(vec![
@@ -1442,18 +1482,14 @@ fn perf_disk_detail(idx: usize, disk: &DiskTelemetry) -> Node<Msg> {
     )
     .fill_width();
 
-    let graph = LineGraph::new(disk.read_history.to_vec(), HISTORY_LEN, ColorToken::Ok)
-        .with_secondary(disk.write_history.to_vec(), ColorToken::Warn)
-        .with_height(200.0)
-        .node()
-        .fill_width();
+    let graph = detail_graph(&disk.read, ColorToken::Ok, &disk.write, ColorToken::Warn);
 
     let stats = stat_grid(vec![
         ("Active time", format!("{:.1}%", disk.active_percent)),
-        ("Read speed", format_disk_rate(disk.read_bps)),
-        ("Write speed", format_disk_rate(disk.write_bps)),
-        ("Total read", format_bytes(disk.total_read)),
-        ("Total written", format_bytes(disk.total_write)),
+        ("Read speed", format_disk_rate(disk.read.bps)),
+        ("Write speed", format_disk_rate(disk.write.bps)),
+        ("Total read", format_bytes(disk.read.total)),
+        ("Total written", format_bytes(disk.write.total)),
         ("Device", format!("/dev/{}", disk.name)),
     ]);
 
@@ -1483,11 +1519,7 @@ fn perf_net_detail(net: &NetTelemetry) -> Node<Msg> {
     )
     .fill_width();
 
-    let graph = LineGraph::new(net.rx_history.to_vec(), HISTORY_LEN, TEAL_ICON)
-        .with_secondary(net.tx_history.to_vec(), ColorToken::Accent)
-        .with_height(200.0)
-        .node()
-        .fill_width();
+    let graph = detail_graph(&net.rx, TEAL_ICON, &net.tx, ColorToken::Accent);
 
     let addrs = if net.addresses.is_empty() {
         "None".into()
@@ -1496,10 +1528,10 @@ fn perf_net_detail(net: &NetTelemetry) -> Node<Msg> {
     };
 
     let stats = stat_grid(vec![
-        ("Receive", format_net_rate(net.rx_bps)),
-        ("Send", format_net_rate(net.tx_bps)),
-        ("Total received", format_bytes(net.total_rx)),
-        ("Total sent", format_bytes(net.total_tx)),
+        ("Receive", format_net_rate(net.rx.bps)),
+        ("Send", format_net_rate(net.tx.bps)),
+        ("Total received", format_bytes(net.rx.total)),
+        ("Total sent", format_bytes(net.tx.total)),
         ("Adapter", net.name.clone()),
         ("IP addresses", addrs),
     ]);

@@ -8,8 +8,8 @@ use crate::engine::{
     Candidates, ContentType, Engine, Event, HINT_AUTO_CAPITALIZATION, HINT_COMPLETION,
     HINT_LOWERCASE, HINT_SENSITIVE_DATA, HINT_SPELLCHECK, HINT_TITLECASE, HINT_UPPERCASE,
     PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_TERMINAL, PURPOSE_TIME, PageDirection, Preedit, Reply,
-    byte_of_char, changed_owner, chars_before, context_path, engine_bus, not_running,
-    owner_changed, trusted_owner,
+    byte_of_char, changed_owner, chars_before, context_call, context_path, engine_bus,
+    owner_changed, send_key, trusted_owner,
 };
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_ui::dbus::{Bus, Kind, Message, Value};
@@ -362,11 +362,14 @@ impl Ibus {
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> io::Result<()> {
-        let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.as_deref()) else {
-            return Ok(());
-        };
-        self.bus
-            .call_no_reply(owner, path, CONTEXT_INTERFACE, member, args)
+        context_call(
+            &mut self.bus,
+            self.owner.as_deref(),
+            self.context.as_deref(),
+            CONTEXT_INTERFACE,
+            member,
+            args,
+        )
     }
 
     /// Presses and releases a key the engine reads as a command.
@@ -380,6 +383,13 @@ impl Ibus {
         }
         Ok(())
     }
+}
+
+/// `ProcessKeyEvent` arguments: IBus takes evdev keycodes and marks a
+/// release in the state mask.
+fn key_args(keysym: u32, keycode: u32, state: u32, release: bool) -> [Value; 3] {
+    let state = if release { state | RELEASE_MASK } else { state };
+    [Value::U32(keysym), Value::U32(keycode), Value::U32(state)]
 }
 
 impl Drop for Ibus {
@@ -430,16 +440,13 @@ impl Engine for Ibus {
         state: u32,
         release: bool,
     ) -> io::Result<u32> {
-        let (Some(owner), Some(path)) = (self.owner.as_deref(), self.context.as_deref()) else {
-            return Err(not_running("IBus"));
-        };
-        let state = if release { state | RELEASE_MASK } else { state };
-        self.bus.call(
-            owner,
-            path,
+        send_key(
+            &mut self.bus,
+            self.owner.as_deref(),
+            self.context.as_deref(),
             CONTEXT_INTERFACE,
-            "ProcessKeyEvent",
-            &[Value::U32(keysym), Value::U32(keycode), Value::U32(state)],
+            "IBus",
+            &key_args(keysym, keycode, state, release),
         )
     }
 
@@ -584,6 +591,22 @@ mod tests {
                 items: Vec::new(),
             },
         ]))
+    }
+
+    #[test]
+    fn keys_carry_evdev_keycodes_and_a_release_mask() {
+        assert_eq!(
+            key_args(0x61, 30, 4, false),
+            [Value::U32(0x61), Value::U32(30), Value::U32(4)]
+        );
+        assert_eq!(
+            key_args(0x61, 30, 4, true),
+            [
+                Value::U32(0x61),
+                Value::U32(30),
+                Value::U32(4 | RELEASE_MASK)
+            ]
+        );
     }
 
     #[test]
