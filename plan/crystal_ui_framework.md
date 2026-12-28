@@ -213,12 +213,28 @@ anything themselves.
 ## Text
 
 - Fonts: Geist and Geist Mono, loaded with the allowlisted `ttf-parser`.
+  Other scripts and emoji come from a fallback chain: known files by their
+  usual path, or by file name anywhere under the font folders (one bounded
+  scan when a path misses), then up to 64 other Noto Sans script faces the
+  scan found, scripts in everyday use first. Fallbacks open only when a
+  character misses every earlier face. A CJK collection (`.ttc`) uses the
+  face for the locale's region (`SC`, `TC`, `HK`, `KR`, `JP`). Fonts
+  outside the system trees are read, not mapped (a file rewritten in place
+  would fault a mapping), so a user-installed font costs its size in each
+  process.
   Glyphs are rasterized by `crystal-renderer` into a bounded atlas
   (`glyph cache` budget: 2 MB).
-- Layout: left-to-right runs with kerning, word wrap, line clamp, and
-  ellipsis. Complex shaping (RTL, ligatures) is out of v1. Tabular digits
-  come from the font's `tnum` alternates where present.
-- Editing (`TextField`, `TextArea`): caret, selection, clipboard through
+- Layout: shaped, BiDi-ordered runs with kerning, word wrap, line clamp,
+  and ellipsis. Wrapping keeps repeated spaces and tabs inside a line and
+  drops the whitespace where a line breaks. Ellipsis and long-word breaks
+  cut at grapheme boundaries, found by binary search. Tabular digits come
+  from the font's `tnum` alternates where present. Views that size a node
+  before layout (menus, tooltips) measure with `text::view_text_width`.
+- Editing (`TextField`, `TextArea`): carets and selections sit on the
+  shaped line's caret stops (`FontMeasure::caret_stops`, one per
+  grapheme), so they follow RTL and complex scripts; the line-number
+  gutter counts lines from a cached anchor, not from the document start.
+  Caret, selection, clipboard through
   `crystal-ui::client`, word and line motion, undo for the last 100 edits.
   A password field (`TextField::password`) keeps no undo history, takes
   no composed text even while shown, and zeroes every buffer it frees;

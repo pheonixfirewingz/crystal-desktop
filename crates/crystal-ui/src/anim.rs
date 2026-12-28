@@ -204,18 +204,12 @@ impl Animator {
             return Vec::new();
         }
         let mut affected = Vec::with_capacity(self.tweens.len());
-        let mut completed = Vec::new();
-        for (&(id, prop), tween) in &self.tweens {
+        for &(id, _) in self.tweens.keys() {
             if !affected.contains(&id) {
                 affected.push(id);
             }
-            if !tween.is_active(now) {
-                completed.push((id, prop));
-            }
         }
-        for key in completed {
-            self.tweens.remove(&key);
-        }
+        self.tweens.retain(|_, tween| tween.is_active(now));
         affected
     }
 

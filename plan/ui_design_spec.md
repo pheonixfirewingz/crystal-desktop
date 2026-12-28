@@ -88,7 +88,9 @@ Crystal lays out in logical pixels and scales to the panel.
 - **Phone mode** applies whenever the logical width is below 640px. It
   changes the layout, not the visual language (see [Phone layout](#phone-layout)).
 - Scale factors are whole or quarter steps (100, 125, 150, 200, 300%) so
-  that glyph and icon caches stay small and reusable.
+  that glyph and icon caches stay small and reusable. Apps keep another
+  compositor's fractional scale exactly (in 120ths, such as 120%), so their
+  buffers are never resampled.
 
 ## Color tokens
 
@@ -279,7 +281,12 @@ and no gloss.
 - **Other apps' logos:** on the taskbar and in Start search results, an
   app that is not Crystal's shows its own logo: the PNG its desktop entry's
   `Icon=` names (or its window app id), from the hicolor icon theme or
-  `pixmaps`, drawn 24px in the 26px (taskbar) or 28px (Start) box. Logos
+  `pixmaps` (through a theme's `icon-theme.cache` when it is current, so a
+  lookup makes a few small reads rather than a `stat` per size and
+  category; SVG and AppImage helpers are killed after 5 s), drawn 24px in
+  the 26px (taskbar) or 28px (Start) box. A window's app id matches a
+  desktop id exactly, or by its last dotted component only when one side
+  has no dots and exactly one app matches. Logos
   are decoded once, when the app's first window opens or it appears in
   Start's first 24 results, kept at 48px or smaller, box-filtered to size,
   and capped at 48. Closing Start frees the logos only its results used. An app

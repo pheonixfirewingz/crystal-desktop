@@ -5,7 +5,7 @@ use crate::event::{Breakpoint, Key, KeyEvent};
 use crate::geom::{Insets, Point, Radii, Rect, Size};
 use crate::icon::IconName;
 use crate::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack};
-use crate::text::{FontWeight, TextStyle};
+use crate::text::{FontWeight, TextStyle, view_text_width};
 use crate::theme::ColorToken;
 use crate::tree::Node;
 use crate::widgets::overlays::{Tooltip, glass, placed, scrim};
@@ -707,6 +707,10 @@ fn clamp_inside(pos: f32, extent: f32, size: f32) -> f32 {
     pos.clamp(MARGIN, (extent - size - MARGIN).max(MARGIN))
 }
 
+/// Desktop menu row label and shortcut sizes, shared by drawing and sizing.
+const LABEL_SIZE: f32 = 13.5;
+const SHORTCUT_SIZE: f32 = 11.5;
+
 fn context_width<'a, Msg: 'a>(
     strip: usize,
     rows: impl Iterator<Item = (usize, &'a MenuItem<Msg>)>,
@@ -714,12 +718,12 @@ fn context_width<'a, Msg: 'a>(
     let natural = rows
         .filter_map(|(_, item)| match item {
             MenuItem::Action(a) => Some(
-                a.label.chars().count() as f32 * 7.0
+                view_text_width(&a.label, LABEL_SIZE)
                     + a.shortcut
                         .as_ref()
-                        .map_or(0.0, |s| s.chars().count() as f32 * 6.5),
+                        .map_or(0.0, |s| view_text_width(s, SHORTCUT_SIZE)),
             ),
-            MenuItem::Submenu { label, .. } => Some(label.chars().count() as f32 * 7.0 + 10.0),
+            MenuItem::Submenu { label, .. } => Some(view_text_width(label, LABEL_SIZE) + 10.0),
             MenuItem::Separator => None,
         })
         .fold(0.0, f32::max);
@@ -901,7 +905,7 @@ fn menu_row<Msg: Clone, M: Clone>(
             |name| glyph(name, 16.0, color),
         ));
     }
-    children.push(text(label, if compact { 16.0 } else { 13.5 }, color).grow(1.0));
+    children.push(text(label, if compact { 16.0 } else { LABEL_SIZE }, color).grow(1.0));
     if sub {
         children.push(glyph(
             IconName::ChevronRight,
@@ -913,7 +917,7 @@ fn menu_row<Msg: Clone, M: Clone>(
             children.push(glyph(icon, 16.0, color));
         }
     } else if let Some(shortcut) = shortcut {
-        children.push(text(shortcut, 11.5, hint_color));
+        children.push(text(shortcut, SHORTCUT_SIZE, hint_color));
     }
     let mut panel = PanelBox::new(Node::row(
         Row::new(children).with_gap(10.0).with_align(Align::Center),

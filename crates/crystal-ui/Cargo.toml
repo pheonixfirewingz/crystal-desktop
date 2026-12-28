@@ -11,6 +11,7 @@ crystal-config = { path = "../crystal-config" }
 crystal-sys = { path = "../crystal-sys" }
 crystal-renderer = { path = "../crystal-renderer" }
 crystal-wayland = { path = "../crystal-wayland" }
+serde_json.workspace = true
 
 [dev-dependencies]
 crystal-renderer = { path = "../crystal-renderer", features = ["test-fixtures"] }

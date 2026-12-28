@@ -1,7 +1,7 @@
 //! Auto-hiding transparent overlay [`Scrollbar`] widget and shared thumb
 //! renderer used by both [`Scrollbar`] and [`crate::layout::Scroll`].
 
-use crate::geom::{Constraints, Radii, Rect, Scale, Size};
+use crate::geom::{Constraints, Rect, Scale, Size};
 use crate::layout::Axis;
 use crate::theme::{ColorToken, Theme, with_alpha_factor};
 use crate::tree::WidgetState;
@@ -242,7 +242,6 @@ pub(crate) fn paint_overlay_thumb(
     canvas.set_clip(clip_px);
     let thumb_px = scale.to_physical_rect(thumb_logical);
     let radius = CornerRadii::uniform(scale.to_physical_f32(thickness * 0.5));
-    let _ = Radii::ZERO;
     canvas.rounded_fill_corners(thumb_px, radius, thumb_color);
 }
 

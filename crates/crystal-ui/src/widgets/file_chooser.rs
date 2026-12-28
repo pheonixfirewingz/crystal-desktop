@@ -34,7 +34,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Folders with more entries show only the first ones, sorted.
 pub const MAX_ENTRIES: usize = 4096;
@@ -248,7 +248,15 @@ pub struct FileChooser {
     /// Whether the accept button is enabled, when the owner decides it
     /// (a save dialog's typed name, a folder picker); else a picked file.
     ready: Option<bool>,
+    /// Type-ahead letters typed so far, and when the last one came.
+    typed: String,
+    typed_at: Option<Instant>,
 }
+
+/// A pause this long starts a new type-ahead search.
+const TYPEAHEAD_RESET: Duration = Duration::from_secs(1);
+/// Longest type-ahead prefix kept; no file name needs more to be found.
+const TYPEAHEAD_MAX: usize = 64;
 
 impl std::fmt::Debug for FileChooser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -298,6 +306,8 @@ impl FileChooser {
             error: None,
             offset: 0.0,
             ready: None,
+            typed: String::new(),
+            typed_at: None,
             visible: Cell::new(0.0),
         };
         let start = start.and_then(|path| crystal_sys::fs::canonicalize(path).ok());
@@ -560,6 +570,9 @@ impl FileChooser {
         }
         let last = self.entries.len().checked_sub(1);
         let page = (self.visible.get() / ROW_HEIGHT).floor().max(1.0) as usize;
+        if key.text.is_none_or(char::is_control) {
+            self.typed.clear();
+        }
         let target = match key.key {
             Key::Escape => return FileChooserEvent::Cancelled,
             Key::Enter => return self.confirm(),
@@ -582,19 +595,10 @@ impl FileChooser {
                 self.read(self.dir.clone(), selected, false);
                 return FileChooserEvent::Changed;
             }
-            _ => key.text.filter(|c| !c.is_control()).and_then(|typed| {
-                // Type-ahead: the next entry starting with the typed letter.
-                let start = self.selected.map_or(0, |i| i + 1);
-                let starts = |e: &Entry| {
-                    e.name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.to_lowercase().eq(typed.to_lowercase()))
-                };
-                (start..self.entries.len())
-                    .chain(0..start)
-                    .find(|&i| starts(&self.entries[i]))
-            }),
+            _ => match key.text.filter(|c| !c.is_control()) {
+                Some(typed) => self.typeahead(typed, Instant::now()),
+                None => return FileChooserEvent::Unchanged,
+            },
         };
         match target {
             Some(index) if index < self.entries.len() => {
@@ -607,6 +611,34 @@ impl FileChooser {
             }
             _ => FileChooserEvent::Unchanged,
         }
+    }
+
+    /// Type-ahead: letters typed in quick succession find the first entry
+    /// whose name starts with all of them, from the selection on. The same
+    /// letter repeated steps through the entries starting with it.
+    fn typeahead(&mut self, typed: char, now: Instant) -> Option<usize> {
+        if self
+            .typed_at
+            .is_none_or(|at| now.saturating_duration_since(at) > TYPEAHEAD_RESET)
+        {
+            self.typed.clear();
+        }
+        self.typed_at = Some(now);
+        if self.typed.chars().count() < TYPEAHEAD_MAX {
+            self.typed.extend(typed.to_lowercase());
+        }
+        let mut letters = self.typed.chars();
+        let first = letters.next()?;
+        let repeated = letters.all(|c| c == first);
+        let (prefix, start) = if repeated {
+            (first.to_string(), self.selected.map_or(0, |i| i + 1))
+        } else {
+            (self.typed.clone(), self.selected.unwrap_or(0))
+        };
+        let starts = |e: &Entry| e.name.to_lowercase().starts_with(&prefix);
+        (start..self.entries.len())
+            .chain(0..start.min(self.entries.len()))
+            .find(|&i| starts(&self.entries[i]))
     }
 
     fn up(&mut self) -> FileChooserEvent {
@@ -1259,6 +1291,30 @@ mod tests {
             mapped: None,
             shortcut: None,
         }
+    }
+
+    #[test]
+    fn typeahead_matches_a_typed_prefix() {
+        let dir = temp("typeahead");
+        for name in ["cat", "cobalt", "copper", "crate"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        let mut chooser = FileChooser::new("Choose", "Open", FileFilter::PNG, Some(&dir));
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // Letters in quick succession narrow the prefix.
+        assert_eq!(chooser.typeahead('c', at(0)), Some(0));
+        chooser.select(0);
+        assert_eq!(chooser.typeahead('o', at(100)), Some(1));
+        chooser.select(1);
+        assert_eq!(chooser.typeahead('P', at(200)), Some(2));
+        chooser.select(2);
+        // After a pause, a new search; one letter repeated steps on.
+        assert_eq!(chooser.typeahead('c', at(2000)), Some(3));
+        chooser.select(3);
+        assert_eq!(chooser.typeahead('c', at(2100)), Some(0));
+        // No match keeps the selection.
+        assert_eq!(chooser.typeahead('z', at(5000)), None);
     }
 
     #[test]

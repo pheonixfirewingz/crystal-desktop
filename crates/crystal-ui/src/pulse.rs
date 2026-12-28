@@ -316,22 +316,24 @@ pub struct Mixer {
 }
 
 impl Mixer {
+    /// Sinks, sources and the defaults.
     pub fn read() -> io::Result<Self> {
-        if crate::pipewire::is_available()
-            && let Ok(mixer) = crate::pipewire::read_mixer(crate::pipewire::MixerDetail::Summary)
-        {
-            return Ok(mixer);
-        }
-        with_control(|client| client.mixer(false)).or_else(|_| alsa_mixer())
+        Self::read_with(crate::pipewire::MixerDetail::Summary)
     }
 
+    /// Also app streams and recorders.
     pub fn read_detailed() -> io::Result<Self> {
+        Self::read_with(crate::pipewire::MixerDetail::Full)
+    }
+
+    fn read_with(detail: crate::pipewire::MixerDetail) -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(mixer) = crate::pipewire::read_mixer(crate::pipewire::MixerDetail::Full)
+            && let Ok(mixer) = crate::pipewire::read_mixer(detail)
         {
             return Ok(mixer);
         }
-        with_control(|client| client.mixer(true)).or_else(|_| alsa_mixer())
+        let detailed = detail == crate::pipewire::MixerDetail::Full;
+        with_control(|client| client.mixer(detailed)).or_else(|_| alsa_mixer())
     }
 
     pub fn sink(&self) -> Option<&AudioDevice> {
@@ -347,19 +349,21 @@ impl Mixer {
     }
 }
 
+/// Runs `set` through PipeWire when it is running; true when it took. Every
+/// setter tries PipeWire first, then the PulseAudio protocol, then ALSA.
+fn via_pipewire(set: impl FnOnce() -> io::Result<()>) -> bool {
+    crate::pipewire::is_available() && set().is_ok()
+}
+
 pub fn set_default_sink(name: &str) -> io::Result<()> {
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_default("default.configured.audio.sink", name).is_ok()
-    {
+    if via_pipewire(|| crate::pipewire::set_default("default.configured.audio.sink", name)) {
         return Ok(());
     }
     set_default(COMMAND_SET_DEFAULT_SINK, name)
 }
 
 pub fn set_default_source(name: &str) -> io::Result<()> {
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_default("default.configured.audio.source", name).is_ok()
-    {
+    if via_pipewire(|| crate::pipewire::set_default("default.configured.audio.source", name)) {
         return Ok(());
     }
     set_default(COMMAND_SET_DEFAULT_SOURCE, name)
@@ -395,8 +399,7 @@ fn set_device_percent(
     alsa: fn(u32, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     let volumes = scaled_volumes(volumes, percent);
-    if crate::pipewire::is_available() && crate::pipewire::set_node_volumes(index, &volumes).is_ok()
-    {
+    if via_pipewire(|| crate::pipewire::set_node_volumes(index, &volumes)) {
         return Ok(());
     }
     set_device_volumes(command, index, &volumes).or_else(|_| alsa(index, percent))
@@ -407,9 +410,7 @@ fn set_device_percent(
 pub fn set_sink_balance(sink: &AudioDevice, balance: i32) -> io::Result<()> {
     match balanced_volumes(&sink.volumes, &sink.positions, balance) {
         Some(volumes) => {
-            if crate::pipewire::is_available()
-                && crate::pipewire::set_node_volumes(sink.index, &volumes).is_ok()
-            {
+            if via_pipewire(|| crate::pipewire::set_node_volumes(sink.index, &volumes)) {
                 return Ok(());
             }
             set_device_volumes(COMMAND_SET_SINK_VOLUME, sink.index, &volumes)
@@ -431,9 +432,7 @@ fn set_device_volumes(command: u32, index: u32, volumes: &[u32]) -> io::Result<(
 /// Sets an app stream's loudest channel to `percent` (0–150) of normal.
 pub fn set_stream_volume(stream: &Stream, percent: u32) -> io::Result<()> {
     let volumes = scaled_volumes(&stream.volumes, percent);
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_node_volumes(stream.index, &volumes).is_ok()
-    {
+    if via_pipewire(|| crate::pipewire::set_node_volumes(stream.index, &volumes)) {
         return Ok(());
     }
     with_control(|client| {
@@ -465,9 +464,7 @@ pub fn read_cards() -> io::Result<Vec<Card>> {
 }
 
 pub fn set_card_profile(card: &Card, profile: &str) -> io::Result<()> {
-    if crate::pipewire::is_available()
-        && crate::pipewire::set_card_profile(card.index, profile).is_ok()
-    {
+    if via_pipewire(|| crate::pipewire::set_card_profile(card.index, profile)) {
         return Ok(());
     }
     with_control(|client| {
@@ -505,7 +502,7 @@ fn set_device_muted(
     muted: bool,
     alsa: fn(u32, bool) -> io::Result<()>,
 ) -> io::Result<()> {
-    if crate::pipewire::is_available() && crate::pipewire::set_node_muted(index, muted).is_ok() {
+    if via_pipewire(|| crate::pipewire::set_node_muted(index, muted)) {
         return Ok(());
     }
     with_control(|client| {
@@ -552,6 +549,10 @@ pub fn play_sound(name: &str, samples: impl FnOnce() -> Vec<i16>) -> io::Result<
     }
 }
 
+/// How long one read or write on a PulseAudio connection may take. Short,
+/// as callers run on UI threads, but long enough for a loaded server.
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
+
 thread_local! {
     /// The control connection, kept between requests: a volume drag sends
     /// one request per step, and a fresh connection costs three round trips
@@ -582,16 +583,34 @@ fn with_control<T>(mut request: impl FnMut(&mut Client) -> io::Result<T>) -> io:
     })
 }
 
+/// The server refused a request with this error code; the connection is
+/// still in step.
+#[derive(Debug)]
+struct ServerError(u32);
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PulseAudio error {}", self.0)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+fn server_error_code(error: &io::Error) -> Option<u32> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ServerError>())
+        .map(|e| e.0)
+}
+
 /// Whether `error` is the server refusing a request (the connection is
 /// still in step) rather than a transport or protocol failure.
 fn is_server_error(error: &io::Error) -> bool {
-    error.to_string().contains("PulseAudio error ")
+    server_error_code(error).is_some()
 }
 
 fn is_no_entity(error: &io::Error) -> bool {
-    error
-        .to_string()
-        .ends_with(&format!("PulseAudio error {ERROR_NO_ENTITY}"))
+    server_error_code(error) == Some(ERROR_NO_ENTITY)
 }
 
 /// A connection subscribed to audio device/mixer changes (PipeWire native,
@@ -824,8 +843,8 @@ impl Client {
 
     fn connect_version(version: u32) -> io::Result<Self> {
         let stream = UnixStream::connect(socket_path()?)?;
-        stream.set_read_timeout(Some(Duration::from_millis(120)))?;
-        stream.set_write_timeout(Some(Duration::from_millis(120)))?;
+        stream.set_read_timeout(Some(CONTROL_TIMEOUT))?;
+        stream.set_write_timeout(Some(CONTROL_TIMEOUT))?;
         let mut client = Self {
             stream,
             tag: 1,
@@ -1176,7 +1195,7 @@ impl Client {
         }
         if command == COMMAND_ERROR {
             let code = reply.u32().unwrap_or(u32::MAX);
-            return Err(io::Error::other(format!("PulseAudio error {code}")));
+            return Err(io::Error::other(ServerError(code)));
         }
         if command != COMMAND_REPLY {
             return Err(invalid("unexpected PulseAudio command"));

@@ -80,7 +80,12 @@ pub enum BusKind {
 pub struct Bus {
     stream: UnixStream,
     received: Vec<u8>,
-    received_fds: VecDeque<OwnedFd>,
+    /// Descriptors read but not yet claimed, each with the range in
+    /// `received` of the read that brought them. Descriptors travel with a
+    /// message's first bytes, so only a message starting inside that range
+    /// owns them. Ones no message claims (sent with a message declaring
+    /// none) are closed rather than handed to the next message.
+    received_fds: VecDeque<(std::ops::Range<usize>, OwnedFd)>,
     serial: u32,
     queued: VecDeque<(Message, Vec<OwnedFd>)>,
     /// Calls are served raw, with the larger limits of a service.
@@ -461,9 +466,19 @@ impl Bus {
                 }
             }
         }
-        self.received.drain(..offset);
-        self.shrink_received();
+        self.consume_received(offset);
         Ok(())
+    }
+
+    /// Drops the first `count` received bytes, and descriptors that came
+    /// with them unclaimed.
+    fn consume_received(&mut self, count: usize) {
+        self.received.drain(..count);
+        self.received_fds.retain(|(range, _)| range.end > count);
+        for (range, _) in &mut self.received_fds {
+            *range = range.start.saturating_sub(count)..range.end - count;
+        }
+        self.shrink_received();
     }
 
     fn shrink_received(&mut self) {
@@ -526,8 +541,11 @@ impl Bus {
                     ));
                 }
                 Ok(received) => {
+                    let start = self.received.len();
                     self.received.extend_from_slice(&chunk[..received.bytes]);
-                    self.received_fds.extend(fds.drain(..));
+                    let range = start..self.received.len();
+                    self.received_fds
+                        .extend(fds.drain(..).map(|fd| (range.clone(), fd)));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -539,18 +557,35 @@ impl Bus {
                 }
                 let message = decode_message(&self.received[offset..offset + length], false)?;
                 let fd_count = message.unix_fds as usize;
-                if self.received_fds.len() < fd_count {
+                // Descriptors that arrived before this message began went
+                // unclaimed by the message they came with.
+                while self
+                    .received_fds
+                    .front()
+                    .is_some_and(|(range, _)| range.end <= offset)
+                {
+                    self.received_fds.pop_front();
+                }
+                let arrived = self
+                    .received_fds
+                    .iter()
+                    .take_while(|(range, _)| range.start <= offset)
+                    .count();
+                if arrived < fd_count {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "D-Bus message declared more file descriptors than arrived",
                     ));
                 }
-                let attached = self.received_fds.drain(..fd_count).collect();
+                let attached = self
+                    .received_fds
+                    .drain(..fd_count)
+                    .map(|(_, fd)| fd)
+                    .collect();
                 messages.push((message, attached));
                 offset += length;
             }
-            self.received.drain(..offset);
-            self.shrink_received();
+            self.consume_received(offset);
         }
         Ok(messages)
     }

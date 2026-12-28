@@ -283,6 +283,7 @@ dependencies = [
  "crystal-sys",
  "crystal-wayland",
  "png",
+ "serde_json",
 ]
 
 [[package]]

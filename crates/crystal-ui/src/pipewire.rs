@@ -396,36 +396,19 @@ fn spa_channel_to_pa(ch: u32) -> u8 {
     }
 }
 
+/// The `name` field of a PipeWire metadata value (`{"name":"..."}`).
 fn extract_json_name(json: &str) -> Option<String> {
-    let idx = json.find("\"name\"")?;
-    let rest = &json[idx + "\"name\"".len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => out.push(chars.next()?),
-            other => out.push(other),
-        }
+    match serde_json::from_str::<serde_json::Value>(json)
+        .ok()?
+        .get("name")?
+    {
+        serde_json::Value::String(name) => Some(name.clone()),
+        _ => None,
     }
-    None
 }
 
 fn format_json_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 12);
-    out.push_str("{\"name\":\"");
-    for ch in name.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            other => out.push(other),
-        }
-    }
-    out.push_str("\"}");
-    out
+    serde_json::json!({ "name": name }).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -444,6 +427,10 @@ struct PwConn {
     next_proxy: u32,
     /// Received bytes not yet forming a whole message.
     inbuf: Vec<u8>,
+    /// Bytes of `inbuf` already handed out as messages. Consumed bytes are
+    /// dropped in one move when the buffer runs dry or passes half, so a
+    /// burst drains in linear time.
+    inpos: usize,
 }
 
 impl PwConn {
@@ -460,6 +447,7 @@ impl PwConn {
             seq: 0,
             next_proxy: 3, // 0=Core, 1=Client, 2=Registry
             inbuf: Vec::new(),
+            inpos: 0,
         };
         conn.hello()?;
         Ok(conn)
@@ -496,7 +484,8 @@ impl PwConn {
     /// loses framing: the next call resumes where this one stopped.
     fn read_msg(&mut self) -> io::Result<PwMessage> {
         loop {
-            if let Some(header) = self.inbuf.first_chunk::<16>() {
+            let pending = &self.inbuf[self.inpos..];
+            if let Some(header) = pending.first_chunk::<16>() {
                 let word1 = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
                 let size = (word1 & 0x00ff_ffff) as usize;
                 if size > MAX_MSG_SIZE {
@@ -505,13 +494,14 @@ impl PwConn {
                         "PipeWire message exceeds bound",
                     ));
                 }
-                if self.inbuf.len() >= 16 + size {
+                if pending.len() >= 16 + size {
                     let id = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
-                    let body = self.inbuf[16..16 + size].to_vec();
-                    self.inbuf.drain(..16 + size);
-                    if self.inbuf.is_empty() {
+                    let body = pending[16..16 + size].to_vec();
+                    self.inpos += 16 + size;
+                    if self.inpos == self.inbuf.len() {
                         // Keep no idle buffer capacity after a large burst.
                         self.inbuf = Vec::new();
+                        self.inpos = 0;
                     }
                     return Ok(PwMessage {
                         id,
@@ -519,6 +509,10 @@ impl PwConn {
                         body,
                     });
                 }
+            }
+            if self.inpos > 0 && self.inpos * 2 >= self.inbuf.len() {
+                self.inbuf.drain(..self.inpos);
+                self.inpos = 0;
             }
             let mut chunk = [0u8; 4096];
             match self.stream.read(&mut chunk) {
@@ -567,6 +561,23 @@ impl PwConn {
         });
         self.send(CORE_ID, CORE_METHOD_SYNC, &w.finish())?;
         Ok(())
+    }
+
+    /// Answers a core `ping` with its `pong`; true when `msg` was one.
+    fn answer_ping(&mut self, msg: &PwMessage) -> bool {
+        if msg.id != CORE_ID || msg.opcode != CORE_EVENT_PING {
+            return false;
+        }
+        if let Some((pod, _)) = read_pod(&msg.body) {
+            let fields = pod.struct_fields();
+            if let (Some(pid), Some(pseq)) = (
+                fields.first().and_then(|p| p.as_int()),
+                fields.get(1).and_then(|p| p.as_int()),
+            ) {
+                let _ = self.send_pong(pid, pseq);
+            }
+        }
+        true
     }
 
     fn send_pong(&mut self, id: i32, seq: i32) -> io::Result<()> {
@@ -624,16 +635,7 @@ impl PwConn {
                             return Ok(());
                         }
                     }
-                } else if msg.opcode == CORE_EVENT_PING {
-                    if let Some((pod, _)) = read_pod(&msg.body) {
-                        let fields = pod.struct_fields();
-                        if let (Some(pid), Some(pseq)) = (
-                            fields.first().and_then(|p| p.as_int()),
-                            fields.get(1).and_then(|p| p.as_int()),
-                        ) {
-                            let _ = self.send_pong(pid, pseq);
-                        }
-                    }
+                } else if self.answer_ping(&msg) {
                 } else if msg.opcode == CORE_EVENT_ERROR {
                     continue;
                 }
@@ -772,16 +774,7 @@ pub fn wait_for_node(name: &str, timeout: Duration) -> io::Result<u32> {
             }
             Err(error) => return Err(error),
         };
-        if msg.id == CORE_ID && msg.opcode == CORE_EVENT_PING {
-            if let Some((pod, _)) = read_pod(&msg.body) {
-                let fields = pod.struct_fields();
-                if let (Some(pid), Some(pseq)) = (
-                    fields.first().and_then(|p| p.as_int()),
-                    fields.get(1).and_then(|p| p.as_int()),
-                ) {
-                    let _ = conn.send_pong(pid, pseq);
-                }
-            }
+        if conn.answer_ping(&msg) {
             continue;
         }
         if msg.id == REGISTRY_ID
@@ -912,41 +905,26 @@ pub fn read_mixer(detail: MixerDetail) -> io::Result<Mixer> {
             vec![0; volumes.len()]
         };
 
+        let device = || {
+            let name = g.props.get("node.name").cloned().unwrap_or_default();
+            let description = g
+                .props
+                .get("node.description")
+                .or_else(|| g.props.get("node.nick"))
+                .cloned()
+                .unwrap_or_else(|| name.clone());
+            AudioDevice {
+                index: g.id,
+                name,
+                description,
+                volumes: volumes.clone(),
+                positions: positions.clone(),
+                muted: props.muted,
+            }
+        };
         match class {
-            "Audio/Sink" => {
-                let name = g.props.get("node.name").cloned().unwrap_or_default();
-                let description = g
-                    .props
-                    .get("node.description")
-                    .or_else(|| g.props.get("node.nick"))
-                    .cloned()
-                    .unwrap_or_else(|| name.clone());
-                mixer.sinks.push(AudioDevice {
-                    index: g.id,
-                    name,
-                    description,
-                    volumes,
-                    positions,
-                    muted: props.muted,
-                });
-            }
-            "Audio/Source" | "Audio/Source/Virtual" => {
-                let name = g.props.get("node.name").cloned().unwrap_or_default();
-                let description = g
-                    .props
-                    .get("node.description")
-                    .or_else(|| g.props.get("node.nick"))
-                    .cloned()
-                    .unwrap_or_else(|| name.clone());
-                mixer.sources.push(AudioDevice {
-                    index: g.id,
-                    name,
-                    description,
-                    volumes,
-                    positions,
-                    muted: props.muted,
-                });
-            }
+            "Audio/Sink" => mixer.sinks.push(device()),
+            "Audio/Source" | "Audio/Source/Virtual" => mixer.sources.push(device()),
             "Stream/Output/Audio" if detailed => {
                 let app = g
                     .props
@@ -1332,16 +1310,7 @@ impl PwSubscription {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(change),
                 Err(e) => return Err(e),
             };
-            if msg.id == CORE_ID && msg.opcode == CORE_EVENT_PING {
-                if let Some((pod, _)) = read_pod(&msg.body) {
-                    let fields = pod.struct_fields();
-                    if let (Some(pid), Some(pseq)) = (
-                        fields.first().and_then(|p| p.as_int()),
-                        fields.get(1).and_then(|p| p.as_int()),
-                    ) {
-                        let _ = self.conn.send_pong(pid, pseq);
-                    }
-                }
+            if self.conn.answer_ping(&msg) {
                 continue;
             }
             if self.device_proxies.contains(&msg.id) {
@@ -1522,6 +1491,7 @@ mod tests {
                 seq: 0,
                 next_proxy: 3,
                 inbuf: Vec::new(),
+                inpos: 0,
             },
             detail: MixerDetail::Summary,
             device_proxies: std::collections::HashSet::new(),

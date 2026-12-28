@@ -591,39 +591,20 @@ impl AppLogoView {
             width,
             height,
         ));
-        if self.opacity < 1.0 {
-            let factor = (self.opacity * 255.0).round() as u32;
-            let dimmed: Vec<u32> = logo
-                .pixels
-                .iter()
-                .map(|&pixel| {
-                    let a = ((pixel >> 24) * factor + 127) / 255;
-                    let r = (((pixel >> 16) & 0xff) * factor + 127) / 255;
-                    let g = (((pixel >> 8) & 0xff) * factor + 127) / 255;
-                    let b = ((pixel & 0xff) * factor + 127) / 255;
-                    (a << 24) | (r << 16) | (g << 8) | b
-                })
-                .collect();
-            canvas.blit_resampled_argb(
-                target.x,
-                target.y,
-                target.width,
-                target.height,
-                logo.width,
-                logo.height,
-                &dimmed,
-            );
-        } else {
-            canvas.blit_resampled_argb(
-                target.x,
-                target.y,
-                target.width,
-                target.height,
-                logo.width,
-                logo.height,
-                &logo.pixels,
-            );
-        }
+        // The canvas fades the blit itself: no dimmed copy of the logo.
+        let previous = canvas.opacity();
+        let opacity = (self.opacity.clamp(0.0, 1.0) * f32::from(previous)).round() as u8;
+        canvas.set_opacity(opacity);
+        canvas.blit_resampled_argb(
+            target.x,
+            target.y,
+            target.width,
+            target.height,
+            logo.width,
+            logo.height,
+            &logo.pixels,
+        );
+        canvas.set_opacity(previous);
     }
 }
 

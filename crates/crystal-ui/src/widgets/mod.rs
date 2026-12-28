@@ -59,7 +59,7 @@ pub use notification::{
 };
 pub use overlays::{Dialog, Drawer, FieldBox, Prompt, Tooltip, prompt_field, reveal_field};
 pub use picture::{MAX_ZOOM, MIN_ZOOM, PictureView, Zoom};
-pub use qr::{QrCode, QrView, wifi_join_text};
+pub use qr::{QrCode, QrView, WifiAuth, wifi_join_text};
 pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};
 pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabSet, TabStyle, Tabs};
 
@@ -266,6 +266,18 @@ impl<Msg> LeafWidget<Msg> {
         }
     }
 
+    /// Whether [`Self::interaction`] can return anything.
+    pub(crate) fn has_interaction(&self) -> bool {
+        matches!(
+            self,
+            Self::Button(_)
+                | Self::IconButton(_)
+                | Self::Chip(_)
+                | Self::Slider(_)
+                | Self::Scrollbar(_)
+        )
+    }
+
     pub(crate) fn interaction(&self) -> Interaction<Msg>
     where
         Msg: Clone,
@@ -401,7 +413,11 @@ pub(crate) fn get_or_layout_text<'a>(
             i32::MAX
         }
     });
-    let key = (style.cache_key_bits(), scale.quarters(), max_w_key);
+    let key = (
+        style.cache_key_bits(),
+        scale.to_scale_120() as u16,
+        max_w_key,
+    );
     let matches = cached
         .as_ref()
         .is_some_and(|c| c.text == content && c.key == key);

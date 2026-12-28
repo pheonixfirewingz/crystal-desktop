@@ -204,6 +204,10 @@ struct State {
     /// Total wrapped rows, keyed by `(revision, wrap width)`. Counted only
     /// when the view scrolls, never per keystroke.
     bar_rows: Option<(u64, i32, usize)>,
+    /// `(byte offset, newlines before it)` from the last gutter paint. Edits
+    /// shift it, so each paint counts only from here to the first visible
+    /// line, not from the start of the document.
+    newline_anchor: Option<(usize, usize)>,
 }
 
 impl State {
@@ -243,7 +247,23 @@ impl State {
             bar_top: 0,
             bar_activity: 0,
             bar_rows: None,
+            newline_anchor: None,
         }
+    }
+
+    /// Newlines in `text[..offset]`, counted from the cached anchor.
+    fn newlines_before(&mut self, offset: usize) -> usize {
+        let offset = offset.min(self.text.len());
+        let (from, base) = self.newline_anchor.unwrap_or((0, 0));
+        let count = |range: &[u8]| range.iter().filter(|&&b| b == b'\n').count();
+        let bytes = self.text.as_bytes();
+        let n = if offset >= from {
+            base + count(&bytes[from..offset])
+        } else {
+            base - count(&bytes[offset..from])
+        };
+        self.newline_anchor = Some((offset, n));
+        n
     }
 
     /// Total wrapped rows. Reuses the row checkpoints, so after one walk only
@@ -372,35 +392,47 @@ impl State {
         }
     }
 
-    fn x(&self, line: Line, offset: usize) -> i32 {
-        self.metrics.as_ref().map_or(0, |m| {
-            m.font
-                .positions(&self.shown(line.start..offset.min(line.end)), m.size)
-                .last()
-                .map_or(0, |(_, x)| x)
-        })
+    /// `(byte offset into the line, x)` for each caret stop on `line`, from
+    /// the shaped, BiDi-ordered line as drawn. Masked text is one bullet a
+    /// character.
+    fn line_stops(&self, line: Line) -> Vec<(usize, i32)> {
+        let Some(m) = &self.metrics else {
+            return vec![(0, 0)];
+        };
+        let text = &self.text[line.start..line.end];
+        if !self.masked {
+            return m.font.caret_stops(text, m.size);
+        }
+        let bullets = self.shown(line.start..line.end);
+        std::iter::once((0, 0))
+            .chain(
+                text.char_indices()
+                    .map(|(i, ch)| i + ch.len_utf8())
+                    .zip(m.font.positions(&bullets, m.size).map(|(_, x)| x)),
+            )
+            .collect()
     }
 
+    /// The x of the stop at or before `offset` (relative to the line).
+    fn stop_x(stops: &[(usize, i32)], offset: usize) -> i32 {
+        let at = stops.partition_point(|&(o, _)| o <= offset);
+        stops.get(at.wrapping_sub(1)).map_or(0, |&(_, x)| x)
+    }
+
+    /// The caret's x for `offset` on `line`.
+    fn x(&self, line: Line, offset: usize) -> i32 {
+        let offset = offset.clamp(line.start, line.end);
+        Self::stop_x(&self.line_stops(line), offset - line.start)
+    }
+
+    /// The caret stop on `line` nearest to `target`.
     fn offset(&self, line: Line, target: i32) -> usize {
-        let Some(m) = &self.metrics else {
-            return line.start;
-        };
-        let mut previous = (0, 0);
-        for (offset, x) in m.font.positions(&self.shown(line.start..line.end), m.size) {
-            if target < previous.1 + (x - previous.1) / 2 {
-                break;
-            }
-            previous = (offset, x);
-        }
-        if self.masked {
-            // Map the bullet count back to a byte offset in the real text.
-            let chars = previous.0 / MASK.len();
-            return self.text[line.start..line.end]
-                .char_indices()
-                .nth(chars)
-                .map_or(line.end, |(byte, _)| line.start + byte);
-        }
-        line.start + previous.0
+        line.start
+            + self
+                .line_stops(line)
+                .iter()
+                .min_by_key(|&&(_, x)| (x - target).abs())
+                .map_or(0, |&(o, _)| o)
     }
 
     fn visible_rows(&self) -> usize {
@@ -510,6 +542,20 @@ impl State {
         // A word may now fit on the preceding visual row.
         let keep = self.checkpoints.partition_point(|&offset| offset < start);
         self.checkpoints.truncate(keep.saturating_sub(1).max(1));
+        if let Some((at, n)) = self.newline_anchor
+            && start < at
+        {
+            let newlines = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+            let end = start + removed.len();
+            self.newline_anchor = Some(if end <= at {
+                (
+                    at - removed.len() + inserted.len(),
+                    n - newlines(removed) + newlines(inserted),
+                )
+            } else {
+                (start, n - newlines(&removed[..at - start]))
+            });
+        }
         self.row_hint = None;
         self.preferred_x = None;
         self.selection = selection;
@@ -1322,6 +1368,8 @@ impl TextField {
                     crystal_sys::secret::wipe_spare_text(&mut state.text);
                 }
                 state.selection = Selection::default();
+                state.newline_anchor = None;
+                state.checkpoints.truncate(1);
             }
         }
         self
@@ -1357,6 +1405,7 @@ impl TextField {
         state.history_bytes = 0;
         state.selection = Selection::default();
         state.checkpoints.truncate(1);
+        state.newline_anchor = None;
         state.revision = state.revision.wrapping_add(1);
         std::mem::take(&mut state.text)
     }
@@ -1710,22 +1759,9 @@ impl CustomWidget for EditorPaint {
         let first = top + ((first_y - area.y) / line_height) as usize;
         let (mut row, mut line) = state.row(first);
         let mut logical_line = if gutter > 0 {
-            state.text[..line.start]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count()
-                + 1
+            state.newlines_before(line.start) + 1
         } else {
             1
-        };
-        let caret_logical_line = if gutter > 0 {
-            state.text[..caret.min(state.text.len())]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count()
-                + 1
-        } else {
-            0
         };
         let num_size = scale.to_physical_u32(11.5 * theme.text_scale()).max(1) as u16;
         let gutter_pad = scale.to_physical_i32(8.0);
@@ -1754,7 +1790,12 @@ impl CustomWidget for EditorPaint {
                     .font()
                     .layout_with_options(&num_str, FontFace::Ui, num_size, true);
                 let num_x = (full.x + gutter - gutter_pad - run.width).max(full.x + 2);
-                let color = if logical_line == caret_logical_line {
+                // The caret is on this logical line when no newline lies
+                // between them; the scan stops at the first one.
+                let caret_here = caret >= line.start
+                    && !state.text.as_bytes()[line.start..caret.min(state.text.len())]
+                        .contains(&b'\n');
+                let color = if caret_here {
                     theme.tokens().text
                 } else {
                     theme.tokens().text_3
@@ -1769,14 +1810,21 @@ impl CustomWidget for EditorPaint {
             }
             if let Some(tclip) = text_clip {
                 canvas.set_clip(tclip);
+                // Shaped once per line, only when something is highlighted.
+                let mut stops: Option<Vec<(usize, i32)>> = None;
+                let mut stop_x = |state: &State, offset: usize| {
+                    let stops = stops.get_or_insert_with(|| state.line_stops(line));
+                    State::stop_x(stops, offset.clamp(line.start, line.end) - line.start)
+                };
                 if !state.highlights.is_empty() {
                     let first_hl = state.highlights.partition_point(|r| r.end <= line.start);
                     for (offset_idx, hl) in state.highlights[first_hl..].iter().enumerate() {
                         if hl.start >= line.next {
                             break;
                         }
-                        let start = state.x(line, hl.start.max(line.start));
-                        let end = state.x(line, hl.end.min(line.end));
+                        let a = stop_x(&state, hl.start);
+                        let b = stop_x(&state, hl.end);
+                        let (start, end) = (a.min(b), a.max(b));
                         if end > start {
                             let is_active = state.active_highlight == Some(first_hl + offset_idx);
                             let alpha = if is_active { 0.55 } else { 0.25 };
@@ -1793,8 +1841,9 @@ impl CustomWidget for EditorPaint {
                     }
                 }
                 if selection.start < line.next && selection.end > line.start {
-                    let start = state.x(line, selection.start.max(line.start));
-                    let mut end = state.x(line, selection.end);
+                    let a = stop_x(&state, selection.start);
+                    let b = stop_x(&state, selection.end);
+                    let (start, mut end) = (a.min(b), a.max(b));
                     if line.next > line.end && selection.end > line.end {
                         end += 4;
                     }
@@ -2083,6 +2132,29 @@ mod tests {
         let secret = field.take_secret();
         assert_eq!(secret.as_str(), "ret");
         assert_eq!(field.with_text(str::len), 0);
+    }
+
+    #[test]
+    fn gutter_line_anchor_follows_edits() {
+        let editor = TextArea::new("a\nb\nc\nd\ne".into(), 1024);
+        let count = |editor: &TextArea, at: usize| {
+            let truth = editor.state().text.as_bytes()[..at]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            assert_eq!(editor.state().newlines_before(at), truth);
+        };
+        count(&editor, 6);
+        // An edit wholly before the anchor shifts it.
+        assert!(editor.replace_range(0..0, "x\ny\n").changed);
+        count(&editor, 10);
+        count(&editor, 3);
+        // An edit across the anchor pulls it back to the edit's start.
+        count(&editor, 8);
+        assert!(editor.replace_range(5..9, "").changed);
+        let len = editor.state().text.len();
+        count(&editor, len);
+        count(&editor, 0);
     }
 
     #[test]

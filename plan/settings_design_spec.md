@@ -490,7 +490,8 @@ once its uplink is gone, so NetworkManager can rejoin Wi-Fi. The
 hotspot profile (`Hotspot`) is WPA2-PSK with CCMP on 2.4 GHz and
 `ipv4.method shared`; its password is read back with `GetSecrets` while the
 page is open, and the QR code (`WIFI:T:WPA;S:…;P:…;;`) comes from
-`crystal-ui`'s own encoder. The proxy is the `proxy`, `proxy_http`,
+`crystal-ui`'s own encoder (`wifi_join_text` also writes `T:nopass`, `T:WEP`
+and `H:true` for a hidden network). The proxy is the `proxy`, `proxy_http`,
 `proxy_https`, `proxy_socks`, `proxy_ignore`, and `proxy_pac`
 preferences. The shell turns them into `http_proxy`, `https_proxy`,
 `ftp_proxy`, `all_proxy`, `no_proxy` (and upper case), or
@@ -537,7 +538,8 @@ folder, else Pictures, else Home. A click opens a folder or selects a file;
 a double-click, Enter, or Set Wallpaper applies it. The accept button is enabled while a file is
 selected; the shell's FileChooser portal enables it for a save once the name
 is not empty (a browser download names the file) and always for a folder. Keys: arrows, Page Up/Down,
-Home/End, type-ahead, Backspace or Alt+Up for the parent, Ctrl+H for hidden
+Home/End, type-ahead (letters typed within a second match a name prefix; one
+letter repeated steps through the names starting with it), Backspace or Alt+Up for the parent, Ctrl+H for hidden
 files, Escape to cancel. A PNG that does not decode cannot be chosen. Folders
 are read once on entry and not watched, so an open chooser makes no wakeups;
 the chooser holds one preview of at most 440×280 pixels. The Wallpaper page's

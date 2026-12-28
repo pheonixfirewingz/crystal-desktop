@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+mod theme_cache;
+
 /// Logos are stored at most this many pixels on a side: enough for a 24px
 /// taskbar icon at scale 2.
 pub const LOGO_PIXELS: u32 = 48;
@@ -112,30 +114,127 @@ fn other_themes(base: &Path) -> Vec<PathBuf> {
     themes
 }
 
-fn find_png_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
+/// One icon theme directory as seen by a single lookup.
+enum Theme {
+    /// Not there: nothing to look at.
+    Missing,
+    /// Its `icon-theme.cache` listed the directories holding the icon.
+    Indexed {
+        root: PathBuf,
+        hits: Vec<(String, u16)>,
+    },
+    /// No usable cache: look with `stat`.
+    Unindexed(PathBuf),
+}
+
+impl Theme {
+    fn open(root: PathBuf, stem: &str) -> Self {
+        if let Some(hits) = theme_cache::lookup(&root, stem) {
+            return Self::Indexed { root, hits };
+        }
+        if root.is_dir() {
+            Self::Unindexed(root)
+        } else {
+            Self::Missing
+        }
+    }
+
+    /// `root/dir/file`, when it exists. With a cache only a listed file is
+    /// checked, so a miss costs no system call.
+    fn find(&self, dir: &str, file: &str, suffix: u16) -> Option<PathBuf> {
+        let root = match self {
+            Self::Missing => return None,
+            Self::Indexed { root, hits } => {
+                if !hits.iter().any(|(d, f)| f & suffix != 0 && d == dir) {
+                    return None;
+                }
+                root
+            }
+            Self::Unindexed(root) => root,
+        };
+        let path = root.join(dir).join(file);
+        path.is_file().then_some(path)
+    }
+}
+
+/// The themes one lookup searches: `hicolor` in each base, then the other
+/// themes in each base (opened only when `hicolor` misses). Shared by the
+/// PNG and SVG passes.
+struct Themes<'a> {
+    stem: &'a str,
+    bases: &'a [PathBuf],
+    hicolor: Vec<Theme>,
+    others: std::cell::OnceCell<Vec<Theme>>,
+}
+
+impl<'a> Themes<'a> {
+    fn open(stem: &'a str, bases: &'a [PathBuf]) -> Self {
+        Self {
+            stem,
+            bases,
+            hicolor: bases
+                .iter()
+                .map(|base| Theme::open(base.join("hicolor"), stem))
+                .collect(),
+            others: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn others(&self) -> &[Theme] {
+        self.others.get_or_init(|| {
+            self.bases
+                .iter()
+                .flat_map(|base| other_themes(base))
+                .map(|theme| Theme::open(theme, self.stem))
+                .collect()
+        })
+    }
+}
+
+/// A bare theme icon name to look up, or the result for an absolute path.
+enum Request<'a> {
+    Name(&'a str),
+    Done(Option<PathBuf>),
+}
+
+fn request<'a>(icon: &'a str, extensions: &[&str]) -> Request<'a> {
     let icon = icon.trim();
     if icon.is_empty() {
-        return None;
+        return Request::Done(None);
     }
     if icon.starts_with('/') {
         let path = PathBuf::from(icon);
         let supported = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("ico"));
-        return (supported && path.is_file()).then_some(path);
+            .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)));
+        return Request::Done((supported && path.is_file()).then_some(path));
     }
     // A bare name may not reach outside the theme directories.
     if icon.contains('/') {
-        return None;
+        return Request::Done(None);
     }
-    let stem = strip_icon_ext(icon);
+    Request::Name(strip_icon_ext(icon))
+}
+
+#[cfg(test)]
+fn find_png_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
+    match request(icon, &["png", "ico"]) {
+        Request::Done(found) => found,
+        Request::Name(stem) => find_png(stem, bases, &Themes::open(stem, bases)),
+    }
+}
+
+fn find_png(stem: &str, bases: &[PathBuf], themes: &Themes<'_>) -> Option<PathBuf> {
     let file = format!("{stem}.png");
     for size in SIZES {
-        for base in bases {
+        for theme in &themes.hicolor {
             for category in CATEGORIES {
-                let path = base.join("hicolor").join(size).join(category).join(&file);
-                if path.is_file() {
+                if let Some(path) = theme.find(
+                    &format!("{size}/{category}"),
+                    &file,
+                    theme_cache::HAS_SUFFIX_PNG,
+                ) {
                     return Some(path);
                 }
             }
@@ -147,14 +246,15 @@ fn find_png_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    for base in bases {
-        for theme in other_themes(base) {
-            for size in SIZES {
-                for category in ["apps", "status", "categories"] {
-                    let path = theme.join(size).join(category).join(&file);
-                    if path.is_file() {
-                        return Some(path);
-                    }
+    for theme in themes.others() {
+        for size in SIZES {
+            for category in ["apps", "status", "categories"] {
+                if let Some(path) = theme.find(
+                    &format!("{size}/{category}"),
+                    &file,
+                    theme_cache::HAS_SUFFIX_PNG,
+                ) {
+                    return Some(path);
                 }
             }
         }
@@ -163,32 +263,22 @@ fn find_png_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Finds a PNG, ICO, or SVG icon file for `icon` in `bases` (preferring PNG/ICO
-/// over SVG so raster icons decode with zero subprocess overhead).
+/// over SVG so raster icons decode with zero subprocess overhead). Themes
+/// with an `icon-theme.cache` are searched through it.
 fn find_icon_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(png) = find_png_in(icon, bases) {
+    let stem = match request(icon, &["png", "ico", "svg"]) {
+        Request::Done(found) => return found,
+        Request::Name(stem) => stem,
+    };
+    let themes = Themes::open(stem, bases);
+    if let Some(png) = find_png(stem, bases, &themes) {
         return Some(png);
     }
-    let icon = icon.trim();
-    if icon.is_empty() {
-        return None;
-    }
-    if icon.starts_with('/') {
-        let path = PathBuf::from(icon);
-        let is_svg = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-        return (is_svg && path.is_file()).then_some(path);
-    }
-    if icon.contains('/') {
-        return None;
-    }
-    let stem = strip_icon_ext(icon);
     let svg = format!("{stem}.svg");
-    for base in bases {
+    let suffix = theme_cache::HAS_SUFFIX_SVG;
+    for theme in &themes.hicolor {
         for category in CATEGORIES {
-            let path = base.join("hicolor/scalable").join(category).join(&svg);
-            if path.is_file() {
+            if let Some(path) = theme.find(&format!("scalable/{category}"), &svg, suffix) {
                 return Some(path);
             }
         }
@@ -199,20 +289,16 @@ fn find_icon_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    for base in bases {
-        for theme in other_themes(base) {
-            for subdir in ["scalable", "apps/scalable", "64x64", "48x48"] {
-                for category in ["apps", "status", "categories"] {
-                    let path = theme.join(subdir).join(category).join(&svg);
-                    if path.is_file() {
-                        return Some(path);
-                    }
+    for theme in themes.others() {
+        for subdir in ["scalable", "apps/scalable", "64x64", "48x48"] {
+            for category in ["apps", "status", "categories"] {
+                if let Some(path) = theme.find(&format!("{subdir}/{category}"), &svg, suffix) {
+                    return Some(path);
                 }
             }
-            let flat = theme.join("apps/scalable").join(&svg);
-            if flat.is_file() {
-                return Some(flat);
-            }
+        }
+        if let Some(path) = theme.find("apps/scalable", &svg, suffix) {
+            return Some(path);
         }
     }
     None
@@ -426,9 +512,21 @@ fn from_svg_file(path: &Path) -> Option<AppLogo> {
     )
 }
 
+/// How long an icon helper (`rsvg-convert`, `unsquashfs`) may run before it
+/// is killed: a hostile SVG or a huge AppImage must not hang the caller.
+const HELPER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Runs `command` and decodes the image it writes to stdout, or `None`
 /// when it fails, is missing, or writes more than [`MAX_ICON_BYTES`].
 fn logo_from_helper(command: &mut Command) -> Option<AppLogo> {
+    from_bytes(&helper_output(command, MAX_ICON_BYTES)?)
+}
+
+/// Runs `command` for at most [`HELPER_DEADLINE`] and returns its stdout
+/// when it exits successfully having written at most `max` bytes. The child
+/// is killed on a timeout or overflow, and always reaped.
+fn helper_output(command: &mut Command, max: usize) -> Option<Vec<u8>> {
+    use crystal_sys::fd::AsFd;
     let mut child = crystal_sys::process::spawn(
         command
             .stdin(Stdio::null())
@@ -436,17 +534,40 @@ fn logo_from_helper(command: &mut Command) -> Option<AppLogo> {
             .stdout(Stdio::piped()),
     )
     .ok()?;
-    let mut bytes = Vec::new();
-    let stdout = child.stdout.take()?;
-    let read_ok = stdout
-        .take(MAX_ICON_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .is_ok();
-    let status = child.wait().ok()?;
-    if !read_ok || !status.success() || bytes.len() > MAX_ICON_BYTES {
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return None;
+    };
+    let end = std::time::Instant::now() + HELPER_DEADLINE;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let complete = loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break false;
+        }
+        let mut fds = [crystal_sys::poll::PollFd::readable(stdout.as_fd())];
+        match crystal_sys::poll::wait(&mut fds, Some(left)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break true,
+            Ok(n) if bytes.len() + n > max => break false,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break false,
+        }
+    };
+    drop(stdout);
+    if !complete {
+        let _ = child.kill();
     }
-    from_bytes(&bytes)
+    let status = child.wait().ok()?;
+    (complete && status.success()).then_some(bytes)
 }
 
 fn premultiply(r: u8, g: u8, b: u8, a: u8) -> u32 {
@@ -895,20 +1016,16 @@ fn unsquashfs_cat_logo(path: &Path, offset: u64, member: &str) -> Option<AppLogo
 }
 
 fn unsquashfs_symlink_target(path: &Path, offset: u64, member: &str) -> Option<String> {
-    let output = Command::new("unsquashfs")
-        .arg("-o")
-        .arg(offset.to_string())
-        .arg("-ll")
-        .arg(path)
-        .arg(member)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let output = helper_output(
+        Command::new("unsquashfs")
+            .arg("-o")
+            .arg(offset.to_string())
+            .arg("-ll")
+            .arg(path)
+            .arg(member),
+        MAX_TEXT_FILE as usize,
+    )?;
+    let text = std::str::from_utf8(&output).ok()?;
     for line in text.lines() {
         if let Some((_, target)) = line.split_once(" -> ") {
             let target = target
@@ -1165,6 +1282,57 @@ mod tests {
 
         buf.extend_from_slice(&rsrc);
         buf
+    }
+
+    #[test]
+    fn an_icon_theme_cache_answers_without_stats() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-appicon-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hicolor = root.join("hicolor");
+        for (size, name) in [
+            ("48x48", "listed"),
+            ("64x64", "unlisted"),
+            ("scalable", "vec"),
+        ] {
+            let dir = hicolor.join(size).join("apps");
+            std::fs::create_dir_all(&dir).unwrap();
+            let ext = if size == "scalable" { "svg" } else { "png" };
+            std::fs::write(dir.join(format!("{name}.{ext}")), b"").unwrap();
+        }
+        std::fs::write(
+            hicolor.join("icon-theme.cache"),
+            theme_cache::build(&[
+                ("listed", &[("48x48/apps", theme_cache::HAS_SUFFIX_PNG)]),
+                ("vec", &[("scalable/apps", theme_cache::HAS_SUFFIX_SVG)]),
+            ]),
+        )
+        .unwrap();
+        let bases = [root.clone()];
+        assert_eq!(
+            find_icon_in("listed", &bases),
+            Some(hicolor.join("48x48/apps/listed.png"))
+        );
+        assert_eq!(
+            find_icon_in("vec", &bases),
+            Some(hicolor.join("scalable/apps/vec.svg"))
+        );
+        // The cache is the truth while it is current.
+        assert_eq!(find_icon_in("unlisted", &bases), None);
+        let hits = theme_cache::lookup(&hicolor, "listed").unwrap();
+        assert_eq!(
+            hits,
+            [("48x48/apps".to_owned(), theme_cache::HAS_SUFFIX_PNG)]
+        );
+        assert_eq!(theme_cache::lookup(&hicolor, "nothing"), Some(Vec::new()));
+        // A truncated cache is ignored, and stats take over.
+        std::fs::write(hicolor.join("icon-theme.cache"), [0, 1, 0, 0, 0, 0, 0, 9]).unwrap();
+        assert_eq!(theme_cache::lookup(&hicolor, "listed"), None);
+        assert_eq!(
+            find_icon_in("unlisted", &bases),
+            Some(hicolor.join("64x64/apps/unlisted.png"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -94,19 +94,12 @@ fn choice_row<'a>(label: &str, options: impl Iterator<Item = (&'a str, bool, usi
     )
     .fill_width()
 }
-const FORM_PRESS: [fn(Point) -> Msg; MAX_FORM_FIELDS] = [
-    |p| Msg::FormPress(0, p),
-    |p| Msg::FormPress(1, p),
-    |p| Msg::FormPress(2, p),
-    |p| Msg::FormPress(3, p),
-    |p| Msg::FormPress(4, p),
-];
-const FORM_DRAG: [fn(Point) -> Msg; MAX_FORM_FIELDS] = [
-    |p| Msg::FormDrag(0, p),
-    |p| Msg::FormDrag(1, p),
-    |p| Msg::FormDrag(2, p),
-    |p| Msg::FormDrag(3, p),
-    |p| Msg::FormDrag(4, p),
+const FORM_POINTER: [fn(EditorPointer) -> Msg; MAX_FORM_FIELDS] = [
+    |e| Msg::FormPointer(0, e),
+    |e| Msg::FormPointer(1, e),
+    |e| Msg::FormPointer(2, e),
+    |e| Msg::FormPointer(3, e),
+    |e| Msg::FormPointer(4, e),
 ];
 
 const ID_SIDEBAR: WidgetId = WidgetId::from_str("refract.sidebar");
@@ -364,10 +357,8 @@ pub enum Msg {
     Cancel,
     Field(EditorPointer),
     /// A press or drag in form field `0`, `1`, …
-    FormPress(usize, Point),
-    FormDrag(usize, Point),
+    FormPointer(usize, EditorPointer),
     FieldFocus,
-    Noop,
     TestNotification,
     /// Starts or stops the microphone level meter.
     TestMicrophone,
@@ -2041,7 +2032,7 @@ impl Refract {
             .map(|(index, (label, field))| {
                 prompt_field(
                     label,
-                    field.node(FORM_PRESS[index], FORM_DRAG[index], Msg::Noop, Msg::Noop),
+                    field.node_with(FORM_POINTER[index]),
                     index == self.form_focus,
                 )
             })
@@ -3011,17 +3002,12 @@ impl App for Refract {
             Msg::RemoveDevice(path) => self.open_dialog(Dialog::RemoveDevice(path), None),
             Msg::Confirm => self.confirm_dialog(),
             Msg::Cancel => self.close_dialog(),
-            Msg::FormPress(index, point) | Msg::FormDrag(index, point) => {
+            Msg::FormPointer(index, event) => {
                 if index != self.form_focus {
                     self.focus_form(index);
                 }
                 let Some((_, field)) = self.form.get(index) else {
                     return Redraw::None;
-                };
-                let event = if matches!(msg, Msg::FormPress(..)) {
-                    EditorPointer::Press(point)
-                } else {
-                    EditorPointer::Drag(point)
                 };
                 field.pointer(event, cx.modifiers().shift);
                 return Redraw::View;
@@ -3032,7 +3018,7 @@ impl App for Refract {
                 };
                 return field.pointer(event, cx.modifiers().shift);
             }
-            Msg::FieldFocus | Msg::Noop => return Redraw::None,
+            Msg::FieldFocus => return Redraw::None,
             Msg::TestMicrophone => {
                 self.status = self.hardware.toggle_meter().err().map(|e| e.to_string());
             }

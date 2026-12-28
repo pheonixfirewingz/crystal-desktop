@@ -65,6 +65,22 @@ const OUTPUT: u32 = 25;
 const TEXT_INPUT_MANAGER: u32 = 26;
 const TEXT_INPUT: u32 = 27;
 const FIRST_DYNAMIC_ID: u32 = 32;
+/// App sources [`WaylandRuntime::wait`] watches beside the Wayland socket,
+/// a paste, a drop and the clipboard sends; each has one bit of the ready
+/// mask.
+pub const MAX_EXTRA_SOURCES: usize = {
+    let free = crystal_sys::poll::MAX_FDS - 3 - crate::data_send::MAX_SENDS;
+    if free < u32::BITS as usize {
+        free
+    } else {
+        u32::BITS as usize
+    }
+};
+const _: () = assert!(MAX_EXTRA_SOURCES <= u32::BITS as usize);
+/// Ids from here up belong to objects the server creates.
+const SERVER_ID_START: u32 = 0xff00_0000;
+/// Released ids kept for reuse; beyond this, fresh ids are used.
+const MAX_FREE_IDS: usize = 256;
 
 /// Largest clipboard paste or drag-and-drop payload read into memory.
 const MAX_TRANSFER_BYTES: usize = 4 << 20;
@@ -372,7 +388,7 @@ pub struct WaitResult {
 impl WaitResult {
     #[inline]
     pub fn is_extra_ready(self, index: usize) -> bool {
-        index < 32 && (self.extra_ready_mask & (1u32 << index)) != 0
+        index < MAX_EXTRA_SOURCES && (self.extra_ready_mask & (1u32 << index)) != 0
     }
 }
 
@@ -388,47 +404,6 @@ struct ShmSlot {
     pending_sync: DamageList,
     /// Never painted: the memfd is all zeros and none of it is resident.
     zeroed: bool,
-}
-
-impl ShmSlot {
-    fn sync_damage(&mut self, pixels: &[u32], opacity: f32) {
-        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let full = crystal_renderer::Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        };
-        self.pending_sync.clip_to(full);
-        let bytes = self.mapping.bytes_mut();
-        let stride_px = self.width as usize;
-        for rect in self.pending_sync.as_slice() {
-            let x0 = rect.x.max(0) as usize;
-            let y0 = rect.y.max(0) as usize;
-            let w = rect.width as usize;
-            let h = rect.height as usize;
-            for row in y0..y0 + h {
-                let px_start = row * stride_px + x0;
-                let byte_start = px_start * 4;
-                let dst = &mut bytes[byte_start..byte_start + w * 4];
-                for (target, &pixel) in dst.chunks_exact_mut(4).zip(&pixels[px_start..px_start + w])
-                {
-                    let pixel = if alpha >= 255 {
-                        pixel
-                    } else {
-                        scale_premultiplied(pixel, alpha)
-                    };
-                    // A new slot is already zero: skipping transparent
-                    // pixels keeps their pages unallocated.
-                    if pixel != 0 || !self.zeroed {
-                        target.copy_from_slice(&pixel.to_ne_bytes());
-                    }
-                }
-            }
-        }
-        self.zeroed = false;
-        self.pending_sync.clear();
-    }
 }
 
 /// `pixel` (premultiplied ARGB) with every channel scaled by `alpha`/255.
@@ -463,6 +438,8 @@ struct RuntimeSurface {
 pub struct WaylandRuntime {
     connection: Connection,
     next_id: u32,
+    /// Ids the server released (`wl_display.delete_id`), reused first.
+    free_ids: Vec<u32>,
     surfaces: HashMap<SurfaceId, RuntimeSurface>,
     wl_surface_to_id: HashMap<u32, SurfaceId>,
     xdg_surface_to_id: HashMap<u32, SurfaceId>,
@@ -746,6 +723,7 @@ impl WaylandRuntime {
         Ok(Self {
             connection,
             next_id: FIRST_DYNAMIC_ID,
+            free_ids: Vec::new(),
             surfaces: HashMap::new(),
             wl_surface_to_id: HashMap::new(),
             xdg_surface_to_id: HashMap::new(),
@@ -1059,8 +1037,8 @@ impl WaylandRuntime {
                     .send(vp_id, 2, Arguments::new().int(-1).int(-1))?;
                 surf.viewport_dest_sent = None;
             }
-        } else if surf.scale.quarters().is_multiple_of(4) {
-            let int_scale = u32::from(surf.scale.quarters() / 4).max(1);
+        } else if let Some(int_scale) = surf.scale.integer() {
+            let int_scale = int_scale.max(1);
             if surf.buffer_scale_sent != int_scale {
                 self.connection
                     .send(surf.wl_surface, 8, Arguments::new().int(int_scale as i32))?;
@@ -1417,111 +1395,6 @@ impl WaylandRuntime {
         )
     }
 
-    /// Commits only `damage` rectangles of `pixels` (`width × height`) to
-    /// `surface`, reusing double-buffered SHM mappings in place with zero
-    /// per-frame `memfd` allocations after warm-up.
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit_damage(
-        &mut self,
-        id: SurfaceId,
-        width: u32,
-        height: u32,
-        argb: bool,
-        pixels: &[u32],
-        damage: &[Rect],
-        opacity: f32,
-    ) -> io::Result<()> {
-        let expected = width as usize * height as usize;
-        if width == 0 || height == 0 || pixels.len() != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid surface buffer dimensions",
-            ));
-        }
-        if damage.is_empty() {
-            return Ok(());
-        }
-
-        let (wl_surface, chosen_slot) = {
-            let surf = self
-                .surfaces
-                .get_mut(&id)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown surface id"))?;
-
-            // Propagate current damage into any existing slot of matching size.
-            for slot in surf.slots.iter_mut().flatten() {
-                if slot.width == width && slot.height == height && slot.argb == argb {
-                    slot.pending_sync.extend(damage.iter().copied());
-                }
-            }
-
-            // Reuse a released buffer of the right size before touching the
-            // other slot: Crystal copies SHM on commit and releases at once,
-            // so one buffer per surface is the norm and the second slot is
-            // only allocated while a compositor holds the first.
-            let slot_idx = surf
-                .slots
-                .iter()
-                .position(|slot| {
-                    slot.as_ref().is_some_and(|s| {
-                        !s.busy && (s.width, s.height, s.argb) == (width, height, argb)
-                    })
-                })
-                .or_else(|| {
-                    surf.slots
-                        .iter()
-                        .position(|slot| slot.as_ref().is_none_or(|s| !s.busy))
-                });
-            (surf.wl_surface, slot_idx)
-        };
-
-        let buffer_id = if let Some(slot_idx) = chosen_slot {
-            let slot = self.ensure_slot(id, slot_idx, width, height, argb)?;
-            slot.sync_damage(pixels, opacity);
-            slot.busy = true;
-            slot.buffer_id
-        } else {
-            // Rare fallback if compositor holds both buffers simultaneously.
-            let pool_id = self.allocate_id();
-            let buf_id = self.allocate_id();
-            let faded;
-            let source = if opacity < 1.0 {
-                let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-                faded = pixels
-                    .iter()
-                    .map(|&pixel| scale_premultiplied(pixel, alpha))
-                    .collect::<Vec<_>>();
-                &faded[..]
-            } else {
-                pixels
-            };
-            let file = crystal_sys::shm::pixel_memfd("crystal-ui-ephemeral", source)?;
-            self.connection.send_fd(
-                SHM,
-                0,
-                Arguments::new().new_id(pool_id).int((expected * 4) as i32),
-                file.as_fd(),
-            )?;
-            self.connection.send(
-                pool_id,
-                0,
-                Arguments::new()
-                    .new_id(buf_id)
-                    .int(0)
-                    .int(width as i32)
-                    .int(height as i32)
-                    .int((width * 4) as i32)
-                    .uint(u32::from(!argb)),
-            )?;
-            self.connection.send(pool_id, 1, Arguments::new())?;
-            self.ephemeral_buffers.insert(buf_id);
-            buf_id
-        };
-
-        self.apply_surface_scale(id, width, height)?;
-        self.commit_slot(id, wl_surface, buffer_id, damage)
-    }
-
     fn ensure_slot(
         &mut self,
         id: SurfaceId,
@@ -1709,9 +1582,12 @@ impl WaylandRuntime {
                 extra_ready_mask: 0,
             });
         }
-        let max_extra = crystal_sys::poll::MAX_FDS.saturating_sub(3 + crate::data_send::MAX_SENDS);
-        let extra = if extra.len() > max_extra {
-            &extra[..max_extra]
+        let extra = if extra.len() > MAX_EXTRA_SOURCES {
+            eprintln!(
+                "crystal-ui: {} poll sources, only {MAX_EXTRA_SOURCES} are watched",
+                extra.len()
+            );
+            &extra[..MAX_EXTRA_SOURCES]
         } else {
             extra
         };
@@ -1756,7 +1632,7 @@ impl WaylandRuntime {
             || drop_idx.is_some_and(|idx| fds[idx].is_ready());
         let mut mask = 0u32;
         for (i, pfd) in fds[extra_start..sends_start].iter().enumerate() {
-            if pfd.is_ready() && i < 32 {
+            if pfd.is_ready() {
                 mask |= 1u32 << i;
             }
         }
@@ -2137,6 +2013,10 @@ impl WaylandRuntime {
         }
 
         match (message.sender_id, message.opcode) {
+            (DISPLAY, 1) => {
+                let id = Reader::new(&message.body).uint()?;
+                self.release_id(id);
+            }
             (OUTPUT, 3) if !self.fractional_scale_manager => {
                 let factor = Reader::new(&message.body).int()?.max(1) as u32;
                 let scale = crate::geom::Scale::from_integer(factor);
@@ -2440,6 +2320,12 @@ impl WaylandRuntime {
                             writer.as_fd(),
                         )?;
                         drop(writer);
+                        // A drop still being read is abandoned, not leaked:
+                        // its offer is destroyed before the new one replaces it.
+                        if let Some(old) = self.pending_drop.take() {
+                            self.data_offers.remove(&old.offer);
+                            let _ = self.connection.send(old.offer, 2, Arguments::new());
+                        }
                         self.pending_drop = Some(PendingDrop {
                             offer: active.id,
                             surface: active.surface,
@@ -2695,10 +2581,37 @@ impl WaylandRuntime {
         Ok(None)
     }
 
+    /// A client object id: one the server released, else the next new one.
+    /// New ids never reach the server's range (`0xff000000` and up).
     fn allocate_id(&mut self) -> u32 {
+        if let Some(id) = self.free_ids.pop() {
+            return id;
+        }
         let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(FIRST_DYNAMIC_ID);
+        self.next_id = if id + 1 >= SERVER_ID_START {
+            FIRST_DYNAMIC_ID
+        } else {
+            id + 1
+        };
         id
+    }
+
+    /// `wl_display.delete_id`: the server forgot `id`, so it may be reused.
+    fn release_id(&mut self, id: u32) {
+        if !(FIRST_DYNAMIC_ID..SERVER_ID_START).contains(&id) {
+            return;
+        }
+        self.connection.unregister_interface(id);
+        // Nothing may route a reused id's events to the object it was.
+        self.buffer_to_slot.remove(&id);
+        self.gpu_buffers.remove(&id);
+        self.ephemeral_buffers.remove(&id);
+        self.callbacks.remove(&id);
+        self.data_offers.remove(&id);
+        self.data_sources.remove(&id);
+        if self.free_ids.len() < MAX_FREE_IDS {
+            self.free_ids.push(id);
+        }
     }
 }
 

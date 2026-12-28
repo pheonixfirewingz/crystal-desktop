@@ -53,18 +53,32 @@ fn sibling(binary: &str) -> Option<std::path::PathBuf> {
     path.exists().then_some(path)
 }
 
-/// The app a window belongs to, by app ID (case-insensitive, also
-/// matching the last dotted component, e.g. `firefox` for
-/// `org.mozilla.firefox`).
+/// The app a window belongs to, by app ID (case-insensitive). An exact
+/// match wins. Otherwise an undotted ID matches the last dotted component
+/// of the other (`firefox` for `org.mozilla.firefox`, and back), but only
+/// when exactly one app matches: two dotted IDs never match by their last
+/// component alone (`org.gnome.Files` is not `com.example.Files`).
 pub fn app_for_window<'a>(apps: &'a [AppEntry], app_id: &str) -> Option<&'a AppEntry> {
     if app_id.is_empty() {
         return None;
     }
-    let app_id = app_id.to_lowercase();
-    apps.iter().find(|app| {
-        let id = app.id.to_lowercase();
-        id == app_id || id.rsplit('.').next() == app_id.rsplit('.').next()
-    })
+    if let Some(app) = apps.iter().find(|app| app.id.eq_ignore_ascii_case(app_id)) {
+        return Some(app);
+    }
+    fn last(id: &str) -> &str {
+        id.rsplit('.').next().unwrap_or(id)
+    }
+    let window_dotted = app_id.contains('.');
+    let mut found = apps.iter().filter(|app| {
+        let app_dotted = app.id.contains('.');
+        match (window_dotted, app_dotted) {
+            (false, true) => last(&app.id).eq_ignore_ascii_case(app_id),
+            (true, false) => last(app_id).eq_ignore_ascii_case(&app.id),
+            _ => false,
+        }
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 /// Starts `app` with `extra` arguments appended. Crystal binaries resolve
@@ -417,6 +431,15 @@ mod tests {
             "Lattice"
         );
         assert!(app_for_window(&apps, "").is_none());
+        assert_eq!(app_for_window(&apps, "Onyx").unwrap().name, "Onyx");
+        assert!(app_for_window(&apps, "org.example.onyx").is_none());
+        let mut twins = apps.clone();
+        twins[1].id = "other.onyx".into();
+        assert!(app_for_window(&twins, "onyx").is_none());
+        assert_eq!(
+            app_for_window(&twins, "other.onyx").unwrap().name,
+            "Lattice"
+        );
     }
 
     #[test]
