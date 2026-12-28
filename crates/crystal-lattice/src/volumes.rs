@@ -17,7 +17,10 @@
 //!   fallback. Passwords are typed into sshfs's or GIO's own prompt on a
 //!   pseudoterminal; rclone gets its password obscured (`rclone obscure`,
 //!   read from standard input) in its environment, which only the user can
-//!   read. A password is never put on a command line.
+//!   read. A password is never put on a command line. Lattice zeroes the
+//!   copies it can reach: the prompt reply, the sent D-Bus message, its
+//!   own strings. The environment copy cannot be: `Command` keeps it in a
+//!   private map dropped as it is, and rclone holds its own.
 //!
 //! Only a Files window holds any of this; the desktop icons never do.
 
@@ -603,14 +606,28 @@ fn udisks_call(
     member: &str,
     args: &[Value],
 ) -> Result<Message, String> {
-    bus.call_wait(UDISKS, path, interface, member, args, CALL_TIMEOUT)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::PermissionDenied {
-                "You are not allowed to do this with that drive".to_owned()
-            } else {
-                error.to_string()
-            }
-        })
+    udisks_reply(bus.call_wait(UDISKS, path, interface, member, args, CALL_TIMEOUT))
+}
+
+/// [`udisks_call`] with a password in `args`: the sent message is zeroed.
+fn udisks_call_secret(
+    bus: &mut Bus,
+    path: &str,
+    interface: &str,
+    member: &str,
+    args: &[Value],
+) -> Result<Message, String> {
+    udisks_reply(bus.call_wait_secret(UDISKS, path, interface, member, args, CALL_TIMEOUT))
+}
+
+fn udisks_reply(reply: io::Result<Message>) -> Result<Message, String> {
+    reply.map_err(|error| {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            "You are not allowed to do this with that drive".to_owned()
+        } else {
+            error.to_string()
+        }
+    })
 }
 
 fn no_options() -> Value {
@@ -641,8 +658,9 @@ fn execute_job(job: &Job) -> Result<JobResult, String> {
         Job::Unlock { object, password } => {
             let mut bus = system_bus()?;
             let mut args = [Value::str(password.as_str()), no_options()];
-            let reply = udisks_call(&mut bus, object, ENCRYPTED, "Unlock", &args);
-            // The copy in the message goes too.
+            // The encoded message is zeroed once sent, and the copy in the
+            // argument here.
+            let reply = udisks_call_secret(&mut bus, object, ENCRYPTED, "Unlock", &args);
             if let Value::Str(copy) = &mut args[0] {
                 crystal_sys::secret::wipe_text(copy);
             }
