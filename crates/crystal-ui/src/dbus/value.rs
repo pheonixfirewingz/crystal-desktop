@@ -5,6 +5,11 @@ use std::io;
 /// Deepest container nesting accepted (the specification allows 64).
 const MAX_DEPTH: usize = 64;
 
+/// Values one body may decode to. A `Value` costs tens of bytes against as
+/// few as four on the wire (an `av` of bytes), so without a count a 4 MiB
+/// message could become about 90 MB. `ay` counts once, however long.
+const MAX_VALUES: usize = 64 * 1024;
+
 /// One D-Bus value. Containers carry their element signatures so an empty
 /// array still marshals with the right type.
 #[derive(Clone, Debug, PartialEq)]
@@ -433,7 +438,11 @@ pub fn decode_body(signature: &str, body: &[u8]) -> io::Result<Vec<Value>> {
 /// counted from the start of `bytes`.
 pub(super) fn decode_at(signature: &str, bytes: &[u8], offset: usize) -> io::Result<Vec<Value>> {
     let types = parse_signature(signature)?;
-    let mut reader = Reader { bytes, offset };
+    let mut reader = Reader {
+        bytes,
+        offset,
+        budget: MAX_VALUES,
+    };
     let values = types
         .iter()
         .map(|ty| reader.value(ty, 0))
@@ -444,6 +453,8 @@ pub(super) fn decode_at(signature: &str, bytes: &[u8], offset: usize) -> io::Res
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
+    /// Values still allowed (see [`MAX_VALUES`]).
+    budget: usize,
 }
 
 impl Reader<'_> {
@@ -496,6 +507,10 @@ impl Reader<'_> {
         if depth > MAX_DEPTH {
             return Err(invalid("D-Bus value nests too deeply"));
         }
+        self.budget = self
+            .budget
+            .checked_sub(1)
+            .ok_or_else(|| invalid("D-Bus body holds too many values"))?;
         Ok(match ty {
             Type::Basic(code) => match code {
                 b'y' => Value::Byte(self.take(1, 1)?[0]),
@@ -644,7 +659,11 @@ pub(super) fn skip_at(signature: &str, bytes: &[u8], offset: usize) -> io::Resul
     let [ty] = types.as_slice() else {
         return Err(invalid("expected one complete D-Bus type"));
     };
-    let mut reader = Reader { bytes, offset };
+    let mut reader = Reader {
+        bytes,
+        offset,
+        budget: MAX_VALUES,
+    };
     reader.skip(ty, 0)?;
     Ok(reader.offset)
 }
@@ -731,5 +750,19 @@ mod tests {
             put_signature(&mut body, "v");
         }
         assert!(decode_body("v", &body).is_err());
+        // An `av` of bytes stops at the value budget, while `ay` of the
+        // same length is one value.
+        let count = MAX_VALUES + 1;
+        let mut items = Vec::new();
+        for _ in 0..count {
+            put_signature(&mut items, "y");
+            items.push(7);
+        }
+        let mut av = (items.len() as u32).to_le_bytes().to_vec();
+        av.extend(&items);
+        assert!(decode_body("av", &av).is_err());
+        let mut ay = (items.len() as u32).to_le_bytes().to_vec();
+        ay.extend(&items);
+        assert!(decode_body("ay", &ay).is_ok());
     }
 }
