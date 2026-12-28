@@ -503,9 +503,23 @@ impl PortalDialog {
         }
     }
 
-    /// Backdates the dialog so tests need not wait out [`INPUT_DELAY`].
+    /// Waits for the file chooser's folder read and backdates the dialog
+    /// so tests need not wait out [`INPUT_DELAY`]. The chooser starts in
+    /// home and waits only a moment for its start folder; on a busy machine
+    /// (or a busy `/tmp`) the read outlasts that, and a save would go to
+    /// home.
     #[cfg(test)]
     fn settled(mut self) -> Self {
+        loop {
+            {
+                let Some(fd) = self.source() else {
+                    break;
+                };
+                let mut fds = [crystal_sys::poll::PollFd::readable(fd)];
+                crystal_sys::poll::wait(&mut fds, None).expect("poll the chooser's reader");
+            }
+            self.poll();
+        }
         self.shown = Instant::now()
             .checked_sub(INPUT_DELAY)
             .unwrap_or(self.shown);
