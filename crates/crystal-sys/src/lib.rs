@@ -4028,6 +4028,8 @@ mod parity {
                 b::gpu::Device::create_scanout;
             let _: fn(&b::gpu::Device, &crate::gpu::DmabufRef<'_>) -> io::Result<b::gpu::Image> =
                 b::gpu::Device::import_dmabuf;
+            let _: fn(&b::gpu::Device, &crate::gpu::DmabufRef<'_>) -> io::Result<b::gpu::Image> =
+                b::gpu::Device::import_dmabuf_readable;
             let _: fn(&b::gpu::Device, &[u32], &[u32], crate::gpu::Blend) -> io::Result<b::gpu::Pipeline> =
                 b::gpu::Device::create_pipeline;
             let _: fn(&b::gpu::Device) -> io::Result<b::gpu::Frame> = b::gpu::Device::begin_frame;

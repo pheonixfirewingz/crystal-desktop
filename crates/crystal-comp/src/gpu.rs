@@ -2269,6 +2269,59 @@ mod tests {
         }
     }
 
+    /// A stand-in for a client's GPU: renders pixels into an image it
+    /// exported as a dma-buf. Scan-out images take no uploads (they have no
+    /// `TRANSFER_DST` usage), so the pixels are drawn, as a client would.
+    struct FakeClient(OffscreenBackend, DamageHistory);
+
+    impl FakeClient {
+        fn new(device: &Device, modifier: u64, (w, h): (u32, u32)) -> (Self, Dmabuf) {
+            let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+            let dmabuf = gpu.add_scanout_target(Format::Argb8888, modifier).unwrap();
+            (
+                Self(OffscreenBackend::new(gpu), DamageHistory::default()),
+                dmabuf,
+            )
+        }
+
+        /// Draws opaque `pixels` over the whole image and waits for them.
+        fn draw(&mut self, pixels: &[u32]) {
+            let (w, h) = self.0.gpu.size();
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            };
+            // New contents: the uploaded copy of the last ones is stale.
+            self.1 = self.1.after(whole);
+            self.0.gpu.invalidate_targets();
+            let mut desktop = DesktopState::new(w, h);
+            // No pointer over the client's own rendering.
+            desktop.set_client_cursor(Some(crate::desktop::ClientCursor {
+                pixels: Arc::from([0]),
+                width: 1,
+                height: 1,
+                scale: 1,
+                hotspot: (0, 0),
+                generation: 1,
+            }));
+            let mut contents = layer(
+                1,
+                LayerKind::Wallpaper,
+                whole,
+                pixels.to_vec(),
+                false,
+                vec![],
+            );
+            contents.history = self.1.clone();
+            desktop.set_layers(vec![contents]);
+            desktop.render(&mut self.0).unwrap();
+            // Reading the image back waits until the frame is drawn.
+            assert_eq!(self.0.gpu.read_target(0).unwrap(), pixels);
+        }
+    }
+
     /// A client dma-buf is sampled in place and matches the same pixels
     /// sent through SHM to the software renderer, before and after the
     /// client draws new contents into it.
@@ -2293,27 +2346,8 @@ mod tests {
             height: 120,
         };
         // The "client" renders into an image it exported as a dma-buf.
-        let (client_image, dmabuf) = device
-            .create_scanout(window.width, window.height, Format::Argb8888, modifier)
-            .unwrap();
-        let client = |pixels: &[u32]| {
-            let mut frame = device.begin_frame().unwrap();
-            frame
-                .upload(
-                    &client_image,
-                    0,
-                    0,
-                    window.width,
-                    window.height,
-                    pixels,
-                    window.width as usize,
-                )
-                .unwrap();
-            if let Some(fence) = frame.submit().unwrap() {
-                let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
-                crystal_sys::poll::wait(&mut fds, None).unwrap();
-            }
-        };
+        let (mut client, dmabuf) =
+            FakeClient::new(&device, modifier, (window.width, window.height));
         let buffer = Arc::new(ClientBuffer::new(dmabuf));
         let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
         gpu.add_offscreen_target().unwrap();
@@ -2334,7 +2368,7 @@ mod tests {
                     0xff00_0000 | ((x + frame * 40) & 255) << 16 | (y & 255) << 8 | 0x40
                 })
                 .collect();
-            client(&contents);
+            client.draw(&contents);
             if frame > 0 {
                 history = history.after(Rect {
                     x: 0,
@@ -2435,17 +2469,8 @@ mod tests {
                     raw[(by * raw_w + bx) as usize] = upright[(y * shown.0 + x) as usize];
                 }
             }
-            let (client_image, dmabuf) = device
-                .create_scanout(raw_w, raw_h, Format::Argb8888, modifier)
-                .unwrap();
-            let mut frame = device.begin_frame().unwrap();
-            frame
-                .upload(&client_image, 0, 0, raw_w, raw_h, &raw, raw_w as usize)
-                .unwrap();
-            if let Some(fence) = frame.submit().unwrap() {
-                let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
-                crystal_sys::poll::wait(&mut fds, None).unwrap();
-            }
+            let (mut client, dmabuf) = FakeClient::new(&device, modifier, (raw_w, raw_h));
+            client.draw(&raw);
             let buffer = Arc::new(ClientBuffer::new(dmabuf).y_inverted(y_inverted));
             let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
             gpu.add_offscreen_target().unwrap();
@@ -2501,20 +2526,8 @@ mod tests {
             return;
         };
         let (w, h) = (320, 240);
-        let (client_image, dmabuf) = device
-            .create_scanout(160, 100, Format::Argb8888, modifier)
-            .unwrap();
-        let upload = |color: u32| {
-            let pixels = vec![color; 160 * 100];
-            let mut frame = device.begin_frame().unwrap();
-            frame
-                .upload(&client_image, 0, 0, 160, 100, &pixels, 160)
-                .unwrap();
-            if let Some(fence) = frame.submit().unwrap() {
-                let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
-                crystal_sys::poll::wait(&mut fds, None).unwrap();
-            }
-        };
+        let (mut client, dmabuf) = FakeClient::new(&device, modifier, (160, 100));
+        let mut upload = |color: u32| client.draw(&vec![color; 160 * 100]);
         let buffer = Arc::new(ClientBuffer::new(dmabuf));
         let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
         gpu.add_offscreen_target().unwrap();
@@ -3051,7 +3064,7 @@ mod tests {
             desktop.render(&mut backend).unwrap();
             let drawn = backend.gpu.read_target(0).unwrap();
             let shown = device
-                .read_pixels(&device.import_dmabuf(&dmabuf.borrow()).unwrap())
+                .read_pixels(&device.import_dmabuf_readable(&dmabuf.borrow()).unwrap())
                 .unwrap();
             let lit = shown.iter().filter(|&&p| p & 0x00ff_ffff != 0).count();
             let (mean, _, worst) = compare(&drawn, &shown);

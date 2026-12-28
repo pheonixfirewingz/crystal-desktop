@@ -1393,6 +1393,10 @@ pub mod gpu {
             luna_gap!("importing a client's GPU buffer object by handle")
         }
 
+        pub fn import_dmabuf_readable(&self, dmabuf: &DmabufRef<'_>) -> io::Result<Image> {
+            luna_gap!("importing a client's GPU buffer object by handle for read-back")
+        }
+
         pub fn create_pipeline(
             &self,
             vertex: &[u32],

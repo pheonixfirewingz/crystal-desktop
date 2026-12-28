@@ -1043,6 +1043,29 @@ impl Device {
     /// Imports a client's single-plane dma-buf for sampling. The client
     /// keeps writing to it between frames, so it is reacquired every frame.
     pub fn import_dmabuf(&self, dmabuf: &DmabufRef<'_>) -> io::Result<Image> {
+        self.import_dmabuf_as(dmabuf, vk::USAGE_SAMPLED)
+    }
+
+    /// [`Self::import_dmabuf`] that [`Self::read_pixels_into`] may also
+    /// read back (a capture of a client buffer on screen). Fails when the
+    /// device cannot copy from the buffer's layout.
+    pub fn import_dmabuf_readable(&self, dmabuf: &DmabufRef<'_>) -> io::Result<Image> {
+        let usage = vk::USAGE_SAMPLED | vk::USAGE_TRANSFER_SRC;
+        if !self.supports_external(
+            dmabuf.format,
+            dmabuf.modifier,
+            usage,
+            vk::EXTERNAL_MEMORY_FEATURE_IMPORTABLE,
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "vulkan: the dma-buf's layout cannot be read back",
+            ));
+        }
+        self.import_dmabuf_as(dmabuf, usage)
+    }
+
+    fn import_dmabuf_as(&self, dmabuf: &DmabufRef<'_>, usage: u32) -> io::Result<Image> {
         let [(fd, offset, stride)] = dmabuf.planes[..] else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1073,7 +1096,7 @@ impl Device {
             dmabuf.height,
             dmabuf.format,
             vk::TILING_DRM_FORMAT_MODIFIER_EXT,
-            vk::USAGE_SAMPLED,
+            usage,
             (&raw const external).cast(),
         );
         // Vulkan takes ownership of the descriptor on success; give it a
