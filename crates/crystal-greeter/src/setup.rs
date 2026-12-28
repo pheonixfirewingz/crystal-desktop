@@ -15,14 +15,14 @@
 use crate::ui::Msg;
 use crystal_ui::dbus::{Bus, BusKind, Value};
 use crystal_ui::event::{Key, KeyEvent};
-use crystal_ui::geom::{Insets, Point, Radii};
+use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll};
 use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Avatar, Button, Icon, Label, TextField, Thumbnail, prompt_field, reveal_field,
+    Avatar, Button, EditorPointer, Icon, Label, TextField, Thumbnail, prompt_field, reveal_field,
 };
 use crystal_ui::{Redraw, UpdateCx};
 use std::path::{Path, PathBuf};
@@ -386,25 +386,13 @@ pub struct Setup {
     error: Option<String>,
 }
 
-fn press(index: usize, point: Point) -> Msg {
-    Msg::SetupPress(index, point)
-}
-fn press0(p: Point) -> Msg {
-    press(0, p)
-}
-fn press1(p: Point) -> Msg {
-    press(1, p)
-}
-fn press2(p: Point) -> Msg {
-    press(2, p)
-}
-fn press3(p: Point) -> Msg {
-    press(3, p)
-}
-fn press4(p: Point) -> Msg {
-    press(4, p)
-}
-const PRESS: [fn(Point) -> Msg; 5] = [press0, press1, press2, press3, press4];
+const POINTER: [fn(EditorPointer) -> Msg; 5] = [
+    |e| Msg::SetupPointer(0, e),
+    |e| Msg::SetupPointer(1, e),
+    |e| Msg::SetupPointer(2, e),
+    |e| Msg::SetupPointer(3, e),
+    |e| Msg::SetupPointer(4, e),
+];
 
 fn locales() -> Vec<String> {
     let listed = std::process::Command::new("localectl")
@@ -699,10 +687,9 @@ impl Setup {
                     field.set_masked(!field.is_masked());
                 }
             }
-            Msg::SetupPress(index, point) => {
+            Msg::SetupPointer(index, event) => {
                 self.set_focus(*index);
-                return self.fields[*index]
-                    .pointer(crystal_ui::widgets::EditorPointer::Press(*point), false);
+                return self.fields[*index].pointer(*event, false);
             }
             _ => return Redraw::None,
         }
@@ -861,7 +848,7 @@ impl Setup {
     fn field(&self, index: usize, label: &str) -> Node<Msg> {
         let field = &self.fields[index];
         let input = field
-            .node(PRESS[index], PRESS[index], Msg::Noop, Msg::Noop)
+            .node_with(POINTER[index])
             .glass(WidgetGlass::None)
             .fill_height();
         let input = if SECRET.contains(&index) {

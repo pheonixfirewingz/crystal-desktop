@@ -36,19 +36,6 @@ fn editor_node(editor: &TextArea, target: FocusTarget) -> Node<Message> {
     }
 }
 
-fn input_box(
-    field: &TextArea,
-    target: FocusTarget,
-    active: bool,
-    placeholder: &str,
-) -> Node<Message> {
-    FieldBox::new(editor_node(field, target))
-        .focused(active)
-        .placeholder(field, placeholder)
-        .height(32.0)
-        .node()
-}
-
 fn toolbar_icon(
     icon: IconName,
     label: &str,
@@ -414,13 +401,12 @@ impl Beryl {
             .collect();
 
         let mut search_row = vec![
-            input_box(
-                &self.filter,
-                FocusTarget::SidebarFilter,
-                self.focus == FocusTarget::SidebarFilter,
-                "Filter notes…",
-            )
-            .grow(1.0),
+            FieldBox::new(editor_node(&self.filter, FocusTarget::SidebarFilter))
+                .focused(self.focus == FocusTarget::SidebarFilter)
+                .placeholder(&self.filter, "Filter notes…")
+                .height(32.0)
+                .node()
+                .grow(1.0),
         ];
         if has_query {
             search_row.push(toolbar_icon(

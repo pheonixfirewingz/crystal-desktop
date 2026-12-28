@@ -11,7 +11,7 @@ use crystal_sys::net::UnixStream;
 use crystal_sys::secret::SecretString;
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::event::{Key, KeyEvent};
-use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
+use crystal_ui::geom::{Insets, Radii, Scale, Size};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row, Stack};
 use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
@@ -51,7 +51,7 @@ pub enum Msg {
     SetupNext,
     SetupBack,
     SetupPrivacy(&'static str),
-    SetupPress(usize, Point),
+    SetupPointer(usize, EditorPointer),
     SetupReveal(usize),
     SetupJoin,
     SetupScan,
@@ -866,7 +866,7 @@ impl App for Greeter {
                     | Msg::SetupNext
                     | Msg::SetupBack
                     | Msg::SetupPrivacy(_)
-                    | Msg::SetupPress(..)
+                    | Msg::SetupPointer(..)
                     | Msg::SetupReveal(_)
                     | Msg::SetupJoin
                     | Msg::SetupScan
@@ -928,7 +928,7 @@ impl App for Greeter {
             | Msg::SetupNext
             | Msg::SetupBack
             | Msg::SetupPrivacy(_)
-            | Msg::SetupPress(..)
+            | Msg::SetupPointer(..)
             | Msg::SetupReveal(_)
             | Msg::SetupJoin
             | Msg::SetupScan => return Redraw::None,
