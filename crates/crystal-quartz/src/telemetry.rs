@@ -243,17 +243,39 @@ pub struct ServiceEntry {
     pub scope: &'static str,
 }
 
+/// One byte counter of a device (disk read or write, network receive or
+/// send): its live rate, total, and graph history.
+#[derive(Clone, Debug, Default)]
+pub struct Flow {
+    pub bps: u64,
+    pub total: u64,
+    pub history: SampleHistory,
+}
+
+impl Flow {
+    /// Takes the counter's reading `now`, `before` it the last sample's
+    /// (none for a device new this sample); the graph tops out at
+    /// `ceiling` bytes per second. Returns the rate.
+    fn sample(&mut self, now: u64, before: Option<u64>, elapsed_secs: f64, ceiling: f32) -> u64 {
+        self.bps = before.map_or(0, |before| rate(now, before, elapsed_secs));
+        self.total = now;
+        self.history.push(graph_level(self.bps, ceiling));
+        self.bps
+    }
+}
+
+/// Disk graphs top out at 100 MB/s.
+const DISK_GRAPH_CEILING: f32 = 100.0 * 1024.0 * 1024.0;
+/// Network graphs top out at 12.5 MB/s (100 Mbps).
+const NET_GRAPH_CEILING: f32 = 12.5 * 1024.0 * 1024.0;
+
 /// Per-disk live throughput and history.
 #[derive(Clone, Debug, Default)]
 pub struct DiskTelemetry {
     pub name: String,
-    pub read_bps: u64,
-    pub write_bps: u64,
-    pub total_read: u64,
-    pub total_write: u64,
     pub active_percent: f32,
-    pub read_history: SampleHistory,
-    pub write_history: SampleHistory,
+    pub read: Flow,
+    pub write: Flow,
 }
 
 /// Per-network-interface live throughput and history.
@@ -263,12 +285,10 @@ pub struct NetTelemetry {
     pub is_ethernet: bool,
     pub up: bool,
     pub addresses: Vec<String>,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
-    pub total_rx: u64,
-    pub total_tx: u64,
-    pub rx_history: SampleHistory,
-    pub tx_history: SampleHistory,
+    /// Received.
+    pub rx: Flow,
+    /// Sent.
+    pub tx: Flow,
 }
 
 /// Per-GPU live utilization, clocks, temperature, and memory telemetry.
@@ -667,18 +687,6 @@ impl TelemetryState {
         let mut total_bps = 0u64;
         for stat in raw {
             let prev = self.last_disks.get(&stat.name);
-            let (read_bps, write_bps, active_percent) = if let Some(prev) = prev {
-                let dio = stat.io_ms.saturating_sub(prev.io_ms);
-                (
-                    rate(stat.read_bytes, prev.read_bytes, elapsed_secs),
-                    rate(stat.write_bytes, prev.write_bytes, elapsed_secs),
-                    ((dio as f64 / (elapsed_secs * 1000.0)) * 100.0).clamp(0.0, 100.0) as f32,
-                )
-            } else {
-                (0, 0, 0.0)
-            };
-            total_bps = total_bps.saturating_add(read_bps).saturating_add(write_bps);
-
             let entry = find_or_push_mut(
                 &mut self.disks,
                 |d| d.name == stat.name,
@@ -687,15 +695,23 @@ impl TelemetryState {
                     ..DiskTelemetry::default()
                 },
             );
-            entry.read_bps = read_bps;
-            entry.write_bps = write_bps;
-            entry.total_read = stat.read_bytes;
-            entry.total_write = stat.write_bytes;
-            entry.active_percent = active_percent;
-            // Graphs top out at 100 MB/s.
-            let ceiling = 100.0 * 1024.0 * 1024.0;
-            entry.read_history.push(graph_level(read_bps, ceiling));
-            entry.write_history.push(graph_level(write_bps, ceiling));
+            let read = entry.read.sample(
+                stat.read_bytes,
+                prev.map(|p| p.read_bytes),
+                elapsed_secs,
+                DISK_GRAPH_CEILING,
+            );
+            let write = entry.write.sample(
+                stat.write_bytes,
+                prev.map(|p| p.write_bytes),
+                elapsed_secs,
+                DISK_GRAPH_CEILING,
+            );
+            total_bps = total_bps.saturating_add(read).saturating_add(write);
+            entry.active_percent = prev.map_or(0.0, |prev| {
+                let dio = stat.io_ms.saturating_sub(prev.io_ms);
+                ((dio as f64 / (elapsed_secs * 1000.0)) * 100.0).clamp(0.0, 100.0) as f32
+            });
         }
         self.last_disks = raw.iter().map(|d| (d.name.clone(), d.clone())).collect();
         self.total_disk_bps = total_bps;
@@ -705,16 +721,6 @@ impl TelemetryState {
         let mut total_bps = 0u64;
         for stat in raw {
             let prev = self.last_nets.get(&stat.name);
-            let (rx_bps, tx_bps) = if let Some(prev) = prev {
-                (
-                    rate(stat.rx_bytes, prev.rx_bytes, elapsed_secs),
-                    rate(stat.tx_bytes, prev.tx_bytes, elapsed_secs),
-                )
-            } else {
-                (0, 0)
-            };
-            total_bps = total_bps.saturating_add(rx_bps).saturating_add(tx_bps);
-
             let link = links.iter().find(|l| l.name == stat.name);
             let entry = find_or_push_mut(
                 &mut self.nets,
@@ -732,14 +738,19 @@ impl TelemetryState {
             entry.addresses = link
                 .map(|l| l.addresses.iter().map(ToString::to_string).collect())
                 .unwrap_or_default();
-            entry.rx_bps = rx_bps;
-            entry.tx_bps = tx_bps;
-            entry.total_rx = stat.rx_bytes;
-            entry.total_tx = stat.tx_bytes;
-            // Graphs top out at 12.5 MB/s (100 Mbps).
-            let ceiling = 12.5 * 1024.0 * 1024.0;
-            entry.rx_history.push(graph_level(rx_bps, ceiling));
-            entry.tx_history.push(graph_level(tx_bps, ceiling));
+            let rx = entry.rx.sample(
+                stat.rx_bytes,
+                prev.map(|p| p.rx_bytes),
+                elapsed_secs,
+                NET_GRAPH_CEILING,
+            );
+            let tx = entry.tx.sample(
+                stat.tx_bytes,
+                prev.map(|p| p.tx_bytes),
+                elapsed_secs,
+                NET_GRAPH_CEILING,
+            );
+            total_bps = total_bps.saturating_add(rx).saturating_add(tx);
         }
         self.last_nets = raw.iter().map(|n| (n.name.clone(), n.clone())).collect();
         self.total_net_bps = total_bps;
@@ -1496,6 +1507,39 @@ pub fn format_wh(mwh: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disks_and_networks_rate_their_counters_from_the_second_sample() {
+        let mut t = TelemetryState::new();
+        let disk = |read_bytes, write_bytes, io_ms| DiskStat {
+            name: "sda".into(),
+            read_bytes,
+            write_bytes,
+            io_ms,
+        };
+        let net = |rx_bytes, tx_bytes| NetStat {
+            name: "eth0".into(),
+            rx_bytes,
+            tx_bytes,
+        };
+        t.update_disks(&[disk(1000, 2000, 100)], 2.0);
+        t.update_nets(&[net(500, 700)], &[], 2.0);
+        assert_eq!((t.disks[0].read.bps, t.disks[0].read.total), (0, 1000));
+        assert_eq!((t.nets[0].rx.bps, t.nets[0].tx.total), (0, 700));
+        assert_eq!(t.total_disk_bps + t.total_net_bps, 0);
+
+        t.update_disks(&[disk(3000, 2400, 600)], 2.0);
+        t.update_nets(&[net(900, 1700)], &[], 2.0);
+        let d = &t.disks[0];
+        assert_eq!((d.read.bps, d.write.bps, d.write.total), (1000, 200, 2400));
+        assert!((d.active_percent - 25.0).abs() < 0.01);
+        assert_eq!(t.total_disk_bps, 1200);
+        let n = &t.nets[0];
+        assert_eq!((n.rx.bps, n.tx.bps, n.rx.total), (200, 500, 900));
+        assert!(n.is_ethernet && n.up);
+        assert_eq!(t.total_net_bps, 700);
+        assert_eq!(n.rx.history.to_vec().len(), 2);
+    }
 
     #[test]
     fn a_service_group_shows_its_cgroup_private_memory() {
