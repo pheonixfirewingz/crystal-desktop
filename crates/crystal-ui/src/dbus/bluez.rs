@@ -116,6 +116,8 @@ enum Pending {
     Connect(String),
     Disconnect(String),
     Action(&'static str),
+    /// `GetNameOwner(org.bluez)`: who may call the agent.
+    Owner,
     Ignore,
 }
 
@@ -138,6 +140,9 @@ pub struct Bluetooth {
     pub error: Option<String>,
     discovery_requested: bool,
     made_discoverable: bool,
+    /// The unique bus name of bluetoothd. The agent answers only it: the
+    /// bus policy is not trusted to keep other peers from asking for PINs.
+    service_owner: Option<String>,
 }
 
 impl std::fmt::Debug for Bluetooth {
@@ -171,6 +176,14 @@ impl Bluetooth {
             bus.add_match(&format!(
                 "{sender},interface='{PROPERTIES}',member='PropertiesChanged'"
             ))?;
+            bus.call(
+                DBUS,
+                "/org/freedesktop/DBus",
+                DBUS,
+                "GetNameOwner",
+                &[Value::str(SERVICE)],
+            )
+            .map(|serial| self.expect(serial, Pending::Owner))?;
             bus.call(
                 SERVICE,
                 "/org/bluez",
@@ -457,7 +470,7 @@ impl Bluetooth {
                 self.error = Some(format!("{context}: {}", error_of(message)));
                 true
             }
-            Pending::Ignore => false,
+            Pending::Owner | Pending::Ignore => false,
         }
     }
 
@@ -493,6 +506,10 @@ impl Bluetooth {
                     self.busy = None;
                 }
                 Ok(true)
+            }
+            Pending::Owner => {
+                self.service_owner = args.first().and_then(Value::as_str).map(str::to_owned);
+                Ok(false)
             }
             Pending::Action(_) | Pending::Ignore => Ok(false),
         }
@@ -600,6 +617,7 @@ impl Bluetooth {
                 .unwrap_or_default();
             *self = Self {
                 full: self.full,
+                service_owner: (!owner.is_empty()).then(|| owner.to_owned()),
                 ..Self::default()
             };
             if owner.is_empty() {
@@ -708,6 +726,14 @@ impl Bluetooth {
     }
 
     fn agent(&mut self, bus: &mut Bus, call: &Message) -> io::Result<bool> {
+        if self.service_owner.as_deref() != Some(call.sender.as_str()) {
+            bus.reply_error(
+                call,
+                "org.freedesktop.DBus.Error.AccessDenied",
+                "Only bluetoothd may call this agent",
+            )?;
+            return Ok(false);
+        }
         if call.interface != AGENT {
             bus.reply_error(
                 call,
@@ -1019,7 +1045,7 @@ mod tests {
         let (a, _b) = crystal_sys::net::UnixStream::pair().unwrap();
         let mut bus = Bus::for_test(a);
         let mut bluetooth = Bluetooth::full();
-        let call = Message {
+        let mut call = Message {
             kind: Some(Kind::Call),
             serial: 3,
             path: AGENT_PATH.into(),
@@ -1029,6 +1055,13 @@ mod tests {
             args: vec![Value::path("/org/bluez/hci0/dev_9"), Value::U32(123_456)],
             ..Message::default()
         };
+        // Only bluetoothd's unique name may ask.
+        assert!(!bluetooth.handle(&mut bus, &call).unwrap());
+        assert!(bluetooth.prompt.is_none());
+        bluetooth.service_owner = Some(":1.2".into());
+        call.sender = ":1.3".into();
+        assert!(!bluetooth.handle(&mut bus, &call).unwrap());
+        call.sender = ":1.2".into();
         assert!(bluetooth.handle(&mut bus, &call).unwrap());
         assert_eq!(
             bluetooth.prompt.as_ref().map(|prompt| &prompt.request),

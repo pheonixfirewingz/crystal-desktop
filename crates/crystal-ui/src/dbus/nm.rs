@@ -701,6 +701,22 @@ enum Pending {
     Ignore,
 }
 
+impl Pending {
+    /// A read of state that a later signal or refresh reads again.
+    fn is_refreshable_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Devices
+                | Self::Device(_)
+                | Self::Wireless
+                | Self::AccessPoint(_)
+                | Self::Primary(_)
+                | Self::PrimarySsid(_)
+                | Self::ActiveConnection(_)
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct NetworkManager {
     full: bool,
@@ -818,9 +834,17 @@ impl NetworkManager {
         Ok(())
     }
 
+    /// Waits for the reply to `serial`. When full, a property read gives
+    /// way first (the next change reads it again); a user's action, a
+    /// sign-in or the root lookup is dropped only if nothing else can be.
     fn expect(&mut self, serial: u32, pending: Pending) {
         if self.pending.len() >= MAX_PENDING {
-            self.pending.remove(0);
+            let evict = self
+                .pending
+                .iter()
+                .position(|(_, p)| p.is_refreshable_read())
+                .unwrap_or(0);
+            self.pending.remove(evict);
         }
         self.pending.push((serial, pending));
     }
