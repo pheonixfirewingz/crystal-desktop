@@ -99,10 +99,12 @@ impl ColorToken {
             Self::DisabledError => with_alpha_factor(tokens.error, 0.4),
             Self::DisabledHint => with_alpha_factor(tokens.text_3, 0.4),
             Self::IconData(rgb) => {
+                let adapted = tokens.icon_color(rgb & 0xff_ffff);
                 if rgb <= 0xff_ffff {
-                    0xff00_0000 | rgb
+                    adapted
                 } else {
-                    rgb
+                    let alpha = ((rgb >> 24) & 0xff) as f32 / 255.0;
+                    with_alpha_factor(adapted, alpha)
                 }
             }
         }
@@ -481,6 +483,21 @@ mod tests {
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].kind, GlassKind::Frame);
         assert_eq!(regions[0].radius, 12);
+    }
+
+    #[test]
+    fn icon_data_token_adapts_to_side_and_preserves_alpha() {
+        let bright = Theme::from_tokens(Tokens::derive(0.84, None, None, true));
+        let dim = Theme::from_tokens(Tokens::derive(0.12, None, None, true));
+
+        let beryl_bright = bright.color(ColorToken::IconData(0xf0_a01c));
+        let beryl_dim = dim.color(ColorToken::IconData(0xf0_a01c));
+        assert_ne!(beryl_bright, beryl_dim);
+        assert_eq!(beryl_bright, bright.tokens().icon_color(0xf0_a01c));
+        assert_eq!(beryl_dim, dim.tokens().icon_color(0xf0_a01c));
+
+        let half_alpha = bright.color(ColorToken::IconData(0x80f0_a01c));
+        assert_eq!(half_alpha >> 24, 0x80);
     }
 
     fn minimal_test_ttf() -> Vec<u8> {

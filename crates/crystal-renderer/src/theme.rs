@@ -324,9 +324,9 @@ impl Tokens {
                 rgba_f([255, 255, 255], 0.70),
                 0xff0a_66e8,
                 0xffff_ffff,
-                0xff1f_9d55,
-                0xffd9_7a00,
-                0xffd9_3a2f,
+                0xff12_7a3e,
+                0xffa8_5500,
+                0xffc2_271e,
             ),
             Side::Dim => (
                 mix_rgb([28, 30, 40], [50, 53, 66], k),
@@ -497,6 +497,33 @@ impl Tokens {
             && self.error == other.error
     }
 
+    /// Adapts an icon's base `0xRRGGBB` color to the active [`Side`] so it
+    /// keeps strong contrast on both clear bright glass and smoked dim glass
+    /// while preserving hue.
+    #[must_use]
+    pub fn icon_color(&self, rgb: u32) -> u32 {
+        let [r, g, b] = unpack_rgb(rgb);
+        let (mut rl, mut gl, mut bl) = (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b));
+        let lum = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+        match self.side {
+            Side::Bright if lum > MAX_BRIGHT_ICON_LUMA => {
+                let scale = MAX_BRIGHT_ICON_LUMA / lum;
+                rl *= scale;
+                gl *= scale;
+                bl *= scale;
+            }
+            Side::Dim if lum < MIN_DIM_ICON_LUMA => {
+                let t = (MIN_DIM_ICON_LUMA - lum) / (1.0 - lum);
+                rl += (1.0 - rl) * t;
+                gl += (1.0 - gl) * t;
+                bl += (1.0 - bl) * t;
+            }
+            _ => {}
+        }
+        let adapted = [linear_to_srgb(rl), linear_to_srgb(gl), linear_to_srgb(bl)];
+        0xff00_0000 | pack_rgb(adapted)
+    }
+
     /// 16-entry ANSI terminal palette derived from the adaptive tokens
     /// (`plan/onyx_design_spec.md`, "Typography & Colors").
     pub fn ansi_palette(&self) -> [u32; 16] {
@@ -528,6 +555,35 @@ impl Tokens {
             opaque_rgb(self.text),
         ]
     }
+}
+
+/// Maximum WCAG relative luminance for an icon color on [`Side::Bright`].
+/// Keeps contrast >= 5.0:1 on `window` (`#f6f7fa`), >= 4.6:1 on `window_2`
+/// (`#eceef3`), and >= 3.7:1 on mid-bright glass.
+const MAX_BRIGHT_ICON_LUMA: f32 = 0.145;
+
+/// Minimum WCAG relative luminance for an icon color on [`Side::Dim`].
+/// Keeps contrast >= 4.3:1 on `window` (`#1c1d23`) and >= 3.8:1 on `window_2`
+/// (`#25272f`).
+const MIN_DIM_ICON_LUMA: f32 = 0.22;
+
+fn srgb_to_linear(channel: u8) -> f32 {
+    let c = f32::from(channel) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(linear: f32) -> u8 {
+    let c = linear.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 fn opaque_rgb(argb: u32) -> u32 {
@@ -695,9 +751,9 @@ mod tests {
         assert_eq!(bright.accent, 0xff0a_66e8);
         assert_eq!(bright.on_accent, 0xffff_ffff);
         assert_eq!(bright.close_hover, 0xffc4_2b1c);
-        assert_eq!(bright.ok, 0xff1f_9d55);
-        assert_eq!(bright.warn, 0xffd9_7a00);
-        assert_eq!(bright.error, 0xffd9_3a2f);
+        assert_eq!(bright.ok, 0xff12_7a3e);
+        assert_eq!(bright.warn, 0xffa8_5500);
+        assert_eq!(bright.error, 0xffc2_271e);
 
         // Dim extreme: L = 0.12 (Midnight) => k = 0.
         let dim = Tokens::derive(0.12, None, None, true);
@@ -878,5 +934,79 @@ mod tests {
         assert_ne!(pb[5], pd[5]);
         assert_ne!(pb[6], pd[6]);
         assert_eq!(pd[15], dim.text);
+    }
+
+    fn wcag_contrast(fg: u32, bg: u32) -> f32 {
+        let lum = |argb: u32| {
+            let [r, g, b] = unpack_rgb(argb);
+            0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+        };
+        let (l1, l2) = (lum(fg), lum(bg));
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn status_and_icon_colors_meet_wcag_contrast_on_both_sides() {
+        let bright = Tokens::derive(0.84, None, None, true);
+        let dim = Tokens::derive(0.12, None, None, true);
+
+        for (label, color) in [
+            ("bright.ok", bright.ok),
+            ("bright.warn", bright.warn),
+            ("bright.error", bright.error),
+        ] {
+            let c_win = wcag_contrast(color, bright.window);
+            let c_win2 = wcag_contrast(color, bright.window_2);
+            assert!(
+                c_win >= 4.5 && c_win2 >= 4.5,
+                "{label} (#{color:08x}) contrast too low: window={c_win:.2}, window_2={c_win2:.2}"
+            );
+        }
+
+        for (label, color) in [
+            ("dim.ok", dim.ok),
+            ("dim.warn", dim.warn),
+            ("dim.error", dim.error),
+        ] {
+            let c_win = wcag_contrast(color, dim.window);
+            let c_win2 = wcag_contrast(color, dim.window_2);
+            assert!(
+                c_win >= 4.5 && c_win2 >= 4.5,
+                "{label} (#{color:08x}) contrast too low: window={c_win:.2}, window_2={c_win2:.2}"
+            );
+        }
+
+        let app_icons = [
+            0x3d_8bf2, // Lattice
+            0xf0_a01c, // Beryl
+            0xa8_55f7, // Opal
+            0x22_a8a0, // Quartz
+            0x22_a85a, // Battery / Power
+            0x17_a2e6, // Wallpaper
+            0xe5_483e, // Notifications
+            0xd9_407a, // Sound
+            0x7b_5cff, // Users
+            0x1a_2433, // Arbitrary dark icon
+        ];
+        for rgb in app_icons {
+            let on_bright = bright.icon_color(rgb);
+            let on_dim = dim.icon_color(rgb);
+            assert_eq!(on_bright >> 24, 0xff);
+            assert_eq!(on_dim >> 24, 0xff);
+            let cb = wcag_contrast(on_bright, bright.window_2);
+            let cd = wcag_contrast(on_dim, dim.window);
+            assert!(
+                cb >= 4.5,
+                "bright icon #{rgb:06x} -> #{on_bright:08x} contrast={cb:.2}"
+            );
+            assert!(
+                cd >= 4.2,
+                "dim icon #{rgb:06x} -> #{on_dim:08x} contrast={cd:.2}"
+            );
+        }
+        // Beryl's warm amber must darken on bright glass while staying vivid on dim glass.
+        assert_ne!(bright.icon_color(0xf0_a01c), dim.icon_color(0xf0_a01c));
+        assert_eq!(dim.icon_color(0xf0_a01c), 0xfff0_a01c);
     }
 }
