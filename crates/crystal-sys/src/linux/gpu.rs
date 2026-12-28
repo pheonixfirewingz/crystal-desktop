@@ -1449,6 +1449,16 @@ impl Device {
     /// Reads an image back to the CPU, blocking until the GPU is done.
     /// For tests and diagnostics; frames never read back.
     pub fn read_pixels(&self, image: &Image) -> io::Result<Vec<u32>> {
+        let mut pixels = Vec::new();
+        self.read_pixels_into(image, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// [`Self::read_pixels`] into `pixels`, reusing its allocation: for a
+    /// caller that reads back again and again (screen capture). `pixels`
+    /// is left empty on error.
+    pub fn read_pixels_into(&self, image: &Image, pixels: &mut Vec<u32>) -> io::Result<()> {
+        pixels.clear();
         struct ReadbackGuard<'a> {
             inner: &'a Inner,
             staging: Option<Staging>,
@@ -1525,16 +1535,16 @@ impl Device {
         guard.submitted = true;
         drop(frame.submit()?);
         // SAFETY: wait for that frame, then read the coherent mapping.
-        let pixels = unsafe {
+        unsafe {
             check(
                 (self.inner.fns.vkWaitForFences)(self.inner.device, 1, &fence, 1, 5_000_000_000),
                 "vkWaitForFences",
             )?;
             self.inner.slots.borrow_mut()[slot].in_flight = false;
-            std::slice::from_raw_parts(mapped.cast::<u32>(), bytes / 4).to_vec()
-        };
+            pixels.extend_from_slice(std::slice::from_raw_parts(mapped.cast::<u32>(), bytes / 4));
+        }
         guard.submitted = false;
-        Ok(pixels)
+        Ok(())
     }
 }
 
@@ -3037,6 +3047,25 @@ mod tests {
         assert_eq!(vulkan_driver_glob("unknown-gpu"), None);
         // Device 0:0 has no sysfs driver link.
         assert_eq!(kernel_driver(dev_t(0, 0)), None);
+    }
+
+    /// Reading back into a buffer keeps its allocation and replaces its
+    /// contents.
+    #[test]
+    fn read_back_reuses_the_callers_buffer() {
+        let Some(device) = device() else {
+            return;
+        };
+        let image = device.create_image(8, 8, Format::Argb8888).unwrap();
+        let pixels = vec![0xff12_3456; 64];
+        let mut frame = device.begin_frame().unwrap();
+        frame.upload(&image, 0, 0, 8, 8, &pixels, 8).unwrap();
+        drop(frame.submit().unwrap());
+        let mut read = vec![7; 100];
+        let buffer = read.as_ptr();
+        device.read_pixels_into(&image, &mut read).unwrap();
+        assert_eq!(read, pixels);
+        assert_eq!(read.as_ptr(), buffer, "the buffer was reallocated");
     }
 
     /// A failed submit leaves nothing stuck: the next frame records, and an

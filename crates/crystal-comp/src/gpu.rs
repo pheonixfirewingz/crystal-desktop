@@ -567,11 +567,18 @@ impl GpuPainter {
     /// and colour filter: for captures. `index` is the target it was shown
     /// with.
     pub fn read_scene(&self, index: usize) -> io::Result<Vec<u32>> {
+        let mut pixels = Vec::new();
+        self.read_scene_into(index, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// [`Self::read_scene`] into `pixels`, reusing its allocation.
+    pub fn read_scene_into(&self, index: usize, pixels: &mut Vec<u32>) -> io::Result<()> {
         let Some(post) = self.post.as_ref().filter(|_| !self.view.is_identity()) else {
-            return self.read_target(index);
+            return self.read_target_into(index, pixels);
         };
         if self.hdr.is_none() {
-            return self.device.read_pixels(&post.compose.image);
+            return self.device.read_pixels_into(&post.compose.image, pixels);
         }
         // Extended sRGB, clamped to the range captures hold.
         let (width, height) = self.size;
@@ -593,17 +600,25 @@ impl GpuPainter {
             &push.bytes(),
         );
         frame.submit()?;
-        self.device.read_pixels(&image)
+        self.device.read_pixels_into(&image, pixels)
     }
 
     /// Reads a target, what the screen shows, back (blocking): for tests
     /// and diagnostics. An HDR target is converted back to sRGB.
     pub fn read_target(&self, index: usize) -> io::Result<Vec<u32>> {
-        let mut pixels = self.device.read_pixels(&self.targets[index].image)?;
-        if let Some(hdr) = &self.hdr {
-            decode_pq_pixels(&mut pixels, hdr.encoding.sdr_white_nits);
-        }
+        let mut pixels = Vec::new();
+        self.read_target_into(index, &mut pixels)?;
         Ok(pixels)
+    }
+
+    /// [`Self::read_target`] into `pixels`, reusing its allocation.
+    pub fn read_target_into(&self, index: usize, pixels: &mut Vec<u32>) -> io::Result<()> {
+        self.device
+            .read_pixels_into(&self.targets[index].image, pixels)?;
+        if let Some(hdr) = &self.hdr {
+            decode_pq_pixels(pixels, hdr.encoding.sdr_white_nits);
+        }
+        Ok(())
     }
 
     /// Starts a frame: uploads changed surfaces and the glass cache, and
@@ -1950,7 +1965,9 @@ impl crate::desktop::Backend for OffscreenBackend {
     }
     /// Reads the target back, blocking: for captures, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
-        self.readback = self.gpu.read_scene(0).unwrap_or_default();
+        if self.gpu.read_scene_into(0, &mut self.readback).is_err() {
+            self.readback.clear();
+        }
         &mut self.readback
     }
     fn painter(&mut self) -> crate::paint::Painter<'_> {

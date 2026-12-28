@@ -1405,6 +1405,11 @@ pub mod gpu {
         pub fn read_pixels(&self, image: &Image) -> io::Result<Vec<u32>> {
             luna_gap!("GPU-to-CPU readback")
         }
+
+        #[allow(clippy::ptr_arg)]
+        pub fn read_pixels_into(&self, image: &Image, pixels: &mut Vec<u32>) -> io::Result<()> {
+            luna_gap!("GPU-to-CPU readback")
+        }
     }
 
     impl Image {
