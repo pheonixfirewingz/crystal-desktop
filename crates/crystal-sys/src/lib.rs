@@ -1383,6 +1383,11 @@ pub mod process {
 
     /// Inspects `pid` to discover its launch origin (AppImage, Flatpak, or
     /// executable path). Returns an empty [`ProcessOrigin`] when unavailable.
+    ///
+    /// `appimage`, `appdir` and `flatpak_id` come from the process's own
+    /// environment, which it controls: use them only for presentation
+    /// (taskbar grouping, icons), never to grant anything. A spoof then only
+    /// mis-groups. Only `executable` is checked against `/proc/<pid>/exe`.
     pub fn launch_origin(pid: u32) -> ProcessOrigin {
         crate::platform::process::launch_origin(pid)
     }
