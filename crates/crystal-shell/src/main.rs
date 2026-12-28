@@ -1251,7 +1251,9 @@ impl Shell {
                 );
             }
             if open && which == Panel::Start {
-                if !self.deterministic {
+                // The inotify watch keeps the list current; scan again
+                // here only when it could not be set up.
+                if !self.deterministic && self.apps_watcher.is_none() {
                     let discovery = apps::discover();
                     self.apps = discovery.apps;
                     self.apps_omitted = discovery.omitted;
