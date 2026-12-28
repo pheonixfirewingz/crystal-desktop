@@ -544,35 +544,31 @@ fn replace_view<M: Clone + From<PortalDialogMsg>>(paths: &[PathBuf], viewport: S
         )
     };
     let rows: Vec<Node<M>> = vec![
-        Node::row(
-            Row::new(vec![
-                Node::icon(
-                    Icon::new(IconName::CircleInfo)
-                        .with_size(20.0)
-                        .with_color(ColorToken::Warn),
-                ),
-                Node::label(Label::new(title).with_style(TextStyle::title())),
-            ])
-            .with_gap(10.0)
-            .with_align(Align::Center),
-        )
+        Row::new(vec![
+            Node::icon(
+                Icon::new(IconName::CircleInfo)
+                    .with_size(20.0)
+                    .with_color(ColorToken::Warn),
+            ),
+            Node::label(Label::new(title).with_style(TextStyle::title())),
+        ])
+        .with_gap(10.0)
+        .with_align(Align::Center)
+        .node()
         .fill_width(),
         Node::label(Label::new(body).with_style(TextStyle::body()).wrap(None)).fill_width(),
-        Node::row(
-            Row::new(vec![
-                Node::button(
-                    Button::new("Cancel").on_click(M::from(PortalDialogMsg::ReplaceCancel)),
-                ),
-                Node::button(
-                    Button::new("Replace")
-                        .danger()
-                        .on_click(M::from(PortalDialogMsg::ReplaceConfirm)),
-                ),
-            ])
-            .with_gap(10.0)
-            .with_justify(Justify::End)
-            .with_align(Align::Center),
-        )
+        Row::new(vec![
+            Node::button(Button::new("Cancel").on_click(M::from(PortalDialogMsg::ReplaceCancel))),
+            Node::button(
+                Button::new("Replace")
+                    .danger()
+                    .on_click(M::from(PortalDialogMsg::ReplaceConfirm)),
+            ),
+        ])
+        .with_gap(10.0)
+        .with_justify(Justify::End)
+        .with_align(Align::Center)
+        .node()
         .fill_width(),
     ];
     crystal_ui::widgets::dialog_card(rows, 14.0, SCREENCAST_MODAL_WIDTH as f32, viewport)
@@ -934,18 +930,17 @@ impl Dialog {
             }
             Self::Access(req) => {
                 let mut rows: Vec<Node<M>> = vec![
-                    Node::row(
-                        Row::new(vec![
-                            Node::icon(
-                                Icon::new(IconName::ShieldHalved)
-                                    .with_size(20.0)
-                                    .with_color(ColorToken::Accent),
-                            ),
-                            Node::label(Label::new(&req.title).with_style(TextStyle::title())),
-                        ])
-                        .with_gap(10.0)
-                        .with_align(Align::Center),
-                    )
+                    Row::new(vec![
+                        Node::icon(
+                            Icon::new(IconName::ShieldHalved)
+                                .with_size(20.0)
+                                .with_color(ColorToken::Accent),
+                        ),
+                        Node::label(Label::new(&req.title).with_style(TextStyle::title())),
+                    ])
+                    .with_gap(10.0)
+                    .with_align(Align::Center)
+                    .node()
                     .fill_width(),
                 ];
                 if !req.subtitle.is_empty() {
@@ -970,22 +965,21 @@ impl Dialog {
                     );
                 }
                 rows.push(
-                    Node::row(
-                        Row::new(vec![
-                            Node::button(
-                                Button::new(&req.deny_label)
-                                    .on_click(M::from(PortalDialogMsg::AccessDeny)),
-                            ),
-                            Node::button(
-                                Button::new(&req.grant_label)
-                                    .primary()
-                                    .on_click(M::from(PortalDialogMsg::AccessGrant)),
-                            ),
-                        ])
-                        .with_gap(10.0)
-                        .with_justify(Justify::End)
-                        .with_align(Align::Center),
-                    )
+                    Row::new(vec![
+                        Node::button(
+                            Button::new(&req.deny_label)
+                                .on_click(M::from(PortalDialogMsg::AccessDeny)),
+                        ),
+                        Node::button(
+                            Button::new(&req.grant_label)
+                                .primary()
+                                .on_click(M::from(PortalDialogMsg::AccessGrant)),
+                        ),
+                    ])
+                    .with_gap(10.0)
+                    .with_justify(Justify::End)
+                    .with_align(Align::Center)
+                    .node()
                     .fill_width(),
                 );
                 crystal_ui::widgets::dialog_card(

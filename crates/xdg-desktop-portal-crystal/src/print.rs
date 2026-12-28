@@ -418,18 +418,17 @@ impl PrintDialog {
     pub fn view<M: Clone>(&self, viewport: Size, wrap: impl Fn(PrintMsg) -> M) -> Node<M> {
         let settings = &self.settings;
         let mut rows: Vec<Node<M>> = vec![
-            Node::row(
-                Row::new(vec![
-                    Node::icon(
-                        Icon::new(IconName::Print)
-                            .with_size(20.0)
-                            .with_color(ColorToken::Accent),
-                    ),
-                    Node::label(Label::new("Print").with_style(TextStyle::title())),
-                ])
-                .with_gap(10.0)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                Node::icon(
+                    Icon::new(IconName::Print)
+                        .with_size(20.0)
+                        .with_color(ColorToken::Accent),
+                ),
+                Node::label(Label::new("Print").with_style(TextStyle::title())),
+            ])
+            .with_gap(10.0)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
         ];
         let what = match (self.title.trim().is_empty(), self.app_id.is_empty()) {
@@ -471,26 +470,23 @@ impl PrintDialog {
                     Node::button(button).fill_width()
                 })
                 .collect();
-            rows.push(Node::column(Column::new(printers).with_gap(4.0)).fill_width());
-            let copies = Node::row(
-                Row::new(vec![
-                    Node::button(
-                        Button::new("−")
-                            .disabled(settings.copies <= 1)
-                            .on_click(wrap(PrintMsg::Copies(-1))),
-                    ),
-                    Node::label(
-                        Label::new(settings.copies.to_string()).with_style(TextStyle::body()),
-                    ),
-                    Node::button(
-                        Button::new("+")
-                            .disabled(settings.copies >= MAX_COPIES)
-                            .on_click(wrap(PrintMsg::Copies(1))),
-                    ),
-                ])
-                .with_gap(10.0)
-                .with_align(Align::Center),
-            );
+            rows.push(Column::new(printers).with_gap(4.0).node().fill_width());
+            let copies = Row::new(vec![
+                Node::button(
+                    Button::new("−")
+                        .disabled(settings.copies <= 1)
+                        .on_click(wrap(PrintMsg::Copies(-1))),
+                ),
+                Node::label(Label::new(settings.copies.to_string()).with_style(TextStyle::body())),
+                Node::button(
+                    Button::new("+")
+                        .disabled(settings.copies >= MAX_COPIES)
+                        .on_click(wrap(PrintMsg::Copies(1))),
+                ),
+            ])
+            .with_gap(10.0)
+            .with_align(Align::Center)
+            .node();
             let mut group = vec![settings::row("Copies", copies)];
             // The app chooses the pages; the user sees which before
             // printing.
@@ -542,20 +538,19 @@ impl PrintDialog {
             rows.push(settings::group(group));
         }
         rows.push(
-            Node::row(
-                Row::new(vec![
-                    Node::button(Button::new("Cancel").on_click(wrap(PrintMsg::Cancel))),
-                    Node::button(
-                        Button::new("Print")
-                            .primary()
-                            .disabled(settings.printer.is_empty())
-                            .on_click(wrap(PrintMsg::Confirm)),
-                    ),
-                ])
-                .with_gap(10.0)
-                .with_justify(Justify::End)
-                .with_align(Align::Center),
-            )
+            Row::new(vec![
+                Node::button(Button::new("Cancel").on_click(wrap(PrintMsg::Cancel))),
+                Node::button(
+                    Button::new("Print")
+                        .primary()
+                        .disabled(settings.printer.is_empty())
+                        .on_click(wrap(PrintMsg::Confirm)),
+                ),
+            ])
+            .with_gap(10.0)
+            .with_justify(Justify::End)
+            .with_align(Align::Center)
+            .node()
             .fill_width(),
         );
         crystal_ui::widgets::dialog_card(rows, 14.0, 420.0, viewport)
