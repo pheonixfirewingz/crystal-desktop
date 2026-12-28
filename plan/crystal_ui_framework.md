@@ -213,6 +213,15 @@ anything themselves.
 ## Text
 
 - Fonts: Geist and Geist Mono, loaded with the allowlisted `ttf-parser`.
+  Other scripts and emoji come from a fallback chain: known files by their
+  usual path, or by file name anywhere under the font folders (one bounded
+  scan when a path misses), then up to 64 other Noto Sans script faces the
+  scan found, scripts in everyday use first. Fallbacks open only when a
+  character misses every earlier face. A CJK collection (`.ttc`) uses the
+  face for the locale's region (`SC`, `TC`, `HK`, `KR`, `JP`). Fonts
+  outside the system trees are read, not mapped (a file rewritten in place
+  would fault a mapping), so a user-installed font costs its size in each
+  process.
   Glyphs are rasterized by `crystal-renderer` into a bounded atlas
   (`glyph cache` budget: 2 MB).
 - Layout: shaped, BiDi-ordered runs with kerning, word wrap, line clamp,

@@ -295,7 +295,7 @@ impl FontMeasure {
     ) -> impl Iterator<Item = (usize, i32)> + 'a {
         let face = Face::parse(&self.ui, 0).expect("validated font");
         let scale = f32::from(pixel_size) / f32::from(face.units_per_em());
-        let mut fallback_faces: Vec<Option<Option<Face<'a>>>> = vec![None; self.fallbacks.len()];
+        let mut fallback_faces = FaceCache::default();
         let mut previous = None;
         let mut width = 0;
         // After a joiner, or on the second of a flag's two letters, the
@@ -327,21 +327,15 @@ impl FontMeasure {
                 return (end, width);
             }
             previous = None;
-            let fallback = self
-                .fallbacks
-                .iter()
-                .zip(fallback_faces.iter_mut())
-                .find_map(|(slot, parsed)| {
-                    let parsed = parsed
-                        .get_or_insert_with(|| slot.bytes().and_then(|b| Face::parse(b, 0).ok()));
-                    let face = parsed.as_ref()?;
-                    let glyph = face.glyph_index(character)?;
-                    let units = f32::from(face.glyph_hor_advance(glyph).unwrap_or(0));
-                    Some(
-                        (units * f32::from(pixel_size) / f32::from(face.units_per_em())).round()
-                            as i32,
-                    )
-                });
+            let fallbacks = &self.fallbacks;
+            let fallback = (0..fallbacks.len()).find_map(|idx| {
+                let face = fallback_faces.get(fallbacks, idx)?;
+                let glyph = face.glyph_index(character)?;
+                let units = f32::from(face.glyph_hor_advance(glyph).unwrap_or(0));
+                Some(
+                    (units * f32::from(pixel_size) / f32::from(face.units_per_em())).round() as i32,
+                )
+            });
             match fallback {
                 Some(advance) => width += advance,
                 None => {
@@ -356,6 +350,27 @@ impl FontMeasure {
     }
 }
 
+/// Fallback faces parsed during one layout call. Sparse: a `Face` is about
+/// 1.6 KB, and a call usually touches none or a few of the slots.
+#[derive(Default)]
+struct FaceCache<'a> {
+    faces: Vec<(usize, Option<Face<'a>>)>,
+}
+
+impl<'a> FaceCache<'a> {
+    fn get(&mut self, fallbacks: &'a [FallbackSlot], idx: usize) -> Option<&Face<'a>> {
+        let at = match self.faces.iter().position(|(i, _)| *i == idx) {
+            Some(at) => at,
+            None => {
+                let face = fallbacks.get(idx)?.face();
+                self.faces.push((idx, face));
+                self.faces.len() - 1
+            }
+        };
+        self.faces[at].1.as_ref()
+    }
+}
+
 /// One entry in the multi-font fallback chain, loaded lazily on first use so
 /// unused scripts consume zero resident memory. Shared with
 /// [`FontMeasure`]s, so a face loads once.
@@ -363,6 +378,9 @@ impl FontMeasure {
 struct FallbackSlot {
     path: Option<PathBuf>,
     loaded: OnceLock<Option<FontBytes>>,
+    /// The face inside a collection (`.ttc`), chosen for the locale when
+    /// the file loads.
+    index: OnceLock<u32>,
     is_color: OnceLock<bool>,
 }
 
@@ -376,9 +394,14 @@ impl Clone for FallbackSlot {
         if let Some(&color) = self.is_color.get() {
             let _ = is_color.set(color);
         }
+        let index = OnceLock::new();
+        if let Some(&i) = self.index.get() {
+            let _ = index.set(i);
+        }
         Self {
             path: self.path.clone(),
             loaded,
+            index,
             is_color,
         }
     }
@@ -389,6 +412,7 @@ impl FallbackSlot {
         Self {
             path: Some(path),
             loaded: OnceLock::new(),
+            index: OnceLock::new(),
             is_color: OnceLock::new(),
         }
     }
@@ -399,9 +423,12 @@ impl FallbackSlot {
         let _ = loaded.set(Some(bytes));
         let color_lock = OnceLock::new();
         let _ = color_lock.set(is_color);
+        let index = OnceLock::new();
+        let _ = index.set(0);
         Self {
             path: None,
             loaded,
+            index,
             is_color: color_lock,
         }
     }
@@ -411,18 +438,28 @@ impl FallbackSlot {
             .get_or_init(|| {
                 let path = self.path.as_ref()?;
                 let bytes = FontBytes::open(path).ok()?;
-                Face::parse(&bytes, 0).ok()?;
+                let index = collection_face_for_locale(&bytes);
+                Face::parse(&bytes, index).ok()?;
+                let _ = self.index.set(index);
                 Some(bytes)
             })
             .as_deref()
     }
 
+    /// The collection face in use (0 for a single-face file).
+    fn index(&self) -> u32 {
+        self.index.get().copied().unwrap_or(0)
+    }
+
+    fn face(&self) -> Option<Face<'_>> {
+        let bytes = self.bytes()?;
+        Face::parse(bytes, self.index()).ok()
+    }
+
     fn is_color_font(&self) -> bool {
-        *self.is_color.get_or_init(|| {
-            self.bytes()
-                .and_then(|b| Face::parse(b, 0).ok())
-                .is_some_and(|f| face_has_color_tables(&f))
-        })
+        *self
+            .is_color
+            .get_or_init(|| self.face().is_some_and(|f| face_has_color_tables(&f)))
     }
 }
 
@@ -575,14 +612,10 @@ impl SoftwareFont {
 
     fn fallback_face<'a, 'b>(
         fallbacks: &'a [FallbackSlot],
-        cache: &'b mut [Option<Option<Face<'a>>>],
+        cache: &'b mut FaceCache<'a>,
         idx: usize,
     ) -> Option<&'b Face<'a>> {
-        let slot = fallbacks.get(idx)?;
-        let entry = cache.get_mut(idx)?;
-        entry
-            .get_or_insert_with(|| slot.bytes().and_then(|b| Face::parse(b, 0).ok()))
-            .as_ref()
+        cache.get(fallbacks, idx)
     }
 
     fn cache_slot(face: FontFace, font_index: u16) -> u16 {
@@ -604,7 +637,7 @@ impl SoftwareFont {
     fn resolve_char<'a>(
         fallbacks: &'a [FallbackSlot],
         primary: &Face<'_>,
-        fallback_faces: &mut [Option<Option<Face<'a>>>],
+        fallback_faces: &mut FaceCache<'a>,
         ch: char,
         vs: Option<char>,
         prefer_color: bool,
@@ -784,9 +817,9 @@ impl SoftwareFont {
     /// BiDi reordering, itemizing, fallback and shaping of one line. Hands
     /// each positioned glyph and its source byte offset to `sink`, and
     /// returns the pen width and whether the paragraph is right-to-left.
-    fn shape_text<'a>(
+    fn shape_text(
         primary: &Face<'_>,
-        fallbacks: &'a [FallbackSlot],
+        fallbacks: &[FallbackSlot],
         text: &str,
         pixel_size: u16,
         tabular: bool,
@@ -794,7 +827,7 @@ impl SoftwareFont {
         mut sink: impl FnMut(PositionedGlyph, u32, bool),
     ) -> (i32, bool) {
         let bidi_info = bidi::reorder_line(text, direction);
-        let mut fallback_faces: Vec<Option<Option<Face<'a>>>> = vec![None; fallbacks.len()];
+        let mut fallback_faces = FaceCache::default();
         let mut x = 0i32;
 
         for visual_run in &bidi_info.runs {
@@ -1033,7 +1066,7 @@ impl SoftwareFont {
         let line_gap = (f32::from(parsed.line_gap()) * scale).round() as i32;
         let line_height = (ascender - descender + line_gap).max(i32::from(pixel_size));
 
-        let mut fallback_faces: Vec<Option<Option<Face<'_>>>> = vec![None; self.fallbacks.len()];
+        let mut fallback_faces = FaceCache::default();
         let mut glyphs = Vec::with_capacity(cells.len());
         let mut max_right = 0i32;
         for &(col, character) in cells {
@@ -1284,7 +1317,11 @@ impl SoftwareFont {
         let Some(face_bytes) = self.font_bytes_for_index(face, font_index) else {
             return CachedGlyph::Mask(empty_mask());
         };
-        let parsed = match Face::parse(&face_bytes, 0) {
+        let collection_index = font_index
+            .checked_sub(1)
+            .and_then(|i| self.fallbacks.get(usize::from(i)))
+            .map_or(0, FallbackSlot::index);
+        let parsed = match Face::parse(&face_bytes, collection_index) {
             Ok(f) => f,
             Err(_) => return CachedGlyph::Mask(empty_mask()),
         };
@@ -1598,6 +1635,208 @@ const MONO_FALLBACK: &[&str] = &[
     "liberation/LiberationMono-Regular.ttf",
 ];
 
+/// The face of a font collection (`.ttc`) that suits the locale: CJK
+/// collections hold one face per region, and the first (Japanese in Noto
+/// Sans CJK) draws Chinese text with Japanese glyph forms. Picks the face
+/// whose family name ends in the locale's region tag (`SC`, `TC`, `HK`,
+/// `KR`, `JP`); 0 for a single-face file or no match.
+fn collection_face_for_locale(data: &[u8]) -> u32 {
+    let Some(count) = ttf_parser::fonts_in_collection(data) else {
+        return 0;
+    };
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+    let Some(tag) = cjk_region_tag(&locale) else {
+        return 0;
+    };
+    (0..count.min(32))
+        .find(|&index| {
+            Face::parse(data, index).is_ok_and(|face| {
+                face.names().into_iter().any(|name| {
+                    matches!(
+                        name.name_id,
+                        ttf_parser::name_id::FAMILY | ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+                    ) && name
+                        .to_string()
+                        .is_some_and(|family| family.ends_with(&format!(" {tag}")))
+                })
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// The Noto CJK region tag for a POSIX locale (`zh_TW.UTF-8` → `TC`).
+fn cjk_region_tag(locale: &str) -> Option<&'static str> {
+    let lang = locale.split(['.', '@']).next().unwrap_or("");
+    let (language, region) = lang.split_once(['_', '-']).unwrap_or((lang, ""));
+    match language {
+        "zh" => Some(match region {
+            "TW" | "Hant" => "TC",
+            "HK" | "MO" => "HK",
+            _ => "SC",
+        }),
+        "ja" => Some("JP"),
+        "ko" => Some("KR"),
+        _ => None,
+    }
+}
+
+/// Font files under the font roots, from one bounded walk, so a font found
+/// under another directory than the fixed lists name is still used. Built
+/// only when a lookup misses and dropped once fonts are chosen.
+struct FontScan {
+    files: Vec<PathBuf>,
+}
+
+/// Directories and files a scan visits at most, so a huge or looping font
+/// tree costs a bounded amount of startup work.
+const SCAN_MAX_ENTRIES: usize = 16 * 1024;
+const SCAN_MAX_DEPTH: usize = 6;
+
+impl FontScan {
+    fn new(roots: &[PathBuf]) -> Self {
+        let mut files = Vec::new();
+        let mut dirs: Vec<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
+        let mut seen = 0usize;
+        while let Some((dir, depth)) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                seen += 1;
+                if seen > SCAN_MAX_ENTRIES {
+                    return Self::sorted(files);
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_dir() {
+                    if depth < SCAN_MAX_DEPTH {
+                        dirs.push((path, depth + 1));
+                    }
+                } else if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ["ttf", "otf", "ttc"]
+                            .iter()
+                            .any(|known| ext.eq_ignore_ascii_case(known))
+                    })
+                {
+                    files.push(path);
+                }
+            }
+        }
+        Self::sorted(files)
+    }
+
+    fn sorted(mut files: Vec<PathBuf>) -> Self {
+        files.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+        Self { files }
+    }
+
+    /// A file named `name`, wherever it lies.
+    fn by_name(&self, name: &str) -> Option<&PathBuf> {
+        let at = self.files.partition_point(|p| {
+            p.file_name()
+                .is_some_and(|n| n < std::ffi::OsStr::new(name))
+        });
+        self.files
+            .get(at)
+            .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(name)))
+    }
+
+    /// Noto script faces the fixed lists do not name (`NotoSansAdlam-Regular.ttf`),
+    /// one regular sans face a script, at most [`MAX_EXTRA_FALLBACKS`]:
+    /// scripts in everyday use first, then the rest by name.
+    fn extra_script_fonts(&self) -> Vec<PathBuf> {
+        let mut candidates: Vec<(&str, &PathBuf)> = self
+            .files
+            .iter()
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?;
+                let (script, _) = name.strip_prefix("NotoSans")?.split_once("-Regular.")?;
+                let variant = [
+                    "Mono",
+                    "Display",
+                    "UI",
+                    "Looped",
+                    "Condensed",
+                    "CJK",
+                    "Symbols",
+                ]
+                .iter()
+                .any(|v| script.contains(v));
+                (!script.is_empty() && !variant).then_some((script, path))
+            })
+            .collect();
+        // Stable: within each group the scan's name order stays.
+        candidates.sort_by_key(|(script, _)| !LIVING_SCRIPTS.contains(script));
+        candidates.dedup_by(|a, b| a.0 == b.0);
+        candidates
+            .into_iter()
+            .take(MAX_EXTRA_FALLBACKS)
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+}
+
+/// Noto script names in everyday use that the fixed lists leave out; they
+/// win the [`MAX_EXTRA_FALLBACKS`] places over historic scripts.
+const LIVING_SCRIPTS: &[&str] = &[
+    "Adlam",
+    "Armenian",
+    "Balinese",
+    "Bamum",
+    "Batak",
+    "Buginese",
+    "CanadianAboriginal",
+    "Chakma",
+    "Cham",
+    "Cherokee",
+    "Ethiopic",
+    "Georgian",
+    "HanifiRohingya",
+    "Javanese",
+    "KayahLi",
+    "Lepcha",
+    "Limbu",
+    "Lisu",
+    "Math",
+    "MeeteiMayek",
+    "Mongolian",
+    "Mro",
+    "NKo",
+    "NewTaiLue",
+    "Newa",
+    "OlChiki",
+    "Oriya",
+    "Osage",
+    "Saurashtra",
+    "Sundanese",
+    "SylotiNagri",
+    "Syriac",
+    "Tagalog",
+    "TaiLe",
+    "TaiTham",
+    "TaiViet",
+    "Thaana",
+    "Tibetan",
+    "Tifinagh",
+    "Vai",
+    "Wancho",
+    "Yi",
+];
+
+/// Scripts found by the scan beyond the fixed lists. Each is a lazy slot
+/// (nothing is opened until a character misses every earlier face), and
+/// the cap bounds how many a character no font has can open.
+const MAX_EXTRA_FALLBACKS: usize = 64;
+
 fn font_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(data) = crystal_sys::dirs::data_home() {
@@ -1612,6 +1851,7 @@ fn resolve_font_path(
     override_path: Option<&FsPath>,
     search_roots: &[PathBuf],
     families: &[&[&str]],
+    scan: &std::cell::OnceCell<FontScan>,
 ) -> Option<PathBuf> {
     if let Some(path) = override_path
         && path.is_file()
@@ -1627,6 +1867,14 @@ fn resolve_font_path(
                 }
             }
         }
+        // The same file installed somewhere else.
+        let scan = scan.get_or_init(|| FontScan::new(search_roots));
+        for relative in *family {
+            let name = relative.rsplit('/').next().unwrap_or(relative);
+            if let Some(found) = scan.by_name(name) {
+                return Some(found.clone());
+            }
+        }
     }
     None
 }
@@ -1640,6 +1888,7 @@ pub fn default_font_path() -> Option<PathBuf> {
         override_path.as_deref(),
         &roots,
         &[UI_GEIST, UI_ADWAITA, UI_CANTARELL, UI_DEJAVU, UI_LIBERATION],
+        &std::cell::OnceCell::new(),
     )
 }
 
@@ -1653,6 +1902,7 @@ pub fn default_mono_font_path() -> Option<PathBuf> {
         override_path.as_deref(),
         &roots,
         &[MONO_GEIST, MONO_JETBRAINS, MONO_DEJAVU, MONO_FALLBACK],
+        &std::cell::OnceCell::new(),
     )
 }
 
@@ -1757,7 +2007,9 @@ const FALLBACK_SYMBOLS: &[&str] = &[
 ];
 
 /// Returns ordered fallback font paths for color emoji, Arabic, Hebrew,
-/// Devanagari/Indic, Thai/SEA, CJK, broad Unicode (`DejaVuSans`), and symbols.
+/// Devanagari/Indic, Thai/SEA, CJK, broad Unicode (`DejaVuSans`), and symbols,
+/// each found by its usual path or, failing that, by file name anywhere
+/// under the font roots; then other Noto script faces found there.
 /// Files are only opened lazily when a character misses the primary font.
 pub fn default_fallback_font_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -1777,30 +2029,38 @@ pub fn default_fallback_font_paths() -> Vec<PathBuf> {
     }
 
     let roots = font_search_roots();
+    let scan = std::cell::OnceCell::new();
     for family in [
         FALLBACK_EMOJI,
         FALLBACK_ARABIC,
         FALLBACK_HEBREW,
         FALLBACK_DEVANAGARI,
     ] {
-        if let Some(found) = resolve_font_path(None, &roots, &[family]) {
+        if let Some(found) = resolve_font_path(None, &roots, &[family], &scan) {
             push_unique(found);
         }
     }
     for family in FALLBACK_INDIC_OTHER {
-        if let Some(found) = resolve_font_path(None, &roots, &[family]) {
+        if let Some(found) = resolve_font_path(None, &roots, &[family], &scan) {
             push_unique(found);
         }
     }
     for family in FALLBACK_THAI_SEA {
-        if let Some(found) = resolve_font_path(None, &roots, &[family]) {
+        if let Some(found) = resolve_font_path(None, &roots, &[family], &scan) {
             push_unique(found);
         }
     }
     for family in [FALLBACK_CJK, UI_DEJAVU, FALLBACK_SYMBOLS] {
-        if let Some(found) = resolve_font_path(None, &roots, &[family]) {
+        if let Some(found) = resolve_font_path(None, &roots, &[family], &scan) {
             push_unique(found);
         }
+    }
+    // Scripts the lists above do not name, last.
+    for path in scan
+        .get_or_init(|| FontScan::new(&roots))
+        .extra_script_fonts()
+    {
+        push_unique(path);
     }
     out
 }
@@ -1966,39 +2226,47 @@ mod tests {
         let ui_families: &[&[&str]] =
             &[UI_GEIST, UI_ADWAITA, UI_CANTARELL, UI_DEJAVU, UI_LIBERATION];
         assert_eq!(
-            resolve_font_path(Some(&override_file), &roots, ui_families),
+            resolve_font_path(
+                Some(&override_file),
+                &roots,
+                ui_families,
+                &std::cell::OnceCell::new()
+            ),
             Some(override_file.clone())
         );
         assert_eq!(
-            resolve_font_path(None, &roots, ui_families),
+            resolve_font_path(None, &roots, ui_families, &std::cell::OnceCell::new()),
             Some(geist.clone())
         );
         std::fs::remove_file(&geist).unwrap();
         assert_eq!(
-            resolve_font_path(None, &roots, ui_families),
+            resolve_font_path(None, &roots, ui_families, &std::cell::OnceCell::new()),
             Some(adwaita.clone())
         );
         std::fs::remove_file(&adwaita).unwrap();
         assert_eq!(
-            resolve_font_path(None, &roots, ui_families),
+            resolve_font_path(None, &roots, ui_families, &std::cell::OnceCell::new()),
             Some(cantarell.clone())
         );
         std::fs::remove_file(&cantarell).unwrap();
-        assert_eq!(resolve_font_path(None, &roots, ui_families), Some(dejavu));
+        assert_eq!(
+            resolve_font_path(None, &roots, ui_families, &std::cell::OnceCell::new()),
+            Some(dejavu)
+        );
 
         let mono_families: &[&[&str]] = &[MONO_GEIST, MONO_JETBRAINS, MONO_DEJAVU, MONO_FALLBACK];
         assert_eq!(
-            resolve_font_path(None, &roots, mono_families),
+            resolve_font_path(None, &roots, mono_families, &std::cell::OnceCell::new()),
             Some(geist_mono.clone())
         );
         std::fs::remove_file(&geist_mono).unwrap();
         assert_eq!(
-            resolve_font_path(None, &roots, mono_families),
+            resolve_font_path(None, &roots, mono_families, &std::cell::OnceCell::new()),
             Some(jetbrains.clone())
         );
         std::fs::remove_file(&jetbrains).unwrap();
         assert_eq!(
-            resolve_font_path(None, &roots, mono_families),
+            resolve_font_path(None, &roots, mono_families, &std::cell::OnceCell::new()),
             Some(dejavu_mono)
         );
 
@@ -2162,6 +2430,53 @@ mod tests {
                 .any(|&p| ((p >> 8) & 0xff) > 200 && (p & 0xff) > 200 && ((p >> 16) & 0xff) < 40),
             "expected cyan foreground COLR layer after foreground color change"
         );
+    }
+
+    #[test]
+    fn fonts_are_found_by_name_and_cjk_faces_by_locale() {
+        assert_eq!(cjk_region_tag("zh_TW.UTF-8"), Some("TC"));
+        assert_eq!(cjk_region_tag("zh_HK"), Some("HK"));
+        assert_eq!(cjk_region_tag("zh_CN.UTF-8@x"), Some("SC"));
+        assert_eq!(cjk_region_tag("ja_JP.UTF-8"), Some("JP"));
+        assert_eq!(cjk_region_tag("ko"), Some("KR"));
+        assert_eq!(cjk_region_tag("en_US.UTF-8"), None);
+
+        let root = unique_temp_dir("font-scan");
+        let deep = root.join("vendor/odd/place");
+        std::fs::create_dir_all(&deep).unwrap();
+        for name in [
+            "NotoSansAdlam-Regular.ttf",
+            "NotoSansAdlam-Bold.ttf",
+            "NotoSansAvestan-Regular.ttf",
+            "NotoSansMono-Regular.ttf",
+            "NotoSansCJK-Regular.ttc",
+            "readme.txt",
+        ] {
+            std::fs::write(deep.join(name), b"").unwrap();
+        }
+        let scan = FontScan::new(std::slice::from_ref(&root));
+        assert_eq!(scan.files.len(), 5);
+        assert_eq!(
+            scan.by_name("NotoSansCJK-Regular.ttc"),
+            Some(&deep.join("NotoSansCJK-Regular.ttc"))
+        );
+        assert_eq!(scan.by_name("Missing.ttf"), None);
+        assert_eq!(
+            scan.extra_script_fonts(),
+            [
+                deep.join("NotoSansAdlam-Regular.ttf"),
+                deep.join("NotoSansAvestan-Regular.ttf")
+            ]
+        );
+        // A family's usual path misses, its file name does not.
+        let found = resolve_font_path(
+            None,
+            std::slice::from_ref(&root),
+            &[FALLBACK_CJK],
+            &std::cell::OnceCell::new(),
+        );
+        assert_eq!(found, Some(deep.join("NotoSansCJK-Regular.ttc")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
