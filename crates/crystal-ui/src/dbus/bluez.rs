@@ -45,6 +45,11 @@ impl BluetoothDevice {
         }
     }
 
+    /// Whether Refract lists the device: known, or in range with a name.
+    fn listed(&self) -> bool {
+        self.paired || !self.name.is_empty()
+    }
+
     /// What the shell shows of a device.
     fn summary(&self) -> (bool, Option<u8>, &str, &str) {
         (self.connected, self.battery, &self.alias, &self.icon)
@@ -143,6 +148,11 @@ pub struct Bluetooth {
     /// The unique bus name of bluetoothd. The agent answers only it: the
     /// bus policy is not trusted to keep other peers from asking for PINs.
     service_owner: Option<String>,
+    /// Light mode while the adapter discovers: the `Device1` match is one
+    /// rule per kept device instead of one for every device, so the
+    /// signal-strength changes of devices in range do not wake the shell.
+    /// Holds the paths matched.
+    narrowed: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for Bluetooth {
@@ -204,15 +214,55 @@ impl Bluetooth {
             // The shell follows the adapter, and connected devices for
             // their battery levels.
             for interface in [ADAPTER, DEVICE, BATTERY] {
-                bus.add_match(&format!(
-                    "{sender},interface='{PROPERTIES}',member='PropertiesChanged',arg0='{interface}'"
-                ))?;
+                bus.add_match(&light_rule(interface, None))?;
             }
         }
         bus.add_match(&format!(
             "type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{SERVICE}'"
         ))?;
         self.refresh(bus)
+    }
+
+    /// Light mode: narrows the `Device1` match while the adapter discovers
+    /// (when every device in range reports its signal strength) and
+    /// widens it again after, reading the devices whole to catch a
+    /// connection made meanwhile by a device it did not keep.
+    fn follow_discovery(&mut self, bus: &mut Bus) -> io::Result<()> {
+        if self.full {
+            return Ok(());
+        }
+        match (self.discovering, self.narrowed.is_some()) {
+            (true, false) => {
+                let paths: Vec<String> = self.devices.keys().cloned().collect();
+                for path in &paths {
+                    bus.add_match(&light_rule(DEVICE, Some(path)))?;
+                }
+                bus.remove_match(&light_rule(DEVICE, None))?;
+                self.narrowed = Some(paths);
+            }
+            (false, true) => {
+                bus.add_match(&light_rule(DEVICE, None))?;
+                for path in self.narrowed.take().unwrap_or_default() {
+                    bus.remove_match(&light_rule(DEVICE, Some(&path)))?;
+                }
+                self.refresh(bus)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// While narrowed, also matches `path`, a device just kept.
+    fn match_kept(&mut self, bus: &mut Bus, path: &str) -> io::Result<()> {
+        if let Some(paths) = &mut self.narrowed
+            && self.devices.contains_key(path)
+            && paths.len() < MAX_DEVICES
+            && !paths.iter().any(|known| known == path)
+        {
+            bus.add_match(&light_rule(DEVICE, Some(path)))?;
+            paths.push(path.to_owned());
+        }
+        Ok(())
     }
 
     fn refresh(&mut self, bus: &mut Bus) -> io::Result<()> {
@@ -263,7 +313,7 @@ impl Bluetooth {
         let mut devices: Vec<_> = self
             .devices
             .values()
-            .filter(|device| device.paired || !device.name.is_empty())
+            .filter(|device| device.listed())
             .collect();
         devices.sort_by(|a, b| {
             b.paired
@@ -449,6 +499,8 @@ impl Bluetooth {
                     // Any failure here means nothing answers for org.bluez
                     // (not installed, or the unit is disabled).
                     error: Some("The Bluetooth service (bluetoothd) is not running".into()),
+                    // Its rules stay until bluetoothd's name changes.
+                    narrowed: self.narrowed.take(),
                     ..Self::default()
                 };
                 changed
@@ -487,6 +539,19 @@ impl Bluetooth {
                     }
                 }
                 self.sync_adapter(bus)?;
+                if let Some(paths) = self.narrowed.clone() {
+                    // Kept devices the refresh found: matched too.
+                    let new: Vec<String> = self
+                        .devices
+                        .keys()
+                        .filter(|path| !paths.contains(path))
+                        .cloned()
+                        .collect();
+                    for path in new {
+                        self.match_kept(bus, &path)?;
+                    }
+                }
+                self.follow_discovery(bus)?;
                 Ok(true)
             }
             Pending::Pair(path) => {
@@ -615,6 +680,12 @@ impl Bluetooth {
                 .get(2)
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if let Some(paths) = self.narrowed.take() {
+                for path in paths {
+                    bus.remove_match(&light_rule(DEVICE, Some(&path)))?;
+                }
+                bus.add_match(&light_rule(DEVICE, None))?;
+            }
             *self = Self {
                 full: self.full,
                 service_owner: (!owner.is_empty()).then(|| owner.to_owned()),
@@ -639,14 +710,19 @@ impl Bluetooth {
             if let Some(interfaces) = message.args.get(1) {
                 self.interfaces_added(path, interfaces);
             }
+            self.match_kept(bus, path)?;
             if !had_adapter && self.adapter.is_some() {
                 self.sync_adapter(bus)?;
                 return Ok(true);
             }
             let after = self.devices.get(path);
-            return Ok(self.full
-                || after.map(BluetoothDevice::summary)
-                    != before.as_ref().map(BluetoothDevice::summary));
+            if self.full {
+                // A nameless device in range is not listed.
+                return Ok(after.is_some_and(BluetoothDevice::listed)
+                    || before.as_ref().is_some_and(BluetoothDevice::listed));
+            }
+            return Ok(after.map(BluetoothDevice::summary)
+                != before.as_ref().map(BluetoothDevice::summary));
         }
         if message.is_signal(OBJECT_MANAGER, "InterfacesRemoved") {
             let path = message
@@ -661,10 +737,14 @@ impl Bluetooth {
                 self.powered = false;
                 self.discovering = false;
                 self.devices.clear();
+                self.follow_discovery(bus)?;
                 return Ok(true);
             }
             if names.contains(&DEVICE) {
-                return Ok(self.devices.remove(path).is_some());
+                return Ok(self
+                    .devices
+                    .remove(path)
+                    .is_some_and(|device| !self.full || device.listed()));
             }
             if names.contains(&BATTERY)
                 && let Some(device) = self.devices.get_mut(path)
@@ -691,6 +771,7 @@ impl Bluetooth {
                     if self.powered && !was_powered {
                         self.sync_adapter(bus)?;
                     }
+                    self.follow_discovery(bus)?;
                     return Ok(true);
                 }
                 DEVICE | BATTERY => {
@@ -712,9 +793,10 @@ impl Bluetooth {
                     } else {
                         update_battery(device, changed);
                     }
-                    // Signal strength changes only matter to Refract's list.
+                    // Signal strength changes only matter to Refract's
+                    // list, and only for devices it lists.
                     return Ok(if self.full {
-                        *device != before
+                        *device != before && (device.listed() || before.listed())
                     } else {
                         device.summary() != before.summary()
                     });
@@ -808,6 +890,17 @@ impl Bluetooth {
         });
         Ok(true)
     }
+}
+
+/// The shell's `PropertiesChanged` rule for `interface`, for one object
+/// when `path` is given.
+fn light_rule(interface: &str, path: Option<&str>) -> String {
+    let path = path
+        .map(|path| format!(",path='{path}'"))
+        .unwrap_or_default();
+    format!(
+        "type='signal',sender='{SERVICE}',interface='{PROPERTIES}',member='PropertiesChanged'{path},arg0='{interface}'"
+    )
 }
 
 fn update_device(device: &mut BluetoothDevice, properties: &Value) {
@@ -954,6 +1047,29 @@ mod tests {
         assert_eq!(devices[0].battery, Some(72));
         assert_eq!(devices[1].kind(), "Keyboard");
         assert!(!devices[1].paired);
+
+        // Signal strength redraws Refract only for a device it lists.
+        let rssi = |path: &str, rssi: i16| Message {
+            kind: Some(Kind::Signal),
+            path: path.into(),
+            interface: PROPERTIES.into(),
+            member: "PropertiesChanged".into(),
+            args: vec![
+                Value::str(DEVICE),
+                Value::properties([("RSSI", Value::I16(rssi))]),
+            ],
+            ..Message::default()
+        };
+        assert!(
+            !bluetooth
+                .handle(&mut bus, &rssi("/org/bluez/hci0/dev_2", -45))
+                .unwrap()
+        );
+        assert!(
+            bluetooth
+                .handle(&mut bus, &rssi("/org/bluez/hci0/dev_3", -45))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1038,6 +1154,76 @@ mod tests {
                 .unwrap()
         );
         assert!(bluetooth.batteries().is_empty());
+    }
+
+    #[test]
+    fn the_shell_narrows_its_device_match_while_the_adapter_discovers() {
+        use std::io::Read;
+        let (a, mut b) = crystal_sys::net::UnixStream::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut sent = move || {
+            let mut text = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while let Ok(read @ 1..) = b.read(&mut buffer) {
+                text.extend_from_slice(&buffer[..read]);
+            }
+            String::from_utf8_lossy(&text).into_owned()
+        };
+        let mut bus = Bus::for_test(a);
+        let mut bluetooth = Bluetooth::light();
+        bluetooth.expect(7, Pending::Objects);
+        let objects = Value::Dict {
+            key: "o".into(),
+            value: "a{sa{sv}}".into(),
+            entries: vec![
+                object(
+                    "/org/bluez/hci0",
+                    vec![(ADAPTER, Value::properties([("Powered", Value::Bool(true))]))],
+                ),
+                object(
+                    "/org/bluez/hci0/dev_1",
+                    vec![(
+                        DEVICE,
+                        Value::properties([("Connected", Value::Bool(true))]),
+                    )],
+                ),
+            ],
+        };
+        bluetooth
+            .handle(&mut bus, &reply(7, vec![objects]))
+            .unwrap();
+        assert_eq!(bluetooth.narrowed, None);
+        sent();
+        let adapter = |discovering: bool| Message {
+            kind: Some(Kind::Signal),
+            path: "/org/bluez/hci0".into(),
+            interface: PROPERTIES.into(),
+            member: "PropertiesChanged".into(),
+            args: vec![
+                Value::str(ADAPTER),
+                Value::properties([("Discovering", Value::Bool(discovering))]),
+            ],
+            ..Message::default()
+        };
+        bluetooth.handle(&mut bus, &adapter(true)).unwrap();
+        assert_eq!(
+            bluetooth.narrowed.as_deref(),
+            Some(&["/org/bluez/hci0/dev_1".to_owned()][..])
+        );
+        let rules = sent();
+        assert!(rules.contains("AddMatch") && rules.contains("RemoveMatch"));
+        assert!(rules.contains("path='/org/bluez/hci0/dev_1',arg0='org.bluez.Device1'"));
+
+        bluetooth.handle(&mut bus, &adapter(false)).unwrap();
+        assert_eq!(bluetooth.narrowed, None);
+        let rules = sent();
+        assert!(rules.contains("RemoveMatch") && rules.contains("GetManagedObjects"));
+        assert!(
+            bluetooth
+                .pending
+                .iter()
+                .any(|(_, pending)| matches!(pending, Pending::Objects))
+        );
     }
 
     #[test]
