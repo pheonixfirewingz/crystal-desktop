@@ -1743,15 +1743,6 @@ impl App for Lattice {
     }
 
     fn init(&mut self, _: &mut UpdateCx) -> Redraw {
-        if self.open_menu && self.desktop.is_none() {
-            self.menu = Some(MenuState::new(
-                self.menu_spec(Target::Background),
-                self.breakpoint,
-                MenuAnchor::Point(Point::new(208.0, 84.0)),
-                self.now,
-                self.motion,
-            ));
-        }
         Redraw::View
     }
 
@@ -1782,6 +1773,17 @@ impl App for Lattice {
         self.viewport = size;
         if self.desktop.is_none() {
             self.breakpoint = Breakpoint::from_logical_width(size.width);
+            // `--open-context-menu` waits for the first size, so the menu
+            // takes the window's form (an action sheet on a phone).
+            if std::mem::take(&mut self.open_menu) {
+                self.menu = Some(MenuState::new(
+                    self.menu_spec(Target::Background),
+                    self.breakpoint,
+                    MenuAnchor::Point(Point::new(208.0, 84.0)),
+                    self.now,
+                    self.motion,
+                ));
+            }
         }
         self.queue_thumbnails(false);
         Redraw::View

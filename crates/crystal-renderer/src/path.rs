@@ -746,6 +746,48 @@ impl PathFiller {
         });
     }
 
+    /// Makes the pixels inside `path` transparent (`destination-out`):
+    /// each pixel keeps only the part of it outside the path's coverage.
+    pub fn erase_canvas(&mut self, path: &Path, canvas: &mut Canvas<'_>) {
+        let clip = canvas.clip();
+        if clip.width == 0 || clip.height == 0 || path.is_empty() {
+            return;
+        }
+        let Some((x_start, x_end, y_start, y_end)) =
+            self.prepare(path, Transform2D::IDENTITY, clip)
+        else {
+            return;
+        };
+        let stride = canvas.width as usize;
+        let sweep_cols = (x_end - clip.x) as usize;
+        let write_start = (x_start - clip.x) as usize;
+        let pixels = &mut *canvas.pixels;
+        self.sweep(clip, y_start, y_end, sweep_cols, |y, accum| {
+            let row = y as usize * stride + clip.x as usize;
+            drain_row(accum, sweep_cols, |start, end, acc| {
+                let coverage = coverage_of(acc);
+                let start = start.max(write_start);
+                if coverage == 0 || start >= end {
+                    return;
+                }
+                let span = &mut pixels[row + start..row + end];
+                if coverage == 255 {
+                    span.fill(0);
+                } else {
+                    for pixel in span {
+                        *pixel = scale_argb(*pixel, 255 - coverage);
+                    }
+                }
+            });
+        });
+        canvas.push_damage(Rect {
+            x: x_start,
+            y: y_start,
+            width: (x_end - x_start) as u32,
+            height: (y_end - y_start) as u32,
+        });
+    }
+
     fn prepare(
         &mut self,
         path: &Path,

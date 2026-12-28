@@ -184,6 +184,15 @@ impl WidgetGlass {
                     GlassElevation::Flush
                 };
                 let colors = if tokens.glass_enabled {
+                    if floating {
+                        // Floating glass sits above the rest of its own
+                        // surface (a menu or sheet over the window's
+                        // content). The compositor blurs only what is
+                        // behind the surface, so clear the surface's own
+                        // pixels here: the card frosts the backdrop
+                        // instead of tinting the content under it.
+                        canvas.rounded_erase(rect_px, radii_px);
+                    }
                     tokens.glass_colors(elevation)
                 } else {
                     tokens.glass_strong_colors(elevation)

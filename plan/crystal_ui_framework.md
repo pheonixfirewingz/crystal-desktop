@@ -296,6 +296,10 @@ pub struct Action { label, icon, shortcut, checked, disabled, danger, in_strip, 
   over its view, sends `MenuEvent`s back to it, and acts on the
   `MenuResult`. The menu is laid out inside the window: it moves to stay
   in view and scrolls when the window is shorter than it.
+- Floating glass inside a window (menus, sheets, tooltips) clears the
+  window's own pixels under its card before tinting, so the card frosts the
+  compositor's backdrop instead of showing the content beneath it unblurred.
+  With blur off it is the solid `glass strong` and clears nothing.
 
 ### Tabs and find
 
