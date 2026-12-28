@@ -180,13 +180,12 @@ impl Refract {
                 ));
                 first.push(row(
                     "",
-                    Node::row(
-                        crystal_ui::layout::Row::new(vec![
-                            small("Forget", Msg::Forget(current.ssid.clone())),
-                            small("Disconnect", Msg::Disconnect),
-                        ])
-                        .with_gap(6.0),
-                    ),
+                    crystal_ui::layout::Row::new(vec![
+                        small("Forget", Msg::Forget(current.ssid.clone())),
+                        small("Disconnect", Msg::Disconnect),
+                    ])
+                    .with_gap(6.0)
+                    .node(),
                 ));
             } else if let crystal_ui::dbus::nm::Activity::Connecting(ssid) = &nm.activity {
                 first.push(detail_row(
@@ -489,19 +488,18 @@ impl Refract {
                 )
             {
                 rows.push(
-                    Node::row(
-                        Row::new(vec![
-                            crystal_ui::widgets::QrView::new(code, 168).node(),
-                            Node::label(
-                                crystal_ui::widgets::Label::new(
-                                    "Point a phone's camera at the code to join.",
-                                )
-                                .secondary(),
-                            ),
-                        ])
-                        .with_gap(16.0)
-                        .with_align(Align::Center),
-                    )
+                    Row::new(vec![
+                        crystal_ui::widgets::QrView::new(code, 168).node(),
+                        Node::label(
+                            crystal_ui::widgets::Label::new(
+                                "Point a phone's camera at the code to join.",
+                            )
+                            .secondary(),
+                        ),
+                    ])
+                    .with_gap(16.0)
+                    .with_align(Align::Center)
+                    .node()
                     .semantics(Semantics::private().with_label("Hotspot join code")),
                 );
             }
@@ -718,17 +716,16 @@ impl Refract {
         let level = self.hardware.level;
         stacked_row(
             "Input level",
-            Node::row(
-                Row::new(vec![
-                    usage_bar(level.map_or(0.0, level_fraction)).grow(1.0),
-                    Node::button(
-                        Button::new(if level.is_some() { "Stop" } else { "Test" })
-                            .on_click(Msg::TestMicrophone),
-                    ),
-                ])
-                .with_align(Align::Center)
-                .with_gap(12.0),
-            )
+            Row::new(vec![
+                usage_bar(level.map_or(0.0, level_fraction)).grow(1.0),
+                Node::button(
+                    Button::new(if level.is_some() { "Stop" } else { "Test" })
+                        .on_click(Msg::TestMicrophone),
+                ),
+            ])
+            .with_align(Align::Center)
+            .with_gap(12.0)
+            .node()
             .fill_width(),
         )
     }
@@ -1202,14 +1199,13 @@ impl Refract {
         let cleanup_row = |label: &str, detail: String, button: &str, enabled: bool, msg: Msg| {
             row(
                 label,
-                Node::row(
-                    Row::new(vec![
-                        value(detail),
-                        Node::button(Button::new(button).disabled(!enabled).on_click(msg)),
-                    ])
-                    .with_align(Align::Center)
-                    .with_gap(10.0),
-                ),
+                Row::new(vec![
+                    value(detail),
+                    Node::button(Button::new(button).disabled(!enabled).on_click(msg)),
+                ])
+                .with_align(Align::Center)
+                .with_gap(10.0)
+                .node(),
             )
         };
 
@@ -1433,11 +1429,10 @@ impl Refract {
         }
         summary_rows.push(row(
             "Updates",
-            Node::row(
-                Row::new(update_controls)
-                    .with_align(Align::Center)
-                    .with_gap(8.0),
-            ),
+            Row::new(update_controls)
+                .with_align(Align::Center)
+                .with_gap(8.0)
+                .node(),
         ));
 
         if let Some(progress) = &updates.current_progress {
@@ -1458,18 +1453,17 @@ impl Refract {
         };
         summary_rows.push(row(
             "Last checked",
-            Node::row(
-                Row::new(vec![
-                    value(checked_text),
-                    Node::button(
-                        Button::new("Check now")
-                            .disabled(busy)
-                            .on_click(Msg::CheckUpdates),
-                    ),
-                ])
-                .with_align(Align::Center)
-                .with_gap(10.0),
-            ),
+            Row::new(vec![
+                value(checked_text),
+                Node::button(
+                    Button::new("Check now")
+                        .disabled(busy)
+                        .on_click(Msg::CheckUpdates),
+                ),
+            ])
+            .with_align(Align::Center)
+            .with_gap(10.0)
+            .node(),
         ));
 
         let mut content = vec![
@@ -1538,7 +1532,9 @@ impl Refract {
                         page + 1,
                         snap.pending.len()
                     ),
-                    Node::row(Row::new(vec![Node::button(back), Node::button(next)]).with_gap(6.0)),
+                    Row::new(vec![Node::button(back), Node::button(next)])
+                        .with_gap(6.0)
+                        .node(),
                 ));
             }
             let note = if matches!(
@@ -1611,7 +1607,9 @@ impl Refract {
             }
             let mut rows = vec![stacked_row(
                 "Installed packages",
-                Node::column(crystal_ui::layout::Column::new(controls).with_gap(8.0)),
+                crystal_ui::layout::Column::new(controls)
+                    .with_gap(8.0)
+                    .node(),
             )];
             if filtered_len == 0 {
                 rows.push(shown(&format!("No packages match “{query}”"), ""));
@@ -1668,7 +1666,9 @@ impl Refract {
                     .on_click(Msg::InstalledPage(page + 1));
                 rows.push(row(
                     &format!("Installed · {} of {pages} ({filtered_len} shown)", page + 1,),
-                    Node::row(Row::new(vec![Node::button(back), Node::button(next)]).with_gap(6.0)),
+                    Row::new(vec![Node::button(back), Node::button(next)])
+                        .with_gap(6.0)
+                        .node(),
                 ));
             }
             let note = if is_image {
@@ -1740,22 +1740,21 @@ impl Refract {
         if rows.is_empty() {
             rows.push(row(
                 "Firmware",
-                Node::row(
-                    Row::new(vec![value(if busy {
-                        "Checking…".to_owned()
-                    } else {
-                        format!(
-                            "{} {} up to date",
-                            snapshot.updatable_devices,
-                            if snapshot.updatable_devices == 1 {
-                                "device"
-                            } else {
-                                "devices"
-                            }
-                        )
-                    })])
-                    .with_align(Align::Center),
-                ),
+                Row::new(vec![value(if busy {
+                    "Checking…".to_owned()
+                } else {
+                    format!(
+                        "{} {} up to date",
+                        snapshot.updatable_devices,
+                        if snapshot.updatable_devices == 1 {
+                            "device"
+                        } else {
+                            "devices"
+                        }
+                    )
+                })])
+                .with_align(Align::Center)
+                .node(),
             ));
         }
         Some(section(

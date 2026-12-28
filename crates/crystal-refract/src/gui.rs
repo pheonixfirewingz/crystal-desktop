@@ -85,13 +85,12 @@ fn choice_row<'a>(label: &str, options: impl Iterator<Item = (&'a str, bool, usi
             Node::button(if chosen { button.primary() } else { button })
         })
         .collect();
-    Node::column(
-        Column::new(vec![
-            Node::label(Label::new(label).secondary().with_style(TextStyle::small())),
-            Node::row(Row::new(buttons).with_gap(6.0)),
-        ])
-        .with_gap(4.0),
-    )
+    Column::new(vec![
+        Node::label(Label::new(label).secondary().with_style(TextStyle::small())),
+        Row::new(buttons).with_gap(6.0).node(),
+    ])
+    .with_gap(4.0)
+    .node()
     .fill_width()
 }
 const FORM_POINTER: [fn(EditorPointer) -> Msg; MAX_FORM_FIELDS] = [
@@ -2153,21 +2152,19 @@ impl Refract {
             .and_then(|snapshot| snapshot.current().and_then(|me| snapshot.avatar(&me.user)))
             .cloned()
             .or_else(|| self.avatar.image());
-        let account = Node::row(
-            Row::new(vec![
-                Node::avatar(
-                    Avatar::new(&self.name, if phone { 48.0 } else { 34.0 })
-                        .with_image(current_avatar),
-                ),
-                Node::column(Column::new(vec![
-                    Node::label(Label::new(&self.name).with_style(TextStyle::label())),
-                    value("Local account"),
-                ]))
-                .grow(1.0),
+        let account = Row::new(vec![
+            Node::avatar(
+                Avatar::new(&self.name, if phone { 48.0 } else { 34.0 }).with_image(current_avatar),
+            ),
+            Node::column(vec![
+                Node::label(Label::new(&self.name).with_style(TextStyle::label())),
+                value("Local account"),
             ])
-            .with_gap(10.0)
-            .with_align(Align::Center),
-        )
+            .grow(1.0),
+        ])
+        .with_gap(10.0)
+        .with_align(Align::Center)
+        .node()
         .padding(Insets::xy(8.0, 6.0));
         rows.push(if phone { group(vec![account]) } else { account });
         for pages in PAGES {
@@ -2191,19 +2188,18 @@ impl Refract {
                 rows.push(if phone {
                     group(items)
                 } else {
-                    Node::column(Column::new(items))
+                    Node::column(items)
                 });
             }
         }
         if rows.len() == if phone { 3 } else { 2 } {
             rows.push(value("No results"));
         }
-        Node::column(
-            Column::new(rows)
-                .with_gap(if phone { 16.0 } else { 10.0 })
-                .with_padding(Insets::all(if phone { 16.0 } else { 10.0 })),
-        )
-        .fill_width()
+        Column::new(rows)
+            .with_gap(if phone { 16.0 } else { 10.0 })
+            .with_padding(Insets::all(if phone { 16.0 } else { 10.0 }))
+            .node()
+            .fill_width()
     }
 
     fn sync_page(&mut self, compact: bool) {
@@ -2623,7 +2619,9 @@ impl App for Refract {
             ]
         };
         let content = self.content(cx);
-        let mut column = Node::column(Column::new(content).with_gap(18.0))
+        let mut column = Column::new(content)
+            .with_gap(18.0)
+            .node()
             .key(ID_CONTENT)
             .fill_width();
         column.layout.max_width = Some(640.0);
@@ -2642,12 +2640,11 @@ impl App for Refract {
         let side_pad = if compact { 16.0 } else { 24.0 };
         let body = Node::scroll(
             Scroll::vertical(
-                Node::column(
-                    Column::new(inner_items)
-                        .with_align(Align::Center)
-                        .with_gap(18.0),
-                )
-                .fill_width(),
+                Column::new(inner_items)
+                    .with_align(Align::Center)
+                    .with_gap(18.0)
+                    .node()
+                    .fill_width(),
             )
             .with_offset(self.offset)
             .with_padding(Insets::new(top_pad, side_pad, 12.0, side_pad)),
@@ -2656,13 +2653,10 @@ impl App for Refract {
         .on_scroll_position(Msg::Scroll)
         .grow(1.0)
         .fill_width();
-        let detail = Node::column(Column::new(vec![
-            toolbar(leading, title, compact).key(ID_TOOLBAR),
-            body,
-        ]))
-        .glass(WidgetGlass::Page)
-        .grow(1.0)
-        .fill_height();
+        let detail = Node::column(vec![toolbar(leading, title, compact).key(ID_TOOLBAR), body])
+            .glass(WidgetGlass::Page)
+            .grow(1.0)
+            .fill_height();
         let window = if compact {
             if page_slide.abs() > 0.001 {
                 Node::stack(crystal_ui::layout::Stack::new(vec![
@@ -2677,10 +2671,10 @@ impl App for Refract {
                 detail
             }
         } else {
-            Node::row(Row::new(vec![
+            Node::row(vec![
                 sidebar(self.navigation(false), SIDEBAR_WIDTH).key(ID_SIDEBAR),
                 detail,
-            ]))
+            ])
             .fill_width()
             .fill_height()
         };

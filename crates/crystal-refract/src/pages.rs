@@ -33,18 +33,20 @@ pub(crate) fn action_sub(
 ) -> Item {
     row(
         &label.into(),
-        Node::row(
-            Row::new(vec![
-                value(sub),
-                Node::button(Button::new(title).on_click(msg)),
-            ])
-            .with_gap(10.0)
-            .with_align(crystal_ui::layout::Align::Center),
-        ),
+        Row::new(vec![
+            value(sub),
+            Node::button(Button::new(title).on_click(msg)),
+        ])
+        .with_gap(10.0)
+        .with_align(crystal_ui::layout::Align::Center)
+        .node(),
     )
 }
 pub(crate) fn section(rows: Vec<Item>, note: &str) -> Item {
-    Node::column(Column::new(vec![group(rows), footnote(note)]).with_gap(6.0)).fill_width()
+    Column::new(vec![group(rows), footnote(note)])
+        .with_gap(6.0)
+        .node()
+        .fill_width()
 }
 pub(crate) fn graphic(icon: IconName) -> Item {
     Node::icon(Icon::new(icon).with_size(46.0))
@@ -123,10 +125,13 @@ impl Refract {
                 Node::button(Button::new(label).on_click(Msg::Set(key, id.to_owned()))).fill_width()
             })
             .collect();
-        Node::column(Column::new(vec![
+        Node::column(vec![
             field,
-            Node::column(Column::new(buttons).with_gap(4.0)).padding(self.dropdown_insets()),
-        ]))
+            Column::new(buttons)
+                .with_gap(4.0)
+                .node()
+                .padding(self.dropdown_insets()),
+        ])
         .fill_width()
     }
 
@@ -146,10 +151,13 @@ impl Refract {
         let buttons = options
             .map(|(text, msg)| Node::button(Button::new(text).on_click(msg)).fill_width())
             .collect();
-        Node::column(Column::new(vec![
+        Node::column(vec![
             field,
-            Node::column(Column::new(buttons).with_gap(4.0)).padding(self.dropdown_insets()),
-        ]))
+            Column::new(buttons)
+                .with_gap(4.0)
+                .node()
+                .padding(self.dropdown_insets()),
+        ])
         .fill_width()
     }
 
@@ -228,9 +236,9 @@ impl Refract {
                         .on_click(Msg::AppPage(self.app_page + 1));
                     apps.push(row(
                         &format!("Apps · {} of {pages}", self.app_page + 1),
-                        Node::row(
-                            Row::new(vec![Node::button(back), Node::button(more)]).with_gap(6.0),
-                        ),
+                        Row::new(vec![Node::button(back), Node::button(more)])
+                            .with_gap(6.0)
+                            .node(),
                     ));
                 }
                 vec![
@@ -295,13 +303,12 @@ impl Refract {
                             shown("Appearance", "Adaptive"),
                             stacked_row(
                                 "Wallpaper brightness",
-                                Node::column(
-                                    Column::new(vec![
-                                        gauge(luma),
-                                        value(format!("{:.0}% · {look}", luma * 100.0)),
-                                    ])
-                                    .with_gap(6.0),
-                                ),
+                                Column::new(vec![
+                                    gauge(luma),
+                                    value(format!("{:.0}% · {look}", luma * 100.0)),
+                                ])
+                                .with_gap(6.0)
+                                .node(),
                             ),
                             stacked_row(
                                 "Accent colour",
@@ -524,11 +531,13 @@ impl Refract {
                             })
                             .collect();
                         schedule_rows.push(
-                            Node::column(Column::new(vec![
+                            Node::column(vec![
                                 rule_row,
-                                Node::column(Column::new(span_buttons).with_gap(4.0))
+                                Column::new(span_buttons)
+                                    .with_gap(4.0)
+                                    .node()
                                     .padding(self.dropdown_insets()),
-                            ]))
+                            ])
                             .fill_width(),
                         );
                     } else {
@@ -580,11 +589,13 @@ impl Refract {
                             );
                         }
                         schedule_rows.push(
-                            Node::column(Column::new(vec![
+                            Node::column(vec![
                                 add_preset_row,
-                                Node::column(Column::new(preset_buttons).with_gap(4.0))
+                                Column::new(preset_buttons)
+                                    .with_gap(4.0)
+                                    .node()
                                     .padding(self.dropdown_insets()),
-                            ]))
+                            ])
                             .fill_width(),
                         );
                     } else {
@@ -906,17 +917,16 @@ impl Refract {
         };
         system_rows.push(row(
             "System report",
-            Node::row(
-                Row::new(vec![
-                    Node::button(
-                        Button::new(refresh_label)
-                            .disabled(self.hardware.about_loading())
-                            .on_click(Msg::RefreshAbout),
-                    ),
-                    Node::button(Button::new(copy_label).on_click(Msg::CopySystemInfo)),
-                ])
-                .with_gap(6.0),
-            ),
+            Row::new(vec![
+                Node::button(
+                    Button::new(refresh_label)
+                        .disabled(self.hardware.about_loading())
+                        .on_click(Msg::RefreshAbout),
+                ),
+                Node::button(Button::new(copy_label).on_click(Msg::CopySystemInfo)),
+            ])
+            .with_gap(6.0)
+            .node(),
         ));
 
         vec![
