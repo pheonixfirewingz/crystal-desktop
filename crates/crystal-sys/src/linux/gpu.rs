@@ -107,6 +107,10 @@ struct Slot {
     /// Semaphores this slot's frames waited on (client buffer fences),
     /// reused once the slot's fence has signalled.
     waits: Vec<vk::Semaphore>,
+    /// Scratch for each submit's wait stages and setup barriers, kept so a
+    /// frame allocates neither.
+    wait_stages: Vec<u32>,
+    barriers: Vec<vk::ImageMemoryBarrier>,
     /// The serial of the frame last submitted from this slot.
     serial: u64,
     /// Whether `fence` is associated with a submitted frame not yet waited on.
@@ -435,7 +439,23 @@ impl Device {
         let instance_fns =
             match unsafe { vk::InstanceFns::load(|name| gipa(instance, name.as_ptr())) } {
                 Ok(fns) => fns,
-                Err(missing) => return Err(error(format_args!("missing {missing}"))),
+                Err(missing) => {
+                    // SAFETY: resolved through the loader for this instance;
+                    // null when even this entry point is missing.
+                    let destroy = unsafe { gipa(instance, c"vkDestroyInstance".as_ptr()) };
+                    if !destroy.is_null() {
+                        // SAFETY: the pointer is `vkDestroyInstance`, and
+                        // nothing else was created from the instance.
+                        unsafe {
+                            let destroy = std::mem::transmute::<
+                                *mut std::ffi::c_void,
+                                unsafe extern "C" fn(vk::Instance, *const std::ffi::c_void),
+                            >(destroy);
+                            destroy(instance, ptr::null());
+                        }
+                    }
+                    return Err(error(format_args!("missing {missing}")));
+                }
             };
         let destroy_instance = |err: io::Error| {
             // SAFETY: nothing else was created from the instance yet.
@@ -785,6 +805,8 @@ impl Device {
                     done,
                     staging: None,
                     waits: Vec::new(),
+                    wait_stages: Vec::new(),
+                    barriers: Vec::new(),
                     serial: 0,
                     in_flight: false,
                 });
@@ -2219,23 +2241,22 @@ impl Frame {
         self.setup_open = false;
         // `staged` stays until the submit succeeds, so a failed frame can
         // restore the images' layouts when it drops.
-        let barriers: Vec<vk::ImageMemoryBarrier> = self
-            .staged
-            .iter()
-            .map(|(state, _)| vk::ImageMemoryBarrier {
-                sType: vk::ST_IMAGE_MEMORY_BARRIER,
-                pNext: ptr::null(),
-                srcAccessMask: vk::ACCESS_TRANSFER_WRITE,
-                dstAccessMask: vk::ACCESS_SHADER_READ,
-                oldLayout: vk::LAYOUT_TRANSFER_DST,
-                newLayout: vk::LAYOUT_SHADER_READ_ONLY,
-                srcQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
-                dstQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
-                image: state.image,
-                subresourceRange: color_range(),
-            })
-            .collect();
-        let inner = self.inner();
+        let inner = Rc::clone(&self.device.inner);
+        let mut slots = inner.slots.borrow_mut();
+        let barriers = &mut slots[self.slot].barriers;
+        barriers.clear();
+        barriers.extend(self.staged.iter().map(|(state, _)| vk::ImageMemoryBarrier {
+            sType: vk::ST_IMAGE_MEMORY_BARRIER,
+            pNext: ptr::null(),
+            srcAccessMask: vk::ACCESS_TRANSFER_WRITE,
+            dstAccessMask: vk::ACCESS_SHADER_READ,
+            oldLayout: vk::LAYOUT_TRANSFER_DST,
+            newLayout: vk::LAYOUT_SHADER_READ_ONLY,
+            srcQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
+            dstQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
+            image: state.image,
+            subresourceRange: color_range(),
+        }));
         // SAFETY: recording into the open setup buffer, then ending it.
         unsafe {
             (inner.fns.vkCmdPipelineBarrier)(
@@ -2556,13 +2577,24 @@ impl Frame {
         // Every error below leaves `submitted` false, so the drop resets
         // `recording` and the image state, and the next `begin_frame` works.
         let setup = self.close_setup()?;
-        let (fence, done, waits) = {
-            let slots = inner.slots.borrow();
-            let slot = &slots[self.slot];
-            (slot.fence, slot.done, slot.waits[..self.waits].to_vec())
+        let wait_count = self.waits;
+        let (fence, done, waits, wait_stages) = {
+            let mut slots = inner.slots.borrow_mut();
+            let slot = &mut slots[self.slot];
+            // Client buffers are only read by fragment shaders.
+            slot.wait_stages.clear();
+            slot.wait_stages
+                .resize(wait_count, vk::STAGE_FRAGMENT_SHADER);
+            // Neither vector changes until this frame is submitted: `wait`
+            // took `self`, and the failure path below only replaces the
+            // fence.
+            (
+                slot.fence,
+                slot.done,
+                slot.waits.as_ptr(),
+                slot.wait_stages.as_ptr(),
+            )
         };
-        // Client buffers are only read by fragment shaders.
-        let wait_stages = vec![vk::STAGE_FRAGMENT_SHADER; waits.len()];
         let command_buffers = [self.setup, self.commands];
         let command_buffers = if setup {
             &command_buffers[..]
@@ -2584,9 +2616,9 @@ impl Frame {
             let submit = vk::SubmitInfo {
                 sType: vk::ST_SUBMIT_INFO,
                 pNext: ptr::null(),
-                waitSemaphoreCount: waits.len() as u32,
-                pWaitSemaphores: waits.as_ptr(),
-                pWaitDstStageMask: wait_stages.as_ptr(),
+                waitSemaphoreCount: wait_count as u32,
+                pWaitSemaphores: waits,
+                pWaitDstStageMask: wait_stages,
                 commandBufferCount: command_buffers.len() as u32,
                 pCommandBuffers: command_buffers.as_ptr(),
                 signalSemaphoreCount: 1,

@@ -36,6 +36,7 @@ impl Session {
             theme: Arc::default(),
             gpu: GpuShared::default(),
             a11y: Arc::default(),
+            sandbox: Arc::default(),
         };
         {
             let mut hub = shared.a11y.locked();

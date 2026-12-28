@@ -389,7 +389,8 @@ fn sync_client_buffers<B: Backend>(inner: &InnerServer, backend: &B) -> std::io:
     }
 }
 
-/// Mean Rec. 709 luma of the configured wallpaper (preset or custom PNG),
+/// Mean Rec. 709 luma of the configured wallpaper (preset or custom PNG,
+/// JPEG, or BMP),
 /// used before a wallpaper surface is mapped and in `--kiosk` mode where no
 /// wallpaper layer exists.
 fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
@@ -403,9 +404,18 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
     } else {
         PathBuf::from(configured)
     };
-    let Ok(image) = crystal_renderer::open_png(&path) else {
+    // PNG, JPEG, or BMP, as the shell draws them; capped like any image.
+    const MAX_FILE: u64 = 64 << 20;
+    const MAX_PIXELS: usize = 8192 * 8192;
+    let picture = std::fs::File::open(&path).and_then(|file| {
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_FILE), &mut data)?;
+        crystal_renderer::decode_picture(&data, MAX_PIXELS)
+    });
+    let Ok(picture) = picture else {
         return Some(crystal_config::WallpaperPreset::Aurora.nominal_luma());
     };
+    let image = picture.image();
     if image.pixels.is_empty() {
         return Some(crystal_config::WallpaperPreset::Aurora.nominal_luma());
     }
@@ -619,6 +629,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     desktop.set_blur_enabled(!options.no_blur);
     desktop.set_kiosk_mode(options.kiosk.is_some());
     desktop.set_output_geometry_120(width, height, active_scale_120);
+    // Decoded once per wallpaper value, not on every config change until
+    // the shell's wallpaper is measured.
+    let provisional = std::cell::RefCell::new(None::<(String, Option<f32>)>);
     let apply_config = |desktop: &mut DesktopState,
                         inner: &InnerServer,
                         config: &crystal_config::Config| {
@@ -628,8 +641,17 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             .then(crystal_sys::time::local_time)
             .flatten();
         if !desktop.has_measured_wallpaper() {
-            desktop
-                .set_provisional_luma(provisional_wallpaper_luma(config.effective_wallpaper(now)));
+            let wallpaper = config.effective_wallpaper(now);
+            let mut cached = provisional.borrow_mut();
+            let luma = match cached.as_ref() {
+                Some((value, luma)) if value == wallpaper => *luma,
+                _ => {
+                    let luma = provisional_wallpaper_luma(wallpaper);
+                    *cached = Some((wallpaper.to_owned(), luma));
+                    luma
+                }
+            };
+            desktop.set_provisional_luma(luma);
         }
         inner.set_animations_enabled(config.motion_enabled() && !options.no_animations);
         let percent =
@@ -765,6 +787,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         started: Instant::now(),
     };
     let mut surfaces_changed = true;
+    let mut last_lock_key = None;
     // `InnerServer::buffer_generation` of the snapshots the layers came from,
     // and of the most recently presented frame (buffers replaced by a newer
     // commit stay held until the flip away from the previous frame finishes).
@@ -1089,7 +1112,15 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                     None => break,
                 },
             };
-            surfaces_changed = true;
+            // Pointer motion usually changes no layer: it is checked against
+            // `layers_key` below instead of rebuilding every snapshot.
+            let motion = matches!(
+                event,
+                InputEvent::PointerMotion { .. } | InputEvent::PointerDelta { .. }
+            );
+            if !motion {
+                surfaces_changed = true;
+            }
             if options.deterministic {
                 running &= event != InputEvent::Close;
                 continue;
@@ -1156,6 +1187,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 }
                 continue;
             }
+            let layers_before = (!surfaces_changed).then(|| inner.layers_key());
             match event {
                 // Only a host window keeps F11 and F12; elsewhere apps get
                 // them.
@@ -1199,6 +1231,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                     });
                 }
                 event => inner.forward_input(event),
+            }
+            if let Some(before) = layers_before {
+                surfaces_changed |= inner.layers_key() != before;
             }
             let locked = inner.pointer_locked();
             backend.set_pointer_locked(locked);
@@ -1648,9 +1683,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         {
             continue;
         }
-        if lock_screen.is_active() {
+        // Rebuilt only when something it shows changed, not every wakeup.
+        let lock_key = lock_screen.view_key();
+        if lock_key.is_some() && lock_key != last_lock_key {
             desktop.set_lock_screen(lock_screen.view());
         }
+        last_lock_key = lock_key;
         let timeout = [
             backend.wake_timeout(),
             inner.wake_timeout(Instant::now()),

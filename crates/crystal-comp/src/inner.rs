@@ -100,7 +100,7 @@ use self::events::{
     send_pending_keymap, send_pending_output, send_shell_state, send_surface_outputs,
     send_theme_state, send_xdg_output,
 };
-use self::globals::{GlobalOffer, announce_globals, run_security_context_listener};
+use self::globals::{GlobalOffer, SandboxListeners, announce_globals, run_accept_loop};
 
 const MAX_OBJECTS: usize = 4096;
 /// Objects holding a descriptor or a kernel object (pools, shm and dma-buf
@@ -1111,6 +1111,7 @@ pub struct InnerServer {
     protocol_errors: Arc<AtomicU64>,
     gpu: GpuShared,
     a11y: SharedHub,
+    sandbox: Arc<SandboxListeners>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1139,88 +1140,40 @@ impl InnerServer {
         let theme = Arc::new(Mutex::new(ThemeHub::default()));
         let protocol_errors = Arc::new(AtomicU64::new(0));
         let gpu = GpuShared::default();
-        let thread_gpu = gpu.clone();
         // H1: only a root-owned install has Crystal apps at all.
         let a11y_hub: SharedHub = Arc::new(Mutex::new(A11yHub::new(
             a11y::trusted_directory(false),
             SHELL_CLIENT,
         )));
-        let thread_a11y = Arc::clone(&a11y_hub);
-        let thread_surfaces = Arc::clone(&surfaces);
-        let thread_stop = Arc::clone(&stop);
-        let thread_presentation = Arc::clone(&presentation);
-        let thread_keymap = Arc::clone(&keymap);
-        let thread_output_size = Arc::clone(&output_size);
-        let thread_physical_output_size = Arc::clone(&physical_output_size);
-        let thread_output_scale_120 = Arc::clone(&output_scale_120);
-        let thread_input = Arc::clone(&input);
-        let thread_clipboard = Arc::clone(&clipboard);
-        let thread_theme = Arc::clone(&theme);
-        let thread_protocol_errors = Arc::clone(&protocol_errors);
         let bell = Arc::new(Bell::with_compositor()?);
         let stop_waker = Arc::new(Waker::new()?);
-        let thread_bell = Arc::clone(&bell);
+        let sandbox = Arc::new(SandboxListeners::new()?);
+        let accept_shared = ClientShared {
+            bell: Arc::clone(&bell),
+            surfaces: Arc::clone(&surfaces),
+            presentation: Arc::clone(&presentation),
+            keymap: Arc::clone(&keymap),
+            output_size: Arc::clone(&output_size),
+            physical_output_size: Arc::clone(&physical_output_size),
+            output_scale_120: Arc::clone(&output_scale_120),
+            input: Arc::clone(&input),
+            clipboard: Arc::clone(&clipboard),
+            theme: Arc::clone(&theme),
+            gpu: gpu.clone(),
+            a11y: Arc::clone(&a11y_hub),
+            sandbox: Arc::clone(&sandbox),
+        };
+        let thread_stop = Arc::clone(&stop);
         let thread_stop_waker = Arc::clone(&stop_waker);
+        let thread_protocol_errors = Arc::clone(&protocol_errors);
         let thread = std::thread::spawn(move || {
-            let mut next_client = 1u64;
-            // Held back so that running out of descriptors (`EMFILE`) cannot
-            // stop accepting for good: freeing it lets the pending
-            // connection be taken and refused.
-            let mut spare = File::open("/dev/null").ok();
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let client_id = next_client;
-                        next_client += 1;
-                        let shared = ClientShared {
-                            bell: Arc::clone(&thread_bell),
-                            surfaces: Arc::clone(&thread_surfaces),
-                            presentation: Arc::clone(&thread_presentation),
-                            keymap: Arc::clone(&thread_keymap),
-                            output_size: Arc::clone(&thread_output_size),
-                            physical_output_size: Arc::clone(&thread_physical_output_size),
-                            output_scale_120: Arc::clone(&thread_output_scale_120),
-                            input: Arc::clone(&thread_input),
-                            clipboard: Arc::clone(&thread_clipboard),
-                            theme: Arc::clone(&thread_theme),
-                            gpu: thread_gpu.clone(),
-                            a11y: Arc::clone(&thread_a11y),
-                        };
-                        let client_protocol_errors = Arc::clone(&thread_protocol_errors);
-                        std::thread::spawn(move || {
-                            if let Err(error) = serve_client(stream, client_id, false, shared)
-                                && !peer_shutdown(&error)
-                            {
-                                client_protocol_errors.fetch_add(1, Ordering::Relaxed);
-                                eprintln!(
-                                    "crystal-inner: client {client_id} protocol failure: {error}"
-                                );
-                            }
-                        });
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        let mut fds = [
-                            PollFd::readable(listener.as_fd()),
-                            PollFd::readable(thread_stop_waker.as_fd()),
-                        ];
-                        if crystal_sys::poll::wait(&mut fds, None).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) if spare.take().is_some() => {
-                        let retried = listener.accept();
-                        spare = File::open("/dev/null").ok();
-                        match retried {
-                            Ok(_) => {
-                                eprintln!("crystal-inner: out of descriptors, refused a client")
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(_) => break,
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
+            run_accept_loop(
+                listener,
+                &thread_stop,
+                &thread_stop_waker,
+                accept_shared,
+                thread_protocol_errors,
+            );
         });
         Ok(Self {
             bell,
@@ -1242,6 +1195,7 @@ impl InnerServer {
             protocol_errors,
             gpu,
             a11y: a11y_hub,
+            sandbox,
         })
     }
 
@@ -1460,6 +1414,7 @@ impl InnerServer {
             theme: Arc::clone(&self.theme),
             gpu: self.gpu.clone(),
             a11y: Arc::clone(&self.a11y),
+            sandbox: Arc::clone(&self.sandbox),
         }
     }
     /// Publishes the global adaptive theme wire state to connected Crystal
@@ -1473,10 +1428,10 @@ impl InnerServer {
         }
     }
     /// Publishes per-surface adaptive theme overrides only when they change.
-    pub fn set_surface_themes(&self, states: HashMap<(u64, u32), ThemeWire>) {
+    pub fn set_surface_themes(&self, states: &HashMap<(u64, u32), ThemeWire>) {
         let mut theme = self.theme.locked();
-        if theme.surfaces != states {
-            theme.surfaces = states;
+        if theme.surfaces != *states {
+            theme.surfaces.clone_from(states);
             drop(theme);
             self.bell.ring_clients();
         }
@@ -1989,7 +1944,18 @@ impl InnerServer {
                 changed = true;
             }
         }
-        drop(hub);
+        if hub
+            .switcher
+            .as_ref()
+            .is_some_and(phone::Switcher::wants_snapshots)
+        {
+            // Lock order: surfaces before input.
+            drop(hub);
+            let surfaces = self.surfaces.locked();
+            changed |= input::refresh_switcher_snapshots(&mut self.input.locked(), &surfaces);
+        } else {
+            drop(hub);
+        }
         if changed {
             // A glide or slide frame moves windows, which only the
             // compositor draws; peers wake when it changed what they read.
@@ -2041,7 +2007,7 @@ impl InnerServer {
         if hub.alt_tab.is_none() && hub.overview.is_none() {
             return None;
         }
-        refresh_views(&mut hub, &surfaces);
+        refresh_views(&mut hub, &surfaces, now);
         if let Some(view) = hub.alt_tab.as_ref() {
             return view.scene(now);
         }
@@ -2604,6 +2570,68 @@ impl InnerServer {
         (hub.wm.layout_mode() == LayoutMode::Tiling).hash(&mut hasher);
         hub.wm.phone_front().hash(&mut hasher);
         hub.wm.workspace_occupancy().hash(&mut hasher);
+        hasher.finish()
+    }
+    /// What the layer snapshots ([`Self::surfaces`]) and the scene around
+    /// them read that pointer motion can change, hashed: motion that
+    /// leaves it alone needs no new snapshots. While a button is held, a
+    /// drag or resize runs, or a switcher is open, every motion counts.
+    pub fn layers_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.motion_view().hash(&mut hasher);
+        let now = Instant::now();
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let surfaces = self.surfaces.locked();
+        let hub = self.input.locked();
+        let busy = hub.switcher.is_some()
+            || hub.alt_tab.is_some()
+            || hub.overview.is_some()
+            || hub.resizing.is_some()
+            || hub.wm.phone_drag().is_some()
+            || hub.held_keys.iter().any(|key| (0x110..0x120).contains(key))
+            || self.clipboard.locked().drag.is_some();
+        if busy {
+            (hub.pointer_x.to_bits(), hub.pointer_y.to_bits()).hash(&mut hasher);
+        }
+        hub.wm
+            .snap_preview()
+            .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+            .hash(&mut hasher);
+        hub.snap_popup.is_some().hash(&mut hasher);
+        hub.resize_hover.is_some().hash(&mut hasher);
+        let (pointer_x, pointer_y) = (hub.pointer_x as i32, hub.pointer_y as i32);
+        for surface in surfaces.iter() {
+            let id = (surface.client_id, surface.surface_id);
+            let rect = hub
+                .wm
+                .display_content_rect_at(id, output.0, now)
+                .unwrap_or(Rect {
+                    x: surface.x,
+                    y: surface.y,
+                    width: surface.width,
+                    height: surface.height,
+                });
+            (rect.x, rect.y, rect.width, rect.height).hash(&mut hasher);
+            // The title bar control under the pointer (`decoration_hover`).
+            if surface.kind == SurfaceKind::Application
+                && !surface.fullscreen
+                && !surface.client_decorated
+                && !hub.wm.is_phone()
+            {
+                let tiled = hub.wm.is_window_tiled(id);
+                DecorationLayout::for_window(
+                    rect,
+                    WindowState {
+                        maximized: surface.maximized && !tiled,
+                        tiled,
+                        ..WindowState::FLOATING
+                    },
+                )
+                .control_at(pointer_x, pointer_y)
+                .hash(&mut hasher);
+            }
+        }
         hasher.finish()
     }
     /// The lock screen takes the keyboard and pointer, or gives them back.
@@ -4872,6 +4900,9 @@ struct ClientShared {
     theme: Arc<Mutex<ThemeHub>>,
     gpu: GpuShared,
     a11y: SharedHub,
+    /// Committed `wp_security_context_v1` listeners, served by the accept
+    /// loop.
+    sandbox: Arc<SandboxListeners>,
 }
 
 /// GPU buffer sharing between client threads and the compositor.
@@ -4935,6 +4966,8 @@ type SyncobjRelease = (Arc<crystal_sys::drm::SyncobjTimeline>, u64);
 
 struct ClientContext<'a> {
     client_id: u64,
+    /// Each surface's viewport and syncobj surface.
+    surface_index: surface::SurfaceIndex,
     shared: &'a Arc<Mutex<Vec<SurfaceSnapshot>>>,
     serial: u32,
     last_pointer_button_serial: Option<u32>,
@@ -5110,6 +5143,7 @@ fn serve_client_with_security(
         theme,
         gpu,
         a11y: a11y_hub,
+        sandbox: _,
     } = shared_state;
     let client_pid = crystal_sys::net::peer_pid(&stream).unwrap_or(0);
     if client_pid > 0 {
@@ -5213,6 +5247,7 @@ fn serve_client_with_security(
         a11y: a11y_conn,
         security_context,
         shared_state: Some(shared_for_ctx),
+        surface_index: surface::SurfaceIndex::default(),
         wake_peers: false,
     };
     context.last_color_generation = context.gpu.color.locked().0;
@@ -5252,6 +5287,13 @@ fn serve_client_with_security(
                 break Err(error);
             }
             let mut dispatched = false;
+            // A content request (attach, damage, frame, commit…) left state
+            // unsent. It goes out before the next other request, so a
+            // following `wl_display.sync` observes it (initial-state
+            // roundtrips depend on this ordering), or at the end of the
+            // batch: an animating client runs the send step once a frame,
+            // not once a request.
+            let mut send_due = false;
             let failure = loop {
                 let message = match connection.receive() {
                     Ok(message) => message,
@@ -5267,20 +5309,33 @@ fn serve_client_with_security(
                     );
                     break Some(protocol_error(message));
                 }
-                if !content_only_request(&objects, &message) {
+                let content_only = content_only_request(&objects, &message);
+                if !content_only {
                     context.wake_peers = true;
                 }
                 let sender = message.sender_id;
+                let sync = sender == 1 && message.opcode == 0;
+                if send_due && (sync || !content_only) {
+                    send_due = false;
+                    if let Err(error) = send_pending_state(
+                        &mut connection,
+                        &mut objects,
+                        &mut context,
+                        &keymap,
+                        &presentation,
+                    ) {
+                        break Some(error);
+                    }
+                }
                 if let Err(error) = dispatch(&mut connection, &mut objects, message, &mut context) {
                     if let Some(report) = display_error(&error, sender, &objects) {
                         send_display_error(&mut connection, report);
                     }
                     break Some(error);
                 }
-                // Flush state each request produced before the next request runs,
-                // so a following wl_display.sync observes it (initial-state
-                // roundtrips depend on this ordering).
-                if let Err(error) = send_pending_state(
+                if content_only {
+                    send_due = true;
+                } else if let Err(error) = send_pending_state(
                     &mut connection,
                     &mut objects,
                     &mut context,
@@ -5289,6 +5344,17 @@ fn serve_client_with_security(
                 ) {
                     break Some(error);
                 }
+            };
+            let failure = match failure {
+                None if send_due => send_pending_state(
+                    &mut connection,
+                    &mut objects,
+                    &mut context,
+                    &keymap,
+                    &presentation,
+                )
+                .err(),
+                failure => failure,
             };
             if dispatched {
                 // Requests may have queued events for peers, the shell, or the

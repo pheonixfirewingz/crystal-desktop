@@ -1096,7 +1096,7 @@ pub mod poll {
     pub use crate::platform::poll::Waker;
 
     /// Most descriptors one [`wait`] call accepts.
-    pub const MAX_FDS: usize = 32;
+    pub const MAX_FDS: usize = 64;
 
     /// One descriptor watched for readability, writability, or both
     /// (hang-up and error count as ready, so the owner observes the failure

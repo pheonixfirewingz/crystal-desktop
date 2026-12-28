@@ -556,27 +556,53 @@ impl Card {
         // SAFETY: `GET_RESOURCES` reads and writes one `drm_mode_card_res`; with every count 0 the
         // kernel only fills the counts and follows no pointer.
         unsafe { ioctl_ptr(self.fd(), GET_RESOURCES, &mut resources) }?;
-        let mut crtcs = vec![0u32; resources.count_crtcs as usize];
-        let mut connectors = vec![0u32; resources.count_connectors as usize];
-        let mut encoders = vec![0u32; resources.count_encoders as usize];
-        let mut listed = CardResources {
-            crtc_ids: crtcs.as_mut_ptr() as u64,
-            connector_ids: connectors.as_mut_ptr() as u64,
-            encoder_ids: encoders.as_mut_ptr() as u64,
-            count_crtcs: resources.count_crtcs,
-            count_connectors: resources.count_connectors,
-            count_encoders: resources.count_encoders,
-            ..CardResources::default()
+        // A hotplug between the two calls can grow the counts; the kernel
+        // then fills nothing. Ask once more with the new counts.
+        let mut attempt = 0;
+        let (crtcs, connectors) = loop {
+            let mut crtcs = vec![0u32; resources.count_crtcs as usize];
+            let mut connectors = vec![0u32; resources.count_connectors as usize];
+            let mut encoders = vec![0u32; resources.count_encoders as usize];
+            let mut listed = CardResources {
+                crtc_ids: crtcs.as_mut_ptr() as u64,
+                connector_ids: connectors.as_mut_ptr() as u64,
+                encoder_ids: encoders.as_mut_ptr() as u64,
+                count_crtcs: resources.count_crtcs,
+                count_connectors: resources.count_connectors,
+                count_encoders: resources.count_encoders,
+                ..CardResources::default()
+            };
+            // SAFETY: `listed` is a `drm_mode_card_res` whose id pointers address vectors
+            // holding exactly the counts given, so the kernel writes at most that many ids
+            // into live memory.
+            unsafe { ioctl_ptr(self.fd(), GET_RESOURCES, &mut listed) }?;
+            let grew = listed.count_crtcs > resources.count_crtcs
+                || listed.count_connectors > resources.count_connectors
+                || listed.count_encoders > resources.count_encoders;
+            if grew && attempt == 0 {
+                attempt += 1;
+                resources = CardResources {
+                    count_crtcs: listed.count_crtcs,
+                    count_connectors: listed.count_connectors,
+                    count_encoders: listed.count_encoders,
+                    ..CardResources::default()
+                };
+                continue;
+            }
+            crtcs.truncate(listed.count_crtcs.min(resources.count_crtcs) as usize);
+            connectors.truncate(listed.count_connectors.min(resources.count_connectors) as usize);
+            break (crtcs, connectors);
         };
-        // SAFETY: `listed` is a `drm_mode_card_res` whose id pointers address vectors holding
-        // exactly the counts given, so the kernel writes at most that many ids into live memory.
-        unsafe { ioctl_ptr(self.fd(), GET_RESOURCES, &mut listed) }?;
-        crtcs.truncate(listed.count_crtcs.min(resources.count_crtcs) as usize);
-        connectors.truncate(listed.count_connectors.min(resources.count_connectors) as usize);
         let mut outputs = Vec::new();
-        for connector in connectors {
-            if let Some(output) = self.connected_output(connector, &crtcs)? {
-                outputs.push(output);
+        // An ID the kernel left unfilled (a second hotplug) is skipped; the
+        // next hotplug event lists again.
+        for connector in connectors.into_iter().filter(|&id| id != 0) {
+            match self.connected_output(connector, &crtcs) {
+                Ok(Some(output)) => outputs.push(output),
+                Ok(None) => {}
+                // Unplugged since it was listed.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
         }
         outputs.sort_by_key(|output| !output.internal);

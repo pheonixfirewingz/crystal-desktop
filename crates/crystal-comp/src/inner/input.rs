@@ -713,10 +713,23 @@ pub(super) fn open_switcher(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], ou
     hub.request_panel(protocol::PANEL_SWITCHER);
     hub.home_swipe = None;
     hub.wm.set_phone_drag(None);
-    let sources: Vec<CardSource<'_>> = hub
-        .wm
-        .phone_recent()
-        .into_iter()
+    let sources = card_sources(surfaces, hub.wm.phone_recent());
+    let animations = hub.wm.animations_enabled();
+    hub.switcher = Some(Switcher::open(
+        &sources,
+        output,
+        wm::phone_area(output),
+        animations,
+    ));
+    update_pointer_focus(hub, None);
+}
+
+/// The cards for `ids`, from their windows' last frames.
+fn card_sources(
+    surfaces: &[SurfaceSnapshot],
+    ids: impl IntoIterator<Item = crate::wm::WindowId>,
+) -> Vec<CardSource<'_>> {
+    ids.into_iter()
         .filter_map(|id| {
             surfaces
                 .iter()
@@ -731,15 +744,20 @@ pub(super) fn open_switcher(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], ou
                     dmabuf: card_dmabuf(s),
                 })
         })
-        .collect();
-    let animations = hub.wm.animations_enabled();
-    hub.switcher = Some(Switcher::open(
-        &sources,
-        output,
-        wm::phone_area(output),
-        animations,
-    ));
-    update_pointer_focus(hub, None);
+        .collect()
+}
+
+/// Cuts the snapshots the open switcher's row scrolled to. Returns whether
+/// any changed.
+pub(super) fn refresh_switcher_snapshots(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) -> bool {
+    let Some(switcher) = hub.switcher.as_mut() else {
+        return false;
+    };
+    if !switcher.wants_snapshots() {
+        return false;
+    }
+    let sources = card_sources(surfaces, hub.wm.phone_recent());
+    switcher.update_snapshots(&sources)
 }
 
 /// Input while the switcher is open: it takes the pointer and keyboard.
@@ -795,7 +813,9 @@ pub(super) fn route_switcher_input(
         _ => SwitcherAction::None,
     };
     match action {
-        SwitcherAction::None => {}
+        SwitcherAction::None => {
+            refresh_switcher_snapshots(hub, surfaces);
+        }
         SwitcherAction::Open(id) => {
             hub.switcher = None;
             phone_activate(hub, surfaces, id);
@@ -805,6 +825,8 @@ pub(super) fn route_switcher_input(
             if hub.switcher.as_ref().is_some_and(Switcher::finished) {
                 hub.switcher = None;
                 phone_go_home(hub);
+            } else {
+                refresh_switcher_snapshots(hub, surfaces);
             }
         }
         SwitcherAction::Home => {
@@ -916,7 +938,7 @@ pub(super) fn open_overview(
 
 /// Brings an open view in line with the windows (live thumbnails, closed
 /// windows, workspace moves).
-pub(super) fn refresh_views(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
+pub(super) fn refresh_views(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], now: Instant) {
     if hub.alt_tab.is_none() && hub.overview.is_none() {
         return;
     }
@@ -929,10 +951,10 @@ pub(super) fn refresh_views(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
         alt_tab, overview, ..
     } = hub;
     if let Some(view) = alt_tab.as_mut() {
-        view.refresh(&windows);
+        view.refresh(&windows, now);
     }
     if let Some(view) = overview.as_mut() {
-        view.refresh(&windows, active, occupancy);
+        view.refresh(&windows, active, occupancy, now);
     }
 }
 
@@ -1043,7 +1065,7 @@ pub(super) fn apply_view_action(
         ViewAction::CloseWindow(id) => queue_input(hub, id.0, RoutedInput::Close { surface: id.1 }),
         ViewAction::MoveWindow(id, workspace) => {
             desk_move(hub, surfaces, id, workspace, output, now);
-            refresh_views(hub, surfaces);
+            refresh_views(hub, surfaces, now);
         }
         ViewAction::Workspace(workspace) => {
             if hub.wm.set_workspace(workspace, output, reserved, now) {
@@ -1052,7 +1074,7 @@ pub(super) fn apply_view_action(
                 hub.view_focus = hub.wm.focused();
                 sync_wm_to_surfaces_and_configure(hub, surfaces);
             }
-            refresh_views(hub, surfaces);
+            refresh_views(hub, surfaces, now);
         }
     }
 }

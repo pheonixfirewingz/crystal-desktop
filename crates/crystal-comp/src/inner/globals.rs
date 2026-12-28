@@ -1,4 +1,5 @@
-//! Wayland global advertisement and `wp_security_context_v1` listener threads.
+//! Wayland global advertisement, and the accept loop that serves the public
+//! socket and the `wp_security_context_v1` listeners.
 
 use super::{
     ClientShared, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER,
@@ -21,52 +22,225 @@ use super::{
     peer_shutdown, protocol, serve_client_with_security,
 };
 use crate::a11y;
+use crate::sync::Locked;
 use crystal_sys::fd::{AsFd, OwnedFd};
-use crystal_sys::net::UnixListener;
-use crystal_sys::poll::PollFd;
+use crystal_sys::net::{UnixListener, UnixStream};
+use crystal_sys::poll::{MAX_FDS, PollFd, Waker};
 use crystal_wayland::{Arguments, Connection};
+use std::collections::HashMap;
+use std::fs::File;
 use std::io;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-pub(super) fn run_security_context_listener(
+/// Listening sockets open at once: the accept loop polls each with its
+/// `close_fd`, next to the public socket and two wakers, in one
+/// [`MAX_FDS`] poll set.
+pub(super) const MAX_SANDBOX_LISTENERS: usize = (MAX_FDS - 3) / 2;
+/// Listeners one connection may commit. Flatpak makes one per app instance
+/// from a short-lived connection, so this only stops one client filling the
+/// whole set.
+pub(super) const MAX_SANDBOX_LISTENERS_PER_CLIENT: usize = 4;
+
+/// Committed `wp_security_context_v1` listeners, served by the inner
+/// server's accept loop in its one poll set (no thread per listener).
+#[derive(Default)]
+pub(super) struct SandboxListeners {
+    state: Mutex<SandboxState>,
+    /// Tells the accept loop to pick up new listeners. `None` only in tests
+    /// that serve a connection without an accept loop: they cannot commit.
+    waker: Option<Waker>,
+}
+
+#[derive(Default)]
+struct SandboxState {
+    /// Committed, not yet taken by the accept loop.
+    pending: Vec<SandboxListener>,
+    /// Live listeners by the connection that committed them.
+    per_client: HashMap<u64, usize>,
+    live: usize,
+}
+
+pub(super) struct SandboxListener {
     listener: UnixListener,
     close_fd: OwnedFd,
-    sec_ctx: SecurityContext,
-    shared_state: ClientShared,
+    context: SecurityContext,
+    owner: u64,
+}
+
+impl SandboxListeners {
+    pub(super) fn new() -> io::Result<Self> {
+        Ok(Self {
+            state: Mutex::default(),
+            waker: Some(Waker::new()?),
+        })
+    }
+
+    /// Hands a committed listener to the accept loop, or refuses it when
+    /// the caps are reached.
+    pub(super) fn add(
+        &self,
+        owner: u64,
+        listener: UnixListener,
+        close_fd: OwnedFd,
+        context: SecurityContext,
+    ) -> Result<(), &'static str> {
+        let Some(waker) = &self.waker else {
+            return Err("security context listener unavailable");
+        };
+        let mut state = self.state.locked();
+        if state.live >= MAX_SANDBOX_LISTENERS {
+            return Err("too many wp_security_context_v1 listeners");
+        }
+        let count = state.per_client.entry(owner).or_default();
+        if *count >= MAX_SANDBOX_LISTENERS_PER_CLIENT {
+            return Err("too many wp_security_context_v1 listeners for this client");
+        }
+        *count += 1;
+        state.live += 1;
+        state.pending.push(SandboxListener {
+            listener,
+            close_fd,
+            context,
+            owner,
+        });
+        drop(state);
+        waker.wake();
+        Ok(())
+    }
+
+    /// Moves newly committed listeners into `active`.
+    fn take_pending(&self, active: &mut Vec<SandboxListener>) {
+        if let Some(waker) = &self.waker {
+            waker.drain();
+        }
+        active.append(&mut self.state.locked().pending);
+    }
+
+    /// A listener closed: frees its place under the caps.
+    fn retire(&self, listener: SandboxListener) {
+        let mut state = self.state.locked();
+        state.live = state.live.saturating_sub(1);
+        if let Some(count) = state.per_client.get_mut(&listener.owner) {
+            *count -= 1;
+            if *count == 0 {
+                state.per_client.remove(&listener.owner);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn live(&self) -> usize {
+        self.state.locked().live
+    }
+}
+
+/// Serves the public socket and every sandbox listener from one thread,
+/// blocked in one poll set until a connection, a new listener, a closed
+/// `close_fd`, or `stop`.
+pub(super) fn run_accept_loop(
+    listener: UnixListener,
+    stop: &AtomicBool,
+    stop_waker: &Waker,
+    shared: ClientShared,
+    protocol_errors: Arc<AtomicU64>,
 ) {
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let client_id = NEXT_SANDBOX_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-                let shared = shared_state.clone();
-                let ctx = sec_ctx.clone();
-                let _ = std::thread::Builder::new()
-                    .name(format!("sec-client-{client_id}"))
-                    .spawn(move || {
-                        if let Err(error) =
-                            serve_client_with_security(stream, client_id, false, shared, Some(ctx))
-                            && !peer_shutdown(&error)
-                        {
-                            eprintln!(
-                                "crystal-inner: sandboxed client {client_id} protocol failure: {error}"
-                            );
+    let mut next_client = 1u64;
+    // Held back so that running out of descriptors (`EMFILE`) cannot stop
+    // accepting for good: freeing it lets the pending connection be taken
+    // and refused.
+    let mut spare = File::open("/dev/null").ok();
+    let sandbox = Arc::clone(&shared.sandbox);
+    let mut active: Vec<SandboxListener> = Vec::new();
+    let spawn = |stream: UnixStream, client_id: u64, context: Option<SecurityContext>| {
+        let shared = shared.clone();
+        let errors = Arc::clone(&protocol_errors);
+        let sandboxed = context.is_some();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            if let Err(error) =
+                serve_client_with_security(stream, client_id, false, shared, context)
+                && !peer_shutdown(&error)
+            {
+                errors.fetch_add(1, Ordering::Relaxed);
+                let kind = if sandboxed {
+                    "sandboxed client"
+                } else {
+                    "client"
+                };
+                eprintln!("crystal-inner: {kind} {client_id} protocol failure: {error}");
+            }
+        });
+        if let Err(error) = spawned {
+            eprintln!("crystal-inner: cannot serve client {client_id}: {error}");
+        }
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let mut ready = [false; MAX_FDS];
+        {
+            let mut fds = Vec::with_capacity(3 + 2 * active.len());
+            fds.push(PollFd::readable(listener.as_fd()));
+            fds.push(PollFd::readable(stop_waker.as_fd()));
+            if let Some(waker) = &sandbox.waker {
+                fds.push(PollFd::readable(waker.as_fd()));
+            }
+            for entry in &active {
+                fds.push(PollFd::readable(entry.listener.as_fd()));
+                fds.push(PollFd::readable(entry.close_fd.as_fd()));
+            }
+            if crystal_sys::poll::wait(&mut fds, None).is_err() {
+                break;
+            }
+            for (slot, fd) in ready.iter_mut().zip(&fds) {
+                *slot = fd.is_ready();
+            }
+        }
+        if ready[0] {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        spawn(stream, next_client, None);
+                        next_client += 1;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) if spare.take().is_some() => {
+                        let retried = listener.accept();
+                        spare = File::open("/dev/null").ok();
+                        match retried {
+                            Ok(_) => {
+                                eprintln!("crystal-inner: out of descriptors, refused a client")
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => return,
                         }
-                    });
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let mut fds = [
-                    PollFd::readable(listener.as_fd()),
-                    PollFd::readable(close_fd.as_fd()),
-                ];
-                if crystal_sys::poll::wait(&mut fds, None).is_err() {
-                    break;
-                }
-                if fds[1].is_ready() {
-                    // close_fd signalled/closed: tear down the sandbox listener.
-                    break;
+                    }
+                    Err(_) => return,
                 }
             }
-            Err(_) => break,
+        }
+        let base = 2 + usize::from(sandbox.waker.is_some());
+        // Back to front, so removing an entry keeps the earlier indexes.
+        for index in (0..active.len()).rev() {
+            let (accept_ready, closed) = (ready[base + 2 * index], ready[base + 2 * index + 1]);
+            let mut keep = !closed;
+            while keep && accept_ready {
+                match active[index].listener.accept() {
+                    Ok((stream, _)) => {
+                        let client_id = NEXT_SANDBOX_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+                        spawn(stream, client_id, Some(active[index].context.clone()));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    // A broken listener (or no descriptors) is dropped
+                    // rather than polled hot.
+                    Err(_) => keep = false,
+                }
+            }
+            if !keep {
+                sandbox.retire(active.swap_remove(index));
+            }
+        }
+        if base == 3 && ready[2] {
+            sandbox.take_pending(&mut active);
         }
     }
 }

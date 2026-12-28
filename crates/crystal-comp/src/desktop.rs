@@ -612,6 +612,8 @@ pub struct DesktopState {
     snap_preview: Option<Rect>,
     snap_popup: Option<crate::wm::SnapLayoutPopup>,
     osd_pill: Option<(OsdKind, String)>,
+    /// The pill text's measured width in physical pixels.
+    osd_text_width: u32,
     /// Dims everything below the shell's popovers (notification centre).
     scrim: bool,
     power_saver: bool,
@@ -767,6 +769,7 @@ impl DesktopState {
             transition_veil: 0,
             bell_flash: false,
             osd_pill: None,
+            osd_text_width: 0,
             scrim: false,
             power_saver: false,
             video_rate: VideoRate::default(),
@@ -831,6 +834,7 @@ impl DesktopState {
             self.blur_cache.clear();
             self.glass_cache_dirty = true;
             self.ensure_glass_cache_and_theme();
+            self.measure_osd_text();
             self.invalidate_full();
         }
     }
@@ -841,6 +845,7 @@ impl DesktopState {
             self.blur_cache.clear();
             self.glass_cache_dirty = true;
             self.ensure_glass_cache_and_theme();
+            self.measure_osd_text();
             self.invalidate_full();
         }
     }
@@ -868,6 +873,7 @@ impl DesktopState {
             self.blur_cache.clear();
             self.glass_cache_dirty = true;
             self.ensure_glass_cache_and_theme();
+            self.measure_osd_text();
             self.invalidate_full();
         }
     }
@@ -912,8 +918,8 @@ impl DesktopState {
             self.recompute_theme();
         }
     }
-    pub fn surface_theme_wires(&self) -> HashMap<(u64, u32), ThemeWire> {
-        self.surface_wires.clone()
+    pub fn surface_theme_wires(&self) -> &HashMap<(u64, u32), ThemeWire> {
+        &self.surface_wires
     }
     pub fn wallpaper_luma(&self) -> Option<(u32, u32, Arc<[u8]>)> {
         self.wallpaper_luma.clone()
@@ -1356,20 +1362,33 @@ impl DesktopState {
     }
     pub fn set_osd_pill(&mut self, pill: Option<(OsdKind, String)>) {
         if self.osd_pill != pill {
-            if let Some((_, ref old_text)) = self.osd_pill {
+            if self.osd_pill.is_some() {
                 self.pending_damage
-                    .push(osd_pill_damage(self.osd_pill_rect(old_text)));
-            }
-            if let Some((_, ref new_text)) = pill {
-                self.pending_damage
-                    .push(osd_pill_damage(self.osd_pill_rect(new_text)));
+                    .push(osd_pill_damage(self.osd_pill_rect()));
             }
             self.osd_pill = pill;
+            self.measure_osd_text();
+            if self.osd_pill.is_some() {
+                self.pending_damage
+                    .push(osd_pill_damage(self.osd_pill_rect()));
+            }
         }
     }
-    fn osd_pill_rect(&self, text: &str) -> Rect {
-        let text_w = (text.chars().count() as u32).saturating_mul(8).max(40);
-        let width = self.scale_u32(20 + 20 + 10 + text_w + 20);
+    /// Measures the pill text with the font it is drawn in, so wide text
+    /// stays inside the pill.
+    fn measure_osd_text(&mut self) {
+        let size = self.scale_u32(14).max(1) as u16;
+        let guess = self.osd_pill.as_ref().map_or(0, |(_, text)| {
+            self.scale_u32((text.chars().count() as u32).saturating_mul(8))
+        });
+        self.osd_text_width = match (&self.osd_pill, self.font.as_mut()) {
+            (Some((_, text)), Some(font)) => font.measure(text, size).max(0) as u32,
+            _ => guess,
+        };
+    }
+    fn osd_pill_rect(&self) -> Rect {
+        let text_w = self.osd_text_width.max(self.scale_u32(40));
+        let width = self.scale_u32(20 + 20 + 10 + 20) + text_w;
         let height = self.scale_u32(48);
         let x = (self.output_size.0 as i32 - width as i32) / 2;
         let y = (self.output_size.1 as i32 * 2 / 5) - (height as i32 / 2);
@@ -1473,7 +1492,7 @@ impl DesktopState {
         let switcher_labels = self.switcher_labels();
         let lock_labels = self.lock_screen_labels();
         let osd_label = self.osd_pill.as_ref().map(|(_, text)| {
-            let pill = self.osd_pill_rect(text);
+            let pill = self.osd_pill_rect();
             (
                 pill.x + self.scale_i32(50),
                 pill.y + self.scale_i32(17),
@@ -1936,7 +1955,14 @@ impl DesktopState {
                 if layer.opaque_content() && full_buffer {
                     offer(Some(band(bounds, radius)));
                 }
-                if blur && !has_non_wallpaper_underneath(&self.layers, index, bounds) {
+                if blur
+                    && !has_non_wallpaper_underneath(
+                        &self.layers,
+                        index,
+                        bounds,
+                        self.output_scale_120,
+                    )
+                {
                     let mut solid = Vec::new();
                     for region in layer.glass_regions.iter() {
                         let global = Rect {
@@ -2004,7 +2030,14 @@ impl DesktopState {
                         self.output_scale_120,
                     )
                     .titlebar;
-                    if !cache_valid || has_non_wallpaper_underneath(&self.layers, idx, titlebar) {
+                    if !cache_valid
+                        || has_non_wallpaper_underneath(
+                            &self.layers,
+                            idx,
+                            titlebar,
+                            self.output_scale_120,
+                        )
+                    {
                         regions.push(titlebar);
                     }
                 }
@@ -2013,7 +2046,13 @@ impl DesktopState {
                 LayerKind::Panel | LayerKind::Overlay | LayerKind::Notification
             ) && layer.argb
                 && layer.glass_regions.is_empty()
-                && (!cache_valid || has_non_wallpaper_underneath(&self.layers, idx, bounds))
+                && (!cache_valid
+                    || has_non_wallpaper_underneath(
+                        &self.layers,
+                        idx,
+                        bounds,
+                        self.output_scale_120,
+                    ))
             {
                 regions.push(bounds);
             }
@@ -2025,15 +2064,28 @@ impl DesktopState {
                     height: region.rect.height,
                 };
                 if let Some(clipped) = global.intersect(bounds)
-                    && (!cache_valid || has_non_wallpaper_underneath(&self.layers, idx, clipped))
+                    && (!cache_valid
+                        || has_non_wallpaper_underneath(
+                            &self.layers,
+                            idx,
+                            clipped,
+                            self.output_scale_120,
+                        ))
                 {
                     regions.push(clipped);
                 }
             }
         }
-        if let Some((_, ref text)) = self.osd_pill {
-            let pill = self.osd_pill_rect(text);
-            if !cache_valid || has_non_wallpaper_underneath(&self.layers, self.layers.len(), pill) {
+        if self.osd_pill.is_some() {
+            let pill = self.osd_pill_rect();
+            if !cache_valid
+                || has_non_wallpaper_underneath(
+                    &self.layers,
+                    self.layers.len(),
+                    pill,
+                    self.output_scale_120,
+                )
+            {
                 regions.push(pill);
             }
         }
@@ -2119,10 +2171,14 @@ impl DesktopState {
                     width: available as u32,
                     height: decoration.titlebar.height,
                 };
-                let visible: Vec<Rect> = uncovered(&self.layers[idx + 1..], decoration.titlebar)
-                    .into_iter()
-                    .filter_map(|piece| piece.intersect(column))
-                    .collect();
+                let visible: Vec<Rect> = uncovered(
+                    &self.layers[idx + 1..],
+                    decoration.titlebar,
+                    self.output_scale_120,
+                )
+                .into_iter()
+                .filter_map(|piece| piece.intersect(column))
+                .collect();
                 if visible.is_empty() {
                     return None;
                 }
@@ -2271,8 +2327,12 @@ impl DesktopState {
                     );
                 }
                 if metadata.has_chrome() {
-                    let titlebar_under =
-                        has_non_wallpaper_underneath(&self.layers, idx, decoration.titlebar);
+                    let titlebar_under = has_non_wallpaper_underneath(
+                        &self.layers,
+                        idx,
+                        decoration.titlebar,
+                        self.output_scale_120,
+                    );
                     draw_window_chrome(
                         painter,
                         cover,
@@ -2331,8 +2391,12 @@ impl DesktopState {
                                 },
                             );
                             let mask = Mask::Corners(radii);
-                            if !has_non_wallpaper_underneath(&self.layers, idx, target)
-                                && self.glass_cache.is_valid()
+                            if !has_non_wallpaper_underneath(
+                                &self.layers,
+                                idx,
+                                target,
+                                self.output_scale_120,
+                            ) && self.glass_cache.is_valid()
                             {
                                 if cached.iter().any(|outer| contains(*outer, target)) {
                                     continue;
@@ -2424,8 +2488,12 @@ impl DesktopState {
                         };
                         if let Some(target) = global.intersect(rect) {
                             let mask = Mask::Corners(CornerRadii::uniform(region.radius as f32));
-                            if !has_non_wallpaper_underneath(&self.layers, idx, target)
-                                && self.glass_cache.is_valid()
+                            if !has_non_wallpaper_underneath(
+                                &self.layers,
+                                idx,
+                                target,
+                                self.output_scale_120,
+                            ) && self.glass_cache.is_valid()
                             {
                                 painter.glass_from_cache(target, mask, &mut self.glass_cache);
                             } else {
@@ -2444,7 +2512,7 @@ impl DesktopState {
                 ) && layer.argb
                 {
                     let mask = Mask::Surface(layer);
-                    if !has_non_wallpaper_underneath(&self.layers, idx, rect)
+                    if !has_non_wallpaper_underneath(&self.layers, idx, rect, self.output_scale_120)
                         && self.glass_cache.is_valid()
                     {
                         painter.glass_from_cache(rect, mask, &mut self.glass_cache);
@@ -2516,14 +2584,18 @@ impl DesktopState {
                 painter.rounded_border(zone_rect, 4, 1, border);
             }
         }
-        if let Some((kind, ref text)) = self.osd_pill {
-            let pill = self.osd_pill_rect(text);
+        if let Some((kind, _)) = self.osd_pill {
+            let pill = self.osd_pill_rect();
             if osd_pill_damage(pill).intersect(clip).is_some() {
                 let radii = CornerRadii::uniform(Theme::POPOVER_RADIUS as f32);
                 if blur {
                     let mask = Mask::Corners(radii);
-                    if !has_non_wallpaper_underneath(&self.layers, self.layers.len(), pill)
-                        && self.glass_cache.is_valid()
+                    if !has_non_wallpaper_underneath(
+                        &self.layers,
+                        self.layers.len(),
+                        pill,
+                        self.output_scale_120,
+                    ) && self.glass_cache.is_valid()
                     {
                         painter.glass_from_cache(pill, mask, &mut self.glass_cache);
                     } else {
@@ -3239,16 +3311,23 @@ fn osd_pill_damage(pill: Rect) -> Rect {
 /// popup lies underneath. The wallpaper and the desktop-icon layer (icons
 /// and labels drawn straight on the wallpaper) use the cached wallpaper
 /// blur: per the spec, live blur is only for windows underneath.
-fn has_non_wallpaper_underneath(layers: &[SurfaceLayer], layer_idx: usize, region: Rect) -> bool {
+fn has_non_wallpaper_underneath(
+    layers: &[SurfaceLayer],
+    layer_idx: usize,
+    region: Rect,
+    scale_120: u32,
+) -> bool {
     layers[..layer_idx].iter().any(|under| {
         !matches!(under.kind, LayerKind::Wallpaper | LayerKind::Desktop)
-            && layer_damage(under).intersect(region).is_some()
+            && layer_damage_scaled(under, scale_120)
+                .intersect(region)
+                .is_some()
     })
 }
 
 /// The parts of `region` that none of `above` covers. A window with
 /// server chrome covers its whole frame; any other layer its buffer.
-fn uncovered(above: &[SurfaceLayer], region: Rect) -> Vec<Rect> {
+fn uncovered(above: &[SurfaceLayer], region: Rect, scale_120: u32) -> Vec<Rect> {
     let mut visible = vec![region];
     for layer in above {
         if matches!(layer.kind, LayerKind::Wallpaper | LayerKind::Desktop) {
@@ -3256,13 +3335,14 @@ fn uncovered(above: &[SurfaceLayer], region: Rect) -> Vec<Rect> {
         }
         let cover = match &layer.decoration {
             Some(metadata) if layer.kind == LayerKind::Application && metadata.has_chrome() => {
-                DecorationLayout::for_window(
+                DecorationLayout::for_window_scaled(
                     layer_rect(layer),
                     WindowState {
                         maximized: metadata.maximized,
                         tiled: metadata.tiled,
                         ..WindowState::FLOATING
                     },
+                    scale_120,
                 )
                 .frame
             }
@@ -4313,7 +4393,9 @@ impl HeadlessBackend {
 
 pub fn write_ppm(path: &Path, pixels: &[u32], width: u32, height: u32) -> io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
+    // Buffered: one write per pixel was about a million system calls a
+    // capture.
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
     write!(file, "P6\n{width} {height}\n255\n")?;
     for pixel in pixels {
         file.write_all(&[
@@ -4322,7 +4404,7 @@ pub fn write_ppm(path: &Path, pixels: &[u32], width: u32, height: u32) -> io::Re
             (pixel & 255) as u8,
         ])?;
     }
-    Ok(())
+    file.flush()
 }
 impl Backend for HeadlessBackend {
     fn size(&self) -> (u32, u32) {
@@ -6139,18 +6221,18 @@ mod tests {
             width: 200,
             height: 30,
         };
-        assert_eq!(uncovered(&[], titlebar), vec![titlebar]);
+        assert_eq!(uncovered(&[], titlebar, 120), vec![titlebar]);
         assert!(
-            uncovered(&[window(-10, -10)], titlebar)
+            uncovered(&[window(-10, -10)], titlebar, 120)
                 .iter()
                 .all(|piece| piece.x >= 90)
         );
         let mut wallpaper = window(0, 0);
         wallpaper.kind = LayerKind::Wallpaper;
-        assert_eq!(uncovered(&[wallpaper], titlebar), vec![titlebar]);
+        assert_eq!(uncovered(&[wallpaper], titlebar, 120), vec![titlebar]);
         let mut wide = window(-10, -10);
         wide.width = 300;
-        assert!(uncovered(&[wide], titlebar).is_empty());
+        assert!(uncovered(&[wide], titlebar, 120).is_empty());
     }
 
     #[test]

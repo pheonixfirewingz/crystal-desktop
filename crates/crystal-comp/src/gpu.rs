@@ -631,21 +631,44 @@ impl GpuPainter {
             height: self.size.1,
         };
         // Targets hold what the screen shows, so their history does too.
-        let mut shown = damage.clone();
+        // The oldest entry's vector is reused (no allocation per frame).
+        let mut shown = if self.history.len() >= self.targets.len() {
+            self.history.pop_back().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        shown.clear();
         if self.post.is_some() {
-            shown = self.view.output_damage(&damage, self.size);
+            shown.extend(self.view.output_damage(&damage, self.size));
             shown.append(&mut self.view_damage);
+        } else {
+            shown.extend_from_slice(&damage);
         }
         self.view_damage.clear();
+        // What this target must redraw: `shown` and what older frames
+        // changed since it was last current.
+        let mut post_damage = None;
+        let mut composed = match self.post.as_mut() {
+            Some(post) => {
+                let mut composed = std::mem::take(&mut post.encode);
+                composed.clear();
+                composed.extend_from_slice(&shown);
+                post_damage = Some(damage);
+                composed
+            }
+            // Without a post pass `shown` is `damage`.
+            None => damage,
+        };
         let target = &mut self.targets[self.current];
-        let mut composed = shown.clone();
         if target.fresh {
-            composed = vec![full];
+            composed.clear();
+            composed.push(full);
             target.fresh = false;
         } else {
             let age = self.targets.len() - 1;
             if self.history.len() < age {
-                composed = vec![full];
+                composed.clear();
+                composed.push(full);
             } else {
                 for older in self.history.iter().take(age) {
                     composed.extend_from_slice(older);
@@ -660,10 +683,11 @@ impl GpuPainter {
         if let Some(post) = self.post.as_mut() {
             post.encode = composed;
             composed = if std::mem::take(&mut post.compose.fresh) {
-                post.encode = vec![full];
+                post.encode.clear();
+                post.encode.push(full);
                 vec![full]
             } else {
-                damage
+                post_damage.unwrap_or_default()
             };
         }
         // Acquire foreign client dma-bufs that intersect this frame's damage
@@ -1510,12 +1534,30 @@ impl GpuPainter {
     ) {
         match mask_surface {
             Some(key) => {
-                let Some(surface) = self.surfaces.remove(&key) else {
+                if let Some(surface) = self.surfaces.remove(&key) {
+                    let content = mix(content, surface.content);
+                    self.draw(Pipe::Glass, &[blurred, &surface.image], push, content);
+                    self.surfaces.insert(key, surface);
+                    return;
+                }
+                // A dma-buf surface is not in `surfaces`: its mask is the
+                // import its last frame waited for.
+                let Some(&ClientFrame {
+                    buffer,
+                    content: mask_content,
+                    ..
+                }) = self.client_frames.get(&key)
+                else {
                     return;
                 };
-                let content = mix(content, surface.content);
-                self.draw(Pipe::Glass, &[blurred, &surface.image], push, content);
-                self.surfaces.insert(key, surface);
+                let Some(import) = self.imports.remove(&buffer) else {
+                    return;
+                };
+                if let Some(image) = &import.image {
+                    let content = mix(content, mask_content);
+                    self.draw(Pipe::Glass, &[blurred, image], push, content);
+                }
+                self.imports.insert(buffer, import);
             }
             None => self.draw(Pipe::Glass, &[blurred], push, content),
         }
@@ -1670,6 +1712,24 @@ impl GpuPainter {
             self.blur[index].last_used = serial;
             return Ok(index);
         }
+        let (width, height) = (
+            region.width.div_ceil(factor),
+            region.height.div_ceil(factor),
+        );
+        // Glass that moved keeps its size: re-blur into the same images
+        // rather than create a pair every frame of a drag. Not a pair this
+        // frame already drew from.
+        if let Some(index) = self.blur.iter().position(|pair| {
+            pair.factor == factor
+                && pair.last_used != serial
+                && (pair.image.width(), pair.image.height()) == (width, height)
+        }) {
+            let pair = &mut self.blur[index];
+            pair.region = region;
+            pair.backdrop = None;
+            pair.last_used = serial;
+            return Ok(index);
+        }
         // Bounded: a handful of live-glass regions per screen.
         if self.blur.len() >= 8
             && let Some(oldest) =
@@ -1677,10 +1737,6 @@ impl GpuPainter {
         {
             self.blur.remove(oldest);
         }
-        let (width, height) = (
-            region.width.div_ceil(factor),
-            region.height.div_ceil(factor),
-        );
         self.blur.push(BlurPair {
             region,
             factor,
@@ -2645,7 +2701,7 @@ mod tests {
     /// Typing into a window over another one leaves the backdrop of its
     /// live glass as it was: the blur is reused, and the frame is the same
     /// as one blurred from scratch. Moving the window changes the backdrop
-    /// and blurs again.
+    /// and blurs again, reusing its images.
     #[test]
     fn live_glass_reuses_an_unchanged_backdrop() {
         let device = match Device::open(None, false) {
@@ -2699,11 +2755,22 @@ mod tests {
             cold.gpu.read_target(0).unwrap(),
             "a reused blur differs from a fresh one"
         );
-        // Moving the window moves what lies under its glass.
+        // Moving the window moves what lies under its glass: it blurs
+        // again, into the pair it had (same size), and draws as a fresh
+        // blur does.
         layers[3].x += 8;
-        warm_desktop.set_layers(layers);
+        warm_desktop.set_layers(layers.clone());
         warm_desktop.render(&mut warm).unwrap();
         assert_ne!(backdrops(&warm), before);
+        assert_eq!(warm.gpu.blur.len(), before.len(), "moving made a new pair");
+        let (mut cold, mut cold_desktop) = open();
+        cold_desktop.set_layers(layers);
+        cold_desktop.render(&mut cold).unwrap();
+        assert_eq!(
+            warm.gpu.read_target(0).unwrap(),
+            cold.gpu.read_target(0).unwrap(),
+            "a moved blur differs from a fresh one"
+        );
     }
 
     /// Fills are clears, which ignore the scissor: they must still keep to

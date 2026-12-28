@@ -33,6 +33,7 @@ fn connect(server: &InnerServer, client_id: u64) -> (Connection, Served) {
         theme: Arc::clone(&server.theme),
         gpu: server.gpu.clone(),
         a11y: Arc::clone(&server.a11y),
+        sandbox: Arc::clone(&server.sandbox),
     };
     let (stream, client) = UnixStream::pair().unwrap();
     let trusted = client_id == SHELL_CLIENT;
@@ -2289,12 +2290,80 @@ fn per_surface_objects_die_with_their_surface() {
     client
         .send(70, 2, Arguments::new().int(10).int(10))
         .unwrap();
-    client.send(1, 0, Arguments::new().new_id(93)).unwrap();
+    // The server may already have closed the connection over it.
+    let _ = client.send(1, 0, Arguments::new().new_id(93));
     while let Ok(event) = client.receive() {
         assert_ne!(event.sender_id, 93, "the inert viewport was used");
     }
     let error = thread.join().unwrap().unwrap_err();
     assert!(error.to_string().contains("no_surface"), "{error}");
+}
+
+#[test]
+fn security_context_listeners_are_served_by_the_accept_loop_and_capped() {
+    let dir = std::env::temp_dir().join(format!("crystal-sec-ctx-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = InnerServer::start(&dir).unwrap();
+    let mut client = Connection::connect(&dir.join(server.display_name())).unwrap();
+    let names = globals(&mut client);
+    const MANAGER: u32 = 10;
+    bind(
+        &mut client,
+        &names,
+        "wp_security_context_manager_v1",
+        1,
+        MANAGER,
+    );
+    let path = dir.join("sandbox");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let (close_read, close_write) = nonblocking_read_pipe().unwrap();
+    let commit = |client: &mut Connection, context: u32| {
+        // The descriptors queue in order: listen_fd rides on a sync.
+        client
+            .send_fd(
+                1,
+                0,
+                Arguments::new().new_id(context + 100),
+                listener.as_fd(),
+            )
+            .unwrap();
+        client
+            .send_fd(
+                MANAGER,
+                1,
+                Arguments::new().new_id(context),
+                close_read.as_fd(),
+            )
+            .unwrap();
+        client
+            .send(context, 2, Arguments::new().string("org.example.App"))
+            .unwrap();
+        client.send(context, 4, Arguments::new()).unwrap();
+    };
+    for context in 0..globals::MAX_SANDBOX_LISTENERS_PER_CLIENT as u32 {
+        commit(&mut client, 20 + context);
+    }
+    sync(&mut client, 60);
+    wait_until(|| server.sandbox.live() == globals::MAX_SANDBOX_LISTENERS_PER_CLIENT);
+
+    // A connection through the listener is served, sandboxed.
+    let mut sandboxed = Connection::connect(&path).unwrap();
+    let offered = globals(&mut sandboxed);
+    assert!(offered.contains_key("wl_compositor"));
+    assert!(!offered.contains_key("wp_security_context_manager_v1"));
+
+    // One more than the cap is refused.
+    commit(&mut client, 40);
+    client.send(1, 0, Arguments::new().new_id(61)).unwrap();
+    let answered = std::iter::from_fn(|| client.receive().ok()).any(|event| event.sender_id == 61);
+    assert!(!answered, "the fifth context disconnects the client");
+
+    // Closing close_fd retires every listener.
+    drop(close_write);
+    wait_until(|| server.sandbox.live() == 0);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The `wl_display.error` the server sent before closing: object, code,

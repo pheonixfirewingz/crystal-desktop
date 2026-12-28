@@ -23,8 +23,13 @@ pub const SIDE_SWIPE: f64 = 60.0;
 pub const CARD_CLOSE_SWIPE: f64 = 80.0;
 /// Travel under which a press and release count as a tap.
 pub const TAP_SLOP: f64 = 6.0;
-/// The most cards the switcher builds snapshots for.
-pub const MAX_CARDS: usize = 12;
+/// The most cards the switcher lists. The row scrolls, so each is
+/// reachable.
+pub const MAX_CARDS: usize = 64;
+/// Cards this far from the selected one hold a snapshot; the rest show
+/// their glyph until the row scrolls to them. Bounds the switcher's memory
+/// to five scaled frames however many apps are open.
+const SNAPSHOT_SPAN: usize = 2;
 /// Height of the glyph-and-name label above each card, and its gap.
 pub const LABEL_HEIGHT: i32 = 16;
 pub const LABEL_GAP: i32 = 8;
@@ -104,6 +109,8 @@ struct Card {
     name: String,
     pixels: Arc<[u32]>,
     dmabuf: Option<CardDmabuf>,
+    /// `pixels` holds the snapshot (it may be empty for a dma-buf).
+    cut: bool,
 }
 
 /// A card as drawn this frame.
@@ -244,6 +251,8 @@ pub struct Switcher {
     cards: Vec<Card>,
     selected: usize,
     card_size: (u32, u32),
+    /// What the snapshots are cut from (`wm::phone_area`).
+    area: Rect,
     output: (u32, u32),
     press: Option<Press>,
     closing: Option<Closing>,
@@ -282,25 +291,66 @@ impl Switcher {
                 id: app.id,
                 app_id: app.app_id.to_owned(),
                 name: app_name(app.app_id, app.title),
-                pixels: if app.dmabuf.is_some() {
-                    Arc::from(Vec::new())
-                } else {
-                    snapshot(app, area, (card_width, card_height)).into()
-                },
+                pixels: Arc::from(Vec::new()),
                 dmabuf: app.dmabuf.clone(),
+                cut: false,
             })
             .collect::<Vec<_>>();
-        Self {
+        let mut this = Self {
             started_empty: cards.is_empty(),
             cards,
             selected: 0,
             card_size: (card_width, card_height),
+            area,
             output,
             press: None,
             closing: None,
             keyboard: false,
             animations,
+        };
+        this.update_snapshots(apps);
+        this
+    }
+
+    /// Whether a card near the selection lacks its snapshot, or one
+    /// scrolled away still holds one.
+    pub fn wants_snapshots(&self) -> bool {
+        self.cards
+            .iter()
+            .enumerate()
+            .any(|(index, card)| self.near(index) != card.cut)
+    }
+
+    fn near(&self, index: usize) -> bool {
+        index.abs_diff(self.selected) <= SNAPSHOT_SPAN
+    }
+
+    /// Cuts snapshots for the cards near the selection from `apps` and
+    /// drops those of cards scrolled away. Returns whether any changed.
+    pub fn update_snapshots(&mut self, apps: &[CardSource<'_>]) -> bool {
+        let mut changed = false;
+        for index in 0..self.cards.len() {
+            let near = self.near(index);
+            let card = &mut self.cards[index];
+            if near == card.cut {
+                continue;
+            }
+            if !near {
+                card.pixels = Arc::from(Vec::new());
+                card.cut = false;
+                changed = true;
+                continue;
+            }
+            let Some(app) = apps.iter().find(|app| app.id == card.id) else {
+                continue;
+            };
+            if app.dmabuf.is_none() {
+                card.pixels = snapshot(app, self.area, self.card_size).into();
+            }
+            card.cut = true;
+            changed = true;
         }
+        changed
     }
 
     #[cfg(test)]
@@ -707,6 +757,37 @@ mod tests {
         assert_eq!(switcher.wake_at(now), None);
         assert_eq!(switcher.key(28, now), SwitcherAction::Open((3, 1)));
         assert_eq!(switcher.key(1, now), SwitcherAction::Return);
+    }
+
+    /// Every app gets a card, but only those near the selection hold a
+    /// snapshot; scrolling cuts the next ones and drops the far ones.
+    #[test]
+    fn many_apps_are_all_reachable_with_bounded_snapshots() {
+        let pixels = vec![0x00ff_0000; 390 * 784];
+        let apps = sources(&pixels, 20);
+        let mut switcher = Switcher::open(&apps, OUTPUT, AREA, false);
+        assert_eq!(switcher.card_count(), 20);
+        let held = |switcher: &Switcher| {
+            switcher
+                .cards
+                .iter()
+                .filter(|card| !card.pixels.is_empty())
+                .count()
+        };
+        assert_eq!(held(&switcher), SNAPSHOT_SPAN + 1);
+        let now = Instant::now();
+        for _ in 0..19 {
+            switcher.key(106, now);
+            if switcher.wants_snapshots() {
+                switcher.update_snapshots(&apps);
+            }
+            assert!(held(&switcher) <= 2 * SNAPSHOT_SPAN + 1);
+        }
+        assert_eq!(switcher.selected(), Some((20, 1)));
+        assert!(!switcher.cards[19].pixels.is_empty());
+        assert!(switcher.cards[0].pixels.is_empty());
+        let scene = switcher.scene(now);
+        assert!(scene.cards.iter().all(|card| !card.pixels.is_empty()));
     }
 
     #[test]

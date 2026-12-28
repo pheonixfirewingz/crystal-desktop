@@ -10,9 +10,9 @@ use super::{
     SurfaceKind, SurfaceRole, SurfaceSnapshot, WindowIcon, color_management, content_rect,
     dispatch_a11y_consumer, dispatch_a11y_provider, ensure_descriptor_room, ensure_new_id, error,
     follow_anchors, frame_of, input_method, popup_focus, presentation_hints, protocol,
-    protocol_error, protocol_error_code, queue_input, read_new_id, retire_dmabuf,
-    run_security_context_listener, send_xdg_output, set_keyboard_focus,
-    sync_wm_to_surfaces_and_configure, unpack_size, with_a11y, xdg_role_surface,
+    protocol_error, protocol_error_code, queue_input, read_new_id, retire_dmabuf, send_xdg_output,
+    set_keyboard_focus, sync_wm_to_surfaces_and_configure, unpack_size, with_a11y,
+    xdg_role_surface,
 };
 use crate::desktop::ClientBuffer;
 use crate::sync::Locked;
@@ -1341,14 +1341,12 @@ fn dispatch_extension(
                 .map_err(|e| protocol_error(&format!("invalid listen_fd: {e}")))?;
             let shared_state = context
                 .shared_state
-                .clone()
+                .as_ref()
                 .ok_or_else(|| protocol_error("security context listener unavailable"))?;
-            std::thread::Builder::new()
-                .name("crystal-sec-ctx".into())
-                .spawn(move || {
-                    run_security_context_listener(listener, close_fd, sec_ctx, shared_state);
-                })
-                .map_err(|e| protocol_error(&format!("cannot spawn security listener: {e}")))?;
+            shared_state
+                .sandbox
+                .add(context.client_id, listener, close_fd, sec_ctx)
+                .map_err(protocol_error)?;
         }
 
         // zwp_idle_inhibit_manager_v1 & zwp_idle_inhibitor_v1
@@ -1570,14 +1568,13 @@ fn dispatch_extension(
             if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
                 return Err(protocol_error("syncobj surface target is not a surface"));
             }
-            if objects.values().any(
-                |obj| matches!(obj, Object::SyncobjSurface { surface: s, .. } if *s == surface),
-            ) {
+            if context.surface_index.syncobjs.contains_key(&surface) {
                 return Err(protocol_error_code(
                     error::SYNCOBJ_SURFACE_EXISTS,
                     "surface already has a syncobj surface",
                 ));
             }
+            context.surface_index.syncobjs.insert(surface, new_id);
             objects.insert(
                 new_id,
                 Object::SyncobjSurface {
@@ -1612,9 +1609,10 @@ fn dispatch_extension(
             objects.insert(new_id, Object::SyncobjTimeline(Arc::new(timeline)));
             connection.register_interface(new_id, "wp_linux_drm_syncobj_timeline_v1");
         }
-        (Some(Object::SyncobjSurface { .. }), 0) => {
+        (Some(&Object::SyncobjSurface { surface, .. }), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
+            context.surface_index.remove(surface, id);
         }
         (Some(Object::SyncobjSurface { surface, .. }), 1 | 2) => {
             if *surface == super::surface::NO_SURFACE {

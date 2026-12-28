@@ -218,17 +218,13 @@ pub(super) fn take_pending(
         state.surface_damage = surface_damage.take();
         state.frame_callbacks = std::mem::take(frame_callbacks);
     }
-    for object in objects.values_mut() {
-        if let Object::SyncobjSurface {
-            surface: target,
-            acquire,
-            release,
-        } = object
-            && *target == surface
-        {
-            state.acquire = acquire.take();
-            state.release = release.take();
-        }
+    if let Some(&syncobj) = context.surface_index.syncobjs.get(&surface)
+        && let Some(Object::SyncobjSurface {
+            acquire, release, ..
+        }) = objects.get_mut(&syncobj)
+    {
+        state.acquire = acquire.take();
+        state.release = release.take();
     }
     state.color = context.pending_surface_colors.remove(&surface);
     state.alpha = context.pending_alpha.remove(&surface);
@@ -265,17 +261,13 @@ pub(super) fn put_pending(
         *surface_damage = state.surface_damage;
         *frame_callbacks = state.frame_callbacks;
     }
-    for object in objects.values_mut() {
-        if let Object::SyncobjSurface {
-            surface: target,
-            acquire,
-            release,
-        } = object
-            && *target == surface
-        {
-            *acquire = state.acquire.clone();
-            *release = state.release.clone();
-        }
+    if let Some(&syncobj) = context.surface_index.syncobjs.get(&surface)
+        && let Some(Object::SyncobjSurface {
+            acquire, release, ..
+        }) = objects.get_mut(&syncobj)
+    {
+        *acquire = state.acquire.clone();
+        *release = state.release.clone();
     }
     if let Some(color) = state.color {
         context.pending_surface_colors.insert(surface, color);

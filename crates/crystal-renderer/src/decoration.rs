@@ -2,7 +2,7 @@
 
 use crate::{Rect, Theme};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DecorationControl {
     Minimize,
     Maximize,
