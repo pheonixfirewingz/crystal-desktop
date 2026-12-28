@@ -1457,16 +1457,17 @@ impl Backend for DrmBackend {
     /// captures only, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
         if let Some(gpu) = self.gpu.as_ref() {
+            // Into the one buffer every capture reuses.
+            let pixels = &mut self.pixels;
             let result = if let Some(buffer) = self.direct_front.as_ref() {
                 gpu.device()
                     .import_dmabuf(&buffer.dmabuf.borrow())
-                    .and_then(|image| gpu.device().read_pixels(&image))
+                    .and_then(|image| gpu.device().read_pixels_into(&image, pixels))
             } else {
-                gpu.read_target(self.front)
+                gpu.read_target_into(self.front, pixels)
             };
-            match result {
-                Ok(pixels) => self.pixels = pixels,
-                Err(error) => eprintln!("crystal-drm: framebuffer read-back failed: {error}"),
+            if let Err(error) = result {
+                eprintln!("crystal-drm: framebuffer read-back failed: {error}");
             }
         }
         &mut self.pixels

@@ -8,8 +8,8 @@ use super::{
     ClientContext, Contact, DEFAULT_REFRESH_MHZ, DESKTOP_CLIENT, Keymap, MAX_CLIPBOARD_WIRE_BYTES,
     Object, RoutedInput, SHELL_CLIENT, ShellState, SurfaceKind, Timed, WindowInfo, capture_wire,
     color_management, configure_window, input_method, next_serial, protocol,
-    send_primary_selection_offer, send_selection_offer, sync_surfaces_into_wm, to_buffer_space,
-    to_fixed, truncate_utf8,
+    send_primary_selection_offer, send_selection_offer, sync_surfaces_into_wm_if_changed,
+    to_buffer_space, to_fixed, truncate_utf8,
 };
 use crate::sync::Locked;
 use crate::wm;
@@ -95,7 +95,7 @@ pub(super) fn send_shell_state(
     }
     let raw_surfaces = context.shared.locked();
     let mut input = context.input.locked();
-    sync_surfaces_into_wm(&mut input, &raw_surfaces);
+    sync_surfaces_into_wm_if_changed(&mut input, &raw_surfaces);
     let windows = raw_surfaces
         .iter()
         .filter(|window| {

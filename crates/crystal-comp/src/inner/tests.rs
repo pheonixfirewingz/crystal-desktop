@@ -184,7 +184,7 @@ fn shm_buffer_width_cannot_wrap_past_the_stride_check() {
 #[test]
 fn shm_client_commits_owned_surface_copy() {
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
-    let shared = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::new(Mutex::new(SurfaceList::default()));
     let server_shared = Arc::clone(&shared);
     let presentation = Arc::new(AtomicU64::new(0));
     let server_presentation = Arc::clone(&presentation);
@@ -689,7 +689,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         stop_waker: Arc::new(Waker::new().unwrap()),
         path: PathBuf::from("/tmp/crystal-inner-nonexistent-test-socket"),
         display_name: "test".into(),
-        surfaces: Arc::new(Mutex::new(vec![window])),
+        surfaces: Arc::new(Mutex::new(SurfaceList::from(vec![window]))),
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         presentation: Arc::new(AtomicU64::new(0)),
@@ -955,7 +955,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
         stop_waker: Arc::new(Waker::new().unwrap()),
         path: PathBuf::from("/tmp/crystal-inner-nonexistent-resize-socket"),
         display_name: "test".into(),
-        surfaces: Arc::new(Mutex::new(vec![window])),
+        surfaces: Arc::new(Mutex::new(SurfaceList::from(vec![window]))),
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         presentation: Arc::new(AtomicU64::new(0)),
@@ -1048,6 +1048,65 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
     assert_eq!(server.cursor_shape(), CursorShape::ResizeHorizontal);
 }
 
+/// The shell's state sync leaves the WM alone until the surface list, the
+/// WM, or the keyboard focus changes.
+#[test]
+fn the_wm_sync_runs_only_after_a_change() {
+    let surface = |id: u32, x: i32| SurfaceSnapshot {
+        client_id: 1,
+        surface_id: id,
+        width: 200,
+        height: 150,
+        buffer_size: (200, 150),
+        pixels: Vec::new().into(),
+        title: String::new(),
+        app_id: String::new(),
+        maximized: false,
+        fullscreen: false,
+        tiled: false,
+        floating: true,
+        focused: false,
+        decoration_hover: None,
+        flat: false,
+        scaled: false,
+        x,
+        y: 100,
+        workspace: 0,
+        minimized: false,
+        kind: SurfaceKind::Application,
+        argb: false,
+        glass_regions: Vec::new().into(),
+        history: DamageHistory::default(),
+        dmabuf: None,
+        source_offset: (0, 0),
+        pixel_bounds: None,
+        client_decorated: false,
+        icon: None,
+        input_region: None,
+        color: None,
+        alpha_multiplier: u32::MAX,
+        hints: Default::default(),
+        anchor: None,
+    };
+    let mut surfaces = SurfaceList::from(vec![surface(2, 100)]);
+    let mut hub = InputHub::default();
+    sync_surfaces_into_wm_if_changed(&mut hub, &surfaces);
+    assert!(hub.wm.contains((1, 2)));
+    let synced = hub.wm.generation();
+    sync_surfaces_into_wm_if_changed(&mut hub, &surfaces);
+    assert_eq!(hub.wm.generation(), synced, "nothing changed");
+    surfaces.push(surface(3, 305));
+    sync_surfaces_into_wm_if_changed(&mut hub, &surfaces);
+    assert!(hub.wm.contains((1, 3)));
+    surfaces[0].minimized = true;
+    sync_surfaces_into_wm_if_changed(&mut hub, &surfaces);
+    assert!(hub.wm.window((1, 2)).unwrap().minimized);
+    // A WM change made elsewhere is synced over again.
+    hub.wm.window_mut((1, 2)).unwrap().minimized = false;
+    sync_surfaces_into_wm_if_changed(&mut hub, &surfaces);
+    assert!(hub.wm.window((1, 2)).unwrap().minimized);
+}
+
 #[test]
 fn resize_border_is_covered_by_windows_above() {
     let surface = |id: u32, x: i32| SurfaceSnapshot {
@@ -1102,7 +1161,7 @@ fn resize_border_is_covered_by_windows_above() {
 
 #[test]
 fn clipboard_forwards_transfer_fd_without_copying_payload() {
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = Arc::new(AtomicU64::new(0));
     let keymap = Arc::new(Mutex::new(None));
     let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
@@ -1231,7 +1290,7 @@ fn clipboard_forwards_transfer_fd_without_copying_payload() {
 
 #[test]
 fn malformed_client_isolated_from_following_valid_client() {
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = Arc::new(AtomicU64::new(0));
     let keymap = Arc::new(Mutex::new(None));
     let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
@@ -1288,7 +1347,7 @@ fn malformed_client_isolated_from_following_valid_client() {
 
 #[test]
 fn drag_and_drop_negotiates_and_finishes_across_clients() {
-    let surfaces = Arc::new(Mutex::new(vec![
+    let surfaces = Arc::new(Mutex::new(SurfaceList::from(vec![
         SurfaceSnapshot {
             client_id: 81,
             surface_id: 7,
@@ -1361,7 +1420,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             hints: Default::default(),
             anchor: None,
         },
-    ]));
+    ])));
     let presentation = Arc::new(AtomicU64::new(0));
     let keymap = Arc::new(Mutex::new(None));
     let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
@@ -1685,6 +1744,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
             7,
             Object::XdgSurface {
                 surface: 6,
+                wm_base: 3,
                 version: 6,
                 configure_serial: None,
                 acked: true,
@@ -1712,7 +1772,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
             },
         ),
     ]);
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
     let input = Mutex::new(floating_hub());
@@ -1832,7 +1892,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
 #[test]
 fn private_shell_global_streams_state_and_routes_actions() {
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
-    let shared = Arc::new(Mutex::new(vec![SurfaceSnapshot {
+    let shared = Arc::new(Mutex::new(SurfaceList::from(vec![SurfaceSnapshot {
         client_id: 9,
         surface_id: 12,
         width: 40,
@@ -1867,7 +1927,7 @@ fn private_shell_global_streams_state_and_routes_actions() {
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
         anchor: None,
-    }]));
+    }])));
     let server_shared = Arc::clone(&shared);
     let input = Arc::new(Mutex::new(InputHub::default()));
     let thread = std::thread::spawn(move || {
@@ -2038,7 +2098,7 @@ fn wait_for(mut done: impl FnMut() -> bool) {
 fn presentation_dialog_and_toplevel_icon_protocols() {
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let bell = Arc::new(Bell::default());
-    let shared = Arc::new(Mutex::new(Vec::<SurfaceSnapshot>::new()));
+    let shared = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = Arc::new(AtomicU64::new(0));
     let input = Arc::new(Mutex::new(InputHub::default()));
     let thread = {
@@ -2309,7 +2369,7 @@ fn drag_window(client_id: u64, surface_id: u32, x: i32) -> SurfaceSnapshot {
 
 /// A server whose pointer rests at (10, 10) over client 81's surface 7.
 fn drag_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
-    let surfaces = Arc::new(Mutex::new(surfaces));
+    let surfaces = Arc::new(Mutex::new(surfaces.into()));
     let server = InnerServer {
         bell: Arc::new(Bell::default()),
         stop_waker: Arc::new(Waker::new().unwrap()),
@@ -2896,7 +2956,7 @@ pub(super) fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         stop_waker: Arc::new(Waker::new().unwrap()),
         path: PathBuf::from("/tmp/crystal-inner-routing-test-nonexistent"),
         display_name: "test".into(),
-        surfaces: Arc::new(Mutex::new(surfaces)),
+        surfaces: Arc::new(Mutex::new(surfaces.into())),
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
         presentation: Arc::new(AtomicU64::new(0)),
@@ -3501,7 +3561,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .unwrap();
     let failed = client.receive().unwrap();
     assert_eq!((failed.sender_id, failed.opcode), (10, 1));
-    // A y-inverted buffer cannot be drawn: `create_immed` marks it failed
+    // An interlaced buffer cannot be drawn: `create_immed` marks it failed
     // rather than ending the client, and the buffer stays destroyable.
     client.send(4, 1, Arguments::new().new_id(20)).unwrap();
     plane(&mut client, 20, 0);
@@ -3509,7 +3569,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .send(
             20,
             3,
-            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(1),
+            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(2),
         )
         .unwrap();
     let failed = client.receive().unwrap();
@@ -3517,6 +3577,14 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     client.send(21, 0, Arguments::new()).unwrap();
     let deleted = client.receive().unwrap();
     assert_eq!((deleted.sender_id, deleted.opcode), (1, 1));
+    // A y-inverted one is created, and drawn flipped.
+    client.send(4, 1, Arguments::new().new_id(22)).unwrap();
+    plane(&mut client, 22, 0);
+    client
+        .send(22, 2, Arguments::new().int(4).int(4).uint(argb).uint(1))
+        .unwrap();
+    let created = client.receive().unwrap();
+    assert_eq!((created.sender_id, created.opcode), (22, 0));
     {
         let surfaces = server.surfaces.locked();
         let surface = &surfaces[0];
@@ -4709,7 +4777,7 @@ fn crystal_glass_sets_and_validates_regions() {
     use crystal_renderer::{GlassKind, GlassRegion};
 
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let server_surfaces = Arc::clone(&surfaces);
     let thread = std::thread::spawn(move || {
         serve_client(
@@ -5654,7 +5722,7 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
             },
         ),
     ]);
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
     let mut input_hub = InputHub::default();
@@ -5771,7 +5839,7 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         (9, Object::Pointer { version: 7 }),
         (28, Object::Pointer { version: 4 }),
     ]);
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
     let mut input_hub = InputHub::default();
@@ -6380,7 +6448,7 @@ fn fractional_scale_and_hidpi_buffers_preserve_physical_resolution_and_update_li
     );
 
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let output_size = Arc::new(AtomicU64::new((2048u64 << 32) | 1152));
     let physical_output_size = Arc::new(AtomicU64::new((2560u64 << 32) | 1440));
     let output_scale_120 = Arc::new(AtomicU32::new(150)); // 125%
@@ -6549,7 +6617,7 @@ fn fractional_scale_and_hidpi_buffers_preserve_physical_resolution_and_update_li
 type ColorClient = (
     Connection,
     HashMap<String, u32>,
-    Arc<Mutex<Vec<SurfaceSnapshot>>>,
+    Arc<Mutex<SurfaceList>>,
     GpuShared,
     Arc<Bell>,
     JoinHandle<io::Result<()>>,
@@ -6557,7 +6625,7 @@ type ColorClient = (
 
 fn color_client(gpu_renderer: bool) -> ColorClient {
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let bell = Arc::new(Bell::default());
     let gpu = GpuShared::default();
     if gpu_renderer {
@@ -6820,7 +6888,7 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         ),
         (6, Object::PrimarySelectionDevice),
     ]);
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
     let input = Mutex::new(InputHub::default());
@@ -7058,7 +7126,7 @@ fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
         ),
         (6, Object::DataDevice { version: 3 }),
     ]);
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
     let input = Mutex::new(InputHub {
@@ -7244,7 +7312,7 @@ fn primary_selection_accepts_reasserting_same_source_with_added_targets() {
         ),
         (6, Object::PrimarySelectionDevice),
     ]);
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
     let input = Mutex::new(InputHub {
@@ -7394,7 +7462,7 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
             },
         ),
     ]);
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
     let input = Mutex::new(InputHub::default());
@@ -7615,7 +7683,7 @@ fn destroying_a_surface_forgets_its_offset_and_shell_position() {
             },
         ),
     ]);
-    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
     let presentation = AtomicU64::new(0);
     let output_size = AtomicU64::new((800u64 << 32) | 600);
     let input = Mutex::new(InputHub::default());

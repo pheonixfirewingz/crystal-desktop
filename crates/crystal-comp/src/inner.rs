@@ -3,7 +3,7 @@ use crate::a11y::{self, A11yConn, A11yHub, ConsumerKind, SharedHub};
 use crate::desktop::{ClientBuffer, ClientCursor, DamageHistory, InputEvent, ScrollSource};
 use crate::overview::{AltTab, Overview};
 use crate::phone::{self, Switcher, SwitcherScene};
-use crate::sync::Locked;
+use crate::sync::{Locked, Tracked};
 use crate::wm::{
     self, Direction, LayoutMode, OsdKind, PhoneDrag, ResizeEdges, SnapTarget, WindowManager,
 };
@@ -78,8 +78,9 @@ use self::input::{
     refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
     route_alt_tab_input, route_overview_input, route_switcher_input, send_resize_configure,
     set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
-    sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize,
-    toggle_start, track_held, unlock_session, update_pointer_focus,
+    sync_surfaces_into_wm, sync_surfaces_into_wm_if_changed, sync_wm_to_surfaces_and_configure,
+    takes_hit, toggle_floating_maximize, toggle_start, track_held, unlock_session,
+    update_pointer_focus,
 };
 
 use self::a11y_dispatch::{
@@ -683,6 +684,13 @@ struct TouchPoint {
     at: (f64, f64),
 }
 
+/// What a sync from the surface list into the WM depends on: the list's
+/// and the WM's generations and the keyboard focus.
+type WmSyncKey = (u64, u64, Option<(u64, u32)>);
+
+/// Every surface's snapshot, counting its changes.
+type SurfaceList = Tracked<Vec<SurfaceSnapshot>>;
+
 #[derive(Default)]
 struct InputHub {
     queues: HashMap<u64, InputQueue>,
@@ -752,7 +760,12 @@ struct InputHub {
     logout_requested: bool,
     lock_requested: bool,
     restore_positions: HashMap<(u64, u32), (i32, i32)>,
-    wm: WindowManager,
+    /// Counts its changes, so [`sync_surfaces_into_wm_if_changed`] can skip
+    /// a sync nothing needs.
+    wm: Tracked<WindowManager>,
+    /// The surface-list and WM generations and the keyboard focus at the
+    /// last sync from the surface list into the WM.
+    wm_synced: Option<WmSyncKey>,
     /// The phone app switcher while it is open.
     switcher: Option<Switcher>,
     /// The desktop `Alt+Tab` switcher while Alt is held.
@@ -1093,7 +1106,7 @@ pub struct InnerServer {
     stop_waker: Arc<Waker>,
     path: PathBuf,
     display_name: String,
-    surfaces: Arc<Mutex<Vec<SurfaceSnapshot>>>,
+    surfaces: Arc<Mutex<SurfaceList>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     presentation: Arc<AtomicU64>,
@@ -1128,7 +1141,7 @@ impl InnerServer {
         let path = runtime_dir.join(&display_name);
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
-        let surfaces = Arc::new(Mutex::new(Vec::new()));
+        let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let presentation = Arc::new(AtomicU64::new(0));
         let keymap = Arc::new(Mutex::new(None));
@@ -1477,7 +1490,7 @@ impl InnerServer {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let raw_surfaces = self.surfaces.locked();
         let mut input = self.input.locked();
-        sync_surfaces_into_wm(&mut input, &raw_surfaces);
+        sync_surfaces_into_wm_if_changed(&mut input, &raw_surfaces);
         let focus = input.keyboard_focus;
         let pointer_x = input.pointer_x as i32;
         let pointer_y = input.pointer_y as i32;
@@ -4217,6 +4230,9 @@ enum Object {
     XdgPositioner(PositionerState),
     XdgSurface {
         surface: u32,
+        /// The `xdg_wm_base` that created it, which `get_popup` and
+        /// `xdg_popup.reposition` raise their errors on.
+        wm_base: u32,
         version: u32,
         configure_serial: Option<u32>,
         acked: bool,
@@ -4889,7 +4905,7 @@ impl Bell {
 #[derive(Clone)]
 struct ClientShared {
     bell: Arc<Bell>,
-    surfaces: Arc<Mutex<Vec<SurfaceSnapshot>>>,
+    surfaces: Arc<Mutex<SurfaceList>>,
     presentation: Arc<AtomicU64>,
     keymap: Arc<Mutex<Option<Keymap>>>,
     output_size: Arc<AtomicU64>,
@@ -4968,7 +4984,7 @@ struct ClientContext<'a> {
     client_id: u64,
     /// Each surface's viewport and syncobj surface.
     surface_index: surface::SurfaceIndex,
-    shared: &'a Arc<Mutex<Vec<SurfaceSnapshot>>>,
+    shared: &'a Arc<Mutex<SurfaceList>>,
     serial: u32,
     last_pointer_button_serial: Option<u32>,
     /// The serial of the last `wl_touch.down` or tablet tool `down` this

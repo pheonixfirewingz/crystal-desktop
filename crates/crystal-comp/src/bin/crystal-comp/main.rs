@@ -407,18 +407,46 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
     // PNG, JPEG, or BMP, as the shell draws them; capped like any image.
     const MAX_FILE: u64 = 64 << 20;
     const MAX_PIXELS: usize = 8192 * 8192;
-    let picture = std::fs::File::open(&path).and_then(|file| {
+    // A mean needs only a small picture: a JPEG decodes at 1/8 size
+    // (DCT scaling) and a PNG shrinks row by row as it streams, so the
+    // full-size image is never held.
+    const COVER: u32 = 64;
+    let image = std::fs::File::open(&path).and_then(|file| {
         let mut data = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_FILE), &mut data)?;
-        crystal_renderer::decode_picture(&data, MAX_PIXELS)
+        let head = &data[..data.len().min(512)];
+        match crystal_renderer::PictureFormat::sniff(head, None) {
+            Some(crystal_renderer::PictureFormat::Jpeg) => {
+                // The most reduction that still covers COVER×COVER.
+                let (width, height) = crystal_renderer::jpeg_size(&data).unwrap_or((0, 0));
+                let reduce = [8, 4, 2]
+                    .into_iter()
+                    .find(|&reduce| width / reduce >= COVER && height / reduce >= COVER)
+                    .unwrap_or(1);
+                crystal_renderer::decode_jpeg_reduced(&data, MAX_PIXELS, reduce)
+                    .map(|jpeg| jpeg.image)
+            }
+            _ => crystal_renderer::decode_picture_to_cover(
+                &data,
+                COVER,
+                COVER,
+                (4 * COVER * COVER) as usize,
+                MAX_PIXELS,
+            ),
+        }
     });
-    let Ok(picture) = picture else {
+    let Ok(image) = image else {
         return Some(crystal_config::WallpaperPreset::Aurora.nominal_luma());
     };
-    let image = picture.image();
     if image.pixels.is_empty() {
         return Some(crystal_config::WallpaperPreset::Aurora.nominal_luma());
     }
+    Some(mean_luma(&image))
+}
+
+/// The mean Rec. 709 luma of `image` over a dark backdrop, from at most
+/// about 4096 samples.
+fn mean_luma(image: &crystal_renderer::ArgbImage) -> f32 {
     let step = (image.pixels.len() / 4096).max(1);
     let mut sum = 0.0f64;
     let mut count = 0usize;
@@ -435,7 +463,7 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
         ]));
         count += 1;
     }
-    Some((sum / count.max(1) as f64) as f32)
+    (sum / count.max(1) as f64) as f32
 }
 
 /// Keyboard, pointer, and screen-off preferences for backends that read
@@ -1795,5 +1823,60 @@ fn output_description(
         min_nits_10000: hdr
             .and_then(|hdr| hdr.min_nits)
             .map(|nits| (nits * 10_000.0).round() as u32),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The small decode gives the mean a full decode does.
+    #[test]
+    fn provisional_luma_matches_the_full_picture() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../crystal-renderer/testdata");
+        // A large PNG, which is shrunk as it streams.
+        let (width, height) = (1203, 677);
+        let gradient: Vec<u32> = (0..width * height)
+            .map(|i| {
+                let (x, y) = (i % width, i / width);
+                0xff00_0000 | (x * 255 / width) << 16 | (y * 255 / height) << 8 | (x ^ y) & 255
+            })
+            .collect();
+        let png = std::env::temp_dir().join(format!("crystal-luma-{}.png", std::process::id()));
+        std::fs::write(
+            &png,
+            crystal_renderer::encode_png(width, height, &gradient).unwrap(),
+        )
+        .unwrap();
+        let png = png.to_str().unwrap().to_owned();
+        for path in [
+            format!("{directory}/gradient-baseline.jpg"),
+            format!("{directory}/gradient-progressive.jpg"),
+            png.clone(),
+        ] {
+            let name = &path;
+            let data = std::fs::read(&path).unwrap();
+            let full = crystal_renderer::decode_picture(&data, 8192 * 8192).unwrap();
+            // Every pixel, not a sample, so the stride cannot alias.
+            let image = full.image();
+            let expected = image
+                .pixels
+                .iter()
+                .map(|&pixel| {
+                    f64::from(crystal_renderer::rgb_luma([
+                        (pixel >> 16) as u8,
+                        (pixel >> 8) as u8,
+                        pixel as u8,
+                    ]))
+                })
+                .sum::<f64>() as f32
+                / image.pixels.len() as f32;
+            let provisional = provisional_wallpaper_luma(&path).unwrap();
+            assert!(
+                (provisional - expected).abs() <= expected.max(1.0) * 0.03,
+                "{name}: {provisional} against {expected}"
+            );
+        }
+        let _ = std::fs::remove_file(png);
     }
 }

@@ -1866,9 +1866,10 @@ fn client_dmabuf(
             "invalid dma-buf size",
         ));
     }
-    // Y-invert, interlaced, and bottom-first buffers are not drawn: the GPU
-    // renderer shows client buffers as they are.
-    if flags != 0 {
+    // A y-inverted buffer is drawn flipped. Interlaced and bottom-first
+    // buffers (fields) are not drawn.
+    const Y_INVERT: u32 = 1;
+    if flags & !Y_INVERT != 0 {
         return Err(Unsupported("unsupported dma-buf flags"));
     }
     let (width, height) = (width as u32, height as u32);
@@ -1898,7 +1899,8 @@ fn client_dmabuf(
             offset: plane.offset,
             stride: plane.stride,
         }],
-    }))
+    })
+    .y_inverted(flags & Y_INVERT != 0))
 }
 
 /// The surface is a fullscreen window.

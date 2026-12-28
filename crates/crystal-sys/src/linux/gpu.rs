@@ -1449,6 +1449,16 @@ impl Device {
     /// Reads an image back to the CPU, blocking until the GPU is done.
     /// For tests and diagnostics; frames never read back.
     pub fn read_pixels(&self, image: &Image) -> io::Result<Vec<u32>> {
+        let mut pixels = Vec::new();
+        self.read_pixels_into(image, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// [`Self::read_pixels`] into `pixels`, reusing its allocation: for a
+    /// caller that reads back again and again (screen capture). `pixels`
+    /// is left empty on error.
+    pub fn read_pixels_into(&self, image: &Image, pixels: &mut Vec<u32>) -> io::Result<()> {
+        pixels.clear();
         struct ReadbackGuard<'a> {
             inner: &'a Inner,
             staging: Option<Staging>,
@@ -1525,16 +1535,16 @@ impl Device {
         guard.submitted = true;
         drop(frame.submit()?);
         // SAFETY: wait for that frame, then read the coherent mapping.
-        let pixels = unsafe {
+        unsafe {
             check(
                 (self.inner.fns.vkWaitForFences)(self.inner.device, 1, &fence, 1, 5_000_000_000),
                 "vkWaitForFences",
             )?;
             self.inner.slots.borrow_mut()[slot].in_flight = false;
-            std::slice::from_raw_parts(mapped.cast::<u32>(), bytes / 4).to_vec()
-        };
+            pixels.extend_from_slice(std::slice::from_raw_parts(mapped.cast::<u32>(), bytes / 4));
+        }
         guard.submitted = false;
-        Ok(pixels)
+        Ok(())
     }
 }
 
@@ -1909,6 +1919,48 @@ pub struct Frame {
     submitted: bool,
 }
 
+/// Every stage and access: the barrier the scope of a layout cannot be
+/// known for.
+fn full_scope() -> (u32, u32) {
+    (
+        vk::STAGE_ALL_COMMANDS,
+        vk::ACCESS_MEMORY_READ | vk::ACCESS_MEMORY_WRITE,
+    )
+}
+
+/// The stage that last used an image left in `layout`, and the writes it
+/// made (a read needs only the execution dependency). Every frame command
+/// uses an image only in the layout made for that use: attachments render,
+/// shader-read images are sampled by fragment shaders, transfer images are
+/// copied.
+fn source_scope(layout: u32) -> (u32, u32) {
+    match layout {
+        vk::LAYOUT_UNDEFINED => (vk::STAGE_TOP_OF_PIPE, 0),
+        vk::LAYOUT_COLOR_ATTACHMENT => (
+            vk::STAGE_COLOR_ATTACHMENT_OUTPUT,
+            vk::ACCESS_COLOR_ATTACHMENT_WRITE,
+        ),
+        vk::LAYOUT_SHADER_READ_ONLY => (vk::STAGE_FRAGMENT_SHADER, 0),
+        vk::LAYOUT_TRANSFER_SRC => (vk::STAGE_TRANSFER, 0),
+        vk::LAYOUT_TRANSFER_DST => (vk::STAGE_TRANSFER, vk::ACCESS_TRANSFER_WRITE),
+        _ => full_scope(),
+    }
+}
+
+/// The stage and accesses that use an image moved to `layout`.
+fn destination_scope(layout: u32) -> (u32, u32) {
+    match layout {
+        vk::LAYOUT_COLOR_ATTACHMENT => (
+            vk::STAGE_COLOR_ATTACHMENT_OUTPUT,
+            vk::ACCESS_COLOR_ATTACHMENT_READ | vk::ACCESS_COLOR_ATTACHMENT_WRITE,
+        ),
+        vk::LAYOUT_SHADER_READ_ONLY => (vk::STAGE_FRAGMENT_SHADER, vk::ACCESS_SHADER_READ),
+        vk::LAYOUT_TRANSFER_SRC => (vk::STAGE_TRANSFER, vk::ACCESS_TRANSFER_READ),
+        vk::LAYOUT_TRANSFER_DST => (vk::STAGE_TRANSFER, vk::ACCESS_TRANSFER_WRITE),
+        _ => full_scope(),
+    }
+}
+
 impl Frame {
     fn inner(&self) -> &Inner {
         &self.device.inner
@@ -1942,6 +1994,12 @@ impl Frame {
         image.layout.set(layout);
     }
 
+    /// Records the layout transition of `image` from `old` to `new`. A
+    /// transition inside this queue waits only for the stage that used the
+    /// image in `old` and blocks only the stage that uses it in `new`; an
+    /// acquire from or release to another owner (the display, a client)
+    /// stays a full barrier, which also chains with the fragment-stage
+    /// waits on client fences.
     fn barrier(
         &self,
         image: vk::Image,
@@ -1950,11 +2008,17 @@ impl Frame {
         source_family: u32,
         destination_family: u32,
     ) {
+        let ownership_transfer = source_family != destination_family;
+        let ((src_stage, src_access), (dst_stage, dst_access)) = if ownership_transfer {
+            (full_scope(), full_scope())
+        } else {
+            (source_scope(old), destination_scope(new))
+        };
         let barrier = vk::ImageMemoryBarrier {
             sType: vk::ST_IMAGE_MEMORY_BARRIER,
             pNext: ptr::null(),
-            srcAccessMask: vk::ACCESS_MEMORY_READ | vk::ACCESS_MEMORY_WRITE,
-            dstAccessMask: vk::ACCESS_MEMORY_READ | vk::ACCESS_MEMORY_WRITE,
+            srcAccessMask: src_access,
+            dstAccessMask: dst_access,
             oldLayout: old,
             newLayout: new,
             srcQueueFamilyIndex: source_family,
@@ -1966,8 +2030,8 @@ impl Frame {
         unsafe {
             (self.inner().fns.vkCmdPipelineBarrier)(
                 self.commands,
-                vk::STAGE_ALL_COMMANDS,
-                vk::STAGE_ALL_COMMANDS,
+                src_stage,
+                dst_stage,
                 0,
                 0,
                 ptr::null(),
@@ -2983,6 +3047,25 @@ mod tests {
         assert_eq!(vulkan_driver_glob("unknown-gpu"), None);
         // Device 0:0 has no sysfs driver link.
         assert_eq!(kernel_driver(dev_t(0, 0)), None);
+    }
+
+    /// Reading back into a buffer keeps its allocation and replaces its
+    /// contents.
+    #[test]
+    fn read_back_reuses_the_callers_buffer() {
+        let Some(device) = device() else {
+            return;
+        };
+        let image = device.create_image(8, 8, Format::Argb8888).unwrap();
+        let pixels = vec![0xff12_3456; 64];
+        let mut frame = device.begin_frame().unwrap();
+        frame.upload(&image, 0, 0, 8, 8, &pixels, 8).unwrap();
+        drop(frame.submit().unwrap());
+        let mut read = vec![7; 100];
+        let buffer = read.as_ptr();
+        device.read_pixels_into(&image, &mut read).unwrap();
+        assert_eq!(read, pixels);
+        assert_eq!(read.as_ptr(), buffer, "the buffer was reallocated");
     }
 
     /// A failed submit leaves nothing stuck: the next frame records, and an

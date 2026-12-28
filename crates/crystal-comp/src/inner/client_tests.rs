@@ -2417,6 +2417,41 @@ fn protocol_errors_name_the_object_the_code_and_the_reason() {
     assert!(thread.join().unwrap().is_err());
 }
 
+/// `get_popup` raises `invalid_positioner` and `invalid_popup_parent` on
+/// the xdg_wm_base that made the xdg_surface.
+#[test]
+fn popup_errors_are_raised_on_the_creating_wm_base() {
+    let server = test_server(Vec::new());
+    for (app_id, complete, parent) in [(APP, false, 0), (APP + 1, true, SURFACE)] {
+        let (mut client, thread) = app(&server, app_id);
+        bind_more(&mut client, &[("xdg_wm_base", 1, 50)]);
+        client
+            .send(50, 2, Arguments::new().new_id(54).object(SURFACE))
+            .unwrap();
+        client.send(50, 1, Arguments::new().new_id(55)).unwrap();
+        if complete {
+            // set_size, set_anchor_rect
+            client
+                .send(55, 1, Arguments::new().int(10).int(10))
+                .unwrap();
+            client
+                .send(55, 2, Arguments::new().int(0).int(0).int(1).int(1))
+                .unwrap();
+        }
+        client
+            .send(54, 2, Arguments::new().new_id(56).object(parent).object(55))
+            .unwrap();
+        let (object, code, _) = display_error(&mut client);
+        let expected = if complete {
+            error::WM_BASE_INVALID_POPUP_PARENT
+        } else {
+            error::WM_BASE_INVALID_POSITIONER
+        };
+        assert_eq!((object, code), (50, expected));
+        assert!(thread.join().unwrap().is_err());
+    }
+}
+
 /// Firefox binds a data device per seat object: releasing one keeps the
 /// client's clipboard.
 #[test]

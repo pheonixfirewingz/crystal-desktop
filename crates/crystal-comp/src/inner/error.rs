@@ -20,6 +20,8 @@ pub(super) const SUBCOMPOSITOR_BAD_PARENT: u32 = 1;
 pub(super) const SUBSURFACE_BAD_SURFACE: u32 = 0;
 
 pub(super) const WM_BASE_ROLE: u32 = 0;
+pub(super) const WM_BASE_INVALID_POPUP_PARENT: u32 = 3;
+pub(super) const WM_BASE_INVALID_POSITIONER: u32 = 5;
 pub(super) const XDG_SURFACE_ALREADY_CONSTRUCTED: u32 = 2;
 pub(super) const XDG_SURFACE_INVALID_SERIAL: u32 = 4;
 pub(super) const XDG_SURFACE_INVALID_SIZE: u32 = 5;

@@ -279,6 +279,10 @@ struct Target {
     fresh: bool,
 }
 
+/// Live-glass blur images are allocated in steps of this many (reduced)
+/// pixels per side.
+const BLUR_GRANULE: u32 = 16;
+
 /// One live-glass region's blur, kept at reduced size (the passes
 /// ping-pong through the painter's shared scratch image).
 struct BlurPair {
@@ -563,11 +567,18 @@ impl GpuPainter {
     /// and colour filter: for captures. `index` is the target it was shown
     /// with.
     pub fn read_scene(&self, index: usize) -> io::Result<Vec<u32>> {
+        let mut pixels = Vec::new();
+        self.read_scene_into(index, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// [`Self::read_scene`] into `pixels`, reusing its allocation.
+    pub fn read_scene_into(&self, index: usize, pixels: &mut Vec<u32>) -> io::Result<()> {
         let Some(post) = self.post.as_ref().filter(|_| !self.view.is_identity()) else {
-            return self.read_target(index);
+            return self.read_target_into(index, pixels);
         };
         if self.hdr.is_none() {
-            return self.device.read_pixels(&post.compose.image);
+            return self.device.read_pixels_into(&post.compose.image, pixels);
         }
         // Extended sRGB, clamped to the range captures hold.
         let (width, height) = self.size;
@@ -589,17 +600,25 @@ impl GpuPainter {
             &push.bytes(),
         );
         frame.submit()?;
-        self.device.read_pixels(&image)
+        self.device.read_pixels_into(&image, pixels)
     }
 
     /// Reads a target, what the screen shows, back (blocking): for tests
     /// and diagnostics. An HDR target is converted back to sRGB.
     pub fn read_target(&self, index: usize) -> io::Result<Vec<u32>> {
-        let mut pixels = self.device.read_pixels(&self.targets[index].image)?;
-        if let Some(hdr) = &self.hdr {
-            decode_pq_pixels(&mut pixels, hdr.encoding.sdr_white_nits);
-        }
+        let mut pixels = Vec::new();
+        self.read_target_into(index, &mut pixels)?;
         Ok(pixels)
+    }
+
+    /// [`Self::read_target`] into `pixels`, reusing its allocation.
+    pub fn read_target_into(&self, index: usize, pixels: &mut Vec<u32>) -> io::Result<()> {
+        self.device
+            .read_pixels_into(&self.targets[index].image, pixels)?;
+        if let Some(hdr) = &self.hdr {
+            decode_pq_pixels(pixels, hdr.encoding.sdr_white_nits);
+        }
+        Ok(())
     }
 
     /// Starts a frame: uploads changed surfaces and the glass cache, and
@@ -1274,7 +1293,7 @@ impl GpuPainter {
             self.draw_window_image(
                 rect,
                 (image, content),
-                layer.argb,
+                (layer.argb, buffer.y_inverted),
                 buffer_limit,
                 offset,
                 radius,
@@ -1296,7 +1315,7 @@ impl GpuPainter {
         self.draw_window_image(
             rect,
             (&surface.image, surface.content),
-            layer.argb,
+            (layer.argb, false),
             buffer_limit,
             (0, 0),
             radius,
@@ -1316,7 +1335,7 @@ impl GpuPainter {
         &mut self,
         rect: Rect,
         (image, content): (&Image, u64),
-        argb: bool,
+        (argb, y_inverted): (bool, bool),
         buffer: (u32, u32),
         offset: (u32, u32),
         radius: u32,
@@ -1341,6 +1360,9 @@ impl GpuPainter {
         if alpha_multiplier != u32::MAX {
             flags |= 32;
             push.params[3] = (f64::from(alpha_multiplier) / f64::from(u32::MAX)) as f32;
+        }
+        if y_inverted {
+            flags |= 64;
         }
         push.radii = [0.0, 0.0, radius, radius];
         push.color = color4(fallback);
@@ -1471,6 +1493,9 @@ impl GpuPainter {
         if radius > 0.0 {
             flags |= 8;
         }
+        if card.buffer.y_inverted {
+            flags |= 64;
+        }
         if let Some(color) = card.color.filter(|color| !color.is_srgb()) {
             flags |= 16;
             self.set_surface_color(&mut push, color);
@@ -1555,7 +1580,12 @@ impl GpuPainter {
                 };
                 if let Some(image) = &import.image {
                     let content = mix(content, mask_content);
-                    self.draw(Pipe::Glass, &[blurred, image], push, content);
+                    let mut push = *push;
+                    if import.buffer.y_inverted {
+                        // The alpha mask of a bottom-first buffer.
+                        push.params[0] = 2.0;
+                    }
+                    self.draw(Pipe::Glass, &[blurred, image], &push, content);
                 }
                 self.imports.insert(buffer, import);
             }
@@ -1605,6 +1635,9 @@ impl GpuPainter {
         }
         let (mut push, mask_surface) = self.glass_push(rect, mask);
         push.params[1] = SATURATION;
+        // Only the top-left `small` of a reused, larger image is this blur.
+        push.params[2] = small.0 as f32;
+        push.params[3] = small.1 as f32;
         push.extra2 = [region.x as f32, region.y as f32, factor as f32, 0.0];
         // An unknown backdrop gets a content identity of its own, so glass
         // above it cannot be reused either.
@@ -1671,9 +1704,11 @@ impl GpuPainter {
         };
         let first = &self.blur[pair].image;
         let second = self.blur_scratch.as_ref().expect("ensured by the caller");
-        // Down to the small image, straight from what is drawn so far.
+        // Down to the small image, straight from what is drawn so far. The
+        // pair's image may be larger than `small` (a reused one).
         frame.render(first, (0, 0, small.0, small.1), None);
         let mut push = small_push;
+        push.viewport = [first.width() as f32, first.height() as f32, 0.0, 0.0];
         push.params = [0.0, factor as f32, 0.0, 0.0];
         push.extra = [
             region.x as f32,
@@ -1716,14 +1751,33 @@ impl GpuPainter {
             region.width.div_ceil(factor),
             region.height.div_ceil(factor),
         );
-        // Glass that moved keeps its size: re-blur into the same images
-        // rather than create a pair every frame of a drag. Not a pair this
-        // frame already drew from.
-        if let Some(index) = self.blur.iter().position(|pair| {
-            pair.factor == factor
-                && pair.last_used != serial
-                && (pair.image.width(), pair.image.height()) == (width, height)
-        }) {
+        // Images are allocated with a little headroom, so a region growing
+        // by a few pixels a frame (a resize drag) keeps its images.
+        let allocated = (
+            width.next_multiple_of(BLUR_GRANULE),
+            height.next_multiple_of(BLUR_GRANULE),
+        );
+        // Glass that moved or was resized re-blurs into images it fits,
+        // rather than create a pair every frame of a drag: the tightest
+        // one at most twice what a new pair would take, so a shrunk region
+        // does not keep a far larger image. Not a pair this frame already
+        // drew from.
+        let budget = 2 * u64::from(allocated.0) * u64::from(allocated.1);
+        if let Some(index) = self
+            .blur
+            .iter()
+            .enumerate()
+            .filter(|(_, pair)| {
+                let (w, h) = (pair.image.width(), pair.image.height());
+                pair.factor == factor
+                    && pair.last_used != serial
+                    && w >= width
+                    && h >= height
+                    && u64::from(w) * u64::from(h) <= budget
+            })
+            .min_by_key(|(_, pair)| pair.image.width() * pair.image.height())
+            .map(|(index, _)| index)
+        {
             let pair = &mut self.blur[index];
             pair.region = region;
             pair.backdrop = None;
@@ -1737,6 +1791,7 @@ impl GpuPainter {
         {
             self.blur.remove(oldest);
         }
+        let (width, height) = allocated;
         self.blur.push(BlurPair {
             region,
             factor,
@@ -1910,7 +1965,9 @@ impl crate::desktop::Backend for OffscreenBackend {
     }
     /// Reads the target back, blocking: for captures, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
-        self.readback = self.gpu.read_scene(0).unwrap_or_default();
+        if self.gpu.read_scene_into(0, &mut self.readback).is_err() {
+            self.readback.clear();
+        }
         &mut self.readback
     }
     fn painter(&mut self) -> crate::paint::Painter<'_> {
@@ -2017,6 +2074,12 @@ mod tests {
     }
 
     fn scene(w: u32, h: u32, window_x: i32) -> Vec<SurfaceLayer> {
+        scene_with_front(w, h, window_x, (260, 180))
+    }
+
+    /// [`scene`] with the front window, whose live glass covers it, of
+    /// `size`.
+    fn scene_with_front(w: u32, h: u32, window_x: i32, size: (u32, u32)) -> Vec<SurfaceLayer> {
         let wallpaper = (0..w * h)
             .map(|i| {
                 let (x, y) = (i % w, i / w);
@@ -2036,8 +2099,8 @@ mod tests {
         let front = Rect {
             x: window_x,
             y: 140,
-            width: 260,
-            height: 180,
+            width: size.0,
+            height: size.1,
         };
         let full = |r: Rect, kind| GlassRegion {
             rect: Rect { x: 0, y: 0, ..r },
@@ -2298,6 +2361,95 @@ mod tests {
             assert!(far < 0.005, "frame {frame}: {:.2}% far", far * 100.0);
         }
         assert_eq!(gpu_backend.gpu.imports.len(), 1);
+    }
+
+    /// A y-inverted dma-buf holds its rows bottom first and is drawn
+    /// upright, like the same pixels through SHM.
+    #[test]
+    fn y_inverted_dmabufs_draw_upright() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let Some(&modifier) = device.scanout_modifiers(Format::Argb8888).first() else {
+            eprintln!("skipping: no shareable layout");
+            return;
+        };
+        let (w, h) = (320, 240);
+        let window = Rect {
+            x: 40,
+            y: 50,
+            width: 200,
+            height: 120,
+        };
+        let (client_image, dmabuf) = device
+            .create_scanout(window.width, window.height, Format::Argb8888, modifier)
+            .unwrap();
+        let upright: Vec<u32> = (0..window.width * window.height)
+            .map(|i| {
+                let (x, y) = (i % window.width, i / window.width);
+                0xff00_0000 | (x & 255) << 16 | ((y * 2) & 255) << 8 | 0x40
+            })
+            .collect();
+        let bottom_first: Vec<u32> = upright
+            .chunks_exact(window.width as usize)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        let mut frame = device.begin_frame().unwrap();
+        frame
+            .upload(
+                &client_image,
+                0,
+                0,
+                window.width,
+                window.height,
+                &bottom_first,
+                window.width as usize,
+            )
+            .unwrap();
+        if let Some(fence) = frame.submit().unwrap() {
+            let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
+            crystal_sys::poll::wait(&mut fds, None).unwrap();
+        }
+        let buffer = Arc::new(ClientBuffer::new(dmabuf).y_inverted(true));
+        let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+        gpu.add_offscreen_target().unwrap();
+        let mut gpu_backend = OffscreenBackend::new(gpu);
+        let mut software_backend = HeadlessBackend::new(w, h).unwrap();
+        let mut on_gpu = DesktopState::new(w, h);
+        let mut on_cpu = DesktopState::new(w, h);
+        let wallpaper = layer(
+            1,
+            LayerKind::Wallpaper,
+            Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            vec![0xff20_3040; (w * h) as usize],
+            false,
+            vec![],
+        );
+        let shm = layer(4, LayerKind::Application, window, upright, true, vec![]);
+        let mut shared = shm.clone();
+        shared.pixels = Arc::from([]);
+        shared.dmabuf = Some(Arc::clone(&buffer));
+        on_cpu.set_layers(vec![wallpaper.clone(), shm]);
+        on_gpu.set_layers(vec![wallpaper, shared]);
+        on_cpu.render(&mut software_backend).unwrap();
+        on_gpu.render(&mut gpu_backend).unwrap();
+        let (mean, far, _) = compare(
+            software_backend.framebuffer(),
+            &gpu_backend.gpu.read_target(0).unwrap(),
+        );
+        assert!(mean < 1.0, "mean difference {mean}");
+        assert!(far < 0.005, "{:.2}% far", far * 100.0);
     }
 
     /// A dma-buf window shown in the switcher or overview is sampled live on
@@ -2771,6 +2923,55 @@ mod tests {
             cold.gpu.read_target(0).unwrap(),
             "a moved blur differs from a fresh one"
         );
+    }
+
+    /// Resizing a window re-blurs its live glass into the pair it had
+    /// while that still fits, and draws as a fresh blur does: nothing of
+    /// the larger image's unused part bleeds in at the edge.
+    #[test]
+    fn resized_live_glass_reuses_its_images_without_edge_bleed() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (480, 360);
+        let open = || {
+            let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+            gpu.add_offscreen_target().unwrap();
+            let mut desktop = DesktopState::new(w, h);
+            desktop.set_blur_radius(28);
+            (OffscreenBackend::new(gpu), desktop)
+        };
+        let (mut warm, mut warm_desktop) = open();
+        warm_desktop.set_layers(scene_with_front(w, h, 150, (260, 180)));
+        warm_desktop.render(&mut warm).unwrap();
+        let images = |backend: &OffscreenBackend| {
+            backend
+                .gpu
+                .blur
+                .iter()
+                .map(|pair| (pair.image.width(), pair.image.height()))
+                .collect::<Vec<_>>()
+        };
+        let before = images(&warm);
+        // Shrunk, then grown by a few pixels: the same images each time.
+        for size in [(236, 164), (244, 170)] {
+            let layers = scene_with_front(w, h, 150, size);
+            warm_desktop.set_layers(layers.clone());
+            warm_desktop.render(&mut warm).unwrap();
+            assert_eq!(images(&warm), before, "{size:?} made a new pair");
+            let (mut cold, mut cold_desktop) = open();
+            cold_desktop.set_layers(layers);
+            cold_desktop.render(&mut cold).unwrap();
+            assert_eq!(
+                warm.gpu.read_target(0).unwrap(),
+                cold.gpu.read_target(0).unwrap(),
+                "{size:?}: a reused blur differs from a fresh one"
+            );
+        }
     }
 
     /// Fills are clears, which ignore the scissor: they must still keep to

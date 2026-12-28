@@ -4032,6 +4032,7 @@ mod parity {
                 b::gpu::Device::create_pipeline;
             let _: fn(&b::gpu::Device) -> io::Result<b::gpu::Frame> = b::gpu::Device::begin_frame;
             let _: fn(&b::gpu::Device, &b::gpu::Image) -> io::Result<Vec<u32>> = b::gpu::Device::read_pixels;
+            let _: fn(&b::gpu::Device, &b::gpu::Image, &mut Vec<u32>) -> io::Result<()> = b::gpu::Device::read_pixels_into;
             let _: fn(&b::gpu::Image) -> u32 = b::gpu::Image::width;
             let _: fn(&b::gpu::Image) -> u32 = b::gpu::Image::height;
             let _: fn(&b::gpu::Image) -> crate::gpu::Format = b::gpu::Image::format;
