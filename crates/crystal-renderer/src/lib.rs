@@ -53,6 +53,7 @@ pub use lru::Lru;
 pub use path::{AlphaMask, CornerRadii, InnerStroke, Path, PathFiller, Transform2D};
 pub use picture::{
     Orientation, Picture, PictureFormat, Placement, decode_picture, decode_picture_to_cover,
+    picture_size,
 };
 pub use rect::Rect;
 pub use shape::icon;
