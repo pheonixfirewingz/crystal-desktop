@@ -160,7 +160,16 @@ mod tests {
         sends.start(OwnedFd::from(writer), vec![1; 1024 * 1024].into(), now);
         assert_eq!(sends.len(), 1);
         drop(reader);
-        sends.advance(&[true], now);
+        // A child another test thread is forking can hold a copy of the
+        // read end until it execs, so the closed pipe may show a moment
+        // later.
+        for _ in 0..100 {
+            sends.advance(&[true], now);
+            if sends.len() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(sends.len(), 0);
     }
 }
