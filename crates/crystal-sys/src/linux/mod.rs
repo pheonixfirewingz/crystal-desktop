@@ -1219,20 +1219,23 @@ pub mod process {
                 // No controlling terminal, so the child cannot push input
                 // into one (TIOCSTI).
                 let _ = ffi::setsid();
-                for &(resource, current, max) in &rlimits {
-                    let limit = ffi::Rlimit { cur: current, max };
-                    ffi::prlimit64(resource, &limit, std::ptr::null_mut())?;
-                }
                 if limits.isolate {
                     ffi::prctl(ffi::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
                     // Best effort: kernels may refuse unprivileged user
                     // namespaces. With one, the new network namespace has
-                    // only a downed loopback.
+                    // only a downed loopback. The maps are written before
+                    // the limits: inherited descriptors stay open until
+                    // exec, so under the open-file limit opening the map
+                    // files could fail and leave the child unmapped.
                     if ffi::unshare(ffi::CLONE_NEWUSER | ffi::CLONE_NEWNET).is_ok() {
                         let _ = write_proc_file(b"/proc/self/uid_map\0", &uid_map);
                         let _ = write_proc_file(b"/proc/self/setgroups\0", b"deny");
                         let _ = write_proc_file(b"/proc/self/gid_map\0", &gid_map);
                     }
+                }
+                for &(resource, current, max) in &rlimits {
+                    let limit = ffi::Rlimit { cur: current, max };
+                    ffi::prlimit64(resource, &limit, std::ptr::null_mut())?;
                 }
                 Ok(())
             });
