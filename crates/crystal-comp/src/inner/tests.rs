@@ -4893,12 +4893,15 @@ fn alt_tab_and_the_overview_switch_windows() {
     assert_eq!(server.debug_state().focused_window, "Beta");
 
     // A quick Alt+Tab flips to the previous window without showing
-    // the switcher.
+    // the switcher. Time is given explicitly: `pressed` comes before the
+    // switcher opened, so the row is not due, however slow the machine.
+    let pressed = Instant::now();
     key(56, true);
     key(15, true);
     assert_eq!(server.debug_state().focused_window, "none");
-    assert!(server.switcher_scene().is_none());
-    assert!(server.wake_timeout(Instant::now()).is_some());
+    assert!(server.switcher_scene_at(pressed).is_none());
+    assert!(!server.tick_animations(pressed));
+    assert!(server.wake_timeout(pressed).is_some());
     key(15, false);
     key(56, false);
     assert_eq!(server.debug_state().focused_window, "Alpha");
@@ -4907,9 +4910,9 @@ fn alt_tab_and_the_overview_switch_windows() {
     // Held, the row shows both windows; Esc keeps the window in front.
     key(56, true);
     key(15, true);
-    std::thread::sleep(views::ALT_TAB_DELAY);
-    assert!(server.tick_animations(Instant::now()));
-    let scene = server.switcher_scene().unwrap();
+    let held = Instant::now() + views::ALT_TAB_DELAY;
+    assert!(server.tick_animations(held));
+    let scene = server.switcher_scene_at(held).unwrap();
     assert_eq!(scene.cards.len(), 2);
     assert_eq!(scene.texts[0].text, "Beta");
     key(1, true);

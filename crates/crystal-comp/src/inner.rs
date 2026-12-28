@@ -2011,7 +2011,10 @@ impl InnerServer {
     /// overview while one is open. Desktop thumbnails of windows that drew
     /// since the last frame are cut again here (live thumbnails).
     pub fn switcher_scene(&self) -> Option<SwitcherScene> {
-        let now = Instant::now();
+        self.switcher_scene_at(Instant::now())
+    }
+    /// [`Self::switcher_scene`] as it stands at `now`.
+    pub fn switcher_scene_at(&self, now: Instant) -> Option<SwitcherScene> {
         let surfaces = self.surfaces.locked();
         let mut hub = self.input.locked();
         if let Some(open) = hub.switcher.as_ref() {
