@@ -1465,7 +1465,7 @@ requests above the bound version.
 |---|---|---|
 | `wp_presentation` | 3 | When each update reached the screen: the page flip's kernel vblank time and sequence, with the vsync, hardware-clock, and hardware-completion flags. Nested and headless sessions sample the clock at submission and set no flags. |
 | `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1` | 1 | Updates wait, at most four deep, for the frame or the time they name. A queue moves only when Crystal draws a frame, and a commit-timing deadline is a real timer, so nothing polls. A hidden surface's queue waits for a real frame. |
-| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. A y-inverted buffer is drawn flipped and never scanned out directly. Interlaced and bottom-first buffers are not drawn: such a buffer fails, and from `create_immed` it is a failed buffer that shows nothing, not an error. See [Rendering](#rendering). |
+| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. A y-inverted buffer is drawn flipped and never scanned out directly. An interlaced buffer (both fields interleaved line by line) is shown as one progressive frame (weave); bottom-first only orders the fields in time, so it changes nothing on screen. A flag the protocol does not define fails the buffer, and from `create_immed` it is a failed buffer that shows nothing, not an error. See [Rendering](#rendering). |
 | `wp_linux_drm_syncobj_manager_v1` | 1 | Explicit sync, where the driver supports it. |
 | `wp_content_type_manager_v1`, `wp_tearing_control_manager_v1` | 1 | See [Fullscreen games and video](#fullscreen-games-and-video). |
 

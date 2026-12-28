@@ -1866,10 +1866,14 @@ fn client_dmabuf(
             "invalid dma-buf size",
         ));
     }
-    // A y-inverted buffer is drawn flipped. Interlaced and bottom-first
-    // buffers (fields) are not drawn.
+    // A y-inverted buffer is drawn flipped. An interlaced one holds both
+    // fields interleaved, line by line: it is shown as one progressive
+    // frame (weave), so which field comes first in time (bottom-first)
+    // changes nothing on screen. Flags the protocol does not define fail.
     const Y_INVERT: u32 = 1;
-    if flags & !Y_INVERT != 0 {
+    const INTERLACED: u32 = 2;
+    const BOTTOM_FIRST: u32 = 4;
+    if flags & !(Y_INVERT | INTERLACED | BOTTOM_FIRST) != 0 {
         return Err(Unsupported("unsupported dma-buf flags"));
     }
     let (width, height) = (width as u32, height as u32);

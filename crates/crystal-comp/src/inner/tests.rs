@@ -3532,7 +3532,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .send(
             20,
             3,
-            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(2),
+            Arguments::new().new_id(21).int(4).int(4).uint(argb).uint(8),
         )
         .unwrap();
     let failed = client.receive().unwrap();
@@ -3548,6 +3548,14 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
         .unwrap();
     let created = client.receive().unwrap();
     assert_eq!((created.sender_id, created.opcode), (22, 0));
+    // So is an interlaced, bottom-first one, shown as one progressive frame.
+    client.send(4, 1, Arguments::new().new_id(23)).unwrap();
+    plane(&mut client, 23, 0);
+    client
+        .send(23, 2, Arguments::new().int(4).int(4).uint(argb).uint(6))
+        .unwrap();
+    let created = client.receive().unwrap();
+    assert_eq!((created.sender_id, created.opcode), (23, 0));
     {
         let surfaces = server.surfaces.locked();
         let surface = &surfaces[0];
