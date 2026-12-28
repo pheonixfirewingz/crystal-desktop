@@ -59,7 +59,7 @@ pub use notification::{
 };
 pub use overlays::{Dialog, Drawer, FieldBox, Prompt, Tooltip, prompt_field, reveal_field};
 pub use picture::{MAX_ZOOM, MIN_ZOOM, PictureView, Zoom};
-pub use qr::{QrCode, QrView, wifi_join_text};
+pub use qr::{QrCode, QrView, WifiAuth, wifi_join_text};
 pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};
 pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabSet, TabStyle, Tabs};
 

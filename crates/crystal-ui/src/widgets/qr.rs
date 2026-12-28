@@ -87,8 +87,18 @@ impl QrCode {
     }
 }
 
-/// The join code for a Wi-Fi network, as phone cameras read it.
-pub fn wifi_join_text(ssid: &str, password: &str) -> String {
+/// How a Wi-Fi network authenticates, as the join code names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiAuth {
+    Open,
+    Wep,
+    /// WPA, WPA2 and WPA3 personal: phones read all of them as `T:WPA`.
+    Wpa,
+}
+
+/// The join code for a Wi-Fi network, as phone cameras read it. `hidden`
+/// tells the phone to probe for a network that does not broadcast its name.
+pub fn wifi_join_text(ssid: &str, auth: WifiAuth, password: &str, hidden: bool) -> String {
     let escape = |text: &str| {
         let mut out = String::with_capacity(text.len());
         for c in text.chars() {
@@ -99,11 +109,25 @@ pub fn wifi_join_text(ssid: &str, password: &str) -> String {
         }
         out
     };
-    if password.is_empty() {
-        format!("WIFI:T:nopass;S:{};;", escape(ssid))
-    } else {
-        format!("WIFI:T:WPA;S:{};P:{};;", escape(ssid), escape(password))
+    let mut text = String::from("WIFI:");
+    match auth {
+        WifiAuth::Open => text.push_str("T:nopass;"),
+        WifiAuth::Wep => text.push_str("T:WEP;"),
+        WifiAuth::Wpa => text.push_str("T:WPA;"),
     }
+    text.push_str("S:");
+    text.push_str(&escape(ssid));
+    text.push(';');
+    if auth != WifiAuth::Open {
+        text.push_str("P:");
+        text.push_str(&escape(password));
+        text.push(';');
+    }
+    if hidden {
+        text.push_str("H:true;");
+    }
+    text.push(';');
+    text
 }
 
 fn count_bits(version: usize) -> usize {
@@ -607,10 +631,17 @@ mod tests {
     #[test]
     fn escapes_wifi_join_text() {
         assert_eq!(
-            wifi_join_text("Café;1", "a:b\\c"),
+            wifi_join_text("Café;1", WifiAuth::Wpa, "a:b\\c", false),
             "WIFI:T:WPA;S:Café\\;1;P:a\\:b\\\\c;;"
         );
-        assert_eq!(wifi_join_text("Open", ""), "WIFI:T:nopass;S:Open;;");
+        assert_eq!(
+            wifi_join_text("Open", WifiAuth::Open, "", false),
+            "WIFI:T:nopass;S:Open;;"
+        );
+        assert_eq!(
+            wifi_join_text("Old", WifiAuth::Wep, "abcde", true),
+            "WIFI:T:WEP;S:Old;P:abcde;H:true;;"
+        );
     }
 
     /// Writes codes as PGM images for an external decoder:
@@ -621,7 +652,7 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var("CRYSTAL_QR_OUT").unwrap());
         let mut samples: Vec<Vec<u8>> = vec![
             b"hello".to_vec(),
-            wifi_join_text("crystal", "tidy-lamp-42").into_bytes(),
+            wifi_join_text("crystal", WifiAuth::Wpa, "tidy-lamp-42", false).into_bytes(),
             "Wi-Fi “Café” ✓".as_bytes().to_vec(),
         ];
         for len in (1..=213).step_by(4) {

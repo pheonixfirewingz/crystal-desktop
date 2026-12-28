@@ -1045,8 +1045,9 @@ struct PortalState {
     next_launcher_token: u32,
     pending_secrets: HashMap<String, Message>, // handle -> RetrieveSecret call
     pending_prints: HashMap<String, PendingPrint>,
-    print_tokens: std::collections::VecDeque<(u32, PrintSettings)>,
-    next_print_token: u32,
+    /// Prepared print settings by random token, each usable only by the
+    /// app that prepared it.
+    print_tokens: std::collections::VecDeque<(u32, String, PrintSettings)>,
     /// Apps with windows and their `Background` state, sorted by app id.
     app_states: Vec<(String, u32)>,
     logout_inhibitors: Arc<Mutex<Vec<LogoutInhibitor>>>,
@@ -1071,7 +1072,6 @@ impl PortalState {
             pending_secrets: HashMap::new(),
             pending_prints: HashMap::new(),
             print_tokens: std::collections::VecDeque::new(),
-            next_print_token: 1,
             app_states: Vec::new(),
             logout_inhibitors: Arc::new(Mutex::new(Vec::new())),
             worker_tx,
@@ -1324,8 +1324,7 @@ fn handle_command(
                 send_print_job(state, bus, handle, pending);
                 return;
             }
-            let token = state.next_print_token;
-            state.next_print_token = token.wrapping_add(1).max(1);
+            let token = print_token(&state.print_tokens);
             let results = Value::properties([
                 ("settings", settings.settings_value()),
                 ("page-setup", settings.page_setup_value()),
@@ -1334,7 +1333,9 @@ fn handle_command(
             if state.print_tokens.len() >= MAX_PRINT_TOKENS {
                 state.print_tokens.pop_front();
             }
-            state.print_tokens.push_back((token, settings));
+            state
+                .print_tokens
+                .push_back((token, pending.app_id.clone(), settings));
             let _ = bus.reply(&pending.call, &[Value::U32(RESPONSE_OK), results]);
         }
         PortalCommand::PrintDone {
@@ -2210,12 +2211,16 @@ fn handle_call(
                 .get(5)
                 .and_then(|options| options.get("token"))
                 .and_then(Value::as_u32);
+            let app_id = arg_str(call, 1);
             let prepared = token.and_then(|token| {
-                let index = state.print_tokens.iter().position(|(t, _)| *t == token)?;
+                let index = state
+                    .print_tokens
+                    .iter()
+                    .position(|(t, app, _)| *t == token && *app == app_id)?;
                 state
                     .print_tokens
                     .remove(index)
-                    .map(|(_, settings)| settings)
+                    .map(|(_, _, settings)| settings)
             });
             match prepared {
                 Some(settings) => {
@@ -2533,6 +2538,24 @@ fn queue_access(
 }
 
 /// String argument `index` of a call, or empty.
+/// A fresh print token: random, so one app cannot guess another's, never
+/// 0 (no token) and not one already outstanding.
+fn print_token(outstanding: &std::collections::VecDeque<(u32, String, PrintSettings)>) -> u32 {
+    loop {
+        let mut bytes = [0u8; 4];
+        let token = match crystal_sys::random::fill(&mut bytes) {
+            Ok(()) => u32::from_ne_bytes(bytes),
+            // No randomness: fall back to the clock, still never reused.
+            Err(_) => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.subsec_nanos()),
+        };
+        if token != 0 && !outstanding.iter().any(|(t, _, _)| *t == token) {
+            return token;
+        }
+    }
+}
+
 fn arg_str(call: &Message, index: usize) -> String {
     call.args
         .get(index)

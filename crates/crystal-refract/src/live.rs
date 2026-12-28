@@ -478,7 +478,14 @@ impl Refract {
             if hotspot.state == LinkState::On
                 && let Some(password) = &hotspot.password
                 && let Some(code) = crystal_ui::widgets::QrCode::encode(
-                    crystal_ui::widgets::wifi_join_text(&hotspot.ssid, password).as_bytes(),
+                    // The hotspot is always WPA2 personal and broadcasts its name.
+                    crystal_ui::widgets::wifi_join_text(
+                        &hotspot.ssid,
+                        crystal_ui::widgets::WifiAuth::Wpa,
+                        password,
+                        false,
+                    )
+                    .as_bytes(),
                 )
             {
                 rows.push(
