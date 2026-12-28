@@ -115,7 +115,7 @@ Crystal lays out in logical pixels and scales to the panel.
 | `accent` (configurable) | `#0a66e8` | `#4c96ff` |
 | `on accent` (text on accent fill) | `#ffffff` | `#06142b` |
 | `close hover` | `#c42b1c` | `#c42b1c` |
-| `ok / warn / error` | `#1f9d55 / #d97a00 / #d93a2f` | `#3ad07a / #ffad33 / #ff5c50` |
+| `ok / warn / error` | `#127a3e / #a85500 / #c2271e` | `#3ad07a / #ffad33 / #ff5c50` |
 
 Crystal picks one side from the wallpaper (see [Adaptive look](#adaptive-look)).
 The table gives each side's values when the wallpaper is far from the
@@ -288,7 +288,10 @@ and no gloss.
   same way), else the generic window glyph. Crystal apps always use their
   glyphs below.
 - **App and category icons** are one glyph in one color, with no
-  background:
+  background. Each base color below is adapted per side (`Tokens::icon_color`):
+  darkened in linear RGB on the bright side (relative luminance capped at
+  0.145) and lifted on the dim side (relative luminance at least 0.22) so
+  every icon keeps strong contrast against clear and smoked glass:
 
 | Item | Glyph | Color |
 |---|---|---|

@@ -371,8 +371,8 @@ pub mod icon {
             canvas.line(p(6.8, 8.0), p(2.5, 11.5), stroke, color);
             canvas.line(p(8.5, 11.5), p(13.5, 11.5), stroke, color);
         } else if lower.contains("lattice") || lower.contains("files") {
-            // Lattice: solid folder glyph in #3d8bf2.
-            let color = 0xff3d_8bf2;
+            // Lattice: solid folder glyph in adaptive #3d8bf2.
+            let color = tokens.icon_color(0x3d_8bf2);
             let p = unit(x, y, size);
             canvas.polygon(
                 &[
@@ -402,8 +402,8 @@ pub mod icon {
                 );
             }
         } else if lower.contains("beryl") || lower.contains("notes") {
-            // Beryl: pen-to-square glyph in #f0a01c.
-            let color = 0xfff0_a01c;
+            // Beryl: pen-to-square glyph in adaptive #f0a01c.
+            let color = tokens.icon_color(0xf0_a01c);
             let p = unit(x, y, size);
             let stroke = (1.6 * s).max(1.1);
             canvas.line(p(2.5, 4.0), p(8.5, 4.0), stroke, color);
@@ -412,8 +412,8 @@ pub mod icon {
             canvas.line(p(12.0, 7.5), p(12.0, 13.5), stroke, color);
             canvas.line(p(7.0, 9.0), p(13.5, 2.5), stroke * 1.15, color);
         } else if lower.contains("quartz") || lower.contains("task") {
-            // Quartz: hexagonal crystal split by a piezoelectric oscillator pulse in #22a8a0.
-            let color = 0xff22_a8a0;
+            // Quartz: hexagonal crystal split by a piezoelectric oscillator pulse in adaptive #22a8a0.
+            let color = tokens.icon_color(0x22_a8a0);
             let p = unit(x, y, size);
             canvas.polygon(
                 &[
