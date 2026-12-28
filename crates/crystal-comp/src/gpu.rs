@@ -2722,7 +2722,7 @@ mod tests {
     #[test]
     fn pq_surfaces_are_converted_on_sdr_outputs() {
         use crate::desktop::{ColorPrimaries, SurfaceColor, Transfer};
-        use crystal_renderer::color::{linear_to_srgb, nits_to_pq};
+        use crystal_renderer::color::linear_to_srgb;
         let device = match Device::open(None, false) {
             Ok(device) => device,
             Err(error) => {
@@ -2733,9 +2733,9 @@ mod tests {
         let (w, h) = (4, 1);
         let mut gpu = GpuPainter::new(device, w, h).unwrap();
         gpu.add_offscreen_target().unwrap();
-        let level = |nits: f64| (nits_to_pq(nits) * 255.0).round() as u32;
         let grey = |code: u32| 0xff00_0000 | (code << 16) | (code << 8) | code;
-        let pixels = [50.0, 100.0, 203.0, 4000.0].map(|nits| grey(level(nits)));
+        // 8-bit PQ (SMPTE ST 2084) codes of 50, 100, 203, and 4000 cd/m².
+        let pixels = [112, 130, 148, 230].map(grey);
         let full = Rect {
             x: 0,
             y: 0,
