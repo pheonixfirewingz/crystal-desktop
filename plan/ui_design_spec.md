@@ -1383,7 +1383,11 @@ buffers. Configures must be acknowledged, positioners are validated, and
 frame callbacks fire only after Crystal presents. An app that stops
 reading for a while keeps its connection: up to 1 MiB of events waits for
 it, with pointer motion reduced to the latest position. Only an app that
-falls further behind is disconnected.
+falls further behind is disconnected. A protocol error is sent as
+`wl_display.error` before the connection closes: on the object, with the
+code from its interface's error enum, or on `wl_display` as
+`invalid_method`, naming the object, when no code fits. Requests newer
+than the bound version are refused.
 
 **Surfaces and windows**
 
@@ -1411,7 +1415,7 @@ falls further behind is disconnected.
 |---|---|---|
 | `wp_presentation` | 3 | When each update reached the screen: the page flip's kernel vblank time and sequence, with the vsync, hardware-clock, and hardware-completion flags. Nested and headless sessions sample the clock at submission and set no flags. |
 | `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1` | 1 | Updates wait, at most four deep, for the frame or the time they name. A queue moves only when Crystal draws a frame, and a commit-timing deadline is a real timer, so nothing polls. A hidden surface's queue waits for a real frame. |
-| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. See [Rendering](#rendering). |
+| `zwp_linux_dmabuf_v1` | 6 | Vulkan only. Single-plane buffers. Flags (y-invert, interlaced) are not drawn: such a buffer fails, and from `create_immed` it is a failed buffer that shows nothing, not an error. See [Rendering](#rendering). |
 | `wp_linux_drm_syncobj_manager_v1` | 1 | Explicit sync, where the driver supports it. |
 | `wp_content_type_manager_v1`, `wp_tearing_control_manager_v1` | 1 | See [Fullscreen games and video](#fullscreen-games-and-video). |
 
@@ -1420,7 +1424,7 @@ falls further behind is disconnected.
 | Protocol | Version | Notes |
 |---|---|---|
 | `wl_seat` | 11 | Pointer (the app's own cursor images, scroll sources and wheel clicks, warps), keyboard (a full XKB keymap), and touch while a touchscreen is attached. |
-| `wp_cursor_shape_manager_v1` | 2 | |
+| `wp_cursor_shape_manager_v1` | 2 | A tablet tool's shape shows while the pen is over its window. |
 | `zwp_pointer_gestures_v1` | 3 | Swipe, pinch, and hold. |
 | `zwp_tablet_manager_v2` | 2 | Tablets and tools. No pads. |
 | `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1` | 1 | Locks and confinement within a region. When a lock ends, its cursor position hint places the pointer. |
@@ -1428,7 +1432,7 @@ falls further behind is disconnected.
 | `zwp_input_timestamps_manager_v1` | 1 | |
 | `zwp_keyboard_shortcuts_inhibit_manager_v1`, `zwp_idle_inhibit_manager_v1` | 1 | |
 | `zwp_text_input_manager_v3` | 2 | See [Input methods and the emoji picker](#input-methods-and-the-emoji-picker). |
-| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | 4, 1 | The clipboard and drag-and-drop. Transfer descriptors go straight to the source over `SCM_RIGHTS`, so Crystal never reads clipboard data. Drags need the compositor-issued grab serial. The drop target is the surface under the pointer, never the drag icon (an icon committed before the drag is an overlay from its start). While Ctrl is held, a drag settles on copy wherever both sides allow it, since the target has no keyboard focus to see Ctrl. |
+| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | 4, 1 | The clipboard and drag-and-drop. Transfer descriptors go straight to the source over `SCM_RIGHTS`, so Crystal never reads clipboard data. Drags need the serial of a button press, touch, or pen tip still held, and the finger or pen then moves the drag. A drag asked for while another runs is cancelled. The drop target is the surface under the pointer, never the drag icon (an icon committed before the drag is an overlay from its start). While Ctrl is held, a drag settles on copy wherever both sides allow it, since the target has no keyboard focus to see Ctrl. |
 
 **Colour and effects**
 

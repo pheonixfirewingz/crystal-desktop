@@ -1,6 +1,6 @@
 //! `wp_alpha_modifier_v1` and `wp_alpha_modifier_surface_v1` requests.
 
-use super::{ClientContext, Object, ensure_new_id, protocol_error};
+use super::{ClientContext, Object, ensure_new_id, error, protocol_error, protocol_error_code};
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
 use std::io;
@@ -30,7 +30,8 @@ pub(super) fn dispatch(
                     ));
                 }
                 if context.alpha_modifiers.contains_key(&surface) {
-                    return Err(protocol_error(
+                    return Err(protocol_error_code(
+                        error::ALPHA_MODIFIER_ALREADY_CONSTRUCTED,
                         "wl_surface already has a wp_alpha_modifier_surface_v1",
                     ));
                 }
@@ -61,7 +62,8 @@ pub(super) fn dispatch(
                     context.pending_alpha.insert(surface, factor);
                 }
                 (1, None) => {
-                    return Err(protocol_error(
+                    return Err(protocol_error_code(
+                        error::ALPHA_MODIFIER_SURFACE_NO_SURFACE,
                         "wp_alpha_modifier_surface_v1 surface was destroyed",
                     ));
                 }

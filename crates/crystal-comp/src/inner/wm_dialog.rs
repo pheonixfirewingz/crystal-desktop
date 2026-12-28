@@ -1,7 +1,7 @@
 //! `xdg_wm_dialog_v1` and `xdg_dialog_v1` requests.
 
 use super::dispatch::sync_transient;
-use super::{ClientContext, Object, ensure_new_id, protocol_error};
+use super::{ClientContext, Object, ensure_new_id, error, protocol_error, protocol_error_code};
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
 use std::io;
@@ -27,7 +27,10 @@ pub(super) fn dispatch(
                 ensure_new_id(objects, id)?;
                 match objects.get_mut(&toplevel) {
                     Some(Object::XdgToplevel { dialog: true, .. }) => {
-                        return Err(protocol_error("xdg_toplevel already has an xdg_dialog_v1"));
+                        return Err(protocol_error_code(
+                            error::WM_DIALOG_ALREADY_USED,
+                            "xdg_toplevel already has an xdg_dialog_v1",
+                        ));
                     }
                     Some(Object::XdgToplevel { dialog, .. }) => *dialog = true,
                     _ => {

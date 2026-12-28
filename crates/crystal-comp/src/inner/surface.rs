@@ -3,8 +3,9 @@
 use super::subsurface;
 use super::{
     ClientContext, InputRegion, MAX_DAMAGE_EXTENT, Object, cancel_drag, discard_feedback,
-    ensure_new_id, integer_output_scale, peer_view, protocol_error, read_new_id, retire_dmabuf,
-    set_keyboard_focus, sync_wm_to_surfaces_and_configure, union_damage, unpack_size, with_a11y,
+    ensure_new_id, error, integer_output_scale, peer_view, protocol_error, protocol_error_code,
+    read_new_id, retire_dmabuf, set_keyboard_focus, sync_wm_to_surfaces_and_configure,
+    union_damage, unpack_size, with_a11y,
 };
 use crate::sync::Locked;
 use crystal_renderer::Rect;
@@ -99,6 +100,7 @@ pub(super) fn dispatch(
                         pending_buffer_scale: 1,
                         damage: None,
                         surface_damage: None,
+                        version: comp_version,
                     },
                 );
                 connection.register_interface(id, "wl_surface");
@@ -132,8 +134,17 @@ pub(super) fn dispatch(
             pending_buffer_scale,
             damage,
             surface_damage,
+            version,
             ..
         } => match message.opcode {
+            // Requests newer than the bound version do not exist for this
+            // object, as libwayland refuses them.
+            opcode if *version < surface_request_since(opcode) => {
+                return Err(protocol_error(&format!(
+                    "wl_surface request {opcode} needs version {}, bound {version}",
+                    surface_request_since(opcode),
+                )));
+            }
             0 => {
                 let id = message.sender_id;
                 objects.remove(&id);
@@ -250,6 +261,13 @@ pub(super) fn dispatch(
                 let mut reader = Reader::new(&message.body);
                 let buffer = reader.uint()?;
                 let offset = (reader.int()?, reader.int()?);
+                // From version 5 the offset is set with `wl_surface.offset`.
+                if *version >= 5 && offset != (0, 0) {
+                    return Err(protocol_error_code(
+                        error::SURFACE_INVALID_OFFSET,
+                        "attach with a non-zero offset; use wl_surface.offset",
+                    ));
+                }
                 *attached = Some((buffer != 0).then_some(buffer));
                 if offset != (0, 0) {
                     add_pending_offset(context, message.sender_id, offset);
@@ -306,14 +324,20 @@ pub(super) fn dispatch(
             8 => {
                 let scale = Reader::new(&message.body).int()?;
                 if scale < 1 {
-                    return Err(protocol_error("invalid buffer scale"));
+                    return Err(protocol_error_code(
+                        error::SURFACE_INVALID_SCALE,
+                        "invalid buffer scale",
+                    ));
                 }
                 *pending_buffer_scale = scale as u32;
             }
             7 => {
                 let transform = Reader::new(&message.body).int()?;
                 if !(0..=7).contains(&transform) {
-                    return Err(protocol_error("invalid buffer transform"));
+                    return Err(protocol_error_code(
+                        error::SURFACE_INVALID_TRANSFORM,
+                        "invalid buffer transform",
+                    ));
                 }
                 context
                     .pending_transforms
@@ -383,6 +407,18 @@ pub(super) type RegionRect = (i32, i32, u32, u32);
 
 /// Most rectangles one `wl_region` keeps before it becomes its bounding box.
 const MAX_REGION_RECTANGLES: usize = 256;
+
+/// The version that added `wl_surface` request `opcode`.
+fn surface_request_since(opcode: u16) -> u32 {
+    match opcode {
+        7 => 2,
+        8 => 3,
+        9 => 4,
+        10 => 5,
+        11 => 7,
+        _ => 1,
+    }
+}
 
 /// `rectangles` minus `cut`: each rectangle is split into the parts
 /// above, below, left, and right of the cut.

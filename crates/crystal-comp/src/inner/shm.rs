@@ -1,7 +1,8 @@
 //! `wl_shm`, `wl_shm_pool`, and `wl_buffer` requests.
 
 use super::{
-    Buffer, MAX_BUFFER_BYTES, Object, ensure_descriptor_room, ensure_new_id, protocol_error,
+    Buffer, MAX_BUFFER_BYTES, Object, ensure_descriptor_room, ensure_new_id, error, protocol_error,
+    protocol_error_code,
 };
 use crystal_wayland::{Connection, Message, Reader};
 use std::collections::HashMap;
@@ -26,12 +27,14 @@ pub(super) fn dispatch(
                 ensure_new_id(objects, id)?;
                 ensure_descriptor_room(objects)?;
                 if size <= 0 || size as usize > MAX_BUFFER_BYTES {
-                    return Err(protocol_error("invalid SHM pool size"));
+                    return Err(protocol_error_code(
+                        error::SHM_INVALID_STRIDE,
+                        "invalid SHM pool size",
+                    ));
                 }
-                let fd = message
-                    .fds
-                    .pop()
-                    .ok_or_else(|| protocol_error("SHM pool missing fd"))?;
+                let fd = message.fds.pop().ok_or_else(|| {
+                    protocol_error_code(error::SHM_INVALID_FD, "SHM pool missing fd")
+                })?;
                 connection.register_interface(id, "wl_shm_pool");
                 objects.insert(
                     id,
@@ -61,20 +64,33 @@ pub(super) fn dispatch(
                 ensure_new_id(objects, id)?;
                 ensure_descriptor_room(objects)?;
                 // 64-bit: `width * 4` must not wrap to pass a short stride.
+                if format > 1 {
+                    return Err(protocol_error_code(
+                        error::SHM_INVALID_FORMAT,
+                        "unsupported SHM format",
+                    ));
+                }
                 if offset < 0
                     || width <= 0
                     || height <= 0
                     || i64::from(stride) < i64::from(width) * 4
-                    || format > 1
                 {
-                    return Err(protocol_error("invalid SHM buffer geometry"));
+                    return Err(protocol_error_code(
+                        error::SHM_INVALID_STRIDE,
+                        "invalid SHM buffer geometry",
+                    ));
                 }
                 let bytes = (height as usize)
                     .checked_mul(stride as usize)
                     .and_then(|n| n.checked_add(offset as usize))
-                    .ok_or_else(|| protocol_error("SHM bounds overflow"))?;
+                    .ok_or_else(|| {
+                        protocol_error_code(error::SHM_INVALID_STRIDE, "SHM bounds overflow")
+                    })?;
                 if bytes > pool_size || bytes > MAX_BUFFER_BYTES {
-                    return Err(protocol_error("SHM buffer outside pool"));
+                    return Err(protocol_error_code(
+                        error::SHM_INVALID_STRIDE,
+                        "SHM buffer outside pool",
+                    ));
                 }
                 connection.register_interface(id, "wl_buffer");
                 objects.insert(
@@ -99,10 +115,16 @@ pub(super) fn dispatch(
                 // larger bound.
                 let new_size = Reader::new(&message.body).int()?;
                 if new_size < 0 || (new_size as usize) < *size {
-                    return Err(protocol_error("SHM pool can only grow"));
+                    return Err(protocol_error_code(
+                        error::SHM_INVALID_STRIDE,
+                        "SHM pool can only grow",
+                    ));
                 }
                 if new_size as usize > MAX_BUFFER_BYTES {
-                    return Err(protocol_error("invalid SHM pool size"));
+                    return Err(protocol_error_code(
+                        error::SHM_INVALID_STRIDE,
+                        "invalid SHM pool size",
+                    ));
                 }
                 *size = new_size as usize;
             }

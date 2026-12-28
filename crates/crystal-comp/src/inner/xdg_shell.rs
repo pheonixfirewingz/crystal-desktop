@@ -3,9 +3,10 @@
 use super::dispatch::{release_popup_grab, sync_transient, unmap_surface};
 use super::{
     ClientContext, Contact, MoveDrag, Object, PositionerState, RoutedInput, SurfaceRole,
-    begin_resize, configure_window, content_rect, ensure_new_id, next_serial, popup_bounds,
-    popup_geometry, protocol_error, queue_input, read_new_id, set_keyboard_focus,
-    sync_wm_to_surfaces_and_configure, unpack_size, update_pointer_focus, xdg_role_surface,
+    begin_resize, configure_window, content_rect, ensure_new_id, error, next_serial, popup_bounds,
+    popup_geometry, protocol_error, protocol_error_code, queue_input, read_new_id,
+    set_keyboard_focus, sync_wm_to_surfaces_and_configure, unpack_size, update_pointer_focus,
+    xdg_role_surface,
 };
 use crate::sync::Locked;
 use crate::wm::{self, ResizeEdges};
@@ -100,7 +101,10 @@ pub(super) fn dispatch(
                     return Err(protocol_error("xdg role target is not a surface"));
                 };
                 if role.is_some() {
-                    return Err(protocol_error("surface already has a role"));
+                    return Err(protocol_error_code(
+                        error::WM_BASE_ROLE,
+                        "surface already has a role",
+                    ));
                 }
                 *role = Some(SurfaceRole::Xdg(id));
                 connection.register_interface(id, "xdg_surface");
@@ -150,10 +154,16 @@ pub(super) fn dispatch(
                     return Err(protocol_error("invalid new object id"));
                 }
                 if toplevel.is_some() {
-                    return Err(protocol_error("xdg_surface already has a role"));
+                    return Err(protocol_error_code(
+                        error::XDG_SURFACE_ALREADY_CONSTRUCTED,
+                        "xdg_surface already has a role",
+                    ));
                 }
                 if popup.is_some() {
-                    return Err(protocol_error("xdg_surface already has a role"));
+                    return Err(protocol_error_code(
+                        error::XDG_SURFACE_ALREADY_CONSTRUCTED,
+                        "xdg_surface already has a role",
+                    ));
                 }
                 *toplevel = Some(id);
                 let surface_version = *version;
@@ -208,7 +218,10 @@ pub(super) fn dispatch(
                     .take()
                     .ok_or_else(|| protocol_error("invalid popup request"))?;
                 if toplevel.is_some() || popup.is_some() {
-                    return Err(protocol_error("xdg_surface already has a role"));
+                    return Err(protocol_error_code(
+                        error::XDG_SURFACE_ALREADY_CONSTRUCTED,
+                        "xdg_surface already has a role",
+                    ));
                 }
                 *popup = Some(id);
                 let xdg_surface = message.sender_id;
@@ -237,7 +250,10 @@ pub(super) fn dispatch(
                 let (x, y) = (reader.int()?, reader.int()?);
                 let (width, height) = (reader.int()?, reader.int()?);
                 if width <= 0 || height <= 0 {
-                    return Err(protocol_error("invalid window geometry"));
+                    return Err(protocol_error_code(
+                        error::XDG_SURFACE_INVALID_SIZE,
+                        "invalid window geometry",
+                    ));
                 }
                 context.window_geometry.insert(
                     message.sender_id,
@@ -253,7 +269,10 @@ pub(super) fn dispatch(
                 let mut reader = Reader::new(&message.body);
                 let received = reader.uint()?;
                 if received == 0 || configure_serial.is_none() {
-                    return Err(protocol_error("invalid ack_configure serial"));
+                    return Err(protocol_error_code(
+                        error::XDG_SURFACE_INVALID_SERIAL,
+                        "invalid ack_configure serial",
+                    ));
                 }
                 // Acked up to the latest configure: the next commit shows it.
                 *acked = *configure_serial == Some(received);
@@ -268,7 +287,10 @@ pub(super) fn dispatch(
                 let mut reader = Reader::new(&message.body);
                 let size = (reader.int()?, reader.int()?);
                 if size.0 <= 0 || size.1 <= 0 {
-                    return Err(protocol_error("invalid positioner size"));
+                    return Err(protocol_error_code(
+                        error::POSITIONER_INVALID_INPUT,
+                        "invalid positioner size",
+                    ));
                 }
                 positioner.size = Some(size);
             }
@@ -276,21 +298,30 @@ pub(super) fn dispatch(
                 let mut reader = Reader::new(&message.body);
                 let rect = (reader.int()?, reader.int()?, reader.int()?, reader.int()?);
                 if rect.2 <= 0 || rect.3 <= 0 {
-                    return Err(protocol_error("invalid positioner anchor rectangle"));
+                    return Err(protocol_error_code(
+                        error::POSITIONER_INVALID_INPUT,
+                        "invalid positioner anchor rectangle",
+                    ));
                 }
                 positioner.anchor_rect = Some(rect);
             }
             3 => {
                 let value = Reader::new(&message.body).uint()?;
                 if value > 8 {
-                    return Err(protocol_error("invalid positioner anchor"));
+                    return Err(protocol_error_code(
+                        error::POSITIONER_INVALID_INPUT,
+                        "invalid positioner anchor",
+                    ));
                 }
                 positioner.anchor = value;
             }
             4 => {
                 let value = Reader::new(&message.body).uint()?;
                 if value > 8 {
-                    return Err(protocol_error("invalid positioner gravity"));
+                    return Err(protocol_error_code(
+                        error::POSITIONER_INVALID_INPUT,
+                        "invalid positioner gravity",
+                    ));
                 }
                 positioner.gravity = value;
             }
@@ -304,7 +335,10 @@ pub(super) fn dispatch(
                 let mut reader = Reader::new(&message.body);
                 let size = (reader.int()?, reader.int()?);
                 if size.0 <= 0 || size.1 <= 0 {
-                    return Err(protocol_error("invalid positioner parent size"));
+                    return Err(protocol_error_code(
+                        error::POSITIONER_INVALID_INPUT,
+                        "invalid positioner parent size",
+                    ));
                 }
                 positioner.parent_size = Some(size);
             }
@@ -359,13 +393,19 @@ pub(super) fn dispatch(
                 let requested = (requested != 0).then_some(requested);
                 if let Some(candidate) = requested {
                     if !matches!(objects.get(&candidate), Some(Object::XdgToplevel { .. })) {
-                        return Err(protocol_error("xdg_toplevel parent is not an xdg_toplevel"));
+                        return Err(protocol_error_code(
+                            error::TOPLEVEL_INVALID_PARENT,
+                            "xdg_toplevel parent is not an xdg_toplevel",
+                        ));
                     }
                     // invalid_parent: a toplevel may not be its own ancestor.
                     let mut cursor = Some(candidate);
                     while let Some(ancestor) = cursor {
                         if ancestor == toplevel {
-                            return Err(protocol_error("xdg_toplevel parent would form a loop"));
+                            return Err(protocol_error_code(
+                                error::TOPLEVEL_INVALID_PARENT,
+                                "xdg_toplevel parent would form a loop",
+                            ));
                         }
                         cursor = match objects.get(&ancestor) {
                             Some(Object::XdgToplevel { parent, .. }) => *parent,
@@ -455,7 +495,10 @@ pub(super) fn dispatch(
                 let width = reader.int()?;
                 let height = reader.int()?;
                 if width < 0 || height < 0 {
-                    return Err(protocol_error("xdg_toplevel size limit is negative"));
+                    return Err(protocol_error_code(
+                        error::TOPLEVEL_INVALID_SIZE,
+                        "xdg_toplevel size limit is negative",
+                    ));
                 }
                 let next = (width as u32, height as u32);
                 if message.opcode == 7 {
@@ -657,12 +700,7 @@ fn begin_client_drag(
             .iter()
             .any(|&(client, _)| client == id.0)
             .then_some((hub.pointer_x, hub.pointer_y)),
-        Some(Contact::Touch(touch)) => hub
-            .touch_points
-            .get(&touch)
-            .filter(|point| point.client == id.0)
-            .map(|point| point.at),
-        Some(Contact::Tool(tool)) => super::tablet::held_at(&hub, tool, id.0),
+        Some(contact) => super::input::contact_held_at(&hub, contact, id.0),
     };
     let Some((px, py)) = held else {
         return;
@@ -675,15 +713,7 @@ fn begin_client_drag(
     }
     // The finger or pen takes the pointer's place for the drag.
     if let Some(contact) = contact {
-        hub.pointer_x = px;
-        hub.pointer_y = py;
-        hub.contact_drag = Some(contact);
-        match contact {
-            Contact::Touch(touch) => {
-                hub.touch_points.remove(&touch);
-            }
-            Contact::Tool(tool) => super::tablet::lift_for_drag(&mut hub, tool),
-        }
+        super::input::begin_contact_drag(&mut hub, contact, (px, py));
     }
     let tiled = hub.wm.is_window_tiled(id);
     if resize {

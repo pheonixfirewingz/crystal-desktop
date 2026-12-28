@@ -18,8 +18,8 @@
 
 use super::{
     Arguments, ClientContext, Connection, InputHub, Keymap, Message, Object, Reader, RoutedInput,
-    SurfaceRole, SurfaceSnapshot, ensure_new_id, keyboard_target, next_serial, protocol_error,
-    queue_input,
+    SurfaceRole, SurfaceSnapshot, ensure_new_id, error, keyboard_target, next_serial,
+    protocol_error, protocol_error_code, queue_input,
 };
 use crate::sync::Locked;
 use crystal_renderer::Rect;
@@ -563,14 +563,20 @@ pub(super) fn dispatch(
         (Some(Object::TextInput(text_input)), 8) if text_input.version >= 2 => {
             let actions = reader.array()?;
             if !actions.len().is_multiple_of(4) {
-                return Err(protocol_error("invalid_action: malformed action array"));
+                return Err(protocol_error_code(
+                    error::TEXT_INPUT_INVALID_ACTION,
+                    "invalid_action: malformed action array",
+                ));
             }
             let mut seen = Vec::new();
             for action in actions.chunks_exact(4) {
                 let action = u32::from_ne_bytes([action[0], action[1], action[2], action[3]]);
                 // Only `submit` (1) exists; `none` (0) may not be listed.
                 if action != 1 || seen.contains(&action) {
-                    return Err(protocol_error("invalid_action: unknown or repeated action"));
+                    return Err(protocol_error_code(
+                        error::TEXT_INPUT_INVALID_ACTION,
+                        "invalid_action: unknown or repeated action",
+                    ));
                 }
                 seen.push(action);
             }
@@ -772,7 +778,10 @@ pub(super) fn dispatch(
         }
         (Some(&Object::VirtualKeyboard { keymap }), opcode @ 1..=2) => {
             if !keymap {
-                return Err(protocol_error("virtual keyboard has no keymap"));
+                return Err(protocol_error_code(
+                    error::VIRTUAL_KEYBOARD_NO_KEYMAP,
+                    "virtual keyboard has no keymap",
+                ));
             }
             let event = if opcode == 1 {
                 let _time = reader.uint()?;
