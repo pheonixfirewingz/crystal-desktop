@@ -157,7 +157,11 @@ fn test_shell(name: &str) -> Shell {
         lock_info_sent: None,
         children: Vec::new(),
         crashes: crate::crash::Crashes::default(),
-        next_minute: next_minute_boundary(),
+        // The minute tick re-reads the host's battery and backlight (a low
+        // host battery posts a warning and turns on Power saver), so a test
+        // whose deadlines pass a wall-clock minute would depend on the
+        // machine and the time it runs. Tests that need the tick set it.
+        next_minute: Instant::now() + Duration::from_secs(3600),
         next_frame: None,
         next_usage: None,
         usage_asleep: false,
@@ -1618,9 +1622,6 @@ fn usage_panel_and_tray_auto_update_on_desktop() {
     let mut shell = test_shell("usage-live");
     shell.deterministic = false;
     shell.output = (1920, 1080);
-    // Keep the minute tick out of reach: it re-reads the real battery,
-    // which would replace the power state this test sets.
-    shell.next_minute = std::time::Instant::now() + std::time::Duration::from_secs(3600);
     // On mains power.
     if let Some(battery) = &mut shell.status.battery {
         battery.charging = true;
