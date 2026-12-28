@@ -505,8 +505,11 @@ device selection, input device selection, input volume, microphone mute, app
 stream volumes, the apps recording, and card profiles, reacting to server
 subscription events (cards are re-read only on card events, over a separate
 protocol-29 connection for profile availability). None of these are written
-to `config.json`: the server keeps them. Volume changes keep each channel's
-balance, and levels show the loudest channel. The volume sliders apply while
+to `config.json`: the server keeps them. Over native PipeWire, volume and
+mute of a sound card's sink or source go through the card device's active
+`Route` (with `save`), as pipewire-pulse and wpctl do, so WirePlumber keeps
+them per port; streams and virtual devices use the node's `Props`. Volume
+changes keep each channel's balance, and levels show the loudest channel. The volume sliders apply while
 dragged. The microphone test is a peak-detect record stream (25 peaks a
 second, one float each) that exists only between Test and Stop or leaving
 the page, so an idle Sound page records nothing. Alert

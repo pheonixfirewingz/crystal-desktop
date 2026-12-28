@@ -136,6 +136,19 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
     if second > 40 {
         std::thread::sleep(Duration::from_secs(61 - second));
     }
+    // The host's audio server and system bus carry the host's own activity:
+    // a sound playing anywhere (a client, a stream, its ports and links,
+    // the sink suspending 5 s later) or a Wi-Fi roam wakes the shell, which
+    // the sample would blame on Crystal. Like the session bus, they are cut
+    // off; the shell falls back to ALSA control events, which host playback
+    // does not raise.
+    command
+        .env("PIPEWIRE_REMOTE", "/nonexistent/crystal-acceptance")
+        .env("PULSE_SERVER", "unix:/nonexistent/crystal-acceptance")
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "unix:path=/nonexistent/crystal-acceptance",
+        );
     command.arg("--log-host-pings");
     let mut child = ChildGuard(Some(command.spawn()?));
     let stdout = child.take_stdout().ok_or("missing session output")?;

@@ -241,6 +241,17 @@ impl<'a> Canvas<'a> {
             filler.fill_canvas(path, self, color);
         });
     }
+    /// Makes the pixels inside the rounded rectangle transparent, with
+    /// antialiased corners, so whatever lies under this canvas shows there.
+    pub fn rounded_erase(&mut self, rect: Rect, radii: CornerRadii) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        path::with_scratch(|path, filler| {
+            path.push_rounded_rect(rect, radii);
+            filler.erase_canvas(path, self);
+        });
+    }
     pub fn rounded_border(&mut self, rect: Rect, radius: u32, thickness: u32, color: u32) {
         if thickness > 0 {
             self.rounded_border_corners(
@@ -1168,6 +1179,29 @@ fn intersect_i64(x0: i64, y0: i64, x1: i64, y1: i64, clip: Rect) -> Option<Rect>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_erase_clears_inside_keeps_outside_and_softens_corners() {
+        let mut pixels = vec![0xff40_6080; 40 * 40];
+        let mut canvas = Canvas::new(&mut pixels, 40, 40);
+        let rect = Rect {
+            x: 5,
+            y: 5,
+            width: 30,
+            height: 30,
+        };
+        canvas.rounded_erase(rect, CornerRadii::uniform(8.0));
+        let at = |x: usize, y: usize| pixels[y * 40 + x];
+        assert_eq!(at(20, 20), 0, "inside is transparent");
+        assert_eq!(at(2, 20), 0xff40_6080, "outside is kept");
+        assert_eq!(
+            at(5, 5),
+            0xff40_6080,
+            "the rounded corner keeps its outside"
+        );
+        let edge = at(6, 7) >> 24;
+        assert!(edge > 0 && edge < 255, "the arc is antialiased: {edge}");
+    }
 
     /// Every blit, under several clips and opacities, hashed against the
     /// output recorded before the blits shared their clip and corner code.

@@ -57,7 +57,10 @@ See `ui_design_spec.md` for tokens and the glass material.
   PulseAudio subscribe events, and the toggles from inotify on
   `config.json`. After a burst of uevents the shell stops listening until
   the next minute boundary and then catches up, because some battery
-  drivers report twice a second. Network state follows NetworkManager's
+  drivers report twice a second. A battery report that changes nothing
+  shown counts as such a burst, and reports queued by the minute keep the
+  shell deaf for another minute, so a chatty driver costs no wakeup beyond
+  the minute's. Network state follows NetworkManager's
   manager object, active connections' `StateChanged`, and profile
   additions and removals on the system bus; access-point chatter never
   reaches the shell.
