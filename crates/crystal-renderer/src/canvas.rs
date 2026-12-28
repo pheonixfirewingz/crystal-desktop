@@ -1194,7 +1194,11 @@ mod tests {
         let at = |x: usize, y: usize| pixels[y * 40 + x];
         assert_eq!(at(20, 20), 0, "inside is transparent");
         assert_eq!(at(2, 20), 0xff40_6080, "outside is kept");
-        assert_eq!(at(5, 5), 0xff40_6080, "the rounded corner keeps its outside");
+        assert_eq!(
+            at(5, 5),
+            0xff40_6080,
+            "the rounded corner keeps its outside"
+        );
         let edge = at(6, 7) >> 24;
         assert!(edge > 0 && edge < 255, "the arc is antialiased: {edge}");
     }
