@@ -186,8 +186,11 @@ Do not enable `NetworkManager-wait-online.service`.
   read the keyboard, and nothing opened survives a switch. Only the
   `crystal` session and the login screen get the broker. `--system`
   without the greeter (greetd and other display managers) installs the rule
-  instead, which lets any process of the active user read every key; an
-  install that turns the greeter on removes it (an ACL already given stays
+  instead, which lets any process of the active user read every key (a
+  known limit under other display managers: they hand Crystal no input
+  devices, and Crystal uses no logind API to take them). `--system` on a
+  machine where crystal-greeter is enabled never installs it; an install
+  that turns the greeter on removes it (an ACL already given stays
   until the next reboot). The seat-ACL paragraph below applies only
   then.
 - `/etc/udev/rules.d/90-crystal-power.rules`: lets the `video` group write
