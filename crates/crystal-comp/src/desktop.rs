@@ -3954,6 +3954,9 @@ pub fn layer_damage_scaled(layer: &SurfaceLayer, scale_120: u32) -> Rect {
     }
 }
 
+/// Clips `damage` to the output and merges it like the apps do
+/// ([`crystal_renderer::DamageList`]). Uncapped: collapsing a frame's damage
+/// into one bounding rectangle could recompose most of the output.
 fn coalesce_damage(damage: Vec<Rect>, width: u32, height: u32) -> Vec<Rect> {
     let bounds = Rect {
         x: 0,
@@ -3961,31 +3964,9 @@ fn coalesce_damage(damage: Vec<Rect>, width: u32, height: u32) -> Vec<Rect> {
         width,
         height,
     };
-    let mut result = Vec::<Rect>::new();
-    for rect in damage.into_iter().filter_map(|rect| rect.intersect(bounds)) {
-        let mut merged = rect;
-        let mut index = 0;
-        while index < result.len() {
-            if result[index].intersect(merged).is_some() {
-                let other = result.remove(index);
-                let left = other.x.min(merged.x);
-                let top = other.y.min(merged.y);
-                let right = (other.x + other.width as i32).max(merged.x + merged.width as i32);
-                let bottom = (other.y + other.height as i32).max(merged.y + merged.height as i32);
-                merged = Rect {
-                    x: left,
-                    y: top,
-                    width: (right - left) as u32,
-                    height: (bottom - top) as u32,
-                };
-                index = 0;
-            } else {
-                index += 1;
-            }
-        }
-        result.push(merged);
-    }
-    result
+    let mut merged = crystal_renderer::DamageList::<{ usize::MAX }>::new();
+    merged.extend(damage.into_iter().filter_map(|rect| rect.intersect(bounds)));
+    merged.into_vec()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
