@@ -845,6 +845,34 @@ mod tests {
         assert_eq!(message.args, args);
     }
 
+    /// A short or damaged buffer is an error, never a panic: every prefix
+    /// of a real message, and every one with a byte changed.
+    #[test]
+    fn short_and_damaged_messages_are_errors() {
+        let mut fields = call_fields("org.bluez", "/org/bluez/hci0", PROPERTIES, "Set");
+        let args = [
+            Value::str("org.bluez.Adapter1"),
+            Value::str("Powered"),
+            Value::variant(Value::Bool(true)),
+        ];
+        let (signature, body) = value::encode_body(&args);
+        fields.push((8, Value::Signature(signature)));
+        let bytes = encode_message(Kind::Call, 0, 9, fields, &body);
+        for end in 0..bytes.len() {
+            for raw in [false, true] {
+                let _ = decode_message(&bytes[..end], raw);
+            }
+        }
+        let mut damaged = bytes.clone();
+        for index in 0..bytes.len() {
+            for value in [0x00, 0x7f, 0x80, 0xff] {
+                damaged[index] = value;
+                let _ = decode_message(&damaged, false);
+            }
+            damaged[index] = bytes[index];
+        }
+    }
+
     #[test]
     fn error_replies_carry_their_name_and_text() {
         let message = Message {
