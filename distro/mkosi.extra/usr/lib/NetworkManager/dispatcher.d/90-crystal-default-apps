@@ -1,0 +1,24 @@
+#!/bin/bash
+# Trigger default-apps installation as soon as a network comes up, until
+# every app in /usr/share/crystal-linux/default-apps has been installed once.
+case "${2:-}" in
+    up|connectivity-change) ;;
+    *) exit 0 ;;
+esac
+
+list=/usr/share/crystal-linux/default-apps
+state=/var/lib/crystal-linux/default-apps.installed
+[[ -f "$list" ]] || exit 0
+
+missing=0
+while read -r app; do
+    [[ -z "$app" || "$app" == \#* ]] && continue
+    if [[ ! -f "$state" ]] || ! grep -qxF "$app" "$state"; then
+        missing=1
+        break
+    fi
+done <"$list"
+
+if [[ "$missing" -eq 1 ]]; then
+    systemctl start --no-block crystal-linux-default-apps.service || true
+fi

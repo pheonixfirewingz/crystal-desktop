@@ -1,18 +1,17 @@
 # Installs the apps in /usr/share/crystal-linux/default-apps from Flathub,
-# each once. Without a network it tries again a few times, then at the next
-# boot.
+# each once. Triggered on boot and again whenever NetworkManager brings a
+# connection up (90-crystal-default-apps dispatcher hook).
 [Unit]
 Description=Install Crystal Linux's default apps
-Wants=network-online.target
-After=network-online.target
+After=NetworkManager.service
 ConditionPathIsReadWrite=/var
 StartLimitIntervalSec=1h
-StartLimitBurst=6
+StartLimitBurst=20
 
 [Service]
-Type=oneshot
+Type=exec
 ExecStart=/usr/lib/crystal-linux/crystal-linux-default-apps
 Restart=on-failure
-RestartSec=5min
+RestartSec=30s
 Nice=19
 IOSchedulingClass=idle

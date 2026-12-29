@@ -4,8 +4,14 @@
 set -euo pipefail
 list=/usr/share/crystal-linux/default-apps
 state=/var/lib/crystal-linux/default-apps.installed
+repo=/usr/share/flatpak/remotes.d/flathub.flatpakrepo
 install -d -m 755 "$(dirname "$state")"
 touch "$state"
+
+if [[ -f "$repo" ]]; then
+    flatpak remote-add --if-not-exists --system flathub "$repo"
+fi
+
 failed=0
 while read -r app; do
     [[ -z "$app" || "$app" == \#* ]] && continue
