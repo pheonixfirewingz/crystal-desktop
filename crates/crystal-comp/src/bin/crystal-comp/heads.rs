@@ -13,6 +13,9 @@ use crystal_renderer::color::ColorFilter;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// A wallpaper read back from the GPU: its surface, commit, and pixels.
+type HeldWallpaper = ((u64, u32), u64, Arc<[u32]>);
+
 /// A display beyond the primary.
 pub(super) struct ExtraHead {
     pub desktop: DesktopState,
@@ -31,7 +34,7 @@ pub(super) struct Heads {
     /// The wallpaper's pixels, read back from the primary's GPU after it
     /// let the CPU copy go, for heads connected later. Dropped with the
     /// last extra head.
-    wallpaper: Option<((u64, u32), u64, Arc<[u32]>)>,
+    wallpaper: Option<HeldWallpaper>,
     /// The head whose flip reports the last drawn frame's presentation.
     pub shown_head: usize,
 }

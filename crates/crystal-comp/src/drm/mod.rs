@@ -239,8 +239,9 @@ fn input_config(settings: &crate::desktop::InputSettings) -> InputConfig {
     }
 }
 
-pub struct DrmBackend {
-    card: Card,
+/// One display: its connector and CRTC, its frames, and its own
+/// renderer, pacing, colour, and cursor plane.
+struct Head {
     output: Output,
     saved_crtc: Option<CrtcState>,
     framebuffers: [Option<Framebuffer>; 2],
@@ -257,9 +258,6 @@ pub struct DrmBackend {
     /// The framebuffers are older than the client buffer flipped last.
     composed_stale: bool,
     pacing: Pacing,
-    /// The kernel accepts fences on scan-out buffers (Linux 6.0+); without
-    /// that, the flip waits for `render_fence` to be readable.
-    fenced_flips: bool,
     /// Composes on the GPU straight into the framebuffers when present;
     /// otherwise frames are drawn into `pixels` and copied.
     gpu: Option<GpuPainter>,
@@ -287,6 +285,35 @@ pub struct DrmBackend {
     cursor_position: (i32, i32),
     cursor_hotspot: (i32, i32),
     cursor_visible: bool,
+    /// Whether `set_crtc` has been called with a rendered framebuffer yet.
+    /// Deferred until the first rendered frame so an uninitialized buffer is
+    /// never scanned out on startup.
+    crtc_set: bool,
+    color: ColorState,
+    /// Where it shows the desktop, in desktop units (logical times the
+    /// primary's scale); the pointer is on it while inside.
+    rect: Rect,
+    /// The pointer is elsewhere, so its cursor plane is hidden.
+    cursor_away: bool,
+}
+
+pub struct DrmBackend {
+    /// The display the per-display methods address.
+    head: Head,
+    /// Every display by index, `None` at `current` (it is in `head`).
+    parked: Vec<Option<Head>>,
+    current: usize,
+    /// Displays were connected or disconnected since the session asked.
+    heads_changed: bool,
+    /// Kernel uevents of the DRM subsystem: connector hotplug.
+    hotplug: Option<crystal_sys::uevent::UeventSocket>,
+    /// The Vulkan device every head's renderer shares, while in use.
+    gpu_device: Option<GpuDevice>,
+
+    card: Card,
+    /// The kernel accepts fences on scan-out buffers (Linux 6.0+); without
+    /// that, the flip waits for `render_fence` to be readable.
+    fenced_flips: bool,
     console: Console,
     signals: SignalStream,
     input: InputSource,
@@ -306,10 +333,6 @@ pub struct DrmBackend {
     last_media_repeat: Option<Instant>,
     session_active: bool,
     blanked: bool,
-    /// Whether `set_crtc` has been called with a rendered framebuffer yet.
-    /// Deferred until the first rendered frame so an uninitialized buffer is
-    /// never scanned out on startup.
-    crtc_set: bool,
     seamless_exit: bool,
     /// Idle blank and idle lock, counted from the last input.
     idle: crate::idle::IdleTimer,
@@ -317,7 +340,6 @@ pub struct DrmBackend {
     idle_lock_due: bool,
     started: Instant,
     input_settings: crate::desktop::InputSettings,
-    color: ColorState,
 }
 
 /// The output's colour: what Settings asked for, what the hardware can
@@ -437,24 +459,13 @@ impl DrmBackend {
                 format!("the DRM backend must start from a Linux text-console (VT) login: {error}"),
             )
         })?;
-        let (card, output) = open_card(options.device.as_deref())?;
-        let saved_crtc = card.save_crtc(&output).ok();
-        let color = ColorState::probe(&card, &output);
-        let pacing = Pacing::probe(&card, &output);
-        let (gpu, framebuffers, scanout) = match options.renderer {
-            RendererChoice::Software => (None, dumb_framebuffers(&card, &output)?, Vec::new()),
-            // Runs before any other thread starts, so only the GPU's own
-            // Vulkan driver is loaded.
-            choice => match GpuDevice::open_hardware(Some(card.device_number()?))
-                .and_then(|device| open_gpu_with(&card, device, &output))
-            {
-                Ok((gpu, framebuffers, scanout)) => {
-                    eprintln!(
-                        "crystal-drm: composing with Vulkan on {}",
-                        gpu.device().name()
-                    );
-                    (Some(gpu), framebuffers, scanout)
-                }
+        let (card, outputs) = open_card(options.device.as_deref())?;
+        // Runs before any other thread starts, so only the GPU's own Vulkan
+        // driver is loaded.
+        let gpu_device = match options.renderer {
+            RendererChoice::Software => None,
+            choice => match GpuDevice::open_hardware(Some(card.device_number()?)) {
+                Ok(device) => Some(device),
                 Err(error) => {
                     let wanted = if choice == RendererChoice::Vulkan {
                         " (requested)"
@@ -464,15 +475,25 @@ impl DrmBackend {
                     eprintln!(
                         "crystal-drm: Vulkan unavailable{wanted}: {error}; using software rendering"
                     );
-                    (None, dumb_framebuffers(&card, &output)?, Vec::new())
+                    None
                 }
             },
         };
-        let cursor = card
-            .create_cursor()
-            .inspect_err(|error| {
-                eprintln!("crystal-drm: no cursor plane ({error}); drawing the pointer");
-            })
+        let mut heads = Vec::with_capacity(outputs.len());
+        let mut gpu_device = gpu_device;
+        for output in outputs {
+            match open_head(&card, output, &mut gpu_device) {
+                Ok(head) => heads.push(head),
+                // The primary must come up; others may stay dark.
+                Err(error) if heads.is_empty() => return Err(error),
+                Err(error) => eprintln!("crystal-drm: display left dark: {error}"),
+            }
+        }
+        let mut heads = heads.into_iter();
+        let head = heads.next().expect("open_card found a display");
+        let parked = std::iter::once(None).chain(heads.map(Some)).collect();
+        let hotplug = crystal_sys::uevent::UeventSocket::open_subsystem("drm")
+            .inspect_err(|error| eprintln!("crystal-drm: no display hotplug ({error})"))
             .ok();
         console.enter_graphics()?;
         let input_settings = crate::desktop::InputSettings::default();
@@ -497,41 +518,20 @@ impl DrmBackend {
         };
         let initial = keymap::compile(&keymap::KeymapSpec::us())?;
         let mut backend = Self {
-            pixels: if gpu.is_some() {
-                Vec::new()
-            } else {
-                vec![0; output.width as usize * output.height as usize]
-            },
-            gpu,
-            render_fence: None,
-            submitted_at: Instant::now(),
-            gpu_time: None,
-            full_redraw: false,
             pointer: (
-                f64::from(output.width) / 2.0,
-                f64::from(output.height) / 2.0,
+                f64::from(head.output.width) / 2.0,
+                f64::from(head.output.height) / 2.0,
             ),
+            head,
+            parked,
+            current: 0,
+            heads_changed: false,
+            hotplug,
+            gpu_device,
             pointer_locked: false,
             pointer_confinement: None,
             card,
-            output,
-            saved_crtc,
-            framebuffers,
-            scanout,
-            direct_fbs: HashMap::new(),
-            direct_front: None,
-            direct_pending: None,
-            composed_stale: false,
-            pacing,
             fenced_flips: true,
-            cursor,
-            cursor_position: (0, 0),
-            cursor_hotspot: (0, 0),
-            cursor_visible: false,
-            front: 0,
-            previous_damage: Vec::new(),
-            flip_pending: false,
-            shown: None,
             console,
             signals,
             input,
@@ -544,13 +544,11 @@ impl DrmBackend {
             last_media_repeat: None,
             session_active: true,
             blanked: false,
-            crtc_set: false,
             seamless_exit: options.seamless_exit,
             idle: crate::idle::IdleTimer::new(options.idle_blank, Instant::now()),
             idle_lock_due: false,
             started: Instant::now(),
             input_settings,
-            color,
         };
         backend.rescan_devices();
         backend.sync_leds();
@@ -574,19 +572,180 @@ impl DrmBackend {
     }
 
     pub fn output(&self) -> &Output {
-        &self.output
+        &self.head.output
+    }
+
+    fn head_count(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// Makes head `index` the one in `self.head`.
+    fn select(&mut self, index: usize) {
+        if index == self.current || index >= self.parked.len() {
+            return;
+        }
+        let Some(next) = self.parked[index].take() else {
+            return;
+        };
+        let previous = std::mem::replace(&mut self.head, next);
+        self.parked[self.current] = Some(previous);
+        self.current = index;
+    }
+
+    /// Runs `action` with each head selected in turn, then selects the
+    /// one selected before.
+    fn each_head<T>(&mut self, mut action: impl FnMut(&mut Self) -> T) -> Vec<T> {
+        let selected = self.current;
+        let results = (0..self.head_count())
+            .map(|index| {
+                self.select(index);
+                action(self)
+            })
+            .collect();
+        self.select(selected);
+        results
+    }
+
+    /// The primary head's output (touchscreens and tablets map onto it).
+    fn primary_output(&self) -> &Output {
+        if self.current == 0 {
+            &self.head.output
+        } else {
+            &self.parked[0]
+                .as_ref()
+                .expect("only the current head is parked as None")
+                .output
+        }
+    }
+
+    /// Every head's area in desktop units; the primary's own size until the
+    /// session lays them out.
+    fn head_rects(&self) -> Vec<Rect> {
+        let mut rects: Vec<Rect> = self
+            .parked
+            .iter()
+            .enumerate()
+            .map(|(index, head)| {
+                if index == self.current {
+                    self.head.rect
+                } else {
+                    head.as_ref().map_or(self.head.rect, |head| head.rect)
+                }
+            })
+            .collect();
+        rects.retain(|rect| rect.width > 0 && rect.height > 0);
+        if rects.is_empty() {
+            let output = self.primary_output();
+            rects.push(Rect {
+                x: 0,
+                y: 0,
+                width: output.width,
+                height: output.height,
+            });
+        }
+        rects
+    }
+
+    /// Keeps `point` on some display: where it is if a display shows it,
+    /// else at the nearest edge of the display `from` is on.
+    fn on_screen(&self, from: (f64, f64), point: (f64, f64)) -> (f64, f64) {
+        crate::desktop::confine_point(&self.head_rects(), from, point)
+    }
+
+    /// Follows connector hotplug: opens new displays, closes those that
+    /// went. Displays that stayed keep everything.
+    fn rescan_outputs(&mut self) {
+        let outputs = match self.card.outputs() {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                eprintln!("crystal-drm: display rescan failed: {error}");
+                return;
+            }
+        };
+        let connectors: Vec<u32> = outputs.iter().map(|output| output.connector).collect();
+        let current: Vec<u32> = self.each_head(|backend| backend.head.output.connector);
+        if connectors == current {
+            return;
+        }
+        if outputs.is_empty() {
+            // Every display unplugged (a dock pulled with the lid shut):
+            // keep the last until one comes back.
+            return;
+        }
+        // Close what went.
+        self.select(0);
+        let mut kept: Vec<Head> = Vec::new();
+        let mut all: Vec<Head> = Vec::new();
+        for index in 0..self.parked.len() {
+            if index == self.current {
+                continue;
+            }
+            if let Some(head) = self.parked[index].take() {
+                all.push(head);
+            }
+        }
+        all.insert(0, self.take_current_for_rescan());
+        for mut head in all {
+            if connectors.contains(&head.output.connector) {
+                kept.push(head);
+            } else {
+                eprintln!("crystal-drm: display {} disconnected", head.output.name);
+                close_head(&self.card, &mut head, self.session_active);
+            }
+        }
+        // Open what came, in the card's order.
+        let mut heads = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            if let Some(index) = kept
+                .iter()
+                .position(|head| head.output.connector == output.connector)
+            {
+                let mut head = kept.remove(index);
+                if head.output.crtc != output.crtc {
+                    // Its CRTC went to another display: set it up again.
+                    head.output = output;
+                    head.crtc_set = false;
+                    head.full_redraw = true;
+                }
+                heads.push(head);
+                continue;
+            }
+            eprintln!(
+                "crystal-drm: display {} connected {}x{}@{}Hz",
+                output.name, output.width, output.height, output.refresh_hz
+            );
+            match open_head(&self.card, output, &mut self.gpu_device) {
+                Ok(head) => heads.push(head),
+                Err(error) => eprintln!("crystal-drm: display left dark: {error}"),
+            }
+        }
+        if heads.is_empty() {
+            return;
+        }
+        let mut heads = heads.into_iter();
+        self.head = heads.next().expect("checked non-empty");
+        self.parked = std::iter::once(None).chain(heads.map(Some)).collect();
+        self.current = 0;
+        self.heads_changed = true;
+    }
+
+    /// Moves the current head out for a rescan, leaving an inert stand-in
+    /// that `rescan_outputs` replaces before anything uses it.
+    fn take_current_for_rescan(&mut self) -> Head {
+        let stand_in = Head::inert(self.head.output.clone());
+        std::mem::replace(&mut self.head, stand_in)
     }
 
     fn show_front(&mut self) -> io::Result<()> {
-        let framebuffer = self.framebuffers[self.front].as_ref();
-        self.card.set_crtc(&self.output, framebuffer)?;
-        self.crtc_set = true;
-        self.full_redraw |= std::mem::take(&mut self.composed_stale);
+        let framebuffer = self.head.framebuffers[self.head.front].as_ref();
+        self.card.set_crtc(&self.head.output, framebuffer)?;
+        self.head.crtc_set = true;
+        self.head.full_redraw |= std::mem::take(&mut self.head.composed_stale);
         // A mode set (or another VT) may have reset the gamma table.
-        self.color.applied_gamma = None;
+        self.head.color.applied_gamma = None;
         self.apply_gamma();
-        self.direct_front = None;
-        self.direct_pending = None;
+        self.head.direct_front = None;
+        self.head.direct_pending = None;
         self.prune_direct_fbs();
         // A mode set (VT switch back, unblank) resets the cursor plane.
         self.apply_cursor();
@@ -595,7 +754,7 @@ impl DrmBackend {
 
     fn prune_direct_fbs(&mut self) {
         let card = &self.card;
-        self.direct_fbs.retain(|_, entry| {
+        self.head.direct_fbs.retain(|_, entry| {
             let keep = Arc::strong_count(&entry.buffer) > 1;
             if !keep && let Some(fb) = entry.fb.take() {
                 card.destroy_framebuffer(fb);
@@ -605,9 +764,9 @@ impl DrmBackend {
     }
 
     fn clear_direct_fbs(&mut self) {
-        self.direct_front = None;
-        self.direct_pending = None;
-        for (_, mut entry) in self.direct_fbs.drain() {
+        self.head.direct_front = None;
+        self.head.direct_pending = None;
+        for (_, mut entry) in self.head.direct_fbs.drain() {
             if let Some(fb) = entry.fb.take() {
                 self.card.destroy_framebuffer(fb);
             }
@@ -615,14 +774,14 @@ impl DrmBackend {
     }
 
     fn apply_cursor(&mut self) {
-        if !self.cursor_visible {
+        if !self.head.cursor_visible || self.head.cursor_away {
             return;
         }
-        let (x, y) = self.cursor_position;
+        let (x, y) = self.head.cursor_position;
         if let Err(error) = self
             .card
-            .show_cursor(&self.output, self.cursor.as_ref())
-            .and_then(|()| self.card.move_cursor(&self.output, x, y))
+            .show_cursor(&self.head.output, self.head.cursor.as_ref())
+            .and_then(|()| self.card.move_cursor(&self.head.output, x, y))
         {
             eprintln!("crystal-drm: cursor plane update failed: {error}");
         }
@@ -686,23 +845,25 @@ impl DrmBackend {
     /// Another VT asked for the display: let it go and stop all input.
     fn release_session(&mut self) -> io::Result<()> {
         self.release_held_input();
+        self.each_head(|backend| {
+            backend.head.flip_pending = false;
+            if backend.head.render_fence.take().is_some() {
+                // That frame is never shown; redraw everything on return.
+                backend.head.full_redraw = true;
+            }
+            // The next VT gets an SDR signal and the console's own gamma.
+            if backend.head.color.hdr_active {
+                let _ = backend.card.set_hdr(&backend.head.output, None);
+            }
+            backend.restore_gamma();
+        });
         self.session_active = false;
-        self.flip_pending = false;
-        if self.render_fence.take().is_some() {
-            // That frame is never shown; redraw everything on return.
-            self.full_redraw = true;
-        }
         // Devices are closed, not just left unread: what the next session
         // types never reaches this process.
         match &mut self.input {
             InputSource::Session(session) => session.suspend(),
             InputSource::Evdev { devices, .. } => devices.clear(),
         }
-        // The next VT gets an SDR signal and the console's own gamma.
-        if self.color.hdr_active {
-            let _ = self.card.set_hdr(&self.output, None);
-        }
-        self.restore_gamma();
         let _ = self.card.set_master(false);
         self.console.acknowledge_release()
     }
@@ -711,7 +872,6 @@ impl DrmBackend {
         self.console.acknowledge_acquire()?;
         self.card.set_master(true)?;
         self.session_active = true;
-        self.flip_pending = false;
         self.blanked = false;
         self.idle.activity(Instant::now());
         // Discard input that arrived for the other session.
@@ -724,17 +884,26 @@ impl DrmBackend {
             InputSource::Evdev { .. } => self.rescan_devices(),
         }
         self.sync_leds();
-        if self.color.hdr_active
-            && let Err(error) = self
-                .card
-                .set_hdr(&self.output, Some(&self.color.hdr_metadata()))
-        {
-            eprintln!("crystal-drm: HDR could not be restored ({error})");
-        }
-        if self.crtc_set {
-            self.show_front()?;
-        }
-        Ok(())
+        // Displays may have come or gone while away.
+        self.rescan_outputs();
+        self.each_head(|backend| {
+            backend.head.flip_pending = false;
+            if backend.head.color.hdr_active
+                && let Err(error) = backend.card.set_hdr(
+                    &backend.head.output,
+                    Some(&backend.head.color.hdr_metadata()),
+                )
+            {
+                eprintln!("crystal-drm: HDR could not be restored ({error})");
+            }
+            if backend.head.crtc_set {
+                backend.show_front()
+            } else {
+                Ok(())
+            }
+        })
+        .into_iter()
+        .collect()
     }
 
     /// Programs the gamma table and colour matrix: calibration, Night
@@ -743,44 +912,44 @@ impl DrmBackend {
     fn apply_gamma(&mut self) {
         // Unblanking and VT switches show the front buffer again, which
         // programs the table then.
-        if self.color.gamma_size == 0 || !self.session_active || self.blanked {
+        if self.head.color.gamma_size == 0 || !self.session_active || self.blanked {
             return;
         }
-        let filter = self.color.filter_in_use();
+        let filter = self.head.color.filter_in_use();
         let programmed = self.program_gamma(filter);
         if filter != ColorFilter::Off && !(programmed && self.program_matrix(filter)) {
             // The renderer filters instead.
-            self.color.color_matrix = false;
+            self.head.color.color_matrix = false;
             self.program_gamma(ColorFilter::Off);
         }
-        if self.color.filter_in_use() == ColorFilter::Off {
+        if self.head.color.filter_in_use() == ColorFilter::Off {
             self.program_matrix(ColorFilter::Off);
         }
     }
 
     /// Programs the gamma table. `false`: the driver refused.
     fn program_gamma(&mut self, filter: ColorFilter) -> bool {
-        let size = self.color.gamma_size as usize;
-        let ramp = if self.color.hdr_active {
+        let size = self.head.color.gamma_size as usize;
+        let ramp = if self.head.color.hdr_active {
             GammaRamp::new(size, None, [1.0; 3])
         } else {
             GammaRamp::with_inversion(
                 size,
-                self.color.wanted.calibration.as_deref(),
-                self.color.wanted.gains,
+                self.head.color.wanted.calibration.as_deref(),
+                self.head.color.wanted.gains,
                 filter.inverts(),
             )
         };
-        if self.color.applied_gamma.as_ref() == Some(&ramp) {
+        if self.head.color.applied_gamma.as_ref() == Some(&ramp) {
             return true;
         }
         match self
             .card
-            .set_gamma(&self.output, &ramp.red, &ramp.green, &ramp.blue)
+            .set_gamma(&self.head.output, &ramp.red, &ramp.green, &ramp.blue)
         {
             Ok(()) => {
-                self.color.applied_gamma = Some(ramp);
-                self.color.applied_matrix = None;
+                self.head.color.applied_gamma = Some(ramp);
+                self.head.color.applied_matrix = None;
                 true
             }
             Err(error) => {
@@ -795,41 +964,66 @@ impl DrmBackend {
         // An inversion alone is all in the gamma table.
         let matrix = Some(filter.matrix()).filter(|matrix| *matrix != ColorFilter::Off.matrix());
         let wanted = matrix.map(|_| filter);
-        if self.color.applied_matrix == wanted {
+        if self.head.color.applied_matrix == wanted {
             return true;
         }
-        match self.card.set_color_matrix(&self.output, matrix) {
+        match self.card.set_color_matrix(&self.head.output, matrix) {
             Ok(()) => {
-                self.color.applied_matrix = wanted;
+                self.head.color.applied_matrix = wanted;
                 true
             }
             Err(error) => {
                 eprintln!("crystal-drm: colour matrix update failed ({error})");
-                self.color.applied_matrix = None;
+                self.head.color.applied_matrix = None;
                 false
             }
         }
     }
 
     fn restore_gamma(&mut self) {
-        if let Some([red, green, blue]) = &self.color.saved_gamma
-            && self.color.applied_gamma.is_some()
+        if let Some([red, green, blue]) = &self.head.color.saved_gamma
+            && self.head.color.applied_gamma.is_some()
         {
-            let restored = self.card.set_gamma(&self.output, red, green, blue);
+            let restored = self.card.set_gamma(&self.head.output, red, green, blue);
             if restored.is_ok() {
-                self.color.applied_matrix = None;
+                self.head.color.applied_matrix = None;
             }
         }
-        self.color.applied_gamma = None;
+        self.head.color.applied_gamma = None;
         self.program_matrix(ColorFilter::Off);
+    }
+
+    /// The current head's share of [`Backend::set_color`].
+    fn set_head_color(&mut self, color: &OutputColor) {
+        if self.head.color.wanted == *color {
+            return;
+        }
+        let encoding_changed = self.head.color.wanted.hdr_sdr_white != color.hdr_sdr_white
+            || self.head.color.wanted.gains != color.gains;
+        self.head.color.wanted = color.clone();
+        if self.hdr_switch_wanted() {
+            if let Err(error) = self.switch_hdr() {
+                eprintln!("crystal-drm: HDR switch failed ({error})");
+            }
+        } else if self.head.color.hdr_active
+            && encoding_changed
+            && let Some(gpu) = self.head.gpu.as_mut()
+        {
+            // The scan-out images are encoded again from the HDR buffer.
+            match gpu.set_hdr(self.head.color.encoding(), Format::Xrgb2101010) {
+                Ok(()) => self.head.full_redraw = true,
+                Err(error) => eprintln!("crystal-drm: HDR update failed ({error})"),
+            }
+        }
+        self.apply_gamma();
     }
 
     /// HDR is wanted, possible, and not yet on (or the reverse).
     fn hdr_switch_wanted(&self) -> bool {
-        let wanted = self.color.wanted.hdr_sdr_white.is_some()
-            && self.color.hdr_capable
-            && self.gpu.is_some();
-        wanted != self.color.hdr_active
+        let wanted = self.head.color.wanted.hdr_sdr_white.is_some()
+            && self.head.color.hdr_capable
+            && self.head.gpu.is_some();
+        wanted != self.head.color.hdr_active
     }
 
     /// Switches between SDR and HDR scan-out once no frame is in flight:
@@ -837,21 +1031,21 @@ impl DrmBackend {
     /// properties, and a mode set. Falls back to SDR on any failure.
     fn switch_hdr(&mut self) -> io::Result<()> {
         if !self.hdr_switch_wanted() {
-            self.color.hdr_switch_pending = false;
+            self.head.color.hdr_switch_pending = false;
             return Ok(());
         }
-        if !self.session_active || self.flip_pending || self.render_fence.is_some() {
-            self.color.hdr_switch_pending = true;
+        if !self.session_active || self.head.flip_pending || self.head.render_fence.is_some() {
+            self.head.color.hdr_switch_pending = true;
             return Ok(());
         }
-        self.color.hdr_switch_pending = false;
-        let on = !self.color.hdr_active;
+        self.head.color.hdr_switch_pending = false;
+        let on = !self.head.color.hdr_active;
         let result = self.rebuild_scanout(on);
         if let Err(error) = result {
             eprintln!("crystal-drm: HDR unavailable ({error}); staying in SDR");
-            self.color.hdr_capable = false;
+            self.head.color.hdr_capable = false;
             if on {
-                let _ = self.card.set_hdr(&self.output, None);
+                let _ = self.card.set_hdr(&self.head.output, None);
                 if let Err(error) = self.rebuild_scanout(false) {
                     return self.fall_back_to_software(&error);
                 }
@@ -861,7 +1055,7 @@ impl DrmBackend {
     }
 
     fn rebuild_scanout(&mut self, hdr: bool) -> io::Result<()> {
-        if self.gpu.is_none() {
+        if self.head.gpu.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "HDR needs the Vulkan renderer",
@@ -873,28 +1067,32 @@ impl DrmBackend {
             Format::Xrgb8888
         };
         self.clear_direct_fbs();
-        for framebuffer in &mut self.framebuffers {
+        for framebuffer in &mut self.head.framebuffers {
             if let Some(framebuffer) = framebuffer.take() {
                 self.card.destroy_framebuffer(framebuffer);
             }
         }
-        self.scanout.clear();
-        let gpu = self.gpu.as_mut().expect("checked above");
+        self.head.scanout.clear();
+        let gpu = self.head.gpu.as_mut().expect("checked above");
         let (framebuffers, scanout) = scanout_targets(&self.card, gpu, format)?;
-        let encoding = if hdr { self.color.encoding() } else { None };
+        let encoding = if hdr {
+            self.head.color.encoding()
+        } else {
+            None
+        };
         gpu.set_hdr(encoding, format)?;
         gpu.clear_to_black()?;
-        self.framebuffers = framebuffers;
-        self.scanout = scanout;
+        self.head.framebuffers = framebuffers;
+        self.head.scanout = scanout;
         self.card.set_hdr(
-            &self.output,
-            hdr.then(|| self.color.hdr_metadata()).as_ref(),
+            &self.head.output,
+            hdr.then(|| self.head.color.hdr_metadata()).as_ref(),
         )?;
-        self.color.hdr_active = hdr;
-        self.front = 0;
-        self.previous_damage.clear();
-        self.full_redraw = true;
-        if !self.blanked && self.crtc_set {
+        self.head.color.hdr_active = hdr;
+        self.head.front = 0;
+        self.head.previous_damage.clear();
+        self.head.full_redraw = true;
+        if !self.blanked && self.head.crtc_set {
             self.show_front()?;
         }
         eprintln!(
@@ -951,9 +1149,10 @@ impl DrmBackend {
 
     /// A touch position (fractions of the screen) in output pixels.
     fn output_point(&self, x: f64, y: f64) -> (f64, f64) {
+        let output = self.primary_output();
         (
-            x * f64::from(self.output.width.saturating_sub(1)),
-            y * f64::from(self.output.height.saturating_sub(1)),
+            x * f64::from(output.width.saturating_sub(1)),
+            y * f64::from(output.height.saturating_sub(1)),
         )
     }
 
@@ -1055,9 +1254,11 @@ impl DrmBackend {
                 self.blanked = false;
                 // After `conceal` the display stays off until the next
                 // frame (the lock screen) sets it.
-                if self.crtc_set {
-                    let _ = self.show_front();
-                }
+                self.each_head(|backend| {
+                    if backend.head.crtc_set {
+                        let _ = backend.show_front();
+                    }
+                });
             }
         }
         for (key, pressed) in keys {
@@ -1128,11 +1329,10 @@ impl DrmBackend {
         if self.pointer_locked {
             return;
         }
-        let max_x = f64::from(self.output.width.saturating_sub(1));
-        let max_y = f64::from(self.output.height.saturating_sub(1));
-        let mut next = (
-            (self.pointer.0 + dx * speed).clamp(0.0, max_x),
-            (self.pointer.1 + dy * speed).clamp(0.0, max_y),
+        // Across the edge onto the next display, or along the outer edge.
+        let mut next = self.on_screen(
+            self.pointer,
+            (self.pointer.0 + dx * speed, self.pointer.1 + dy * speed),
         );
         if let Some(region) = self.pointer_confinement.as_deref() {
             next = crate::desktop::confine_point(region, self.pointer, next);
@@ -1143,7 +1343,7 @@ impl DrmBackend {
             y: self.pointer.1,
         });
         // About 12 pixels at 1080p, more on denser screens.
-        let radius = (f64::from(self.output.height) / 90.0).max(10.0);
+        let radius = (f64::from(self.primary_output().height) / 90.0).max(10.0);
         self.motor.moved(self.pointer, radius, now);
     }
 
@@ -1213,60 +1413,71 @@ impl DrmBackend {
         }
         let due = self.idle.due(Instant::now(), self.blanked);
         self.idle_lock_due |= due.lock;
-        if due.blank && self.card.set_crtc(&self.output, None).is_ok() {
-            self.blanked = true;
-            self.flip_pending = false;
-            self.direct_front = None;
-            self.direct_pending = None;
-            self.prune_direct_fbs();
+        if due.blank {
+            let blanked = self.each_head(|backend| {
+                let off = backend.card.set_crtc(&backend.head.output, None).is_ok();
+                if off {
+                    backend.head.flip_pending = false;
+                    backend.head.direct_front = None;
+                    backend.head.direct_pending = None;
+                    backend.prune_direct_fbs();
+                }
+                off
+            });
+            // The primary decides: the session counts the screen as off.
+            self.blanked = blanked.first().copied().unwrap_or(false);
         }
     }
 
     /// Copies the damaged rows into the back buffer and queues a flip.
     fn scan_out(&mut self, damage: &[Rect]) -> io::Result<()> {
-        let back = 1 - self.front;
-        let width = self.output.width as usize;
-        let height = self.output.height as usize;
-        let Some(framebuffer) = self.framebuffers[back].as_mut() else {
+        let back = 1 - self.head.front;
+        let width = self.head.output.width as usize;
+        let height = self.head.output.height as usize;
+        let Some(framebuffer) = self.head.framebuffers[back].as_mut() else {
             return Ok(());
         };
         let pitch = framebuffer.pitch() as usize;
         let bytes = framebuffer.bytes_mut();
-        for rect in self.previous_damage.iter().chain(damage) {
+        for rect in self.head.previous_damage.iter().chain(damage) {
             let x0 = (rect.x.max(0) as usize).min(width);
             let x1 = ((rect.x + rect.width as i32).max(0) as usize).min(width);
             let y0 = (rect.y.max(0) as usize).min(height);
             let y1 = ((rect.y + rect.height as i32).max(0) as usize).min(height);
             for y in y0..y1 {
-                let source = &self.pixels[y * width + x0..y * width + x1];
+                let source = &self.head.pixels[y * width + x0..y * width + x1];
                 let target = &mut bytes[y * pitch + x0 * 4..y * pitch + x1 * 4];
                 for (target, pixel) in target.chunks_exact_mut(4).zip(source) {
                     target.copy_from_slice(&pixel.to_ne_bytes());
                 }
             }
         }
-        self.previous_damage = damage.to_vec();
+        self.head.previous_damage = damage.to_vec();
         self.flip_to(back)
     }
 
     /// Queues the back framebuffer for the next vblank, or performs the
     /// initial mode set on the first rendered frame.
     fn flip_to(&mut self, back: usize) -> io::Result<()> {
-        if !self.crtc_set {
-            self.front = back;
+        if !self.head.crtc_set {
+            self.head.front = back;
             return self.show_front();
         }
-        let Some(framebuffer) = self.framebuffers[back].as_ref() else {
+        let Some(framebuffer) = self.head.framebuffers[back].as_ref() else {
             return Ok(());
         };
-        match self.pacing.flip(&self.card, &self.output, framebuffer) {
+        match self
+            .head
+            .pacing
+            .flip(&self.card, &self.head.output, framebuffer)
+        {
             Ok(()) => {
-                self.flip_pending = true;
+                self.head.flip_pending = true;
                 // Only this flip's completion reports the frame.
-                self.shown = None;
-                self.direct_pending = None;
-                self.composed_stale = false;
-                self.front = back;
+                self.head.shown = None;
+                self.head.direct_pending = None;
+                self.head.composed_stale = false;
+                self.head.front = back;
                 Ok(())
             }
             // Lost DRM master mid-switch: the frame is simply not shown.
@@ -1278,22 +1489,22 @@ impl DrmBackend {
     /// Flips a GPU frame once its fence has signalled. Checking the fence
     /// never blocks; the main loop polls the fence descriptor.
     fn flip_rendered_frame(&mut self) -> io::Result<()> {
-        let Some(fence) = self.render_fence.as_ref() else {
+        let Some(fence) = self.head.render_fence.as_ref() else {
             return Ok(());
         };
         let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
         if crystal_sys::poll::wait(&mut fds, Some(Duration::ZERO))? == 0 {
             return Ok(());
         }
-        self.render_fence = None;
-        self.gpu_time = Some(self.submitted_at.elapsed());
+        self.head.render_fence = None;
+        self.head.gpu_time = Some(self.head.submitted_at.elapsed());
         // Buffers the frame released (a large upload) go now, not at the
         // next frame, which an idle desktop may never draw.
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = &self.head.gpu {
             gpu.device().release_completed();
         }
         if self.session_active && !self.blanked {
-            self.flip_to(1 - self.front)?;
+            self.flip_to(1 - self.head.front)?;
         }
         Ok(())
     }
@@ -1304,33 +1515,221 @@ impl DrmBackend {
         eprintln!(
             "crystal-drm: Vulkan rendering failed ({error}); switching to software rendering"
         );
-        if let Some(gpu) = self.gpu.as_mut() {
+        // Every head's renderer shares the device: all of them go.
+        self.gpu_device = None;
+        self.each_head(Self::head_to_software).into_iter().collect()
+    }
+
+    /// The current head's share of [`Self::fall_back_to_software`].
+    fn head_to_software(&mut self) -> io::Result<()> {
+        if self.head.gpu.is_none() {
+            return Ok(());
+        }
+        if let Some(gpu) = self.head.gpu.as_mut() {
             gpu.abandon();
         }
-        if std::mem::take(&mut self.color.hdr_active) {
-            let _ = self.card.set_hdr(&self.output, None);
-            self.color.applied_gamma = None;
+        if std::mem::take(&mut self.head.color.hdr_active) {
+            let _ = self.card.set_hdr(&self.head.output, None);
+            self.head.color.applied_gamma = None;
         }
-        self.render_fence = None;
-        self.flip_pending = false;
-        for framebuffer in &mut self.framebuffers {
+        self.head.render_fence = None;
+        self.head.flip_pending = false;
+        for framebuffer in &mut self.head.framebuffers {
             if let Some(framebuffer) = framebuffer.take() {
                 self.card.destroy_framebuffer(framebuffer);
             }
         }
-        self.gpu = None;
-        self.scanout.clear();
+        self.head.gpu = None;
+        self.head.scanout.clear();
         self.clear_direct_fbs();
-        self.framebuffers = dumb_framebuffers(&self.card, &self.output)?;
-        self.pixels = vec![0; self.output.width as usize * self.output.height as usize];
-        self.previous_damage.clear();
-        self.front = 0;
-        self.full_redraw = true;
-        if self.session_active && !self.blanked && self.crtc_set {
+        self.head.framebuffers = dumb_framebuffers(&self.card, &self.head.output)?;
+        self.head.pixels =
+            vec![0; self.head.output.width as usize * self.head.output.height as usize];
+        self.head.previous_damage.clear();
+        self.head.front = 0;
+        self.head.full_redraw = true;
+        if self.session_active && !self.blanked && self.head.crtc_set {
             self.show_front()?;
         }
         Ok(())
     }
+}
+
+impl Head {
+    /// A head that shows nothing and holds no buffers: a stand-in while
+    /// the heads are rebuilt.
+    fn inert(output: Output) -> Self {
+        Self {
+            output,
+            saved_crtc: None,
+            framebuffers: [None, None],
+            scanout: Vec::new(),
+            direct_fbs: HashMap::new(),
+            direct_front: None,
+            direct_pending: None,
+            composed_stale: false,
+            pacing: Pacing {
+                presentation: Presentation::default(),
+                async_flips: false,
+                async_refusals: 0,
+                preferred: 0,
+                wanted: 0,
+                refused_rates: Vec::new(),
+                formats: Vec::new(),
+                torn: false,
+            },
+            gpu: None,
+            render_fence: None,
+            submitted_at: Instant::now(),
+            gpu_time: None,
+            full_redraw: true,
+            front: 0,
+            previous_damage: Vec::new(),
+            flip_pending: false,
+            shown: None,
+            pixels: Vec::new(),
+            cursor: None,
+            cursor_position: (0, 0),
+            cursor_hotspot: (0, 0),
+            cursor_visible: false,
+            crtc_set: false,
+            color: ColorState {
+                wanted: OutputColor::default(),
+                gamma_size: 0,
+                saved_gamma: None,
+                applied_gamma: None,
+                color_matrix: false,
+                applied_matrix: None,
+                edid: None,
+                hdr_capable: false,
+                hdr_active: false,
+                hdr_switch_pending: false,
+            },
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            cursor_away: false,
+        }
+    }
+}
+
+/// Sets up `output`: its CRTC as found, colour, pacing, framebuffers (on
+/// the GPU in `gpu_device` when there is one), and a cursor plane. A GPU
+/// that fails here is given up for every later head too.
+fn open_head(card: &Card, output: Output, gpu_device: &mut Option<GpuDevice>) -> io::Result<Head> {
+    eprintln!(
+        "crystal-drm: display {} {}x{}@{}Hz{}",
+        output.name,
+        output.width,
+        output.height,
+        output.refresh_hz,
+        if output.internal {
+            " (built-in panel)"
+        } else {
+            ""
+        }
+    );
+    let saved_crtc = card.save_crtc(&output).ok();
+    let color = ColorState::probe(card, &output);
+    let pacing = Pacing::probe(card, &output);
+    let gpu = match gpu_device.as_ref() {
+        Some(device) => match open_gpu_with(card, device.clone(), &output) {
+            Ok(opened) => {
+                eprintln!(
+                    "crystal-drm: composing {} with Vulkan on {}",
+                    output.name,
+                    device.name()
+                );
+                Some(opened)
+            }
+            Err(error) => {
+                eprintln!(
+                    "crystal-drm: Vulkan unavailable for {} ({error}); using software rendering",
+                    output.name
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let (gpu, framebuffers, scanout) = match gpu {
+        Some((gpu, framebuffers, scanout)) => (Some(gpu), framebuffers, scanout),
+        None => (None, dumb_framebuffers(card, &output)?, Vec::new()),
+    };
+    let cursor = card
+        .create_cursor()
+        .inspect_err(|error| {
+            eprintln!("crystal-drm: no cursor plane ({error}); drawing the pointer");
+        })
+        .ok();
+    Ok(Head {
+        pixels: if gpu.is_some() {
+            Vec::new()
+        } else {
+            vec![0; output.width as usize * output.height as usize]
+        },
+        gpu,
+        render_fence: None,
+        submitted_at: Instant::now(),
+        gpu_time: None,
+        full_redraw: false,
+        saved_crtc,
+        framebuffers,
+        scanout,
+        direct_fbs: HashMap::new(),
+        direct_front: None,
+        direct_pending: None,
+        composed_stale: false,
+        pacing,
+        cursor,
+        cursor_position: (0, 0),
+        cursor_hotspot: (0, 0),
+        cursor_visible: false,
+        front: 0,
+        previous_damage: Vec::new(),
+        flip_pending: false,
+        shown: None,
+        crtc_set: false,
+        color,
+        rect: Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        },
+        cursor_away: true,
+        output,
+    })
+}
+
+/// Lets go of a display that was unplugged: its cursor plane, frames,
+/// and CRTC.
+fn close_head(card: &Card, head: &mut Head, session_active: bool) {
+    if let Some(cursor) = head.cursor.take() {
+        if session_active {
+            let _ = card.show_cursor(&head.output, None);
+        }
+        card.destroy_cursor(cursor);
+    }
+    head.direct_front = None;
+    head.direct_pending = None;
+    for (_, mut entry) in head.direct_fbs.drain() {
+        if let Some(fb) = entry.fb.take() {
+            card.destroy_framebuffer(fb);
+        }
+    }
+    if session_active {
+        let _ = card.set_crtc(&head.output, None);
+    }
+    for framebuffer in head.framebuffers.iter_mut().filter_map(Option::take) {
+        card.destroy_framebuffer(framebuffer);
+    }
+    head.scanout.clear();
+    head.render_fence = None;
+    head.gpu = None;
 }
 
 fn dumb_framebuffers(card: &Card, output: &Output) -> io::Result<[Option<Framebuffer>; 2]> {
@@ -1409,30 +1808,44 @@ fn scanout_targets(
 
 impl Drop for DrmBackend {
     fn drop(&mut self) {
-        if let Some(cursor) = self.cursor.take() {
-            let _ = self.card.show_cursor(&self.output, None);
-            self.card.destroy_cursor(cursor);
-        }
-        self.clear_direct_fbs();
-        if self.session_active {
-            if self.color.hdr_active {
-                let _ = self.card.set_hdr(&self.output, None);
+        let session_active = self.session_active;
+        let seamless_exit = self.seamless_exit;
+        self.each_head(|backend| {
+            if let Some(cursor) = backend.head.cursor.take() {
+                let _ = backend.card.show_cursor(&backend.head.output, None);
+                backend.card.destroy_cursor(cursor);
             }
-            self.restore_gamma();
-        }
-        for framebuffer in &mut self.framebuffers {
-            if let Some(framebuffer) = framebuffer.take() {
-                self.card.destroy_framebuffer(framebuffer);
+            backend.clear_direct_fbs();
+            if session_active {
+                if backend.head.color.hdr_active {
+                    let _ = backend.card.set_hdr(&backend.head.output, None);
+                }
+                backend.restore_gamma();
             }
-        }
+            for framebuffer in &mut backend.head.framebuffers {
+                if let Some(framebuffer) = framebuffer.take() {
+                    backend.card.destroy_framebuffer(framebuffer);
+                }
+            }
+            if seamless_exit {
+                return;
+            }
+            if session_active {
+                match backend.head.saved_crtc.as_ref() {
+                    Some(saved) => {
+                        let _ = backend.card.restore_crtc(saved);
+                    }
+                    // Lit only by Crystal: dark for the console.
+                    None => {
+                        let _ = backend.card.set_crtc(&backend.head.output, None);
+                    }
+                }
+            }
+        });
         if self.seamless_exit {
             // Keep the VT in graphics mode and skip restoring fbcon so the
             // handoff to the next compositor never flashes the text console.
             self.console.keep_graphics_on_drop();
-        } else if self.session_active
-            && let Some(saved) = self.saved_crtc.as_ref()
-        {
-            let _ = self.card.restore_crtc(saved);
         }
         // `console` drops after this, returning the VT to text mode unless
         // `keep_graphics_on_drop` was set.
@@ -1441,7 +1854,7 @@ impl Drop for DrmBackend {
 
 impl Backend for DrmBackend {
     fn size(&self) -> (u32, u32) {
-        (self.output.width, self.output.height)
+        (self.head.output.width, self.head.output.height)
     }
 
     fn touch_available(&self) -> bool {
@@ -1456,40 +1869,40 @@ impl Backend for DrmBackend {
     /// With the GPU this reads the shown framebuffer back (blocking): for
     /// captures only, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
-        if let Some(gpu) = self.gpu.as_ref() {
+        if let Some(gpu) = self.head.gpu.as_ref() {
             // Into the one buffer every capture reuses.
-            let pixels = &mut self.pixels;
-            let result = if let Some(buffer) = self.direct_front.as_ref() {
+            let pixels = &mut self.head.pixels;
+            let result = if let Some(buffer) = self.head.direct_front.as_ref() {
                 gpu.device()
                     .import_dmabuf_readable(&buffer.dmabuf.borrow())
                     .and_then(|image| gpu.device().read_pixels_into(&image, pixels))
             } else {
-                gpu.read_target_into(self.front, pixels)
+                gpu.read_target_into(self.head.front, pixels)
             };
             if let Err(error) = result {
                 eprintln!("crystal-drm: framebuffer read-back failed: {error}");
             }
         }
-        &mut self.pixels
+        &mut self.head.pixels
     }
 
     fn painter(&mut self) -> Painter<'_> {
-        let back = 1 - self.front;
-        match self.gpu.as_mut() {
+        let back = 1 - self.head.front;
+        match self.head.gpu.as_mut() {
             Some(gpu) => {
                 gpu.select_target(back);
                 Painter::Gpu(gpu)
             }
             None => Painter::Software(Canvas::new(
-                &mut self.pixels,
-                self.output.width,
-                self.output.height,
+                &mut self.head.pixels,
+                self.head.output.width,
+                self.head.output.height,
             )),
         }
     }
 
     fn renderer_failed(&mut self, error: io::Error) -> io::Result<()> {
-        if self.gpu.is_some() {
+        if self.head.gpu.is_some() {
             self.fall_back_to_software(&error)
         } else {
             Err(error)
@@ -1497,30 +1910,32 @@ impl Backend for DrmBackend {
     }
 
     fn needs_full_redraw(&mut self) -> bool {
-        std::mem::take(&mut self.full_redraw)
+        std::mem::take(&mut self.head.full_redraw)
     }
 
     fn set_presentation(&mut self, presentation: Presentation) {
-        if self.pacing.presentation != presentation {
-            if self.pacing.presentation.tearing != presentation.tearing {
-                self.pacing.async_refusals = 0;
+        if self.head.pacing.presentation != presentation {
+            if self.head.pacing.presentation.tearing != presentation.tearing {
+                self.head.pacing.async_refusals = 0;
             }
-            self.pacing.presentation = presentation;
-            self.pacing.wanted = refresh_for(
+            self.head.pacing.presentation = presentation;
+            self.head.pacing.wanted = refresh_for(
                 presentation.refresh,
-                &self.output.refresh_rates(),
-                self.pacing.preferred,
+                &self.head.output.refresh_rates(),
+                self.head.pacing.preferred,
             );
         }
         // A refresh change waits for a mode to change and no flip in flight.
-        if !self.session_active || self.blanked || !self.crtc_set || self.frame_pending() {
+        if !self.session_active || self.blanked || !self.head.crtc_set || self.frame_pending() {
             return;
         }
-        let refresh = self.pacing.wanted;
-        if refresh == self.output.refresh_mhz() || self.pacing.refused_rates.contains(&refresh) {
+        let refresh = self.head.pacing.wanted;
+        if refresh == self.head.output.refresh_mhz()
+            || self.head.pacing.refused_rates.contains(&refresh)
+        {
             return;
         }
-        match self.card.set_refresh(&mut self.output, refresh) {
+        match self.card.set_refresh(&mut self.head.output, refresh) {
             Ok(()) => eprintln!(
                 "crystal-drm: refresh {}.{:03} Hz",
                 refresh / 1000,
@@ -1534,17 +1949,17 @@ impl Backend for DrmBackend {
                     refresh / 1000,
                     refresh % 1000,
                 );
-                self.pacing.refused_rates.push(refresh);
+                self.head.pacing.refused_rates.push(refresh);
             }
         }
     }
 
     fn refresh_mhz(&self) -> u32 {
-        self.output.refresh_mhz()
+        self.head.output.refresh_mhz()
     }
 
     fn scanout_formats(&self) -> &[(u32, u64)] {
-        &self.pacing.formats
+        &self.head.pacing.formats
     }
 
     fn has_uploaded_surface(
@@ -1553,9 +1968,19 @@ impl Backend for DrmBackend {
         surface: u32,
         history: &crate::desktop::DamageHistory,
     ) -> bool {
-        self.gpu
+        self.head
+            .gpu
             .as_ref()
             .is_some_and(|gpu| gpu.has_uploaded((client, surface), history))
+    }
+
+    fn read_uploaded_surface(&mut self, client: u64, surface: u32) -> Option<Vec<u32>> {
+        let primary = if self.current == 0 {
+            &self.head
+        } else {
+            self.parked[0].as_ref()?
+        };
+        primary.gpu.as_ref()?.read_surface((client, surface))
     }
 
     fn try_direct_scanout(&mut self, buffer: &Arc<ClientBuffer>, _: Duration) -> io::Result<bool> {
@@ -1564,16 +1989,16 @@ impl Backend for DrmBackend {
         // implicit one, or its explicit one, attached below.
         if !self.session_active
             || self.blanked
-            || !self.crtc_set
-            || self.gpu.is_none()
-            || self.color.hdr_active
+            || !self.head.crtc_set
+            || self.head.gpu.is_none()
+            || self.head.color.hdr_active
             || buffer.dmabuf.format != Format::Xrgb8888
         {
             return Ok(false);
         }
         let key = Arc::as_ptr(buffer) as usize;
         let card = &self.card;
-        let entry = self.direct_fbs.entry(key).or_insert_with(|| DirectFb {
+        let entry = self.head.direct_fbs.entry(key).or_insert_with(|| DirectFb {
             buffer: Arc::clone(buffer),
             fb: card.import_framebuffer(&buffer.dmabuf.borrow()).ok(),
         });
@@ -1594,15 +2019,15 @@ impl Backend for DrmBackend {
             buffer.set_acquire_fence(fence);
             return Ok(false);
         }
-        match self.pacing.flip(&self.card, &self.output, fb) {
+        match self.head.pacing.flip(&self.card, &self.head.output, fb) {
             Ok(()) => {
-                self.flip_pending = true;
+                self.head.flip_pending = true;
                 // Only this flip's completion reports the frame.
-                self.shown = None;
-                self.composed_stale = true;
-                self.direct_pending = Some(Arc::clone(buffer));
-                self.gpu_time = None;
-                if let Some(gpu) = self.gpu.as_mut() {
+                self.head.shown = None;
+                self.head.composed_stale = true;
+                self.head.direct_pending = Some(Arc::clone(buffer));
+                self.head.gpu_time = None;
+                if let Some(gpu) = self.head.gpu.as_mut() {
                     gpu.invalidate_targets();
                 }
                 Ok(true)
@@ -1623,12 +2048,13 @@ impl Backend for DrmBackend {
     }
 
     fn present(&mut self, damage: &[Rect], _: Duration) -> io::Result<()> {
-        if let Some(gpu) = self.gpu.as_mut() {
+        if let Some(gpu) = self.head.gpu.as_mut() {
             return match gpu.finish() {
                 Ok(Some(fence)) if self.session_active && !self.blanked => {
-                    let back = 1 - self.front;
+                    let back = 1 - self.head.front;
                     if self.fenced_flips
-                        && let Some(plane) = self.scanout.get(back).and_then(|b| b.planes.first())
+                        && let Some(plane) =
+                            self.head.scanout.get(back).and_then(|b| b.planes.first())
                     {
                         // The flip waits for the GPU in the kernel.
                         match fence
@@ -1636,7 +2062,7 @@ impl Backend for DrmBackend {
                             .and_then(|copy| crystal_sys::gpu::write_fence(plane.fd.as_fd(), copy))
                         {
                             Ok(()) => {
-                                self.gpu_time = None;
+                                self.head.gpu_time = None;
                                 return self.flip_to(back);
                             }
                             Err(error) => {
@@ -1649,11 +2075,11 @@ impl Backend for DrmBackend {
                         }
                     }
                     // Shown once the GPU is done (`flip_rendered_frame`).
-                    self.render_fence = Some(fence);
-                    self.submitted_at = Instant::now();
+                    self.head.render_fence = Some(fence);
+                    self.head.submitted_at = Instant::now();
                     Ok(())
                 }
-                Ok(_) if self.session_active && !self.blanked => self.flip_to(1 - self.front),
+                Ok(_) if self.session_active && !self.blanked => self.flip_to(1 - self.head.front),
                 Ok(_) => Ok(()),
                 Err(error) => self.fall_back_to_software(&error),
             };
@@ -1667,20 +2093,43 @@ impl Backend for DrmBackend {
     fn poll_event(&mut self) -> io::Result<Option<InputEvent>> {
         if self.events.is_empty() {
             self.handle_signals()?;
-            if let Some(flip) = self.card.read_flip_events()?.pop() {
-                self.shown = Some(crate::desktop::PresentedFrame {
-                    time: flip.time,
-                    sequence: u64::from(flip.sequence),
-                    hardware: true,
-                    vsync: !self.pacing.torn,
-                });
-                self.flip_pending = false;
-                self.direct_front = self.direct_pending.take();
-                self.prune_direct_fbs();
-            }
-            self.flip_rendered_frame()?;
-            if self.color.hdr_switch_pending {
-                self.switch_hdr()?;
+            let flips = self.card.read_flip_events()?;
+            let hotplug = match self.hotplug.as_mut() {
+                Some(socket) => {
+                    let mut changed = false;
+                    while socket.read()?.is_some() {
+                        changed = true;
+                    }
+                    changed
+                }
+                None => false,
+            };
+            let results = self.each_head(|backend| {
+                // A kernel too old to name the CRTC completes the one flip
+                // in flight.
+                if let Some(flip) = flips.iter().find(|flip| {
+                    flip.crtc == backend.head.output.crtc
+                        || (flip.crtc == 0 && backend.head.flip_pending)
+                }) {
+                    backend.head.shown = Some(crate::desktop::PresentedFrame {
+                        time: flip.time,
+                        sequence: u64::from(flip.sequence),
+                        hardware: true,
+                        vsync: !backend.head.pacing.torn,
+                    });
+                    backend.head.flip_pending = false;
+                    backend.head.direct_front = backend.head.direct_pending.take();
+                    backend.prune_direct_fbs();
+                }
+                backend.flip_rendered_frame()?;
+                if backend.head.color.hdr_switch_pending {
+                    backend.switch_hdr()?;
+                }
+                Ok::<(), io::Error>(())
+            });
+            results.into_iter().collect::<io::Result<()>>()?;
+            if hotplug && self.session_active {
+                self.rescan_outputs();
             }
             if let InputSource::Evdev {
                 watcher: Some(watcher),
@@ -1699,8 +2148,14 @@ impl Backend for DrmBackend {
 
     fn wait_fds(&self) -> Vec<BorrowedFd<'_>> {
         let mut fds = vec![self.card.as_fd(), self.signals.as_fd()];
-        if let Some(fence) = &self.render_fence {
-            fds.push(fence.as_fd());
+        fds.extend(
+            std::iter::once(&self.head)
+                .chain(self.parked.iter().flatten())
+                .filter_map(|head| head.render_fence.as_ref())
+                .map(|fence| fence.as_fd()),
+        );
+        if let Some(hotplug) = &self.hotplug {
+            fds.push(hotplug.as_fd());
         }
         // Inactive sessions leave input queued in the kernel (or suspended in
         // libinput) instead of waking for another session's typing.
@@ -1739,11 +2194,11 @@ impl Backend for DrmBackend {
     }
 
     fn frame_pending(&self) -> bool {
-        self.flip_pending || self.render_fence.is_some()
+        self.head.flip_pending || self.head.render_fence.is_some()
     }
 
     fn take_shown_frame(&mut self) -> Option<crate::desktop::PresentedFrame> {
-        self.shown.take()
+        self.head.shown.take()
     }
 
     fn output_active(&self) -> bool {
@@ -1824,50 +2279,81 @@ impl Backend for DrmBackend {
         if !self.session_active || self.blanked {
             // The next frame performs the mode set (`flip_to`), so the
             // display never shows the frame from before.
-            self.crtc_set = false;
-            self.full_redraw = true;
+            self.each_head(|backend| {
+                backend.head.crtc_set = false;
+                backend.head.full_redraw = true;
+            });
         }
     }
 
     fn set_color(&mut self, color: &OutputColor) {
-        if self.color.wanted == *color {
-            return;
-        }
-        let encoding_changed = self.color.wanted.hdr_sdr_white != color.hdr_sdr_white
-            || self.color.wanted.gains != color.gains;
-        self.color.wanted = color.clone();
-        if self.hdr_switch_wanted() {
-            if let Err(error) = self.switch_hdr() {
-                eprintln!("crystal-drm: HDR switch failed ({error})");
-            }
-        } else if self.color.hdr_active
-            && encoding_changed
-            && let Some(gpu) = self.gpu.as_mut()
-        {
-            // The scan-out images are encoded again from the HDR buffer.
-            match gpu.set_hdr(self.color.encoding(), Format::Xrgb2101010) {
-                Ok(()) => self.full_redraw = true,
-                Err(error) => eprintln!("crystal-drm: HDR update failed ({error})"),
-            }
-        }
-        self.apply_gamma();
+        self.each_head(|backend| backend.set_head_color(color));
     }
 
     fn filters_color(&self) -> bool {
-        self.color.filters()
+        self.head.color.filters()
+    }
+
+    fn heads(&self) -> Vec<crate::outputs::HeadInfo> {
+        std::iter::once((self.current, &self.head))
+            .chain(
+                self.parked
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, head)| head.as_ref().map(|head| (index, head))),
+            )
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_values()
+            .map(|head| crate::outputs::HeadInfo {
+                name: head.output.name.clone(),
+                description: head
+                    .color
+                    .edid
+                    .as_ref()
+                    .and_then(|edid| edid.name.clone())
+                    .unwrap_or_default(),
+                size: (head.output.width, head.output.height),
+                mm: (head.output.mm_width, head.output.mm_height),
+                refresh_mhz: head.output.refresh_mhz(),
+                internal: head.output.internal,
+            })
+            .collect()
+    }
+
+    fn select_head(&mut self, head: usize) {
+        self.select(head);
+    }
+
+    fn take_heads_changed(&mut self) -> bool {
+        std::mem::take(&mut self.heads_changed)
+    }
+
+    fn set_head_rects(&mut self, rects: &[Rect]) {
+        let mut rects = rects.iter().copied();
+        self.each_head(|backend| {
+            if let Some(rect) = rects.next() {
+                backend.head.rect = rect;
+            }
+        });
+        // A display that went may have held the pointer.
+        let inside = self.on_screen(self.pointer, self.pointer);
+        if inside != self.pointer {
+            self.warp_pointer(inside.0, inside.1);
+        }
     }
 
     fn color_info(&self) -> OutputColorInfo {
         OutputColorInfo {
-            edid: self.color.edid.clone(),
-            hdr_capable: self.color.hdr_capable && self.gpu.is_some(),
-            hdr_active: self.color.hdr_active,
+            edid: self.head.color.edid.clone(),
+            hdr_capable: self.head.color.hdr_capable && self.head.gpu.is_some(),
+            hdr_active: self.head.color.hdr_active,
             sdr_white_nits: self
+                .head
                 .color
                 .wanted
                 .hdr_sdr_white
                 .unwrap_or(crystal_renderer::color::DEFAULT_SDR_WHITE_NITS),
-            gamma: self.color.gamma_size > 0,
+            gamma: self.head.color.gamma_size > 0,
         }
     }
 
@@ -1876,7 +2362,7 @@ impl Backend for DrmBackend {
     }
 
     fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {
-        self.gpu.as_ref()?.client_buffer_formats()
+        self.head.gpu.as_ref()?.client_buffer_formats()
     }
 
     fn syncobj_device(&self) -> Option<crystal_sys::drm::SyncobjDevice> {
@@ -1884,11 +2370,12 @@ impl Backend for DrmBackend {
     }
 
     fn cursor_plane(&self) -> Option<(u32, u32)> {
-        self.cursor.as_ref().map(Cursor::size)
+        self.head.cursor.as_ref().map(Cursor::size)
     }
 
     fn set_cursor_image(&mut self, pixels: &[u32], hotspot: (i32, i32)) -> io::Result<()> {
         let cursor = self
+            .head
             .cursor
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no cursor plane"))?;
@@ -1909,19 +2396,39 @@ impl Backend for DrmBackend {
                 target.copy_from_slice(&pixel.to_ne_bytes());
             }
         }
-        self.cursor_hotspot = hotspot;
-        self.cursor_visible = true;
-        if self.session_active && !self.blanked && self.crtc_set {
-            self.card.show_cursor(&self.output, self.cursor.as_ref())?;
+        self.head.cursor_hotspot = hotspot;
+        self.head.cursor_visible = true;
+        if self.session_active && !self.blanked && self.head.crtc_set && !self.head.cursor_away {
+            self.card
+                .show_cursor(&self.head.output, self.head.cursor.as_ref())?;
         }
         Ok(())
     }
 
     fn move_cursor(&mut self, x: i32, y: i32) {
-        self.cursor_position = (x - self.cursor_hotspot.0, y - self.cursor_hotspot.1);
-        if self.session_active && !self.blanked && self.crtc_set {
-            let (x, y) = self.cursor_position;
-            let _ = self.card.move_cursor(&self.output, x, y);
+        self.head.cursor_position = (
+            x - self.head.cursor_hotspot.0,
+            y - self.head.cursor_hotspot.1,
+        );
+        // The pointer is on this display only inside it; elsewhere the
+        // display it is on shows it.
+        let away = x < 0
+            || y < 0
+            || x >= self.head.output.width as i32
+            || y >= self.head.output.height as i32;
+        let shown = self.session_active && !self.blanked && self.head.crtc_set;
+        if away != self.head.cursor_away {
+            self.head.cursor_away = away;
+            if shown && away {
+                let _ = self.card.show_cursor(&self.head.output, None);
+            } else if shown {
+                self.apply_cursor();
+            }
+            return;
+        }
+        if shown && !away {
+            let (x, y) = self.head.cursor_position;
+            let _ = self.card.move_cursor(&self.head.output, x, y);
         }
     }
 
@@ -1941,15 +2448,11 @@ impl Backend for DrmBackend {
     }
 
     fn set_pointer_position(&mut self, x: f64, y: f64) {
-        let max_x = f64::from(self.output.width.saturating_sub(1));
-        let max_y = f64::from(self.output.height.saturating_sub(1));
-        self.pointer = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+        self.pointer = self.on_screen(self.pointer, (x, y));
     }
 
     fn warp_pointer(&mut self, x: f64, y: f64) {
-        let max_x = f64::from(self.output.width.saturating_sub(1));
-        let max_y = f64::from(self.output.height.saturating_sub(1));
-        self.pointer = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+        self.pointer = self.on_screen(self.pointer, (x, y));
         self.events.push_back(InputEvent::PointerMotion {
             x: self.pointer.0,
             y: self.pointer.1,
@@ -1961,7 +2464,7 @@ impl Backend for DrmBackend {
     }
 
     fn gpu_time(&self) -> Option<Duration> {
-        self.gpu_time
+        self.head.gpu_time
     }
 }
 
@@ -1974,7 +2477,9 @@ fn vt_for_key(key: u16) -> Option<u16> {
     }
 }
 
-fn open_card(device: Option<&Path>) -> io::Result<(Card, Output)> {
+/// The first card with a connected display, and every display on it,
+/// the primary first.
+fn open_card(device: Option<&Path>) -> io::Result<(Card, Vec<Output>)> {
     let candidates = match device {
         Some(path) => vec![path.to_path_buf()],
         None => (0..8)
@@ -1993,20 +2498,13 @@ fn open_card(device: Option<&Path>) -> io::Result<(Card, Output)> {
         };
         match card.outputs() {
             Ok(outputs) if !outputs.is_empty() => {
-                let output = outputs.into_iter().next().expect("checked non-empty");
                 eprintln!(
-                    "crystal-drm: {} {}x{}@{}Hz{}",
+                    "crystal-drm: {} with {} display{}",
                     path.display(),
-                    output.width,
-                    output.height,
-                    output.refresh_hz,
-                    if output.internal {
-                        " (built-in panel)"
-                    } else {
-                        ""
-                    }
+                    outputs.len(),
+                    if outputs.len() == 1 { "" } else { "s" }
                 );
-                return Ok((card, output));
+                return Ok((card, outputs));
             }
             Ok(_) => {
                 last_error = io::Error::new(
@@ -2062,10 +2560,11 @@ mod tests {
     /// Needs a card, not DRM master.
     #[test]
     fn pacing_probe_reads_the_primary_plane() {
-        let Ok((card, output)) = open_card(None) else {
+        let Ok((card, mut outputs)) = open_card(None) else {
             eprintln!("skipping: no DRM output");
             return;
         };
+        let output = outputs.remove(0);
         let pacing = Pacing::probe(&card, &output);
         eprintln!(
             "{} layouts, async flips {}, rates {:?}",
@@ -2080,10 +2579,11 @@ mod tests {
     /// card and GPU, not DRM master, so it also runs inside a desktop.
     #[test]
     fn vulkan_scanout_setup_and_frame_without_a_mode_set() {
-        let Ok((card, output)) = open_card(None) else {
+        let Ok((card, mut outputs)) = open_card(None) else {
             eprintln!("skipping: no DRM output");
             return;
         };
+        let output = outputs.remove(0);
         let (mut gpu, mut framebuffers, _) = match open_gpu(&card, &output) {
             Ok(opened) => opened,
             Err(error) => {
