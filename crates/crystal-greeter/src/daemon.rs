@@ -174,6 +174,16 @@ struct Dying {
     killed: bool,
 }
 
+/// First-run setup joining Wi-Fi. The daemon runs `nmcli`, not the
+/// login screen: NetworkManager saves a connection every account shares
+/// only for an administrator (`settings.modify.system`).
+struct WifiJoin {
+    child: Child,
+    exit: OwnedFd,
+    ssid: String,
+    deadline: Instant,
+}
+
 pub struct Daemon {
     config: Config,
     /// This program's path, read once at startup: after an update replaces
@@ -197,6 +207,7 @@ pub struct Daemon {
     restarts: usize,
     restart_at: Option<(Instant, u16, Option<u16>)>,
     power: Vec<Child>,
+    wifi_join: Option<WifiJoin>,
     dying: Vec<Dying>,
     staged_wallpaper: Option<PathBuf>,
     wallpaper_gen: u64,
@@ -240,6 +251,7 @@ impl Daemon {
             restarts: 0,
             restart_at: None,
             power: Vec::new(),
+            wifi_join: None,
             dying: Vec::new(),
             staged_wallpaper: None,
             wallpaper_gen: 0,
@@ -861,6 +873,60 @@ impl Daemon {
         }
     }
 
+    fn join_wifi(&mut self, ssid: &str, password: &str) {
+        if self.wifi_join.is_some() {
+            self.send(&["setup-wifi", "fail", "Wait a moment, then try again."]);
+            return;
+        }
+        let failed = format!("Could not connect to {ssid}");
+        let Ok(mut child) = setup::spawn_join(ssid, password) else {
+            self.send(&["setup-wifi", "fail", &failed]);
+            return;
+        };
+        match crystal_sys::process::exit_notifier(&child) {
+            Ok(exit) => {
+                self.wifi_join = Some(WifiJoin {
+                    child,
+                    exit,
+                    ssid: ssid.to_owned(),
+                    deadline: Instant::now() + setup::JOIN_DEADLINE,
+                });
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.send(&["setup-wifi", "fail", &failed]);
+            }
+        }
+    }
+
+    /// Answers the login screen once `nmcli` exits or overstays.
+    fn wifi_events(&mut self) {
+        let Some(join) = &mut self.wifi_join else {
+            return;
+        };
+        let joined = match join.child.try_wait() {
+            Ok(Some(status)) => status.success(),
+            Ok(None) if Instant::now() < join.deadline => return,
+            _ => false,
+        };
+        let Some(join) = self.wifi_join.take() else {
+            return;
+        };
+        let ssid = join.ssid;
+        // Killed and reaped if it overstayed.
+        self.retire(join.child, join.exit, Duration::ZERO);
+        if joined {
+            self.send(&["setup-wifi", "ok", &ssid]);
+        } else {
+            self.send(&[
+                "setup-wifi",
+                "fail",
+                &format!("Could not connect to {ssid}"),
+            ]);
+        }
+    }
+
     /// First-run setup is offered only while no person's account exists
     /// and the setup has not finished.
     fn setup_needed(&self) -> bool {
@@ -897,6 +963,10 @@ impl Daemon {
             [kind, ..] if kind.starts_with("setup-") => {
                 if !self.setup_needed() {
                     log("ignored a setup request: the computer is set up");
+                    return;
+                }
+                if let ["setup-wifi", ssid, password] = fields.as_slice() {
+                    self.join_wifi(ssid, password);
                     return;
                 }
                 let admin = self.crystal_home().join("crystal-admin");
@@ -1259,7 +1329,11 @@ impl Daemon {
                 .iter()
                 .map(|s| s.deadline.saturating_duration_since(now))
                 .min();
-            let timeout = [restart_wait, dying_wait, starting_wait]
+            let wifi_wait = self
+                .wifi_join
+                .as_ref()
+                .map(|j| j.deadline.saturating_duration_since(now));
+            let timeout = [restart_wait, dying_wait, starting_wait, wifi_wait]
                 .into_iter()
                 .flatten()
                 .min();
@@ -1298,6 +1372,10 @@ impl Daemon {
                 kinds.push(7);
                 fds.push(PollFd::readable(starting.exit.as_fd()));
                 kinds.push(7);
+            }
+            if let Some(join) = &self.wifi_join {
+                fds.push(PollFd::readable(join.exit.as_fd()));
+                kinds.push(8);
             }
             for dying in &self.dying {
                 if fds.len() < crystal_sys::poll::MAX_FDS {
@@ -1364,6 +1442,14 @@ impl Daemon {
                     }
                     None => {}
                 }
+            }
+            if ready.contains(&8)
+                || self
+                    .wifi_join
+                    .as_ref()
+                    .is_some_and(|j| Instant::now() >= j.deadline)
+            {
+                self.wifi_events();
             }
             if ready.contains(&3) {
                 self.login_events();

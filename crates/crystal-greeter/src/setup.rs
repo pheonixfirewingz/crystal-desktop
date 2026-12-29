@@ -9,8 +9,10 @@
 //! setup has not finished, so the login screen can never create accounts
 //! afterwards. Language, keyboard, and time zone go to `systemd-localed`
 //! and `systemd-timedated`; the account is made by `crystal-admin add-user`
-//! (the checks Refract's Users page uses); Wi-Fi is joined with `nmcli`
-//! from the UI, which NetworkManager allows for the active seat.
+//! (the checks Refract's Users page uses). The UI scans for Wi-Fi with
+//! `nmcli`, which NetworkManager allows for the active seat; the daemon
+//! joins the network, since saving a connection every account shares
+//! (`settings.modify.system`) needs an administrator.
 
 use crate::ui::Msg;
 use crystal_sys::fd::AsFd;
@@ -51,7 +53,7 @@ const PAGE_ROWS: usize = 7;
 /// How long a Wi-Fi scan and a connection may take before `nmcli` is
 /// stopped.
 const SCAN_DEADLINE: Duration = Duration::from_secs(30);
-const JOIN_DEADLINE: Duration = Duration::from_secs(60);
+pub const JOIN_DEADLINE: Duration = Duration::from_secs(60);
 /// Most output read from a helper.
 const MAX_OUTPUT: usize = 256 * 1024;
 const CARD_WIDTH: f32 = 460.0;
@@ -377,7 +379,6 @@ pub struct Network {
 #[derive(Default)]
 struct WifiResults {
     networks: Option<Vec<Network>>,
-    joined: Option<Result<String, String>>,
     /// `localectl list-locales`, read off the UI thread.
     locales: Option<Vec<String>>,
 }
@@ -513,6 +514,41 @@ fn run_until(
             None
         }
     }
+}
+
+/// Starts `nmcli` joining `ssid` (run by the daemon, as root). The
+/// password goes to standard input (`--ask`), never into `nmcli`'s
+/// arguments (`/proc/<pid>/cmdline`); an empty one means an open network.
+pub fn spawn_join(ssid: &str, password: &str) -> std::io::Result<std::process::Child> {
+    if !valid_ssid(ssid) || password.len() > 64 || password.contains(['\n', '\0']) {
+        return Err(std::io::Error::other("not a network"));
+    }
+    let mut command = Command::new("nmcli");
+    command.args(["--ask", "--wait", "45", "device", "wifi", "connect"]);
+    command.arg(ssid);
+    command
+        .stdin(if password.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = crystal_sys::process::spawn(&mut command)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut input = Vec::with_capacity(password.len() + 1);
+        input.extend_from_slice(password.as_bytes());
+        input.push(b'\n');
+        // A few bytes: the pipe takes them without waiting on the reader.
+        let _ = stdin.write_all(&input);
+        crystal_sys::secret::zeroize(&mut input);
+    }
+    Ok(child)
+}
+
+/// An SSID is at most 32 bytes.
+fn valid_ssid(ssid: &str) -> bool {
+    !ssid.is_empty() && ssid.len() <= 32 && !ssid.contains(['\n', '\0'])
 }
 
 fn zones() -> Vec<String> {
@@ -692,14 +728,16 @@ impl Setup {
                     .then(|| "No Wi-Fi networks found".to_owned());
             }
         }
-        if let Some(joined) = results.joined.take() {
-            self.wifi_busy = false;
-            self.wifi_status = Some(match joined {
-                Ok(ssid) => format!("Connected to {ssid}"),
-                Err(reason) => reason,
-            });
-        }
         Redraw::View
+    }
+
+    /// The daemon's answer to a join: `Ok(ssid)` or `Err(reason)`.
+    pub fn joined(&mut self, joined: Result<&str, &str>) {
+        self.wifi_busy = false;
+        self.wifi_status = Some(match joined {
+            Ok(ssid) => format!("Connected to {ssid}"),
+            Err(reason) => reason.chars().take(200).collect(),
+        });
     }
 
     /// Whether a Wi-Fi worker may start now; says so when one runs.
@@ -746,7 +784,9 @@ impl Setup {
         }
     }
 
-    fn join(&mut self) {
+    /// Asks the daemon to join the chosen network; its answer comes back
+    /// as [`Setup::joined`].
+    fn join(&mut self, send: &mut dyn FnMut(&[&str])) {
         let Some(network) = self.network.and_then(|i| self.networks.get(i)).cloned() else {
             return;
         };
@@ -755,38 +795,13 @@ impl Setup {
             return;
         }
         let password = self.fields[WIFI_PASSWORD].take_secret();
+        let password = if network.secured {
+            password.as_str()
+        } else {
+            ""
+        };
         self.wifi_status = Some(format!("Connecting to {}…", network.ssid));
-        let ssid = network.ssid.clone();
-        let (wifi, waker) = (Arc::clone(&self.wifi), Arc::clone(&self.waker));
-        let started = std::thread::Builder::new()
-            .name("setup-wifi".into())
-            .spawn(move || {
-                let mut command = Command::new("nmcli");
-                // `--ask` reads the password from standard input, so it is
-                // never in `nmcli`'s arguments (`/proc/<pid>/cmdline`).
-                command.args(["--ask", "--wait", "45", "device", "wifi", "connect"]);
-                command.arg(&network.ssid);
-                let mut input = network.secured.then(|| {
-                    let mut bytes = Vec::with_capacity(password.len() + 1);
-                    bytes.extend_from_slice(password.as_bytes());
-                    bytes.push(b'\n');
-                    bytes
-                });
-                drop(password);
-                let result = run_until(&mut command, input.as_deref_mut(), JOIN_DEADLINE);
-                let joined = match result {
-                    Some((status, _)) if status.success() => Ok(network.ssid),
-                    _ => Err(format!("Could not connect to {}", network.ssid)),
-                };
-                if let Ok(mut results) = wifi.lock() {
-                    results.joined = Some(joined);
-                }
-                waker.wake();
-            });
-        if started.is_err() {
-            self.wifi_busy = false;
-            self.wifi_status = Some(format!("Could not connect to {ssid}"));
-        }
+        send(&["setup-wifi", &network.ssid, password]);
     }
 
     /// Rows in the current step's list, and the selected one.
@@ -857,7 +872,7 @@ impl Setup {
                 "location" => self.location = !self.location,
                 _ => self.weather = !self.weather,
             },
-            Msg::SetupJoin => self.join(),
+            Msg::SetupJoin => self.join(send),
             Msg::SetupScan => self.scan(),
             Msg::SetupBack => {
                 if let Some(index) = STEPS.iter().position(|s| *s == self.step)
@@ -982,7 +997,7 @@ impl Setup {
         }
         match key.key {
             Key::Enter if self.step == Step::Network && self.network.is_some() => {
-                self.join();
+                self.join(send);
                 Redraw::View
             }
             Key::Enter => self.update(&Msg::SetupNext, send),
@@ -1361,6 +1376,15 @@ mod tests {
         setup.wifi_busy = true;
         setup.scan();
         assert_eq!(setup.wifi_status, None);
+    }
+
+    #[test]
+    fn joins_only_real_networks() {
+        assert!(spawn_join("", "").is_err());
+        assert!(spawn_join(&"x".repeat(33), "").is_err());
+        assert!(spawn_join("Home\nNet", "").is_err());
+        assert!(spawn_join("Home", &"p".repeat(65)).is_err());
+        assert!(spawn_join("Home", "pass\nword").is_err());
     }
 
     #[test]

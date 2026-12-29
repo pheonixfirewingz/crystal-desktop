@@ -518,6 +518,16 @@ impl Greeter {
                     setup.failed(reason);
                 }
             }
+            ["setup-wifi", "ok", ssid] => {
+                if let Some(setup) = &mut self.setup {
+                    setup.joined(Ok(ssid));
+                }
+            }
+            ["setup-wifi", "fail", reason] => {
+                if let Some(setup) = &mut self.setup {
+                    setup.joined(Err(reason));
+                }
+            }
             ["last", user, session] => {
                 // A remembered account that is not listed (from the
                 // network) is offered too.
