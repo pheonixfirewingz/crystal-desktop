@@ -2633,3 +2633,29 @@ fn wcag_shell_panels_names_targets_and_200_percent_fit() {
         }
     }
 }
+
+#[test]
+fn other_displays_show_only_the_apps_open_there() {
+    let mut shell = test_shell("screen-taskbar");
+    let keys = |items: Vec<taskbar::Item>| -> Vec<String> {
+        items.into_iter().map(|item| item.key).collect()
+    };
+    // Onyx is open on workspace 0; nothing is open on workspace 1, so its
+    // display's taskbar shows no pins, only Start.
+    assert!(taskbar::screen_items(&shell, 1).is_empty());
+    assert_eq!(keys(taskbar::screen_items(&shell, 0)), ["crystal.onyx"]);
+    shell.windows.push(Window {
+        client: 9,
+        surface: 2,
+        workspace: 1,
+        minimized: true,
+        title: "Files".into(),
+        app_id: "crystal.lattice".into(),
+        floating: false,
+        maximized: false,
+        fullscreen: false,
+        pid: 0,
+    });
+    // A minimized window still counts as open.
+    assert_eq!(keys(taskbar::screen_items(&shell, 1)), ["crystal.lattice"]);
+}

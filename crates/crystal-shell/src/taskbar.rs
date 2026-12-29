@@ -481,12 +481,35 @@ pub fn items(shell: &Shell) -> Vec<Item> {
     items
 }
 
+/// The apps with a window on `workspace`, in the order they opened: what
+/// another display's taskbar shows (pins stay on the main display's).
+pub fn screen_items(shell: &Shell, workspace: u32) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    for window in shell.windows.iter().filter(|w| w.workspace == workspace) {
+        let key = window_key_for(shell, window);
+        if items.iter().any(|item| item.key == key) {
+            continue;
+        }
+        let mut icon = app_icon(shell, &key);
+        if matches!(icon, AppIcon::Glyph(..))
+            && let Some(logo) = shell.window_icons.get(&window.id())
+        {
+            icon = AppIcon::Logo(logo.clone());
+        }
+        items.push(Item { key, icon });
+    }
+    items
+}
+
 /// What one display's taskbar shows: its width and the workspace the
 /// display shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bar {
     pub width: u32,
     pub workspace: u32,
+    /// The main display's taskbar, the only one with pins, workspaces,
+    /// and status.
+    pub primary: bool,
 }
 
 impl Bar {
@@ -496,14 +519,17 @@ impl Bar {
             Some(screen) if index > 0 => Self {
                 width: screen.width,
                 workspace: screen.workspace,
+                primary: false,
             },
             Some(screen) => Self {
                 width: shell.output.0,
                 workspace: screen.workspace,
+                primary: true,
             },
             None => Self {
                 width: shell.output.0,
                 workspace: shell.workspace,
+                primary: true,
             },
         }
     }
@@ -864,8 +890,12 @@ pub fn view_on(shell: &Shell, bar: Bar) -> Node<Msg> {
     if bar.width == 0 {
         return Node::column(Vec::new());
     }
-    let items = items(shell);
     let compact = shell.compact();
+    let items = if bar.primary || compact {
+        items(shell)
+    } else {
+        screen_items(shell, bar.workspace)
+    };
     let now = std::time::Instant::now();
 
     // Centre: Start and the apps.
@@ -925,7 +955,7 @@ pub fn view_on(shell: &Shell, bar: Bar) -> Node<Msg> {
                 Msg::TaskbarHover(item.key.clone()),
                 Msg::TaskbarUnhover(item.key.clone()),
             );
-            if pinned.contains(&item.key) {
+            if bar.primary && pinned.contains(&item.key) {
                 // Dragging a pin along the taskbar reorders it. The key keeps the
                 // dragged node alive while it moves between slots.
                 button = button
@@ -963,6 +993,9 @@ pub fn view_on(shell: &Shell, bar: Bar) -> Node<Msg> {
     }
 
     let side = side_width(bar.width, items.len());
+    if !bar.primary {
+        return extra_bar(start, centre, side);
+    }
 
     // Left: workspaces, divider, layout button.
     let pills = (0..workspace_count_for(shell, bar.workspace))
@@ -1079,15 +1112,41 @@ pub fn view_on(shell: &Shell, bar: Bar) -> Node<Msg> {
         .node()
         .width_px(side);
 
-    let bar = Node::panel_box(
-        PanelBox::new(
-            Row::new(vec![left, centre, right])
-                .with_align(Align::Center)
-                .node(),
+    floating_bar(
+        Row::new(vec![left, centre, right])
+            .with_align(Align::Center)
+            .node(),
+    )
+}
+
+/// Another display's taskbar: Start and the apps open there, centred.
+fn extra_bar(start: Node<Msg>, apps: Vec<Node<Msg>>, side: f32) -> Node<Msg> {
+    let count = apps.len();
+    let placed = std::iter::once(start.stack_position(Point::new(0.0, 0.0)))
+        .chain(
+            apps.into_iter()
+                .enumerate()
+                .map(|(slot, node)| node.stack_position(Point::new(slot_x(slot), 0.0))),
         )
-        .with_radii(Radii::uniform(Theme::TASKBAR_RADIUS as f32))
-        .with_padding(Insets::xy(PADDING, 0.0))
-        .with_glass(WidgetGlass::Glass { floating: true }),
+        .collect();
+    let centre = Node::stack(Stack::new(placed).with_align(Align::Start, Align::Start))
+        .width_px(centre_width(count))
+        .height_px(BUTTON);
+    let spacer = || Node::column(Vec::new()).width_px(side);
+    floating_bar(
+        Row::new(vec![spacer(), centre, spacer()])
+            .with_align(Align::Center)
+            .node(),
+    )
+}
+
+/// The taskbar's floating glass around `content`, at the surface's foot.
+fn floating_bar(content: Node<Msg>) -> Node<Msg> {
+    let bar = Node::panel_box(
+        PanelBox::new(content)
+            .with_radii(Radii::uniform(Theme::TASKBAR_RADIUS as f32))
+            .with_padding(Insets::xy(PADDING, 0.0))
+            .with_glass(WidgetGlass::Glass { floating: true }),
     )
     .height_px(Theme::TASKBAR_HEIGHT as f32)
     .fill_width();
