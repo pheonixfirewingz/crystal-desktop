@@ -170,7 +170,7 @@ fn method(session: &Session) -> Connection {
     ime
 }
 
-fn snapshot(client: u64, surface: u32, x: i32, y: i32) -> SurfaceSnapshot {
+pub(super) fn snapshot(client: u64, surface: u32, x: i32, y: i32) -> SurfaceSnapshot {
     SurfaceSnapshot {
         client_id: client,
         surface_id: surface,

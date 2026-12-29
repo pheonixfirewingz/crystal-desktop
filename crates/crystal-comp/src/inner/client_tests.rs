@@ -2778,3 +2778,20 @@ fn a_surface_is_on_the_outputs_of_the_displays_it_overlaps() {
     drop(client);
     let _ = thread.join().unwrap();
 }
+
+#[test]
+fn shell_glass_takes_clicks_where_drawn_on_a_denser_buffer() {
+    use super::input::opaque_at;
+    // A 100x10 surface drawn at 200%: a 200x20 buffer, opaque only in
+    // its bottom half (a taskbar's glass under a transparent margin).
+    let mut glass = super::input_method_tests::snapshot(APP, 1, 1000, 500);
+    glass.argb = true;
+    (glass.width, glass.height) = (100, 10);
+    glass.buffer_size = (200, 20);
+    glass.pixels = (0..200 * 20)
+        .map(|index| if index / 200 >= 10 { 0xff00_0000 } else { 0 })
+        .collect::<Vec<u32>>()
+        .into();
+    assert!(opaque_at(&glass, 1090.0, 508.0));
+    assert!(!opaque_at(&glass, 1090.0, 502.0));
+}

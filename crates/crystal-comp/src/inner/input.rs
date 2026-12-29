@@ -698,12 +698,28 @@ pub(super) fn opaque_at(surface: &SurfaceSnapshot, x: f64, y: f64) -> bool {
     if !surface.argb || surface.dmabuf.is_some() {
         return true;
     }
-    let column = (x - f64::from(surface.x)) as usize;
-    let row = (y - f64::from(surface.y)) as usize;
-    surface
-        .pixels
-        .get(row * surface.width as usize + column)
-        .is_some_and(|pixel| pixel >> 24 > INPUT_ALPHA_THRESHOLD)
+    // The buffer may be denser than the surface (a display scaled above
+    // 100%): look at the buffer pixel under the point.
+    let (buffer_width, buffer_height) = match surface.buffer_size {
+        (0, _) | (_, 0) => (surface.width, surface.height),
+        size => size,
+    };
+    if surface.width == 0
+        || surface.height == 0
+        || surface.pixels.len() != buffer_width as usize * buffer_height as usize
+    {
+        return true;
+    }
+    let local = |value: f64, origin: i32, logical: u32, buffer: u32| {
+        ((value - f64::from(origin)) * f64::from(buffer) / f64::from(logical)) as usize
+    };
+    let column = local(x, surface.x, surface.width, buffer_width);
+    let row = local(y, surface.y, surface.height, buffer_height);
+    column < buffer_width as usize
+        && surface
+            .pixels
+            .get(row * buffer_width as usize + column)
+            .is_some_and(|pixel| pixel >> 24 > INPUT_ALPHA_THRESHOLD)
 }
 
 /// Super tap and Super+R: open Start (`panel` is `PANEL_START` or
