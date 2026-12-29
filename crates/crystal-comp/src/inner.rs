@@ -4969,6 +4969,10 @@ struct ShellState {
     layout_mode: LayoutMode,
     workspace_occupancy: u16,
     phone: u32,
+    /// Every display (logical) with the workspace it shows, the primary
+    /// first, and the index of the focused one.
+    screens: Vec<(Rect, u8)>,
+    focused_screen: usize,
 }
 
 /// Wakes sleeping client threads and the compositor when shared state

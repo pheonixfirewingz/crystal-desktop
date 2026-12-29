@@ -1066,11 +1066,18 @@ impl WindowManager {
         })
     }
 
-    /// Display `head`'s usable area: the primary's minus the shell's
-    /// reservations, any other's whole.
+    /// Display `head`'s usable area: its rectangle minus the shell's
+    /// reservations (every display has its own taskbar).
     pub fn head_area(&self, head: usize, output: (u32, u32), reserved: (u32, u32)) -> Rect {
         match head.checked_sub(1).and_then(|index| self.heads.get(index)) {
-            Some(&area) => area,
+            Some(&area) => {
+                let inner = work_area((area.width, area.height), reserved);
+                Rect {
+                    x: area.x + inner.x,
+                    y: area.y + inner.y,
+                    ..inner
+                }
+            }
             None => work_area(output, reserved),
         }
     }

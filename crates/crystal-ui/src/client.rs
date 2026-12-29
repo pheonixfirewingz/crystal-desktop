@@ -660,7 +660,9 @@ impl WaylandRuntime {
                     let name = reader.uint()?;
                     let interface = reader.string()?.to_owned();
                     let version = reader.uint()?;
-                    globals.insert(interface, (name, version));
+                    // Several displays announce several `wl_output`s: the
+                    // first is the primary's.
+                    globals.entry(interface).or_insert((name, version));
                 }
                 (SYNC, 0) => break,
                 _ => {}

@@ -1995,6 +1995,15 @@ fn private_shell_global_streams_state_and_routes_actions() {
         )
         .unwrap();
     client.send(1, 0, Arguments::new().new_id(4)).unwrap();
+    // The displays first: one, the focused one, showing workspace 1.
+    let screens = client.receive().unwrap();
+    assert_eq!(
+        (screens.sender_id, screens.opcode),
+        (3, protocol::SHELL_EVT_SCREENS)
+    );
+    let mut reader = Reader::new(&screens.body);
+    assert_eq!(reader.uint().unwrap(), 0);
+    assert_eq!(reader.array().unwrap().len(), 5 * 4);
     let reset = client.receive().unwrap();
     assert_eq!((reset.sender_id, reset.opcode), (3, 0));
     let window = client.receive().unwrap();

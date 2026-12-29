@@ -383,18 +383,16 @@ fn snapshot_rect(surface: &SurfaceSnapshot) -> Rect {
     }
 }
 
-/// Whether the primary shows `surface` when other heads exist: everything
-/// but windows wholly on other heads.
+/// Whether the primary shows `surface` when other heads exist: the
+/// wallpaper, and every surface on it (windows and the shell's own
+/// surfaces, which it places on the display they belong to).
 pub(super) fn primary_shows(surface: &SurfaceSnapshot, primary: &PlacedHead) -> bool {
-    !matches!(
-        surface.kind,
-        SurfaceKind::Application | SurfaceKind::Popup | SurfaceKind::Subsurface
-    ) || overlaps(primary.logical, snapshot_rect(surface))
+    surface.kind == SurfaceKind::Wallpaper || overlaps(primary.logical, snapshot_rect(surface))
 }
 
-/// The layers head `head` shows: the wallpaper stretched over it, and the
-/// windows, popups, and subsurfaces on it, in its own coordinates. The
-/// shell's panel, desktop icons, and overlays stay on the primary.
+/// The layers head `head` shows: the wallpaper stretched over it, and
+/// every surface on it (windows, popups, the shell's taskbar and panels),
+/// in its own coordinates.
 pub(super) fn head_layers(
     surfaces: &[SurfaceSnapshot],
     head: &PlacedHead,
@@ -417,11 +415,7 @@ pub(super) fn head_layers(
                     }
                     wallpaper
                 }
-                SurfaceKind::Application | SurfaceKind::Popup | SurfaceKind::Subsurface
-                    if overlaps(head.logical, snapshot_rect(surface)) =>
-                {
-                    surface.clone()
-                }
+                _ if overlaps(head.logical, snapshot_rect(surface)) => surface.clone(),
                 _ => return None,
             };
             surface.x -= head.logical.x;

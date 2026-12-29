@@ -481,14 +481,47 @@ pub fn items(shell: &Shell) -> Vec<Item> {
     items
 }
 
+/// What one display's taskbar shows: its width and the workspace the
+/// display shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar {
+    pub width: u32,
+    pub workspace: u32,
+}
+
+impl Bar {
+    /// Display `index`'s taskbar (the primary's is index 0).
+    pub fn for_screen(shell: &Shell, index: usize) -> Self {
+        match shell.screens.get(index) {
+            Some(screen) if index > 0 => Self {
+                width: screen.width,
+                workspace: screen.workspace,
+            },
+            Some(screen) => Self {
+                width: shell.output.0,
+                workspace: screen.workspace,
+            },
+            None => Self {
+                width: shell.output.0,
+                workspace: shell.workspace,
+            },
+        }
+    }
+}
+
 /// Workspaces the switcher shows (1–5, plus occupied or active higher ones).
 pub fn workspace_count(shell: &Shell) -> u32 {
+    workspace_count_for(shell, shell.workspace)
+}
+
+/// Like [`workspace_count`] for a display showing `workspace`.
+fn workspace_count_for(shell: &Shell, workspace: u32) -> u32 {
     let highest_occupied = (0..9)
         .rev()
         .find(|index| shell.occupancy & (1 << index) != 0)
         .map_or(0, |index| index + 1);
     MIN_WORKSPACES
-        .max(shell.workspace + 1)
+        .max(workspace + 1)
         .max(highest_occupied)
         .min(9)
 }
@@ -498,8 +531,8 @@ fn centre_width(count: usize) -> f32 {
 }
 
 /// Width of each side column.
-fn side_width(shell: &Shell, count: usize) -> f32 {
-    let inner = shell.output.0 as f32 - Theme::TASKBAR_MARGIN as f32 * 2.0 - PADDING * 2.0;
+fn side_width(width: u32, count: usize) -> f32 {
+    let inner = width as f32 - Theme::TASKBAR_MARGIN as f32 * 2.0 - PADDING * 2.0;
     ((inner - centre_width(count)) * 0.5).max(0.0)
 }
 
@@ -821,8 +854,14 @@ fn app_semantics(name: &str, running: bool) -> crystal_ui::a11y::Semantics {
     }
 }
 
+#[cfg(test)]
 pub fn view(shell: &Shell) -> Node<Msg> {
-    if shell.output.0 == 0 {
+    view_on(shell, Bar::for_screen(shell, 0))
+}
+
+/// One display's taskbar.
+pub fn view_on(shell: &Shell, bar: Bar) -> Node<Msg> {
+    if bar.width == 0 {
         return Node::column(Vec::new());
     }
     let items = items(shell);
@@ -836,7 +875,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         .find(|window| {
             window.id() == shell.focus
                 && !window.minimized
-                && (compact || window.workspace == shell.workspace)
+                && (compact || window.workspace == bar.workspace)
         })
         .map(|window| window_key_for(shell, window));
     let start_scale = if compact {
@@ -923,14 +962,14 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .node();
     }
 
-    let side = side_width(shell, items.len());
+    let side = side_width(bar.width, items.len());
 
     // Left: workspaces, divider, layout button.
-    let pills = (0..workspace_count(shell))
+    let pills = (0..workspace_count_for(shell, bar.workspace))
         .map(|index| {
             workspace_pill(
                 index + 1,
-                index == shell.workspace,
+                index == bar.workspace,
                 shell.occupancy & (1 << index) != 0,
                 Msg::Workspace(index),
             )
@@ -1119,7 +1158,7 @@ pub fn app_menu_anchor(shell: &Shell, key: &str) -> Point {
         let centre_start = (shell.output.0 as f32 - centre_width(items.len())) * 0.5;
         centre_start + BUTTON + GAP + index as f32 * (CELL + GAP)
     } else {
-        let side = side_width(shell, items.len());
+        let side = side_width(shell.output.0, items.len());
         Theme::TASKBAR_MARGIN as f32 + PADDING + side + BUTTON + GAP + index as f32 * (CELL + GAP)
     };
     let centre = cell_x + CELL * 0.5;

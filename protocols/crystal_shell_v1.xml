@@ -291,5 +291,18 @@
       </description>
       <arg name="shown" type="uint"/>
     </event>
+
+    <event name="screens">
+      <description summary="every display and the workspace it shows">
+        Sent with the first state and whenever a display comes, goes,
+        moves, or shows another workspace, or the focus moves to another
+        display. focused is the index of the display with the focus.
+        screens holds, per display (the primary first), five native-endian
+        int32: x, y, width, height (logical, the primary at 0, 0), and the
+        workspace it shows. The shell gives each display its own taskbar.
+      </description>
+      <arg name="focused" type="uint"/>
+      <arg name="screens" type="array"/>
+    </event>
   </interface>
 </protocol>

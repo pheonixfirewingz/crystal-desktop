@@ -54,6 +54,7 @@ pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
 /// (or the display is off and will show nothing else), 0 when the
 /// session cannot lock (deterministic runs).
 pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
+pub const SHELL_EVT_SCREENS: u16 = 15;
 
 /// `open_panel` / `set_active_panel` panel numbers.
 pub const PANEL_START: u32 = 0;
@@ -123,6 +124,7 @@ pub const SHELL_EVENTS: &[(u16, &str)] = &[
     (SHELL_EVT_SYSTEM_BELL, "system_bell"),
     (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
     (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
+    (SHELL_EVT_SCREENS, "screens"),
 ];
 
 pub const CRYSTAL_THEME_VERSION: u32 = 2;

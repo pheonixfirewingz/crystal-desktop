@@ -138,6 +138,16 @@ pub(super) fn send_shell_state(
     }
     let workspace = input.active_workspace;
     let focus = input.keyboard_focus;
+    let output = unpack_size(context.output_size.load(Ordering::Acquire));
+    let reserved = (0, 0);
+    let screens: Vec<(Rect, u8)> = input
+        .wm
+        .shown_workspaces()
+        .into_iter()
+        .enumerate()
+        .map(|(head, shown)| (input.wm.head_area(head, output, reserved), shown))
+        .collect();
+    let focused_screen = input.wm.focused_head();
     let layout_mode = input.wm.layout_mode();
     let phone = if !input.wm.is_phone() {
         protocol::PHONE_OFF
@@ -200,7 +210,32 @@ pub(super) fn send_shell_state(
             layout_mode,
             workspace_occupancy,
             phone,
+            screens: screens.clone(),
+            focused_screen,
         };
+        let screens_changed = last_state
+            .as_ref()
+            .is_none_or(|last| (&last.screens, last.focused_screen) != (&screens, focused_screen));
+        if screens_changed {
+            let bytes: Vec<u8> = screens
+                .iter()
+                .flat_map(|&(rect, shown)| {
+                    [
+                        rect.x,
+                        rect.y,
+                        rect.width as i32,
+                        rect.height as i32,
+                        i32::from(shown),
+                    ]
+                })
+                .flat_map(i32::to_ne_bytes)
+                .collect();
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_SCREENS,
+                Arguments::new().uint(focused_screen as u32).array(&bytes),
+            )?;
+        }
         if last_state.as_ref() != Some(&state) {
             connection.send(*id, protocol::SHELL_EVT_WINDOWS_CLEAR, Arguments::new())?;
             for window in &windows {

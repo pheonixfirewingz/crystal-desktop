@@ -438,7 +438,7 @@ impl Shell {
             self.load_start_logos();
             cx.invalidate_surface(START, Redraw::View);
         }
-        cx.invalidate_surface(TASKBAR, Redraw::View);
+        self.invalidate_taskbars(cx);
     }
 
     /// Loads logos for the apps Start currently displays (on open, All apps

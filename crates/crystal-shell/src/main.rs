@@ -31,6 +31,7 @@ mod power;
 mod quick;
 mod radios;
 mod recent;
+mod screens;
 mod search;
 mod session_end;
 mod start;
@@ -595,6 +596,14 @@ pub struct Shell {
     dock_fade: Tween,
     dock_y: Option<i32>,
     pub output: (u32, u32),
+    /// Every display, the primary first (`crystal_shell_v1.screens`).
+    pub screens: Vec<screens::Screen>,
+    /// The display with the focus: panels open there.
+    pub focused_screen: usize,
+    /// The display the open panel opened on.
+    panel_screen: usize,
+    /// Taskbars shown, the primary's included.
+    mapped_screen_bars: usize,
     pub status: Status,
     /// NetworkManager, BlueZ, and logind on the system bus.
     radios: Option<radios::Radios>,
@@ -1135,7 +1144,7 @@ impl Shell {
     }
 
     fn invalidate_chrome(&self, cx: &mut UpdateCx) {
-        cx.invalidate_surface(TASKBAR, Redraw::View);
+        self.invalidate_taskbars(cx);
         if self.status_strip_mapped {
             cx.invalidate_surface(STATUS_STRIP, Redraw::View);
         }
@@ -1193,7 +1202,8 @@ impl Shell {
     /// place.
     fn popover_fit(&self, panel: Panel, away: f32) -> Fit {
         let compact = self.compact();
-        let (width, height) = (self.output.0 as i32, self.output.1 as i32);
+        let (origin_x, origin_y, width, height) = self.panel_screen_rect();
+        let (width, height) = (width as i32, height as i32);
         let panel_width = self.popover_surface_width(panel) as i32 - SHADOW_SIDE * 2;
         let x = match panel {
             Panel::Start | Panel::Centre | Panel::Clipboard => (width - panel_width) / 2,
@@ -1206,8 +1216,8 @@ impl Shell {
                 notify::TOP
             };
             return Fit {
-                x: x - SHADOW_SIDE,
-                y: top - SHADOW_TOP - (away * notify::CENTRE_DROP).round() as i32,
+                x: origin_x + x - SHADOW_SIDE,
+                y: origin_y + top - SHADOW_TOP - (away * notify::CENTRE_DROP).round() as i32,
                 from_bottom: false,
             };
         }
@@ -1217,8 +1227,10 @@ impl Shell {
             Theme::TASKBAR_RESERVE
         };
         Fit {
-            x: x - SHADOW_SIDE,
-            y: height - reserve as i32 + SHADOW_BOTTOM + (away * POPOVER_RISE).round() as i32,
+            x: origin_x + x - SHADOW_SIDE,
+            y: origin_y + height - reserve as i32
+                + SHADOW_BOTTOM
+                + (away * POPOVER_RISE).round() as i32,
             from_bottom: true,
         }
     }
@@ -1289,6 +1301,10 @@ impl Shell {
 
     fn set_panel(&mut self, panel: Option<Panel>, cx: &mut UpdateCx) {
         self.taskbar_keyboard = false;
+        // A panel opens on the display with the focus (the one clicked).
+        if panel.is_some() && self.panel().is_none() {
+            self.panel_screen = self.focused_screen;
+        }
         self.start_tabbed = false;
         if panel != Some(Panel::Centre) {
             self.notifications.replying = None;
@@ -1413,7 +1429,7 @@ impl Shell {
         }
         self.taskbar_magnify
             .retain(|_, tween| tween.is_active(now) || tween.value(now) > 0.001);
-        cx.invalidate_surface(TASKBAR, Redraw::View);
+        self.invalidate_taskbars(cx);
         self.taskbar_magnify_animating = self
             .taskbar_magnify
             .values()
@@ -1468,7 +1484,7 @@ impl Shell {
             return false;
         }
         self.taskbar_slides.retain(|_, slide| slide.is_active(now));
-        cx.invalidate_surface(TASKBAR, Redraw::View);
+        self.invalidate_taskbars(cx);
         !self.taskbar_slides.is_empty()
     }
 
@@ -2109,7 +2125,10 @@ impl App for Shell {
             }
             CENTRE => notify::centre_view(self),
             STATUS_STRIP => taskbar::status_strip_view(self),
-            _ => taskbar::view(self),
+            _ => taskbar::view_on(
+                self,
+                taskbar::Bar::for_screen(self, screens::screen_of(surface).unwrap_or(0)),
+            ),
         }
     }
 
@@ -2345,6 +2364,7 @@ impl App for Shell {
             protocol::SHELL_EVT_WINDOW_ICON => self.on_window_icon(body),
             protocol::SHELL_EVT_WINDOW_FLAGS => self.on_window_flags(body),
             protocol::SHELL_EVT_STATE => self.on_state(body, cx),
+            protocol::SHELL_EVT_SCREENS => self.on_screens(body, cx).map_err(Into::into),
             protocol::SHELL_EVT_OPEN_PANEL => crystal_wayland::Reader::new(body)
                 .uint()
                 .map(|panel| self.on_open_panel(panel, cx))
@@ -2402,6 +2422,10 @@ impl App for Shell {
         };
         if let Err(error) = result {
             eprintln!("crystal-shell: invalid crystal_shell_v1 event: {error}");
+        }
+        // The other displays' taskbars show the same windows.
+        if opcode == protocol::SHELL_EVT_STATE {
+            self.invalidate_taskbars(cx);
         }
         // The reading indicator (I8) is drawn from compositor state only.
         if opcode == protocol::SHELL_EVT_STATE || opcode == protocol::SHELL_EVT_A11Y_READING {
@@ -3125,6 +3149,10 @@ fn main() -> Result<()> {
         dock_fade: Tween::settled(1.0),
         dock_y: None,
         output: (0, 0),
+        screens: Vec::new(),
+        focused_screen: 0,
+        panel_screen: 0,
+        mapped_screen_bars: 1,
         radios: (!deterministic).then(|| radios::Radios::open(location_on)),
         locator: location::Locator::default(),
         tray: (!deterministic).then(tray::Tray::open),
