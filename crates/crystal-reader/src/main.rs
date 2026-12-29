@@ -2,7 +2,7 @@
 //!
 //! The compositor spawns it from the root-owned install when
 //! `accessibility.screen_reader` is on, with a pre-connected socket as
-//! descriptor 3 (`plan/accessibility_agent_spec.md`). It follows the focused
+//! descriptor 3 (`plan/accessibility.md`). It follows the focused
 //! window over `crystal_a11y_consumer_v1`, speaks focus moves, edits, state
 //! changes, and live regions, and answers the Super+Alt commands the
 //! compositor forwards. It blocks in one poll on the compositor connection

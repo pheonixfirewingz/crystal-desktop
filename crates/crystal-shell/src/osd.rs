@@ -1,4 +1,4 @@
-//! The level OSD (`plan/ui_design_spec.md`, "Level OSD"): a small glass
+//! The level OSD (`plan/design.md`, "Level OSD"): a small glass
 //! pill above the taskbar that shows what a volume, microphone, or
 //! brightness key did. It fades in, stays for [`TIME`] after the last
 //! press, and fades out; its surface exists only while it shows.

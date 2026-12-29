@@ -1,4 +1,4 @@
-//! Crystal's application framework (`plan/crystal_ui_framework.md`), shared by
+//! Crystal's application framework (`plan/framework.md`), shared by
 //! the shell, the greeter, the portal, and every Crystal app:
 //!
 //! - [`App`] trait and multi-surface event-driven [`run`] / [`run_with_options`] loop
@@ -602,7 +602,7 @@ impl UpdateCx {
     }
 }
 
-/// Application trait for Crystal Desktop surfaces (`plan/crystal_ui_framework.md`).
+/// Application trait for Crystal Desktop surfaces (`plan/framework.md`).
 pub trait App {
     type Msg: Clone + 'static;
 

@@ -1,5 +1,5 @@
-//! Leaf controls first needed by the shell (`plan/ui_design_spec.md`,
-//! "Taskbar", "Start menu", and `plan/tray_widgets_design_spec.md`):
+//! Leaf controls first needed by the shell (`plan/design.md`,
+//! "Taskbar", "Start menu", and `plan/design.md`):
 //! [`Slider`], [`Badge`], [`SearchField`], [`Diagram`], [`Logo`],
 //! [`Indicator`], [`Avatar`], and [`AppLogoView`].
 
@@ -353,7 +353,7 @@ pub enum DiagramStyle {
 }
 
 /// Layout diagram used instead of an icon for tiling and floating
-/// (`plan/ui_design_spec.md`, "Icons").
+/// (`plan/design.md`, "Icons").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagram {
     pub kind: DiagramKind,
@@ -456,7 +456,7 @@ impl Diagram {
     }
 }
 
-/// The Crystal logo in the current accent (`plan/ui_design_spec.md`, "Logo").
+/// The Crystal logo in the current accent (`plan/design.md`, "Logo").
 #[derive(Clone, Debug, PartialEq)]
 pub struct Logo {
     pub size: f32,

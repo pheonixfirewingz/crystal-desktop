@@ -1,6 +1,6 @@
 //! Deadline-driven animation helpers and the Crystal Glass ease-out curve.
 //!
-//! Only motions from `plan/ui_design_spec.md` run, all on `cubic-bezier(0.2, 0.8, 0.2, 1)`.
+//! Only motions from `plan/design.md` run, all on `cubic-bezier(0.2, 0.8, 0.2, 1)`.
 //! Animations wake the loop only until the last tween settles, and every
 //! duration collapses to zero when `animations` is off, `reduce_motion` is
 //! enabled, or `power_saver` is active.

@@ -411,7 +411,7 @@ impl<Msg> Node<Msg> {
 
     /// Overrides this node's accessible role, label, and description, and
     /// marks it (with its subtree) `Private` or `Secret`
-    /// (`plan/accessibility_agent_spec.md`).
+    /// (`plan/accessibility.md`).
     pub fn semantics(mut self, semantics: Semantics) -> Self {
         self.semantics = Some(Box::new(semantics));
         self

@@ -2,7 +2,7 @@
 //!
 //! Verifies:
 //! 1. An unchanged window makes **zero** poll wakeups and **zero** buffer
-//!    commits over a full 10-second idle interval (`plan/crystal_ui_framework.md`:
+//!    commits over a full 10-second idle interval (`plan/framework.md`:
 //!    "Idle tests assert zero wakeups for an unchanged window over 10 seconds").
 //! 2. `crystal_theme_v1` events mark the tree dirty once when tokens visually
 //!    change, and duplicate theme deliveries cause zero redraws.

@@ -1,4 +1,4 @@
-//! Floating glass pill [`Tabs`] widget (`plan/onyx_design_spec.md`,
+//! Floating glass pill [`Tabs`] widget (`plan/apps.md`,
 //! "Tab Management") and the [`TabSet`] model behind it.
 
 use crate::a11y::{Role, Semantics};
@@ -19,7 +19,7 @@ pub const PILL_BAR_HEIGHT_COMPACT: f32 = 44.0;
 /// Visual variant for [`Tabs`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TabStyle {
-    /// Floating glass pills (`plan/onyx_design_spec.md`).
+    /// Floating glass pills (`plan/apps.md`).
     #[default]
     Pill,
     Attached,

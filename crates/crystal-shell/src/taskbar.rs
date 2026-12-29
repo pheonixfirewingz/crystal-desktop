@@ -1,4 +1,4 @@
-//! The taskbar (`plan/ui_design_spec.md`, "Taskbar"): floating glass 8px
+//! The taskbar (`plan/design.md`, "Taskbar"): floating glass 8px
 //! from the bottom and sides, 48px high, 16px radius. Three columns, with
 //! the left and right ones equally wide so the centre group stays centred:
 //! workspaces and the layout button; Start and the apps; status and clock.

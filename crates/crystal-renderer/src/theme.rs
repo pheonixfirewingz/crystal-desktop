@@ -1,7 +1,7 @@
 //! Adaptive color tokens derived purely from wallpaper luminance, previous
 //! side (with hysteresis), accent preference, and glass toggle.
 //!
-//! Matches `plan/ui_design_spec.md` ("Color tokens" and "Adaptive look").
+//! Matches `plan/design.md` ("Color tokens" and "Adaptive look").
 //! Shared by the compositor's window decorations, the shell, and `crystal-ui`.
 
 use crate::glass::{self, GlassColors};
@@ -47,7 +47,7 @@ impl Side {
     }
 }
 
-/// An accent swatch preset from `plan/ui_design_spec.md`.
+/// An accent swatch preset from `plan/design.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccentPreset {
     pub name: &'static str,
@@ -220,7 +220,7 @@ pub struct Tokens {
 
 impl Default for Tokens {
     fn default() -> Self {
-        // Default Aurora brightness from `plan/ui_design_spec.md`.
+        // Default Aurora brightness from `plan/design.md`.
         Self::derive(0.84, None, None, true)
     }
 }
@@ -544,7 +544,7 @@ impl Tokens {
     }
 
     /// 16-entry ANSI terminal palette derived from the adaptive tokens
-    /// (`plan/onyx_design_spec.md`, "Typography & Colors").
+    /// (`plan/apps.md`, "Typography & Colors").
     pub fn ansi_palette(&self) -> [u32; 16] {
         let (black, magenta, cyan, white) = match self.side {
             Side::Bright => (self.text, 0xff8b_3fd9, 0xff0e_8596, self.text_2),

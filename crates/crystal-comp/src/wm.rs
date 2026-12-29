@@ -4,7 +4,7 @@
 //! relayout glide, 240 ms workspace horizontal slide, 1.1 s OSD pill).
 //!
 //! On outputs narrower than 640px the phone layout replaces all of that
-//! (`plan/ui_design_spec.md`, "Phone layout"): one flat list of windows,
+//! (`plan/design.md`, "Phone layout"): one flat list of windows,
 //! the focused one full screen between the status strip and the home bar,
 //! and the home screen when nothing has focus. Workspaces, floating, and the
 //! desktop layout mode are kept untouched for when the screen grows.
@@ -47,7 +47,7 @@ pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 pub type WindowId = (u64, u32);
 
-/// Global workspace layout mode (`plan/ui_design_spec.md`, "Two layouts, one switch").
+/// Global workspace layout mode (`plan/design.md`, "Two layouts, one switch").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LayoutMode {
     #[default]
@@ -111,7 +111,7 @@ impl Direction {
     }
 }
 
-/// Floating window edge-snap and snap-layout target (`plan/ui_design_spec.md`, "Snapping (floating)").
+/// Floating window edge-snap and snap-layout target (`plan/design.md`, "Snapping (floating)").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapTarget {
     Left,

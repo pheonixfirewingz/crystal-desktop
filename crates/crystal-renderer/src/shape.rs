@@ -192,7 +192,7 @@ pub mod icon {
         move |u, v| (x as f32 + u * s, y as f32 + v * s)
     }
 
-    /// The Crystal logo (`plan/ui_design_spec.md`, "Logo"): a hexagonal
+    /// The Crystal logo (`plan/design.md`, "Logo"): a hexagonal
     /// crystal point in six flat facets, every one derived from `accent`
     /// (opaque `0xffRRGGBB`), drawn into a `size`×`size` box.
     pub fn crystal_logo(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, accent: u32) {
@@ -352,7 +352,7 @@ pub mod icon {
     }
 
     /// Draws the 16 px application glyph in the title bar at `(x, y)` using
-    /// the spec's per-app glyph and color table (`plan/ui_design_spec.md`, "Icons").
+    /// the spec's per-app glyph and color table (`plan/design.md`, "Icons").
     pub fn app_glyph(
         canvas: &mut Canvas<'_>,
         x: i32,

@@ -15,9 +15,9 @@ use crate::{
     rounded_coverage,
 };
 
-/// Default backdrop Gaussian blur radius from `plan/ui_design_spec.md`.
+/// Default backdrop Gaussian blur radius from `plan/design.md`.
 pub const DEFAULT_BLUR_RADIUS: u32 = 28;
-/// Default backdrop saturation multiplier from `plan/ui_design_spec.md`.
+/// Default backdrop saturation multiplier from `plan/design.md`.
 pub const DEFAULT_SATURATION: f32 = 1.7;
 /// Floating glass shadow offset `(x, y)` in pixels.
 pub const GLASS_SHADOW_OFFSET: (i32, i32) = (0, 12);

@@ -3,7 +3,7 @@
 //! Shows one picture at a time (PNG, JPEG, BMP, WebP, JPEG XL, SVG) with
 //! fit and 100% zoom, wheel zoom at the pointer, drag to pan, quarter
 //! turns, fullscreen, copying, and previous/next through the picture's
-//! folder (`plan/opal_design_spec.md`).
+//! folder (`plan/apps.md`).
 //!
 //! Animated PNG, WebP, and JPEG XL play (see `playback`): their only
 //! timer is the next frame's, armed once the current frame is on screen,

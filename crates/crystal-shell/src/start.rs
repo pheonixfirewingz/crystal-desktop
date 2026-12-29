@@ -1,4 +1,4 @@
-//! Start (`plan/ui_design_spec.md`, "Start menu"): a 600px glass popover
+//! Start (`plan/design.md`, "Start menu"): a 600px glass popover
 //! 8px above the taskbar with search, the pinned grid, recent files, the
 //! user, and the power menu. The shell owns the search; the compositor only
 //! forwards the Super tap and gives Start the keyboard while it is open.

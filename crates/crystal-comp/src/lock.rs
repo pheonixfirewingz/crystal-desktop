@@ -585,7 +585,7 @@ impl LockScreen {
     }
 
     /// The lock screen's public controls for the screen reader
-    /// (`plan/accessibility_agent_spec.md`, "Lock screen"): who is locked,
+    /// (`plan/accessibility.md`, "Lock screen"): who is locked,
     /// the time, the password field (secret: no text, length, or caret),
     /// a live status line (checking, errors, and PAM hints), the
     /// notification lines, and the track playing. `None` while unlocked.

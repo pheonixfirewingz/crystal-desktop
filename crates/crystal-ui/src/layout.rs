@@ -49,7 +49,7 @@ pub enum Axis {
     Vertical,
 }
 
-/// Grid column layout mode (`plan/crystal_ui_framework.md`).
+/// Grid column layout mode (`plan/framework.md`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GridColumns {
     /// Fixed column count.

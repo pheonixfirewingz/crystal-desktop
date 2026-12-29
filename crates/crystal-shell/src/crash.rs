@@ -1,4 +1,4 @@
-//! Crash reporting (`plan/ui_design_spec.md`, "Crash reports"): a
+//! Crash reporting (`plan/design.md`, "Crash reports"): a
 //! notification when an app quits unexpectedly, and a saved `coredumpctl`
 //! report when the process was Crystal's own.
 //!

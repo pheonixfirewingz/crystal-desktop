@@ -84,17 +84,14 @@ The higher priority wins a trade-off. Say so in the change description.
 
 The specs in `plan/` are the source of truth. Keep code and spec in step.
 
-- `plan/ui_design_spec.md`: look, adaptive colours, windows, shell, phone
-  layout, menus, budgets
-- `plan/settings_design_spec.md`, `lattice_design_spec.md`,
-  `tray_widgets_design_spec.md`, `onyx_design_spec.md`,
-  `beryl_design_spec.md`, `opal_design_spec.md`: the apps
-- `plan/crystal_ui_framework.md`: the app framework
-- `plan/accessibility_agent_spec.md`: the accessibility tree, screen
-  reader, and agent
+- `plan/design.md`: look, adaptive colours, windows, shell, Quick Settings,
+  phone layout, menus, backends, protocols, budgets
+- `plan/apps.md`: Onyx, Beryl, Opal, Lattice, and Refract
+- `plan/framework.md`: `crystal-ui` and `crystal-config`
+- `plan/accessibility.md`: the accessibility tree, screen reader, and agent
 - `plan/linux_distro.md`: host packages and services Crystal needs or
   replaces, installing, the login manager, and Crystal Linux
-- `plan/roadmap_1_0.md`: open work for 1.0 (finished items are deleted)
+- `plan/roadmap_1_0.md`: open work, hardware-blocked items, and live tests for 1.0 (finished items are deleted)
 
 ## Verify
 

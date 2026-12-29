@@ -47,7 +47,7 @@ pub enum ColorToken {
     DisabledText,
     DisabledError,
     DisabledHint,
-    /// Per-app or per-category glyph color from `plan/ui_design_spec.md`
+    /// Per-app or per-category glyph color from `plan/design.md`
     /// (`#3d8bf2` Lattice, `#f0a01c` Beryl, etc.) — treated as icon data, not
     /// surface styling. Expects `0x00RRGGBB` or `0xAARRGGBB`.
     IconData(u32),

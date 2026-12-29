@@ -1,4 +1,4 @@
-//! Trusted Crystal desktop shell (`plan/ui_design_spec.md`): wallpaper,
+//! Trusted Crystal desktop shell (`plan/design.md`): wallpaper,
 //! taskbar, Start, Quick Settings, menus, the notification banner, and the
 //! notification centre.
 //!
@@ -135,7 +135,7 @@ const DOCK_DURATION: Duration = Duration::from_millis(Theme::ANIMATION_DOCK_MS);
 const TASKBAR_HOVER_DURATION: Duration = Duration::from_millis(140);
 /// Popovers rise this far while they fade in.
 const POPOVER_RISE: f32 = 8.0;
-/// The usage panel's glass width (`plan/tray_widgets_design_spec.md`).
+/// The usage panel's glass width (`plan/design.md`).
 const USAGE_WIDTH: u32 = 320;
 /// Live refresh interval while the usage panel is open.
 const USAGE_REFRESH: Duration = Duration::from_secs(2);

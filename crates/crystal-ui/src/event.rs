@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Logical widths strictly below this threshold select [`Breakpoint::Compact`]
-/// (phone layout in `plan/ui_design_spec.md`).
+/// (phone layout in `plan/design.md`).
 pub const COMPACT_MAX_WIDTH: f32 = 640.0;
 
 /// Hold duration before a primary press triggers a long-press action.

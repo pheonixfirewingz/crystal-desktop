@@ -1,113 +1,108 @@
 # Crystal Desktop 1.0 Roadmap
 
-This document tracks everything still missing for **Crystal Desktop** to reach
-**1.0**: daily-driver parity with KDE Plasma, GNOME, Windows 11, and macOS.
-It keeps Crystal's priorities from `CLAUDE.md`: **zero idle wakeups**, **tight
-resident memory**, and the **`crystal-sys` OS boundary**.
+Tracks remaining work for **1.0** (daily-driver parity with Plasma, GNOME,
+Windows 11, and macOS while keeping **zero idle wakeups**, **tight resident
+memory**, and the **`crystal-sys` OS boundary**). Finished items are deleted;
+history lives in git.
 
-Sections are independent checklists. Pick from them in any order. Finished
-items are removed; history lives in git.
-
-> **Distro assumption:** the target distribution ships **Bazaar**
-> (GTK4/libadwaita Flatpak software center) for app installation. Crystal does
-> not build its own app store, but it must give Flatpak apps working portals,
-> Polkit, and a keyring. Updating and removing Flatpaks is Refract's job
-> (Software Update), as for any other package.
+> **Distro assumption:** Crystal Linux ships **Bazaar** (GTK4/libadwaita
+> Flatpak store) for app discovery. Crystal provides portals, Polkit, and
+> keyring; Refract handles updates and removal.
 
 ---
 
-## Multi-Monitor & Display
+## Actionable Now (Can Build & Test Here)
 
-- [ ] **Multiple outputs (`crates/crystal-comp/src/drm/mod.rs`)**
-  - Replace the single-output choice (`outputs.into_iter().next()`) with
-    multi-output management: internal panel plus HDMI, DisplayPort, and USB-C
-    docks.
-  - Hotplug through udev/DRM events, independent refresh rates and scales,
-    extend, mirror, and single-display modes, rotation, and saved profiles per
-    monitor set in `config.json` and Refract › Displays.
-  - Per-output workspaces, tiling bounds, and taskbar placement. Windows move
-    back to their monitor when it returns.
-  - Lid-closed docked mode (no suspend while an external monitor is attached).
-  - Pick a free CRTC per output: `crtc_for` does not yet avoid one another
-    output already uses.
-- [ ] **Gaming & multi-GPU**
+- [ ] **Compositor: one poll set for inner Wayland clients** (`crates/crystal-comp/src/inner/`)
+  - Serve all inner Wayland clients (including sandboxed ones) from the
+    compositor's single poll set instead of one thread per client (`CLAUDE.md`).
+- [ ] **Accessibility: private AT-SPI2 bridge for third-party apps**
+  - `crystal-reader` remains the sole screen reader (no Orca/other AT clients).
+    Export GTK, Qt, Firefox, Chromium, and Electron apps to a private AT-SPI2
+    bus reachable only by Crystal's bridge and translate into `crystal_a11y_v1`.
+- [ ] **Crystal Linux: image updates & recovery key in UI**
+  - Refract › Updates: on image-based systems
+    (`/usr/lib/crystal-linux/crystal-update-run`), show installed/pending image
+    versions (`systemd-sysupdate list`), last `crystal-update` run, and restart;
+    hide package removal.
+  - First-run setup: offer `crystal-secure-setup` (recovery key, optional TPM2 + PIN).
+- [ ] **Touchpad gestures & on-screen keyboard**
+  - 3- and 4-finger touchpad gestures for workspace swipe and overview.
+  - Phone home-bar touch gestures (currently treated as pointer).
+  - On-screen keyboard (`zwp_virtual_keyboard_v1` / input-method) for touch,
+    2-in-1, and phone sessions.
+- [ ] **Non-systemd portability (optional)**
+  - Call logind/elogind D-Bus `Suspend`/`Reboot`/`PowerOff` from greeter instead
+    of `systemctl`, support `/etc/elogind/*.conf.d` in `crystal-admin`, and
+    handle `pam_elogind.so`.
+- [ ] **Later memory/perf optimizations & minor hardening**
+  - Drop software renderer's shadow framebuffer (only when scan-out readback
+    cost allows), render procedural wallpapers on demand into damage, release
+    shadow/glass buffers while blanked or lid-closed.
+  - Minor audit follow-ups (low risk): explicit per-consumer cap on
+    `A11yHub` `Consumer::events` before flush (`crates/crystal-comp/src/a11y.rs`),
+    saturating/zero-alpha masking for faded untrusted ARGB in
+    `Canvas::blit_window_buffer` (`crates/crystal-renderer/src/canvas.rs`), and
+    clamping `crystal-ime` `Repeat::due` rate (`crates/crystal-ime/src/keys.rs`).
+
+---
+
+## Blocked on Hardware / Physical Constraints
+
+Cannot be implemented or verified without the target hardware:
+
+- [ ] **Multi-monitor & docks** (`crates/crystal-comp/src/drm/mod.rs`)
+  - Replace single-output selection with multi-output DRM management (internal +
+    HDMI/DP/USB-C docks), free-CRTC allocation (`crtc_for`), hotplug via
+    udev/DRM, independent refresh rates/scales/rotation, extend/mirror/single
+    modes, saved profiles in `config.json` & Refract › Displays, per-output
+    workspaces/tiling/taskbar, window restore on reconnect, and lid-closed docked
+    mode.
+- [ ] **Multi-GPU & VRR**
   - Variable refresh rate (VRR / FreeSync / G-Sync) per output.
-  - Hybrid GPU (PRIME / Optimus): import buffers from the second GPU and
-    launch apps on it ("Launch using dedicated GPU" in Start).
+  - Hybrid GPU (PRIME / Optimus): secondary GPU buffer import and "Launch using
+    dedicated GPU" in Start.
+- [ ] **Hardware-specific input & displays**
+  - Tablet pads (`zwp_tablet_pad_v2`: express keys, rings, strips, dials) and
+    per-output tablet mapping.
+  - `wp_drm_lease_device_v1` for VR headsets.
+  - Real HDR display, touchscreens, and multi-vendor GPU verification (Intel,
+    AMD, NVIDIA proprietary & NVK, Vulkan + software fallback).
 
 ---
 
-## Compositor
+## Needs Live / Manual Testing Later
 
-- [ ] **One poll set for clients (`crates/crystal-comp/src/inner/`)**
-  - Every inner Wayland client, sandboxed ones included, is served on its
-    own thread. Serve them all from the compositor's poll set, as
-    `CLAUDE.md` asks ("One poll set, not a thread per object").
-    Security-context listeners are already in the accept loop and capped.
+Code is implemented and unit-tested, but requires a real VT/DRM session, VM, or
+live devices to verify:
 
----
-
-## App Compatibility & Input
-
-- [ ] **Touch, stylus & gestures**
-  - Tablet pads (`zwp_tablet_pad_v2`: express keys, rings, strips, dials)
-    and mapping a tablet to one output once there are several.
-  - Three- and four-finger touchpad gestures for Crystal itself: workspace
-    swipe and overview.
-  - Touch gestures for the phone layout's home bar (today a touch there is
-    the pointer).
-  - An on-screen keyboard for touch, 2-in-1, and phone sessions
-    (`zwp_virtual_keyboard_v1` / input-method).
-  - `wp_drm_lease_device_v1` for VR headsets, once non-desktop outputs are
-    driven.
-
----
-
-## Accessibility
-
-- [ ] **AT-SPI2 bridge for third-party apps**
-  - `crystal-reader` is the only screen reader; Orca and other AT clients
-    stay out. `crystal-session` forces `NO_AT_BRIDGE=1`, so GTK, Qt,
-    Firefox, Chromium, and Electron apps export nothing and cannot be read.
-    Let them export to a private accessibility bus that only Crystal's
-    bridge can reach, and translate their AT-SPI2 trees into
-    `crystal_a11y_v1` nodes.
-
----
-
-## Crystal Linux
-
-- [ ] **Updates on an image-based system**
-  - Refract › Updates checks with `checkupdates` and lists packages. On
-    Crystal Linux (`/usr/lib/crystal-linux/crystal-update-run`) show the
-    installed and pending image versions (`/usr/lib/systemd/systemd-sysupdate list`), the
-    last `crystal-update` run, and offer a restart. Hide package removal.
-- [ ] **Disk recovery key in first-run setup**
-  - Offer `crystal-secure-setup` (recovery key, optional TPM2 + PIN) in the
-    login screen's first-run setup instead of leaving it to a terminal.
-- [ ] **Verify rollback**
-  - First-boot repart, TPM unlock, and A/B updates are verified in a VM and
-    in a dual boot. Still untested: falling back to the previous version
-    after three failed boots.
+- [ ] **DRM / real VT:** input broker on a real VT, two `renderD128` descriptors
+  instead of three, per-frame wakeups with a busy client (2 on main thread
+  nested), suspend/resume, VT switching.
+- [ ] **Greeter & auth:** non-blocking session start, typed user names ("Someone
+  else…"), Polkit multi-prompt flow, rfkill-driven Wi-Fi toggle & `nmcli --ask`
+  stdin password.
+- [ ] **Shell & apps:** capture launcher & pacing, `wifi-slash` icon,
+  Wi-Fi/Bluetooth devices connecting mid-scan, Start picking up apps in
+  subdirectories, Lattice thumbnail sandbox (with and without `bwrap`), Lattice
+  SFTP with custom `UserKnownHostsFile`, JPEG/BMP wallpapers in Refract and the
+  greeter.
+- [ ] **Crystal Linux & Flatpak:** A/B rollback after 3 failed boots; Bazaar +
+  Flathub smoke suite (GTK4, Qt6, Electron, X11 Flatpaks: file chooser, URLs,
+  screen sharing, Polkit, keyring persistence, theme sync).
 
 ---
 
 ## 1.0 Release Gates
 
-Before tagging **1.0.0**, all of these must pass:
-
-1. **Energy and memory:** an idle compositor and shell make zero wakeups
-   (portals, XWayland, and keyring start only on demand) and stay within the
-   documented resident memory ceiling.
-2. **Bazaar and Flathub smoke suite:** install Bazaar, then install and run
-   GTK4, Qt6, Electron, and X11 Flatpaks. Check the file chooser, opening URLs,
-   screen sharing, the Polkit prompt, keyring persistence, and theme sync.
-3. **Hardware matrix:** multi-monitor hotplug, fractional scaling (125% and
-   150%), suspend and resume, VT switching, Bluetooth audio profiles, Wi-Fi
-   join, touchscreen, and Vulkan plus software fallback on Intel, AMD, and
-   NVIDIA (proprietary and NVK).
-4. **Accessibility:** `crystal-reader` reads Crystal apps and a GTK and a Qt app;
-   every shell surface works by keyboard alone.
+1. **Energy & memory:** zero idle wakeups (portals, XWayland, keyring on demand)
+   and release RSS within documented budgets ([design.md](design.md)).
+2. **Bazaar & Flathub smoke suite:** passes across GTK4, Qt6, Electron, and X11.
+3. **Hardware matrix:** multi-monitor hotplug, 125%/150% fractional scaling,
+   suspend/resume, VT switch, Bluetooth audio, Wi-Fi join, touchscreen, and
+   Vulkan + software on Intel/AMD/NVIDIA.
+4. **Accessibility:** `crystal-reader` reads Crystal, GTK, and Qt apps; every
+   shell surface works by keyboard alone (WCAG 2.2 AA).
 5. **Workspace checks:** `cargo fmt`, `cargo test --workspace --all-targets`,
    `cargo clippy --workspace --all-targets -- -D warnings`,
-   `crystal-acceptance --audit-lock`, and the portability tests are green.
+   `crystal-acceptance --audit-lock`, and portability tests all green.

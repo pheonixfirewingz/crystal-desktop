@@ -1,4 +1,4 @@
-//! Quick Settings (`plan/tray_widgets_design_spec.md`): four toggle tiles
+//! Quick Settings (`plan/design.md`): four toggle tiles
 //! (six with a VPN and the hotspot),
 //! brightness and volume sliders, the Tiling/Floating radio cards (not on
 //! phones), and the battery line with settings and power buttons. The

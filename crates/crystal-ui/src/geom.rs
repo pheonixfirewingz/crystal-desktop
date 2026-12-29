@@ -4,7 +4,7 @@
 /// Logical-to-physical scale factor in 120ths, as `wp_fractional_scale_v1`
 /// sends it. Crystal itself picks whole and quarter steps (`100%`, `125%`,
 /// `150%`, `175%`, `200%`, ..., `300%`) to keep glyph and icon caches
-/// compact (`plan/ui_design_spec.md`); a compositor's other steps (`1.2`)
+/// compact (`plan/design.md`); a compositor's other steps (`1.2`)
 /// are kept exact, so the buffer is never resampled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Scale {

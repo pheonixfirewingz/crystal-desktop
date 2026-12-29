@@ -1,4 +1,4 @@
-//! Notifications (`plan/ui_design_spec.md`, "Notifications"): one banner at
+//! Notifications (`plan/design.md`, "Notifications"): one banner at
 //! the top centre and the notification centre.
 //!
 //! A notification is an entry in a bounded list (app, title, body, arrival

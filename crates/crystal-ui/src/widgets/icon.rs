@@ -43,7 +43,7 @@ impl Icon {
     }
 
     /// Centers the `size` glyph inside a square `box_size × box_size` box so
-    /// rows align cleanly regardless of glyph width (`plan/ui_design_spec.md`).
+    /// rows align cleanly regardless of glyph width (`plan/design.md`).
     pub fn with_box_size(mut self, box_size: f32) -> Self {
         self.box_size = Some(box_size.max(self.size));
         self

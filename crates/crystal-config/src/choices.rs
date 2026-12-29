@@ -47,7 +47,7 @@ pub fn pointer_speed(percent: u8) -> f64 {
 pub const RENDERER_CHOICES: [&str; 2] = ["Automatic", "Software"];
 
 /// Refract › Displays › Scale, stored as the `display_scale` preference.
-/// Quarter-step percentages match `plan/ui_design_spec.md` and keep glyph and
+/// Quarter-step percentages match `plan/design.md` and keep glyph and
 /// icon caches compact and reusable.
 pub const DISPLAY_SCALE_CHOICES: [&str; 6] = ["Auto", "100%", "125%", "150%", "175%", "200%"];
 
@@ -66,7 +66,7 @@ pub fn display_scale_120(choice: &str) -> Option<u32> {
 }
 
 /// Default scale numerator (in 1/120ths) for a physical display resolution
-/// when `display_scale` is `"Auto"`, matching `plan/ui_design_spec.md`.
+/// when `display_scale` is `"Auto"`, matching `plan/design.md`.
 pub const fn default_scale_120_for_resolution(phys_w: u32, _phys_h: u32) -> u32 {
     if phys_w >= 3840 {
         240 // 200% for 4K

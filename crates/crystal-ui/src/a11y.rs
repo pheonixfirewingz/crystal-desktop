@@ -1,4 +1,4 @@
-//! Semantics and accessibility export (`plan/accessibility_agent_spec.md`).
+//! Semantics and accessibility export (`plan/accessibility.md`).
 //!
 //! Every widget reports a default [`Role`] and label from what it already
 //! holds; [`crate::tree::Node::semantics`] overrides them. [`snapshot`] walks

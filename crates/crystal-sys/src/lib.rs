@@ -582,7 +582,7 @@ pub mod net {
     pub const A11Y_KIND_VAR: &str = "CRYSTAL_A11Y_KIND";
 
     /// For an accessibility consumer the compositor spawned
-    /// (`plan/accessibility_agent_spec.md`): reads `CRYSTAL_A11Y_FD` and
+    /// (`plan/accessibility.md`): reads `CRYSTAL_A11Y_FD` and
     /// `CRYSTAL_A11Y_KIND`, marks both as removed for every child started
     /// through [`crate::process::spawn`] (and [`crate::process::
     /// apply_child_environment`]), so programs it starts never learn them,

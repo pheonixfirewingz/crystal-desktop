@@ -164,7 +164,7 @@ impl IconName {
     }
 }
 
-/// The glyph and colour for an app or window (`plan/ui_design_spec.md`,
+/// The glyph and colour for an app or window (`plan/design.md`,
 /// "Icons"): Onyx `terminal` in `text`, Lattice `folder` in `#3d8bf2`,
 /// Refract `gear` in `text 2`, Beryl `pen-to-square` in `#f0a01c`, and a
 /// generic window glyph for everything else. The colours are icon data.

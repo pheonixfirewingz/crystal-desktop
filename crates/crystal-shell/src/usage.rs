@@ -1,4 +1,4 @@
-//! The usage applet (`plan/tray_widgets_design_spec.md`, "Usage"): CPU and
+//! The usage applet (`plan/design.md`, "Usage"): CPU and
 //! memory in the taskbar, and a panel listing the apps using the most.
 //!
 //! While the panel is closed, CPU and memory for the taskbar are sampled on the

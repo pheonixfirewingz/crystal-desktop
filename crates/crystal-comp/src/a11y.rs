@@ -1,4 +1,4 @@
-//! The accessibility broker (`plan/accessibility_agent_spec.md`, "Compositor
+//! The accessibility broker (`plan/accessibility.md`, "Compositor
 //! broker"): the only path between the two trusted consumers (screen reader,
 //! agent) and the apps that export semantic trees over
 //! `crystal_a11y_provider_v1`.

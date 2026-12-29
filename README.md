@@ -34,17 +34,12 @@ All design specs live in `plan/`:
 
 | Document | Covers |
 |---|---|
-| [`ui_design_spec.md`](plan/ui_design_spec.md) | Look, adaptive colour, shell, windows, notifications, phone layout, sessions and backends, input, Wayland protocols, efficiency budget |
-| [`crystal_ui_framework.md`](plan/crystal_ui_framework.md) | `crystal-ui`, the app framework, and configuration |
-| [`settings_design_spec.md`](plan/settings_design_spec.md) | Refract |
-| [`lattice_design_spec.md`](plan/lattice_design_spec.md) | Lattice |
-| [`onyx_design_spec.md`](plan/onyx_design_spec.md) | Onyx |
-| [`beryl_design_spec.md`](plan/beryl_design_spec.md) | Beryl |
-| [`opal_design_spec.md`](plan/opal_design_spec.md) | Opal |
-| [`tray_widgets_design_spec.md`](plan/tray_widgets_design_spec.md) | Quick Settings |
-| [`accessibility_agent_spec.md`](plan/accessibility_agent_spec.md) | Accessibility tree, screen reader, and agent |
+| [`design.md`](plan/design.md) | Look, adaptive colour, shell, Quick Settings & Usage, windows, notifications, phone layout, backends, input, Wayland protocols, efficiency budgets |
+| [`apps.md`](plan/apps.md) | Onyx, Beryl, Opal, Lattice, and Refract |
+| [`framework.md`](plan/framework.md) | `crystal-ui`, the app framework, and `crystal-config` |
+| [`accessibility.md`](plan/accessibility.md) | Accessibility tree, threat model, screen reader, and agent groundwork |
 | [`linux_distro.md`](plan/linux_distro.md) | Host packages, services, installing, the login manager, and Crystal Linux |
-| [`roadmap_1_0.md`](plan/roadmap_1_0.md) | Remaining work for 1.0 |
+| [`roadmap_1_0.md`](plan/roadmap_1_0.md) | Remaining work, hardware-blocked items, and live tests for 1.0 |
 | [`PORTING.md`](crates/crystal-sys/PORTING.md) | The OS boundary and porting to another OS |
 
 Engineering rules are in `CLAUDE.md`.
@@ -85,7 +80,7 @@ session/install.sh             # personal install, for any login manager
 session/install.sh --greeter   # system install with crystal-greeter
 ```
 
-See [`plan/linux_distro.md`](plan/linux_distro.md#installing-from-the-source-tree)
+See [`plan/linux_distro.md`](plan/linux_distro.md#installer--files)
 for all install modes and which features require a root-owned install.
 
 ## Test

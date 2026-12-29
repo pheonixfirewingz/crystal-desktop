@@ -72,7 +72,7 @@ pub const DEFAULT_BLUR: u8 = 28;
 /// Maximum glass blur radius in pixels.
 pub const MAX_BLUR: u8 = 64;
 
-/// Built-in wallpaper presets from `plan/ui_design_spec.md`.
+/// Built-in wallpaper presets from `plan/design.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WallpaperPreset {
     /// Bright cool sky gradient (default).
@@ -272,7 +272,7 @@ impl NotificationSettings {
     }
 }
 
-/// Accessibility consumers (`plan/accessibility_agent_spec.md`). Settings
+/// Accessibility consumers (`plan/accessibility.md`). Settings
 /// only switch compiled-in consumers on or off: no field ever names a
 /// binary, path, or argument (I2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

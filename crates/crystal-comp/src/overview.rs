@@ -1,4 +1,4 @@
-//! Desktop window switching (`plan/ui_design_spec.md`, "Window switcher
+//! Desktop window switching (`plan/design.md`, "Window switcher
 //! and overview"): the `Alt+Tab` switcher and the overview (`Super+Tab`).
 //!
 //! Both live in the compositor, beside the phone switcher, because only the

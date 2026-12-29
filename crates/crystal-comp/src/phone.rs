@@ -1,4 +1,4 @@
-//! Phone layout pieces the compositor owns (`plan/ui_design_spec.md`,
+//! Phone layout pieces the compositor owns (`plan/design.md`,
 //! "Phone layout"): home bar gestures and the app switcher.
 //!
 //! The switcher lives here, not in the shell, because only the compositor

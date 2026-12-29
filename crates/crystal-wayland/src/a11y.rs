@@ -4,7 +4,7 @@
 //! Every snapshot is untrusted input. [`decode`] bounds every allocation by
 //! the bytes actually present and the limits below, rejects anything
 //! malformed, and never panics. [`sanitize`] is the compositor's second
-//! redaction layer (`plan/accessibility_agent_spec.md`, I3 and I6).
+//! redaction layer (`plan/accessibility.md`, I3 and I6).
 //!
 //! # Wire format (version 1, little-endian)
 //!

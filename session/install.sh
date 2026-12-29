@@ -22,7 +22,7 @@
 # consumer (screen reader, agent) from it and counts none of its executables
 # as Crystal apps: any process of the user could replace them. A secure
 # install is root-owned and not group- or world-writable, such as
-# /usr/lib/crystal (plan/accessibility_agent_spec.md, H1).
+# /usr/lib/crystal (plan/accessibility.md, H1).
 set -eu
 cd "$(dirname "$0")/.."
 # shellcheck source=session/install-common.sh

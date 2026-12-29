@@ -76,7 +76,7 @@ pub fn view_text_width(text: &str, size: f32) -> f32 {
     })
 }
 
-/// Typographic hierarchy tokens from `plan/ui_design_spec.md`.
+/// Typographic hierarchy tokens from `plan/design.md`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TextRole {
     /// `10px` / Semibold: unread badges, compact status indicators.
@@ -132,7 +132,7 @@ impl TextRole {
     }
 }
 
-/// Logical font weights from `plan/ui_design_spec.md`.
+/// Logical font weights from `plan/design.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontWeight {
     Light,
