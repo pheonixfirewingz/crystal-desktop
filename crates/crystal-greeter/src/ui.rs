@@ -862,7 +862,7 @@ impl Greeter {
         }
         Node::panel_box(
             PanelBox::new(Column::new(rows).with_gap(12.0).node())
-                .with_glass(WidgetGlass::Glass { floating: true })
+                .with_glass(WidgetGlass::Glass { floating: false })
                 .with_radii(Radii::uniform(20.0))
                 .with_padding(Insets::all(20.0)),
         )
@@ -943,7 +943,7 @@ impl App for Greeter {
                 .with_align(Align::Center)
                 .node(),
             )
-            .with_glass(WidgetGlass::Glass { floating: true })
+            .with_glass(WidgetGlass::Glass { floating: false })
             .with_radii(Radii::uniform(20.0))
             .with_padding(Insets::xy(28.0, 14.0)),
         );
@@ -1004,7 +1004,7 @@ impl App for Greeter {
                         .with_align(Align::End)
                         .node(),
                 )
-                .with_glass(WidgetGlass::Glass { floating: true })
+                .with_glass(WidgetGlass::Glass { floating: false })
                 .with_radii(Radii::uniform(14.0))
                 .with_padding(Insets::all(6.0)),
             );

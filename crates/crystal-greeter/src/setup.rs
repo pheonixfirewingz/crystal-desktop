@@ -1266,7 +1266,7 @@ impl Setup {
                     .with_align(Align::Center)
                     .node(),
             )
-            .with_glass(WidgetGlass::Glass { floating: true })
+            .with_glass(WidgetGlass::Glass { floating: false })
             .with_radii(Radii::uniform(20.0))
             .with_padding(Insets::all(24.0)),
         )
