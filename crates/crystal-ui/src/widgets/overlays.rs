@@ -277,9 +277,10 @@ impl<M: Clone> Prompt<M> {
     }
 }
 
-/// The box around a single-line text field: a `Window2` fill, an `Edge`
-/// border that turns `Accent` while the field has the keyboard, an
-/// optional leading icon, and a placeholder while the field is empty.
+/// The box around a single-line text field: a translucent `Field` fill
+/// (solid `Window2` when glass is off), an `Edge` border that turns `Accent`
+/// while the field has the keyboard, an optional leading icon, and a
+/// placeholder while the field is empty.
 /// `field` is the editor's node ([`crate::widgets::TextArea::node_with`]),
 /// or a row holding it (see [`reveal_field`]).
 #[derive(Debug)]
@@ -370,13 +371,13 @@ impl<'a, M: Clone> FieldBox<'a, M> {
         };
         Node::panel_box(
             PanelBox::new(content)
-                .with_background(ColorToken::Window2)
+                .with_background(ColorToken::Field)
                 .with_border(if self.focused {
                     ColorToken::Accent
                 } else {
                     ColorToken::Edge
                 })
-                .with_radii(Radii::uniform(8.0)),
+                .with_radii(Radii::uniform(10.0)),
         )
         .height_px(self.height * crate::text::control_scale())
         .fill_width()

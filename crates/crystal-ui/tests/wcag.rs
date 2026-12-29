@@ -286,6 +286,19 @@ fn wcag_1_4_3_solid_glass_high_contrast_and_all_216_accents() {
                          (side={side:?}) contrast={ratio:.2} < 4.5"
                     );
                 }
+                for (host_name, host_layer) in [
+                    ("glass", glass_tokens.glass),
+                    ("window_read", glass_tokens.window_read),
+                ] {
+                    let host_bg = composite_over(host_layer, backdrop);
+                    let field_bg = composite_over(glass_tokens.field_fill(), host_bg);
+                    let ratio = wcag_contrast(glass_tokens.text, field_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "WCAG 1.4.3 field fail: text on field_fill over {host_name} \
+                         at luma={side_luma:.2} (side={side:?}) contrast={ratio:.2} < 4.5"
+                    );
+                }
             }
         }
     }

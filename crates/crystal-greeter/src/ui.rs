@@ -709,7 +709,27 @@ impl Greeter {
         }
         if self.step == Step::Password {
             rows.push(
-                Node::button(Button::new("Someone else…").on_click(Msg::SomeoneElse)).fill_width(),
+                Row::new(vec![Node::button(
+                    Button::new("Someone else…")
+                        .with_icon(IconName::UserGroup)
+                        .ghost()
+                        .on_click(Msg::SomeoneElse),
+                )])
+                .with_justify(Justify::Center)
+                .node()
+                .fill_width(),
+            );
+        } else if self.step == Step::Name && !self.people.is_empty() {
+            rows.push(
+                Row::new(vec![Node::button(
+                    Button::new("Back")
+                        .with_icon(IconName::ChevronLeft)
+                        .ghost()
+                        .on_click(Msg::Person(self.selected)),
+                )])
+                .with_justify(Justify::Center)
+                .node()
+                .fill_width(),
             );
         }
         if self.caps_lock && self.step != Step::Starting {

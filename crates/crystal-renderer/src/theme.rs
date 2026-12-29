@@ -468,6 +468,22 @@ impl Tokens {
         }
     }
 
+    /// Translucent inset fill for text input fields (`FieldBox`). Blends with
+    /// frosted glass and reading layers while keeping text legible; falls back
+    /// to solid `window_2` when glass is disabled (Reduce transparency /
+    /// Increase contrast).
+    #[must_use]
+    pub fn field_fill(&self) -> u32 {
+        if self.glass_enabled {
+            match self.side {
+                Side::Bright => rgba_f([255, 255, 255], 0.55),
+                Side::Dim => rgba_f([14, 15, 20], 0.46),
+            }
+        } else {
+            self.window_2
+        }
+    }
+
     /// Solid/dense color parameters for [`crate::Canvas::glass_tint`] when
     /// blur is disabled or a denser fallback surface is requested.
     #[must_use]
