@@ -4699,6 +4699,15 @@ pub trait Backend {
     fn color_info(&self) -> OutputColorInfo {
         OutputColorInfo::default()
     }
+    /// What display `head` (in [`Self::heads`] order) can show and is
+    /// showing; the primary is `0`.
+    fn head_color_info(&self, head: usize) -> OutputColorInfo {
+        if head == 0 {
+            self.color_info()
+        } else {
+            OutputColorInfo::default()
+        }
+    }
     /// Whether the backend is a window on a host desktop, which then keeps
     /// F11 (its fullscreen) and F12 (the debug overlay) for itself. On
     /// every other backend both keys go to apps (browsers' fullscreen and

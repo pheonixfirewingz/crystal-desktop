@@ -765,6 +765,7 @@ pub(super) fn send_surface_outputs(
             continue;
         }
         context.surface_scales.remove(&surface);
+        context.surface_heads.remove(&surface);
         let Some(sent) = context.surface_outputs.remove(&surface) else {
             continue;
         };
@@ -849,6 +850,26 @@ pub(super) fn send_surface_outputs(
             connection.send(surface, 0, Arguments::new().object(output))?;
         }
         *sent = wanted;
+        // The display most of it is on gives its preferred colour.
+        let main = match rect {
+            Some(rect) if heads.len() > 1 => heads
+                .iter()
+                .filter_map(|&(id, _, area)| {
+                    let shared = area.intersect(rect)?;
+                    Some((u64::from(shared.width) * u64::from(shared.height), id))
+                })
+                .max_by_key(|&(shared, id)| (shared, std::cmp::Reverse(id)))
+                .map_or(0, |(_, id)| id),
+            _ => 0,
+        };
+        let before = if main == 0 {
+            context.surface_heads.remove(&surface)
+        } else {
+            context.surface_heads.insert(surface, main)
+        };
+        if before.unwrap_or(0) != main {
+            color_management::send_preferred_changed(connection, objects, context, surface)?;
+        }
         if heads.len() < 2 && !context.surface_scales.contains_key(&surface) {
             continue;
         }
@@ -900,10 +921,10 @@ pub(super) fn send_pending_output(
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     send_pending_heads(connection, objects, context)?;
-    let (color_generation, color) = *context.gpu.color.locked();
+    let color_generation = context.gpu.color.locked().0;
     if color_generation != context.last_color_generation {
         context.last_color_generation = color_generation;
-        color_management::send_output_changed(connection, objects, &color)?;
+        color_management::send_output_changed(connection, objects, context)?;
     }
     let size = context.output_size.load(Ordering::Acquire);
     let phys_size = context.physical_output_size.load(Ordering::Acquire);

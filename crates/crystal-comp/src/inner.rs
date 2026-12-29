@@ -2295,6 +2295,19 @@ impl InnerServer {
         self.bell.ring_clients();
     }
 
+    /// Publishes the other displays' colour descriptions, by connector,
+    /// and tells clients when they changed.
+    pub fn set_head_colors(&self, colors: Vec<(String, OutputDescription)>) {
+        let mut held = self.gpu.head_colors.locked();
+        if *held == colors {
+            return;
+        }
+        *held = colors;
+        drop(held);
+        self.gpu.color.locked().0 += 1;
+        self.bell.ring_clients();
+    }
+
     /// Publishes the output's refresh rate (`wl_output.mode`).
     pub fn set_output_refresh(&self, refresh_mhz: u32) {
         if self.gpu.refresh.swap(refresh_mhz, Ordering::AcqRel) != refresh_mhz {
@@ -4656,6 +4669,8 @@ enum Object {
     },
     ColorOutput {
         version: u32,
+        /// The display of the `wl_output` it was made for.
+        head: u32,
     },
     ColorSurface {
         surface: u32,
@@ -5114,6 +5129,9 @@ struct GpuShared {
     refresh: Arc<AtomicU32>,
     /// Every display, for `wl_output` and `zxdg_output_v1`.
     heads: Arc<Mutex<HeadsShared>>,
+    /// The other displays' `wp_color_management_v1` descriptions, by
+    /// connector; changes bump `color`'s generation.
+    head_colors: Arc<Mutex<Vec<(String, OutputDescription)>>>,
 }
 
 /// A display as clients see it.
@@ -5333,6 +5351,9 @@ struct ClientContext<'a> {
     /// The preferred scale each surface was last sent while there is more
     /// than one display.
     surface_scales: HashMap<u32, u32>,
+    /// The display each surface is mostly on, while there is more than
+    /// one: its colour description is the surface's preferred one.
+    surface_heads: HashMap<u32, u32>,
     /// Surfaces may be on other outputs now.
     outputs_dirty: bool,
     /// `set_input_region` requests applied by the next commit, in buffer
@@ -5495,6 +5516,7 @@ fn serve_client_with_security(
         output_changes: Vec::new(),
         surface_outputs: HashMap::new(),
         surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
         outputs_dirty: false,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),

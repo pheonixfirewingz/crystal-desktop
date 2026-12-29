@@ -1629,6 +1629,21 @@ impl Head {
     }
 }
 
+/// What `head` can show and is showing.
+fn head_color_info(head: &Head) -> OutputColorInfo {
+    OutputColorInfo {
+        edid: head.color.edid.clone(),
+        hdr_capable: head.color.hdr_capable && head.gpu.is_some(),
+        hdr_active: head.color.hdr_active,
+        sdr_white_nits: head
+            .color
+            .wanted
+            .hdr_sdr_white
+            .unwrap_or(crystal_renderer::color::DEFAULT_SDR_WHITE_NITS),
+        gamma: head.color.gamma_size > 0,
+    }
+}
+
 /// Sets up `output`: its CRTC as found, colour, pacing, framebuffers (on
 /// the GPU in `gpu_device` when there is one), and a cursor plane. A GPU
 /// that fails here is given up for every later head too.
@@ -2357,18 +2372,16 @@ impl Backend for DrmBackend {
     }
 
     fn color_info(&self) -> OutputColorInfo {
-        OutputColorInfo {
-            edid: self.head.color.edid.clone(),
-            hdr_capable: self.head.color.hdr_capable && self.head.gpu.is_some(),
-            hdr_active: self.head.color.hdr_active,
-            sdr_white_nits: self
-                .head
-                .color
-                .wanted
-                .hdr_sdr_white
-                .unwrap_or(crystal_renderer::color::DEFAULT_SDR_WHITE_NITS),
-            gamma: self.head.color.gamma_size > 0,
-        }
+        head_color_info(&self.head)
+    }
+
+    fn head_color_info(&self, index: usize) -> OutputColorInfo {
+        let head = if index == self.current {
+            Some(&self.head)
+        } else {
+            self.parked.get(index).and_then(Option::as_ref)
+        };
+        head.map_or_else(OutputColorInfo::default, head_color_info)
     }
 
     fn monotonic(&self) -> Duration {

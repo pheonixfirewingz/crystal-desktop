@@ -1865,6 +1865,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         output_changes: Vec::new(),
         surface_outputs: HashMap::new(),
         surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
         outputs_dirty: false,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -5836,6 +5837,7 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         output_changes: Vec::new(),
         surface_outputs: HashMap::new(),
         surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
         outputs_dirty: false,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -5959,6 +5961,7 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         output_changes: Vec::new(),
         surface_outputs: HashMap::new(),
         surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
         outputs_dirty: false,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -6990,6 +6993,7 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         output_changes: Vec::new(),
         surface_outputs: HashMap::new(),
         surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
         outputs_dirty: false,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -7255,6 +7259,7 @@ fn selections_accept_reasserting_same_source_with_added_targets() {
         output_changes: Vec::new(),
         surface_outputs: HashMap::new(),
         surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
         outputs_dirty: false,
     };
     let set_selection = || Message {
@@ -7485,6 +7490,7 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         output_changes: Vec::new(),
         surface_outputs: HashMap::new(),
         surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
         outputs_dirty: false,
     };
     let (mut reader, writer) = crystal_sys::pipe::nonblocking_read_pipe().unwrap();
@@ -7723,6 +7729,7 @@ fn destroying_a_surface_forgets_its_offset_and_shell_position() {
         output_changes: Vec::new(),
         surface_outputs: HashMap::new(),
         surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
         outputs_dirty: false,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),

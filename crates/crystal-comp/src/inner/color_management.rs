@@ -224,6 +224,64 @@ fn current_output(context: &ClientContext<'_>) -> OutputDescription {
     context.gpu.color.locked().1
 }
 
+/// Display `head`'s description: the primary's for `0`, or for a display
+/// the compositor has not described.
+fn head_output(context: &ClientContext<'_>, head: u32) -> OutputDescription {
+    if head != 0 {
+        let name = context
+            .gpu
+            .heads
+            .locked()
+            .head(head)
+            .map(|head| head.name.clone());
+        if let Some(name) = name
+            && let Some(&(_, description)) = context
+                .gpu
+                .head_colors
+                .locked()
+                .iter()
+                .find(|(connector, _)| *connector == name)
+        {
+            return description;
+        }
+    }
+    current_output(context)
+}
+
+/// The description preferred for `surface`: its display's.
+fn surface_output(context: &ClientContext<'_>, surface: u32) -> OutputDescription {
+    head_output(
+        context,
+        context.surface_heads.get(&surface).copied().unwrap_or(0),
+    )
+}
+
+/// Sends `preferred_changed` to `surface`'s feedback objects.
+pub(super) fn send_preferred_changed(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &ClientContext<'_>,
+    surface: u32,
+) -> io::Result<()> {
+    let identity = Description::Output(surface_output(context, surface)).identity();
+    for (&id, object) in objects {
+        match *object {
+            // preferred_changed2 from version 2, preferred_changed before.
+            Object::ColorFeedback {
+                surface: s,
+                version,
+            } if s == surface && version >= 2 => {
+                connection.send(id, 1, Arguments::new().uint(0).uint(identity))?;
+            }
+            Object::ColorFeedback { surface: s, .. } if s == surface => {
+                connection.send(id, 0, Arguments::new().uint(identity))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn new_description(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
@@ -350,12 +408,12 @@ pub(super) fn dispatch(
             let new_id = reader.uint()?;
             let output = reader.uint()?;
             ensure_new_id(objects, new_id)?;
-            if !matches!(objects.get(&output), Some(Object::Output { .. })) {
+            let Some(&Object::Output { head, .. }) = objects.get(&output) else {
                 return Err(protocol_error(
                     "wp_color_manager_v1.get_output: not a wl_output",
                 ));
-            }
-            objects.insert(new_id, Object::ColorOutput { version });
+            };
+            objects.insert(new_id, Object::ColorOutput { version, head });
             connection.register_interface(new_id, "wp_color_management_output_v1");
         }
         (Some(Object::ColorManager { .. }), 2) => {
@@ -428,9 +486,9 @@ pub(super) fn dispatch(
 
         // wp_color_management_output_v1
         (Some(Object::ColorOutput { .. }), 0) => destroy(connection, objects),
-        (Some(&Object::ColorOutput { version }), 1) => {
+        (Some(&Object::ColorOutput { version, head }), 1) => {
             let new_id = reader.uint()?;
-            let output = current_output(context);
+            let output = head_output(context, head);
             new_description(
                 connection,
                 objects,
@@ -501,7 +559,7 @@ pub(super) fn dispatch(
                 ));
             }
             let new_id = reader.uint()?;
-            let output = current_output(context);
+            let output = surface_output(context, surface);
             new_description(
                 connection,
                 objects,
@@ -650,30 +708,29 @@ pub(super) fn dispatch(
     Ok(())
 }
 
-/// The output's description changed: tells every output and surface
+/// A display's description changed: tells every output and surface
 /// feedback object of this client.
 pub(super) fn send_output_changed(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    output: &OutputDescription,
+    context: &ClientContext<'_>,
 ) -> io::Result<()> {
-    let identity = Description::Output(*output).identity();
     let mut outputs = false;
+    let mut surfaces = Vec::new();
     for (&id, object) in objects {
-        match object {
+        match *object {
             Object::ColorOutput { .. } => {
                 connection.send(id, 0, Arguments::new())?;
                 outputs = true;
             }
-            // preferred_changed2 from version 2, preferred_changed before.
-            Object::ColorFeedback { version, .. } if *version >= 2 => {
-                connection.send(id, 1, Arguments::new().uint(0).uint(identity))?;
-            }
-            Object::ColorFeedback { .. } => {
-                connection.send(id, 0, Arguments::new().uint(identity))?;
-            }
+            Object::ColorFeedback { surface, .. } => surfaces.push(surface),
             _ => {}
         }
+    }
+    surfaces.sort_unstable();
+    surfaces.dedup();
+    for surface in surfaces {
+        send_preferred_changed(connection, objects, context, surface)?;
     }
     // image_description_changed is followed by wl_output.done.
     if outputs {

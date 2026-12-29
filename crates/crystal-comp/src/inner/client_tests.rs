@@ -2795,3 +2795,107 @@ fn shell_glass_takes_clicks_where_drawn_on_a_denser_buffer() {
     assert!(opaque_at(&glass, 1090.0, 508.0));
     assert!(!opaque_at(&glass, 1090.0, 502.0));
 }
+
+#[test]
+fn each_display_and_the_surfaces_on_it_get_its_own_colour() {
+    use super::color_management::OutputDescription;
+    use crate::outputs::{HeadInfo, Layout, PlacedHead};
+    const SIDE_OUTPUT: u32 = 71;
+    const MANAGER: u32 = 81;
+    const SIDE_COLOR: u32 = 84;
+    const FEEDBACK: u32 = 85;
+    let server = test_server(Vec::new());
+    let head = |name: &str, logical| PlacedHead {
+        info: HeadInfo::sized(name, (800, 600)),
+        scale_120: 120,
+        logical,
+    };
+    server.set_heads(&Layout {
+        heads: vec![
+            head(
+                "eDP-1",
+                crystal_renderer::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                },
+            ),
+            head(
+                "HDMI-A-1",
+                crystal_renderer::Rect {
+                    x: 800,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                },
+            ),
+        ],
+    });
+    // The laptop panel stays SDR; the external display is in HDR.
+    server.set_head_colors(vec![(
+        "HDMI-A-1".into(),
+        OutputDescription {
+            hdr: true,
+            max_nits: Some(486),
+            ..OutputDescription::default()
+        },
+    )]);
+    let (mut client, thread) = app(&server, APP);
+    let args = Arguments::new()
+        .uint(GLOBAL_EXTRA_OUTPUT + 1)
+        .string("wl_output")
+        .uint(4)
+        .new_id(SIDE_OUTPUT);
+    client.send(2, 0, args).unwrap();
+    map_app_surface(&mut client);
+    bind_through(&mut client, 80, &[("wp_color_manager_v1", 1, MANAGER)]);
+    // The transfer function a description's information names.
+    let transfer = |client: &mut Connection, description: u32, info: u32, callback: u32| {
+        client
+            .send(description, 1, Arguments::new().new_id(info))
+            .unwrap();
+        let events = sync(client, callback);
+        let tf = events
+            .iter()
+            .find(|m| m.sender_id == info && m.opcode == 5)
+            .expect("tf_named");
+        Reader::new(&tf.body).uint().unwrap()
+    };
+    // The external display's output describes PQ.
+    let args = Arguments::new().new_id(SIDE_COLOR).object(SIDE_OUTPUT);
+    client.send(MANAGER, 1, args).unwrap();
+    client
+        .send(SIDE_COLOR, 1, Arguments::new().new_id(86))
+        .unwrap();
+    assert_eq!(transfer(&mut client, 86, 87, 88), 11);
+    // A surface on the panel prefers sRGB…
+    let args = Arguments::new().new_id(FEEDBACK).object(SURFACE);
+    client.send(MANAGER, 3, args).unwrap();
+    client
+        .send(FEEDBACK, 1, Arguments::new().new_id(89))
+        .unwrap();
+    assert_eq!(transfer(&mut client, 89, 90, 91), 9);
+    // …and PQ once moved onto the HDR display, which it is told of.
+    {
+        let mut surfaces = server.surfaces.locked();
+        let shown = surfaces
+            .iter_mut()
+            .find(|s| (s.client_id, s.surface_id) == (APP, SURFACE))
+            .unwrap();
+        shown.x = 900;
+        update_surface_heads(&mut server.input.locked(), &surfaces);
+    }
+    let events = sync(&mut client, 92);
+    assert!(
+        events
+            .iter()
+            .any(|m| m.sender_id == FEEDBACK && m.opcode == 0)
+    );
+    client
+        .send(FEEDBACK, 1, Arguments::new().new_id(93))
+        .unwrap();
+    assert_eq!(transfer(&mut client, 93, 94, 95), 11);
+    drop(client);
+    let _ = thread.join().unwrap();
+}

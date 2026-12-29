@@ -66,6 +66,8 @@ pub(super) struct Session<'a, B: Backend> {
     color: crystal_comp::color::ColorController,
     color_filter: ColorFilter,
     published_color: Option<crystal_comp::inner::OutputDescription>,
+    /// The other displays' colour descriptions, as last published.
+    published_head_colors: Vec<(String, crystal_comp::inner::OutputDescription)>,
     power_saver: bool,
     #[cfg(target_os = "linux")]
     xwayland: Option<crystal_comp::xwayland::Xwayland>,
@@ -459,6 +461,7 @@ impl<'a, B: Backend> Session<'a, B> {
             color,
             color_filter,
             published_color: None,
+            published_head_colors: Vec::new(),
             power_saver,
             #[cfg(target_os = "linux")]
             xwayland,
@@ -1565,6 +1568,31 @@ impl<'a, B: Backend> Session<'a, B> {
         if self.published_color.as_ref() != Some(&description) {
             self.inner.set_output_color(description);
             self.published_color = Some(description);
+        }
+        // The other displays, each from its own EDID and HDR state (the
+        // colour profile is the main display's).
+        // Compared in place, so an unchanged loop pass allocates nothing.
+        let heads = &self.heads.layout.heads;
+        let describe =
+            |index: usize| output_description(&self.backend.head_color_info(index), None);
+        let unchanged = heads.len().saturating_sub(1) == self.published_head_colors.len()
+            && heads
+                .iter()
+                .enumerate()
+                .skip(1)
+                .zip(&self.published_head_colors)
+                .all(|((index, head), (name, published))| {
+                    head.info.name == *name && describe(index) == *published
+                });
+        if !unchanged {
+            let colors: Vec<_> = heads
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, head)| (head.info.name.clone(), describe(index)))
+                .collect();
+            self.inner.set_head_colors(colors.clone());
+            self.published_head_colors = colors;
         }
         Ok(())
     }
