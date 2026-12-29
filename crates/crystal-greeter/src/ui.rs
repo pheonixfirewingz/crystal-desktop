@@ -18,8 +18,8 @@ use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Avatar, Button, Divider, EditorPointer, Icon, IconButton, Label, TextField, Thumbnail,
-    prompt_field, reveal_field,
+    Avatar, Button, Divider, EditorPointer, FieldBox, Icon, IconButton, Label, TextField,
+    Thumbnail, reveal_field,
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
 use std::path::Path;
@@ -643,11 +643,25 @@ impl Greeter {
             rows.push(self.chip_rows(chips));
         }
         if self.step == Step::Name {
-            rows.push(Node::label(
-                Label::new("Log in as someone not listed here.")
-                    .secondary()
-                    .wrap(Some(2)),
-            ));
+            rows.push(
+                Row::new(vec![
+                    Node::panel_box(
+                        PanelBox::new(Node::icon(
+                            Icon::new(IconName::UserGroup)
+                                .with_size(28.0)
+                                .with_color(ColorToken::Text),
+                        ))
+                        .with_background(ColorToken::Hover)
+                        .with_border(ColorToken::Edge)
+                        .with_radii(Radii::uniform(AVATAR / 2.0)),
+                    )
+                    .width_px(AVATAR)
+                    .height_px(AVATAR),
+                ])
+                .with_justify(Justify::Center)
+                .node()
+                .fill_width(),
+            );
         } else if let Some(person) = self.people.get(self.selected) {
             rows.push(
                 Column::new(vec![
@@ -692,7 +706,11 @@ impl Greeter {
             };
             rows.push(
                 Row::new(vec![
-                    prompt_field(&field_label, field_inner, true).grow(1.0),
+                    FieldBox::new(field_inner)
+                        .focused(true)
+                        .placeholder(&self.field, &field_label)
+                        .node()
+                        .grow(1.0),
                     Node::icon_button(
                         IconButton::new(IconName::ChevronRight, "Log in")
                             .disabled(matches!(self.step, Step::Checking | Step::Starting))
@@ -701,33 +719,8 @@ impl Greeter {
                             .on_click(Msg::Submit),
                     ),
                 ])
-                .with_gap(4.0)
-                .with_align(Align::End)
-                .node()
-                .fill_width(),
-            );
-        }
-        if self.step == Step::Password {
-            rows.push(
-                Row::new(vec![Node::button(
-                    Button::new("Someone else…")
-                        .with_icon(IconName::UserGroup)
-                        .ghost()
-                        .on_click(Msg::SomeoneElse),
-                )])
-                .with_justify(Justify::Center)
-                .node()
-                .fill_width(),
-            );
-        } else if self.step == Step::Name && !self.people.is_empty() {
-            rows.push(
-                Row::new(vec![Node::button(
-                    Button::new("Back")
-                        .with_icon(IconName::ChevronLeft)
-                        .ghost()
-                        .on_click(Msg::Person(self.selected)),
-                )])
-                .with_justify(Justify::Center)
+                .with_gap(6.0)
+                .with_align(Align::Center)
                 .node()
                 .fill_width(),
             );
@@ -764,13 +757,20 @@ impl Greeter {
         rows.push(Node::divider(Divider::horizontal()));
         // Single sleek icon-first bar inside the panel below the password area:
         // utility/status on the left, power icons on the right.
-        let layout_label = self.layout.to_ascii_uppercase();
         let (net_icon, net_label, net_on) = network_button(self.network, self.wifi_off);
-        let mut left_controls = vec![
-            Node::button(
-                Button::new(layout_label)
-                    .disabled(next_layout(&self.layout, &self.layouts).is_none())
-                    .on_click(Msg::CycleLayout),
+        let mut left_controls = Vec::new();
+        if next_layout(&self.layout, &self.layouts).is_some() {
+            left_controls.push(Node::button(
+                Button::new(self.layout.to_ascii_uppercase()).on_click(Msg::CycleLayout),
+            ));
+        }
+        left_controls.extend([
+            Node::icon_button(
+                IconButton::new(IconName::UserGroup, "Other user")
+                    .surface()
+                    .active(self.step == Step::Name)
+                    .with_size(36.0)
+                    .on_click(Msg::SomeoneElse),
             ),
             Node::icon_button(
                 IconButton::new(IconName::UniversalAccess, "Accessibility")
@@ -786,7 +786,7 @@ impl Greeter {
                     .with_size(36.0)
                     .on_click(Msg::ToggleWifi),
             ),
-        ];
+        ]);
         if let Some((percent, charging)) = self.battery {
             left_controls.push(
                 Row::new(vec![
@@ -1044,6 +1044,10 @@ impl App for Greeter {
             Msg::SomeoneElse => {
                 if matches!(self.step, Step::Starting) {
                     return Redraw::None;
+                }
+                if self.step == Step::Name && !self.people.is_empty() {
+                    self.select(self.selected);
+                    return Redraw::View;
                 }
                 if matches!(self.step, Step::Checking | Step::Prompt { .. }) {
                     self.send(&["cancel"]);
