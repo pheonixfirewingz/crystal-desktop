@@ -52,6 +52,8 @@ crates/crystal-ui/
   src/theme.rs       crystal_theme_v1 → adaptive tokens (the derivation
                      itself lives in crystal-renderer, shared with the
                      compositor's window frames)
+  src/thumbs.rs      shared freedesktop thumbnail cache: MD5 URI lookup,
+                     sandboxed thumbnailers, hard entry and RGBA byte bounds
   src/a11y.rs        semantics and accessibility export
   src/widgets/       one file per widget family
   src/dnd.rs         drag-and-drop (text/uri-list), file:// URIs,
@@ -270,6 +272,30 @@ anything themselves.
 - Window controls (minimize, maximize, close) are 1.4px line glyphs drawn
   directly, not FA icons.
 
+## Thumbnails
+
+- `crystal_ui::thumbs` implements the freedesktop.org Thumbnail Managing
+  Standard so Lattice, [`FileChooser`], `xdg-desktop-portal-crystal`,
+  Opal, Beryl, and Refract share one on-disk cache under
+  `$XDG_CACHE_HOME/thumbnails/` (`normal/`, `large/`, and `fail/crystal/`),
+  keyed by the in-house RFC 1321 MD5 of each file's `file://` URI and
+  validated against `Thumb::MTime`. Directories are mode `0700` and
+  written files are mode `0600`.
+- Missing thumbnails are generated on one short-lived worker thread,
+  ordered from the files on screen outward: PNG, JPEG, and BMP are scaled
+  in-house; other formats run installed `/usr/share/thumbnailers` inside
+  `bubblewrap` (no network, no home, read-only `/usr`, single input file,
+  private `/tmp`) or, when `bubblewrap` is unavailable, resource limits
+  only on trusted files under home. Every child process is killed after
+  10 s or on cancellation and always reaped. When the queue empties, the
+  worker exits so an idle window makes zero wakeups.
+- Resident decoded RGBA buffers are strictly bounded by both entry count
+  and total byte budget (`ThumbBudget`): 128 entries / 4 MiB by default
+  (Lattice), and 32 entries / 1 MiB in `FileChooser` (serving the portal,
+  Opal, Beryl, and Refract). Out-of-window entries seen longest ago are
+  evicted first; leaving a folder frees every decoded buffer and cancels
+  any active worker.
+
 ## Widgets
 
 Built in the order the apps need them:
@@ -283,7 +309,7 @@ Built in the order the apps need them:
 | Navigation | Sidebar, Toolbar (back/forward, title), Breadcrumb, Tabs (pills and attached) and the TabSet model, Drawer, PushStack (iOS list → detail) | Lattice, Refract |
 | Find | FindBar (query, `n / m` count, previous/next/close, optional replace row) | Beryl, Onyx |
 | Overlays | ContextMenu (strip + rows + flyouts), ActionSheet, Popover, Dialog (Properties), Tooltip, Toast/OSD | Lattice |
-| Choosers | FileChooser (Places, breadcrumb, filtered list, image preview; folders and previews read on worker threads, the host polls `FileChooser::source`), Thumbnail | Refract |
+| Choosers | FileChooser (Places, breadcrumb, filtered list with cached thumbnails, image and cached-thumbnail preview; folders, previews, and thumbnails read on worker threads, the host polls `FileChooser::source`), Thumbnail | Refract |
 | Feedback | Focus ring, scroll bars that auto-hide, pressed and hover states | all |
 
 ### Menus

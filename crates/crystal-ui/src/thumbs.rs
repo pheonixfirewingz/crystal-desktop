@@ -1,52 +1,64 @@
-//! Thumbnails for the grid, following the freedesktop.org Thumbnail
-//! Managing Standard so other file managers share the cache.
+//! Shared freedesktop.org thumbnail cache with a strict in-memory budget.
 //!
-//! - A thumbnail is looked up in `$XDG_CACHE_HOME/thumbnails/normal` by the
-//!   MD5 of the file's URI, and used when its `Thumb::MTime` matches.
-//! - Missing ones are made on one background thread, for the files on
-//!   screen first and then their neighbours: PNGs are scaled here; everything else goes
-//!   through the installed thumbnailers (`/usr/share/thumbnailers`, such as
-//!   ffmpegthumbnailer for video, glycin for images, and papers or evince for
-//!   PDFs), each given [`THUMBNAILER_TIMEOUT`] before it is killed. Failures
-//!   are recorded under `fail/crystal/` so they are not retried.
-//! - Thumbnailers parse untrusted files, so they run in a [`Sandbox`]:
-//!   under bubblewrap, as GNOME does, with no network, no home, a read-only
-//!   `/usr`, the one input file, and an empty writable `/tmp`. Without a
-//!   working bubblewrap they get only resource limits, an empty environment
-//!   and (where the kernel allows it) no network, and are never given files
-//!   from places others put files: Downloads, Trash, other disks, removable
-//!   media and network mounts.
-//! - Decoded thumbnails stay only for the folder on screen, at most
-//!   [`MAX_DECODED`] of them (about 36 KiB each): those on screen and the
-//!   nearest around them. Scrolling moves that window; the queue then
-//!   holds only its missing thumbnails, and the ones seen longest ago
-//!   make room. Leaving the folder frees them and stops the worker.
+//! Follows the freedesktop.org Thumbnail Managing Standard so Crystal apps
+//! (Lattice, the shared [`FileChooser`](crate::widgets::FileChooser), the
+//! desktop portal, Opal, Beryl) and other file managers share the on-disk
+//! cache:
+//!
+//! - A thumbnail is looked up in `$XDG_CACHE_HOME/thumbnails/normal` (and
+//!   `large`) by the MD5 of the file's `file://` URI, and reused when its
+//!   `Thumb::MTime` matches.
+//! - Missing thumbnails are generated on one short-lived background thread,
+//!   for the files on screen first and then their neighbours: PNG, JPEG, and
+//!   BMP are scaled in-house; everything else goes through installed
+//!   thumbnailers (`/usr/share/thumbnailers`, such as `ffmpegthumbnailer` for
+//!   video, `glycin` for images, and `papers`/`evince` for PDFs), each given
+//!   [`THUMBNAILER_TIMEOUT`] before it is killed and reaped. Failures are
+//!   recorded under `fail/crystal/` so they are not retried.
+//! - External thumbnailers parse untrusted files, so they run in a sandbox:
+//!   under `bubblewrap` with no network, no home, a read-only `/usr`, the one
+//!   input file, and an empty writable `/tmp`. Without a working `bubblewrap`
+//!   they get only resource limits, an empty environment, and (where the
+//!   kernel allows it) no network, and are never given files from untrusted
+//!   places (Downloads, Trash, other disks, removable media, network mounts).
+//! - Decoded thumbnails stay resident only for the active folder and are
+//!   strictly bounded by both entry count ([`ThumbBudget::max_entries`]) and
+//!   total decoded RGBA bytes ([`ThumbBudget::max_bytes`]). Scrolling moves
+//!   the priority window; out-of-window entries seen longest ago are evicted
+//!   first, and leaving the folder frees all decoded thumbnails and cancels
+//!   any in-flight worker. When the queue drains, the worker exits so an idle
+//!   window makes zero wakeups.
 
+use crate::dnd::file_uri;
+use crate::widgets::Thumbnail;
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
 use crystal_sys::process::Confinement;
-use crystal_ui::dnd::file_uri;
-use crystal_ui::widgets::Thumbnail;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Decoded thumbnails kept at most; also the window of files around the
-/// ones on screen that are thumbnailed ahead.
+/// Default maximum number of decoded thumbnails kept in memory at once.
 pub const MAX_DECODED: usize = 128;
-/// Pixels of a decoded thumbnail (2× the 48px grid image).
+/// Default hard byte budget for decoded RGBA thumbnail buffers (4 MiB).
+pub const MAX_DECODED_BYTES: usize = 4 * 1024 * 1024;
+/// Default maximum pixel dimension of a decoded thumbnail (2× a 48px grid tile).
 pub const DECODED_PIXELS: u32 = 96;
-/// The `normal` cache size.
+/// Maximum number of failed/missing paths remembered for the current folder.
+const MAX_MISSING: usize = 4096;
+/// The `normal` freedesktop cache size on disk.
 const NORMAL: u32 = 128;
 const THUMBNAILER_TIMEOUT: Duration = Duration::from_secs(10);
-/// Files larger than this are not thumbnailed by Crystal itself.
+/// Files larger than this are not thumbnailed in-house.
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_THUMBNAILERS: usize = 64;
-/// Largest thumbnail read back from a thumbnailer.
+/// Largest thumbnail read back from an external thumbnailer.
 const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 /// Limits for a thumbnailer (and the bubblewrap around it). The address
 /// space leaves room for a video decoder's threads.
@@ -61,7 +73,42 @@ const LIMITS: Confinement = Confinement {
 const SANDBOX_DIR: &str = "/tmp";
 const SANDBOX_OUTPUT: &str = "/tmp/output.png";
 
-// MD5 (RFC 1321), for cache file names only.
+/// Hard memory bounds and decode resolution for a [`Thumbs`] cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbBudget {
+    /// Maximum number of decoded thumbnails held in memory.
+    pub max_entries: usize,
+    /// Hard cap on total decoded RGBA pixel bytes held in memory.
+    pub max_bytes: usize,
+    /// Maximum width and height (in pixels) of each decoded thumbnail.
+    pub decoded_pixels: u32,
+}
+
+impl ThumbBudget {
+    /// Creates a custom thumbnail cache budget.
+    #[must_use]
+    pub const fn new(max_entries: usize, max_bytes: usize, decoded_pixels: u32) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            decoded_pixels,
+        }
+    }
+}
+
+impl Default for ThumbBudget {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_DECODED,
+            max_bytes: MAX_DECODED_BYTES,
+            decoded_pixels: DECODED_PIXELS,
+        }
+    }
+}
+
+/// Computes an MD5 digest (RFC 1321), used strictly for freedesktop thumbnail
+/// cache file names.
+#[must_use]
 pub fn md5(input: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
@@ -80,7 +127,11 @@ pub fn md5(input: &[u8]) -> [u8; 16] {
     message.extend_from_slice(&bit_len.to_le_bytes());
     for chunk in message.chunks(64) {
         let m: [u32; 16] = std::array::from_fn(|i| {
-            u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap())
+            u32::from_le_bytes(
+                chunk[i * 4..i * 4 + 4]
+                    .try_into()
+                    .expect("64-byte MD5 chunk has 16 4-byte words"),
+            )
         });
         let [mut a, mut b, mut c, mut d] = state;
         for i in 0..64 {
@@ -117,10 +168,44 @@ fn cache_home() -> Option<PathBuf> {
     crystal_sys::dirs::cache_home().map(|cache| cache.join("thumbnails"))
 }
 
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = super::flate::Crc::default();
-    crc.update(data);
-    crc.value()
+    let mut crc = !0u32;
+    for &byte in data {
+        crc = (crc >> 8) ^ CRC_TABLE[((crc as u8) ^ byte) as usize];
+    }
+    !crc
+}
+
+/// Finds an executable program by path or on `PATH`.
+fn which(program: &str) -> Option<PathBuf> {
+    let is_exec = |candidate: &Path| {
+        crystal_sys::fs::metadata(candidate)
+            .is_ok_and(|meta| meta.is_file() && crystal_sys::fs::is_executable(&meta))
+    };
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        return is_exec(&path).then_some(path);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_exec(candidate))
 }
 
 /// Inserts `tEXt` chunks right after the PNG's `IHDR`.
@@ -144,8 +229,9 @@ pub(crate) fn with_text(png: &[u8], texts: &[(&str, &str)]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The `tEXt` value for `key` in a PNG, reading only the chunks before the
-/// image data.
+/// Returns the `tEXt` value for `key` in a PNG, reading only chunks before
+/// the image data.
+#[must_use]
 pub fn png_text(png: &[u8], key: &str) -> Option<String> {
     let mut at = 8;
     while at + 8 <= png.len() {
@@ -177,13 +263,15 @@ fn read_head(path: &Path) -> Option<Vec<u8>> {
     Some(head)
 }
 
-/// An installed thumbnailer.
+/// An installed freedesktop thumbnailer entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thumbnailer {
     exec: String,
     mime_types: Vec<String>,
 }
 
+/// Parses a `.thumbnailer` desktop-style entry.
+#[must_use]
 pub fn parse_thumbnailer(text: &str) -> Option<Thumbnailer> {
     let mut in_entry = false;
     let (mut exec, mut try_exec, mut mime) = (None, None, Vec::new());
@@ -209,7 +297,7 @@ pub fn parse_thumbnailer(text: &str) -> Option<Thumbnailer> {
         }
     }
     if let Some(program) = try_exec
-        && super::files::which(&program).is_none()
+        && which(&program).is_none()
     {
         return None;
     }
@@ -232,6 +320,7 @@ fn load_thumbnailers() -> Vec<Thumbnailer> {
 }
 
 /// Extension → MIME type from shared-mime-info's `globs2` simple patterns.
+#[must_use]
 pub fn parse_globs(text: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for line in text.lines() {
@@ -252,6 +341,7 @@ pub fn parse_globs(text: &str) -> HashMap<String, String> {
 }
 
 /// Expands a thumbnailer's `Exec` line (`%i`, `%o`, `%s`, `%u`, `%%`).
+#[must_use]
 pub fn expand_exec(exec: &str, input: &Path, output: &Path, size: u32) -> Vec<String> {
     exec.split_whitespace()
         .map(|word| {
@@ -307,7 +397,7 @@ fn sandbox(cancel: &AtomicBool, cancel_waker: Option<&Waker>) -> &'static Sandbo
         .into_iter()
         .map(PathBuf::from)
         .find(|path| path.is_file())
-        .or_else(|| super::files::which("bwrap"))
+        .or_else(|| which("bwrap"))
         .filter(|bwrap| {
             let mut probe = bubblewrap(bwrap);
             probe.args(["--tmpfs", SANDBOX_DIR, "--", "true"]);
@@ -377,9 +467,9 @@ impl Trust {
         let Ok(meta) = std::fs::metadata(&home) else {
             return Self::default();
         };
-        let mut untrusted: Vec<PathBuf> = crystal_ui::userdirs::load(&home)
+        let mut untrusted: Vec<PathBuf> = crate::userdirs::load(&home)
             .into_iter()
-            .filter(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Downloads)
+            .filter(|(dir, _)| *dir == crate::userdirs::UserDir::Downloads)
             .map(|(_, path)| path)
             .chain([home.join("Downloads")])
             .chain(crystal_sys::dirs::data_home().map(|data| data.join("Trash")))
@@ -534,8 +624,8 @@ fn run_command(command: Command, cancel: &AtomicBool, cancel_waker: Option<&Wake
     run_confined(command, LIMITS, cancel, cancel_waker)
 }
 
-/// Runs `command` under `limits`, killing it on cancellation or after
-/// [`THUMBNAILER_TIMEOUT`]. Returns whether it succeeded.
+/// Runs `command` under `limits`, killing and reaping it on cancellation or
+/// after [`THUMBNAILER_TIMEOUT`]. Returns whether it succeeded.
 fn run_confined(
     mut command: Command,
     limits: Confinement,
@@ -593,10 +683,11 @@ fn run_confined(
     }
 }
 
+#[derive(Default)]
 struct Shared {
     /// Files still to thumbnail, nearest the screen first. Replaced as the
     /// window moves, so work for files scrolled past is dropped.
-    queue: std::collections::VecDeque<PathBuf>,
+    queue: VecDeque<PathBuf>,
     done: Vec<(PathBuf, Option<Arc<Thumbnail>>)>,
     /// A worker thread is taking from `queue`.
     running: bool,
@@ -627,6 +718,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Option<()> {
 fn thumbnail(
     path: &Path,
     cache: &Path,
+    decoded_pixels: u32,
     external: &mut External,
     cancel: &AtomicBool,
     cancel_waker: Option<&Waker>,
@@ -644,7 +736,7 @@ fn thumbnail(
     for cached in [&normal, &large] {
         if let Some(head) = read_head(cached)
             && png_text(&head, "Thumb::MTime").as_deref() == Some(modified.as_str())
-            && let Ok(thumb) = Thumbnail::load_png(cached, DECODED_PIXELS, DECODED_PIXELS)
+            && let Ok(thumb) = Thumbnail::load_png(cached, decoded_pixels, decoded_pixels)
         {
             return Some(thumb);
         }
@@ -668,26 +760,30 @@ fn thumbnail(
     let staging = cache
         .join("normal")
         .join(format!(".crystal-{}-{name}", std::process::id()));
-    let made = if extension == "png" && meta.len() <= MAX_SOURCE_BYTES {
-        crystal_renderer::open_png(path).ok().and_then(|image| {
-            let scale =
-                (f64::from(NORMAL) / f64::from(image.width.max(image.height).max(1))).min(1.0);
-            let width = ((f64::from(image.width) * scale).round() as u32).max(1);
-            let height = ((f64::from(image.height) * scale).round() as u32).max(1);
-            let pixels = if scale < 1.0 {
-                crystal_renderer::downscale_argb_box(
-                    &image.pixels,
-                    image.width,
-                    image.height,
-                    width,
-                    height,
-                )
-            } else {
-                image.pixels
-            };
-            let png = crystal_renderer::encode_png(width, height, &pixels).ok()?;
-            write_private(&staging, &with_text(&png, &texts)?)
-        })
+    let made = if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "bmp")
+        && meta.len() <= MAX_SOURCE_BYTES
+    {
+        crate::wallpaper::open_picture_sized(path, NORMAL, NORMAL)
+            .ok()
+            .and_then(|(image, _)| {
+                let scale =
+                    (f64::from(NORMAL) / f64::from(image.width.max(image.height).max(1))).min(1.0);
+                let width = ((f64::from(image.width) * scale).round() as u32).max(1);
+                let height = ((f64::from(image.height) * scale).round() as u32).max(1);
+                let pixels = if scale < 1.0 {
+                    crystal_renderer::downscale_argb_box(
+                        &image.pixels,
+                        image.width,
+                        image.height,
+                        width,
+                        height,
+                    )
+                } else {
+                    image.pixels
+                };
+                let png = crystal_renderer::encode_png(width, height, &pixels).ok()?;
+                write_private(&staging, &with_text(&png, &texts)?)
+            })
     } else {
         external
             .run(path, &extension, cancel, cancel_waker)
@@ -698,7 +794,7 @@ fn thumbnail(
             })
     };
     if made.is_some() && std::fs::rename(&staging, &normal).is_ok() {
-        return Thumbnail::load_png(&normal, DECODED_PIXELS, DECODED_PIXELS).ok();
+        return Thumbnail::load_png(&normal, decoded_pixels, decoded_pixels).ok();
     }
     let _ = std::fs::remove_file(&staging);
     // A skipped file is not a failure: a sandbox installed later may make
@@ -720,43 +816,42 @@ fn thumbnail(
     None
 }
 
-/// Thumbnails for the folder on screen.
+/// Bounded in-memory thumbnail cache for the folder on screen.
 pub struct Thumbs {
+    budget: ThumbBudget,
     folder: PathBuf,
     /// Decoded thumbnails, with when each was last in the window.
     decoded: HashMap<PathBuf, (Arc<Thumbnail>, u64)>,
-    /// Files with no thumbnail, so they are not queued again.
-    missing: std::collections::HashSet<PathBuf>,
+    /// Exact total decoded RGBA pixel bytes currently resident in `decoded`.
+    decoded_bytes: usize,
+    /// Files with no thumbnail, so they are not queued again (capped at [`MAX_MISSING`]).
+    missing: HashSet<PathBuf>,
     /// Counts [`Self::show`] calls that moved the window.
     tick: u64,
     /// The files and the range on screen at the last [`Self::show`].
-    shown: Option<(usize, std::ops::Range<usize>)>,
-    /// Paths in the current window, which are not evicted for others.
-    window: std::collections::HashSet<PathBuf>,
+    shown: Option<(usize, Range<usize>)>,
+    /// Paths in the current window mapped to their priority rank (0 = nearest screen).
+    window: HashMap<PathBuf, usize>,
     waker: Option<Arc<Waker>>,
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
     cancel_waker: Option<Arc<Waker>>,
 }
 
+impl std::fmt::Debug for Thumbs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Thumbs")
+            .field("budget", &self.budget)
+            .field("folder", &self.folder)
+            .field("decoded", &self.decoded.len())
+            .field("decoded_bytes", &self.decoded_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Thumbs {
     fn default() -> Self {
-        Self {
-            folder: PathBuf::new(),
-            decoded: HashMap::new(),
-            missing: std::collections::HashSet::default(),
-            tick: 0,
-            shown: None,
-            window: std::collections::HashSet::default(),
-            waker: None,
-            shared: Arc::new(Mutex::new(Shared {
-                queue: std::collections::VecDeque::new(),
-                done: Vec::new(),
-                running: false,
-            })),
-            cancel: Arc::new(AtomicBool::new(false)),
-            cancel_waker: None,
-        }
+        Self::with_budget(ThumbBudget::default())
     }
 }
 
@@ -772,7 +867,7 @@ impl Drop for Thumbs {
 /// The order in which files around `shown` (indices into `count` files)
 /// get thumbnails: those on screen, then alternately the next below and
 /// the next above.
-fn window_order(count: usize, shown: std::ops::Range<usize>) -> impl Iterator<Item = usize> {
+fn window_order(count: usize, shown: Range<usize>) -> impl Iterator<Item = usize> {
     let (first, end) = (shown.start.min(count), shown.end.min(count));
     let (mut below, mut above) = (end, first.min(end));
     let around = std::iter::from_fn(move || {
@@ -790,7 +885,8 @@ fn window_order(count: usize, shown: std::ops::Range<usize>) -> impl Iterator<It
     (first.min(end)..end).chain(around)
 }
 
-/// Whether a file might have a thumbnail: images, video, documents.
+/// Whether a file might have a thumbnail: images, video, documents, audio.
+#[must_use]
 pub fn wanted(path: &Path) -> bool {
     let extension = path
         .extension()
@@ -837,6 +933,92 @@ pub fn wanted(path: &Path) -> bool {
 }
 
 impl Thumbs {
+    /// Creates a thumbnail cache with the default [`ThumbBudget`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a thumbnail cache with an explicit entry count, byte budget,
+    /// and decoded pixel size.
+    #[must_use]
+    pub fn with_budget(budget: ThumbBudget) -> Self {
+        Self {
+            budget,
+            folder: PathBuf::new(),
+            decoded: HashMap::new(),
+            decoded_bytes: 0,
+            missing: HashSet::new(),
+            tick: 0,
+            shown: None,
+            window: HashMap::new(),
+            waker: None,
+            shared: Arc::new(Mutex::new(Shared::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_waker: None,
+        }
+    }
+
+    /// Uses a caller-provided [`Waker`] so thumbnail completions wake an
+    /// existing eventfd (for example, [`FileChooser`](crate::widgets::FileChooser)).
+    #[must_use]
+    pub fn with_waker(mut self, waker: Arc<Waker>) -> Self {
+        self.waker = Some(waker);
+        self
+    }
+
+    /// The configured hard memory budget.
+    #[must_use]
+    pub const fn budget(&self) -> ThumbBudget {
+        self.budget
+    }
+
+    /// Number of decoded thumbnails currently held in memory.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.decoded.len()
+    }
+
+    /// Whether no decoded thumbnails are held in memory.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.decoded.is_empty()
+    }
+
+    /// Total decoded RGBA pixel bytes currently held in memory.
+    #[must_use]
+    pub const fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes
+    }
+
+    /// Whether a background worker is currently active or has finished
+    /// thumbnails waiting to be drained via [`Self::ready`].
+    #[must_use]
+    pub fn is_working(&self) -> bool {
+        self.shared
+            .lock()
+            .is_ok_and(|shared| shared.running || !shared.done.is_empty())
+    }
+
+    /// Cancels any active worker and drops all cached thumbnails for the
+    /// previous folder, while preserving the budget and shared waker.
+    fn reset_folder(&mut self, folder: &Path) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(waker) = &self.cancel_waker {
+            waker.wake();
+        }
+        self.folder = folder.to_path_buf();
+        self.decoded.clear();
+        self.decoded_bytes = 0;
+        self.missing.clear();
+        self.tick = 0;
+        self.shown = None;
+        self.window.clear();
+        self.shared = Arc::new(Mutex::new(Shared::default()));
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_waker = None;
+    }
+
     /// Shows `folder`, whose files (in the order shown) are `files`, with
     /// `shown` of them on screen. Thumbnails of other folders are dropped
     /// and work for them stops. `changed` says the files are new or
@@ -845,43 +1027,44 @@ impl Thumbs {
         &mut self,
         folder: &Path,
         files: &[T],
-        path_of: impl Fn(&T) -> &Path,
-        shown: std::ops::Range<usize>,
+        path_of: impl Fn(&T) -> Cow<'_, Path>,
+        shown: Range<usize>,
         changed: bool,
     ) {
         if self.folder != folder {
-            let mut fresh = Self::default();
-            fresh.folder = folder.to_path_buf();
-            *self = fresh;
+            self.reset_folder(folder);
         }
         let key = (files.len(), shown.clone());
         if !changed && self.shown.as_ref() == Some(&key) {
             return;
         }
         self.shown = Some(key);
+        if self.budget.max_entries == 0 || self.budget.max_bytes == 0 {
+            return;
+        }
         self.tick += 1;
-        // The window: up to MAX_DECODED files that can have a thumbnail,
-        // nearest the screen first.
+        // The window: up to `budget.max_entries` files that can have a
+        // thumbnail, nearest the screen first.
         let mut window = Vec::new();
         for index in window_order(files.len(), shown) {
             let path = path_of(&files[index]);
-            if !wanted(path) {
+            if !wanted(path.as_ref()) {
                 continue;
             }
-            window.push(path);
-            if window.len() == MAX_DECODED {
+            window.push(path.into_owned());
+            if window.len() == self.budget.max_entries {
                 break;
             }
         }
         self.window.clear();
-        let mut queue = std::collections::VecDeque::new();
-        for path in window {
-            if let Some((_, seen)) = self.decoded.get_mut(path) {
+        let mut queue = VecDeque::new();
+        for (rank, path) in window.into_iter().enumerate() {
+            if let Some((_, seen)) = self.decoded.get_mut(&path) {
                 *seen = self.tick;
-            } else if !self.missing.contains(path) {
-                queue.push_back(path.to_path_buf());
+            } else if !self.missing.contains(&path) {
+                queue.push_back(path.clone());
             }
-            self.window.insert(path.to_path_buf());
+            self.window.insert(path, rank);
         }
         let start = match self.shared.lock() {
             Ok(mut shared) => {
@@ -916,17 +1099,22 @@ impl Thumbs {
         let Some(waker) = self.waker.clone() else {
             return not_running();
         };
+        let decoded_pixels = self.budget.decoded_pixels.max(1);
         let (shared, cancel, cancel_waker) = (
             Arc::clone(&self.shared),
             Arc::clone(&self.cancel),
             self.cancel_waker.clone(),
         );
         let spawned = std::thread::Builder::new()
-            .name("lattice-thumbs".into())
+            .name("crystal-thumbs".into())
             .spawn(move || {
                 let work = crystal_sys::dirs::cache_home()
                     .unwrap_or_else(std::env::temp_dir)
-                    .join(format!("crystal/thumbnailer-{}", std::process::id()));
+                    .join(format!(
+                        "crystal/thumbnailer-{}-{:?}",
+                        std::process::id(),
+                        std::thread::current().id()
+                    ));
                 let mut external = External::load(work);
                 loop {
                     let next = shared.lock().ok().and_then(|mut shared| {
@@ -943,6 +1131,7 @@ impl Thumbs {
                     let thumb = thumbnail(
                         &path,
                         &cache,
+                        decoded_pixels,
                         &mut external,
                         &cancel,
                         cancel_waker.as_deref(),
@@ -958,13 +1147,15 @@ impl Thumbs {
         }
     }
 
-    /// The worker's waker, once a worker has run in this folder.
-    pub(crate) fn as_fd(&self) -> Option<BorrowedFd<'_>> {
+    /// The worker's waker, once a worker has run (or when configured via
+    /// [`Self::with_waker`]).
+    #[must_use]
+    pub fn as_fd(&self) -> Option<BorrowedFd<'_>> {
         self.waker.as_ref().map(|waker| waker.as_fd())
     }
 
-    /// Takes finished thumbnails; returns whether any arrived.
-    pub(crate) fn ready(&mut self) -> bool {
+    /// Takes finished thumbnails; returns whether any visible thumbnail arrived.
+    pub fn ready(&mut self) -> bool {
         if let Some(waker) = &self.waker {
             let _ = waker.drain();
         }
@@ -978,38 +1169,73 @@ impl Thumbs {
             match thumb {
                 Some(thumb) => changed |= self.keep(path, thumb),
                 None => {
-                    self.missing.insert(path);
+                    if self.missing.len() < MAX_MISSING {
+                        self.missing.insert(path);
+                    }
                 }
             }
         }
         changed
     }
 
-    /// Keeps a decoded thumbnail, making room by dropping the one seen
-    /// longest ago outside the window. One that finished after the window
-    /// moved past it is kept only while there is room.
+    /// Keeps a decoded thumbnail, strictly enforcing both `budget.max_entries`
+    /// and `budget.max_bytes`.
+    ///
+    /// Evicts out-of-window entries seen longest ago first. If every resident
+    /// entry is in the current window and the byte cap would be exceeded, an
+    /// entry nearer the screen (lower window rank) evicts the furthest
+    /// in-window entry. Late arrivals for files scrolled past are kept only
+    /// while both budgets have spare room.
     fn keep(&mut self, path: PathBuf, thumb: Arc<Thumbnail>) -> bool {
-        let in_window = self.window.contains(&path);
-        if self.decoded.len() >= MAX_DECODED {
-            let oldest = self
+        let thumb_bytes = thumb.byte_len();
+        if self.budget.max_entries == 0 || thumb_bytes > self.budget.max_bytes {
+            return false;
+        }
+        if let Some((old, _)) = self.decoded.remove(&path) {
+            self.decoded_bytes = self.decoded_bytes.saturating_sub(old.byte_len());
+        }
+        let rank = self.window.get(&path).copied();
+        while self.decoded.len() >= self.budget.max_entries
+            || self.decoded_bytes.saturating_add(thumb_bytes) > self.budget.max_bytes
+        {
+            let Some(incoming_rank) = rank else {
+                return false;
+            };
+            // Prefer evicting the oldest entry outside the current window.
+            let victim = self
                 .decoded
                 .iter()
-                .filter(|(path, _)| !self.window.contains(*path))
+                .filter(|(candidate, _)| !self.window.contains_key(*candidate))
                 .min_by_key(|(_, (_, seen))| *seen)
-                .map(|(path, _)| path.clone());
-            match oldest {
-                Some(oldest) if in_window => {
-                    self.decoded.remove(&oldest);
-                }
-                _ => return false,
+                .map(|(candidate, _)| candidate.clone())
+                .or_else(|| {
+                    // Every resident entry is in the window: evict the
+                    // furthest one strictly behind the incoming item.
+                    self.decoded
+                        .keys()
+                        .filter_map(|candidate| {
+                            let candidate_rank = *self.window.get(candidate)?;
+                            (candidate_rank > incoming_rank).then_some((candidate_rank, candidate))
+                        })
+                        .max_by_key(|(candidate_rank, _)| *candidate_rank)
+                        .map(|(_, candidate)| candidate.clone())
+                });
+            let Some(victim) = victim else {
+                return false;
+            };
+            if let Some((removed, _)) = self.decoded.remove(&victim) {
+                self.decoded_bytes = self.decoded_bytes.saturating_sub(removed.byte_len());
             }
         }
-        let seen = if in_window { self.tick } else { 0 };
+        let seen = if rank.is_some() { self.tick } else { 0 };
+        self.decoded_bytes = self.decoded_bytes.saturating_add(thumb_bytes);
         self.decoded.insert(path, (thumb, seen));
-        in_window
+        rank.is_some()
     }
 
-    pub(crate) fn get(&self, path: &Path) -> Option<&Arc<Thumbnail>> {
+    /// Returns a resident decoded thumbnail for `path`, if cached.
+    #[must_use]
+    pub fn get(&self, path: &Path) -> Option<&Arc<Thumbnail>> {
         self.decoded.get(path).map(|(thumb, _)| thumb)
     }
 }
@@ -1042,8 +1268,14 @@ mod tests {
         thumbs.folder = PathBuf::from("/none");
         // A worker counted as running keeps the queue for the test to read.
         thumbs.shared.lock().unwrap().running = true;
-        let show = |thumbs: &mut Thumbs, shown: std::ops::Range<usize>| {
-            thumbs.show(Path::new("/none"), &files, PathBuf::as_path, shown, false);
+        let show = |thumbs: &mut Thumbs, shown: Range<usize>| {
+            thumbs.show(
+                Path::new("/none"),
+                &files,
+                |p| Cow::Borrowed(p.as_path()),
+                shown,
+                false,
+            );
             let queue: Vec<PathBuf> = thumbs.shared.lock().unwrap().queue.drain(..).collect();
             queue
         };
@@ -1053,7 +1285,8 @@ mod tests {
         for path in queue {
             assert!(thumbs.keep(path, Arc::clone(&thumb)));
         }
-        assert_eq!(thumbs.decoded.len(), MAX_DECODED);
+        assert_eq!(thumbs.len(), MAX_DECODED);
+        assert_eq!(thumbs.decoded_bytes(), MAX_DECODED * 4);
         // Far down: the new window is queued, and each arrival replaces
         // one of the files seen longest ago.
         let queue = show(&mut thumbs, 500..520);
@@ -1061,7 +1294,8 @@ mod tests {
         for path in queue {
             assert!(thumbs.keep(path, Arc::clone(&thumb)));
         }
-        assert_eq!(thumbs.decoded.len(), MAX_DECODED);
+        assert_eq!(thumbs.len(), MAX_DECODED);
+        assert_eq!(thumbs.decoded_bytes(), MAX_DECODED * 4);
         assert!(thumbs.get(&files[510]).is_some());
         assert!(thumbs.get(&files[5]).is_none());
         // A late arrival for a file scrolled past takes no window slot.
@@ -1073,6 +1307,61 @@ mod tests {
         assert!(!queue.contains(&files[500]));
         // An unchanged screen queues nothing new.
         assert!(show(&mut thumbs, 0..20).is_empty());
+    }
+
+    #[test]
+    fn enforces_hard_rgba_byte_budget() {
+        // Each 16×16 thumbnail is 1024 bytes; cap at 3072 bytes (3 thumbnails)
+        // even though max_entries allows 16.
+        let image = crystal_renderer::ArgbImage {
+            width: 16,
+            height: 16,
+            pixels: vec![0xff11_2233; 16 * 16],
+        };
+        let thumb = Arc::new(Thumbnail::from_image(&image, 16, 16));
+        assert_eq!(thumb.byte_len(), 1024);
+
+        let files: Vec<PathBuf> = (0..10)
+            .map(|i| PathBuf::from(format!("/budget/f{i}.png")))
+            .collect();
+        let mut thumbs = Thumbs::with_budget(ThumbBudget::new(16, 3072, 16));
+        thumbs.folder = PathBuf::from("/budget");
+        thumbs.shared.lock().unwrap().running = true;
+        thumbs.show(
+            Path::new("/budget"),
+            &files,
+            |p| Cow::Borrowed(p.as_path()),
+            0..10,
+            true,
+        );
+        thumbs.shared.lock().unwrap().queue.clear();
+
+        // Insert far-away items first (ranks 7, 8, 9): fits within 3072 bytes.
+        assert!(thumbs.keep(files[7].clone(), Arc::clone(&thumb)));
+        assert!(thumbs.keep(files[8].clone(), Arc::clone(&thumb)));
+        assert!(thumbs.keep(files[9].clone(), Arc::clone(&thumb)));
+        assert_eq!(thumbs.len(), 3);
+        assert_eq!(thumbs.decoded_bytes(), 3072);
+
+        // An on-screen item (rank 0) evicts the furthest in-window item (rank 9).
+        assert!(thumbs.keep(files[0].clone(), Arc::clone(&thumb)));
+        assert_eq!(thumbs.len(), 3);
+        assert_eq!(thumbs.decoded_bytes(), 3072);
+        assert!(thumbs.get(&files[0]).is_some());
+        assert!(thumbs.get(&files[9]).is_none());
+
+        // A thumbnail larger than the entire byte budget is rejected.
+        let huge = Arc::new(Thumbnail::from_image(
+            &crystal_renderer::ArgbImage {
+                width: 64,
+                height: 64,
+                pixels: vec![0; 64 * 64],
+            },
+            64,
+            64,
+        ));
+        assert!(!thumbs.keep(files[1].clone(), huge));
+        assert!(thumbs.decoded_bytes() <= 3072);
     }
 
     #[test]
@@ -1152,7 +1441,7 @@ mod tests {
 
     #[test]
     fn makes_and_reuses_png_thumbnails() {
-        let root = std::env::temp_dir().join(format!("lattice-thumbs-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("crystal-ui-thumbs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let source = root.join("photo.png");
@@ -1164,7 +1453,15 @@ mod tests {
         .unwrap();
         let cache = root.join("cache");
         let cancel = AtomicBool::new(false);
-        let thumb = thumbnail(&source, &cache, &mut External::default(), &cancel, None).unwrap();
+        let thumb = thumbnail(
+            &source,
+            &cache,
+            DECODED_PIXELS,
+            &mut External::default(),
+            &cancel,
+            None,
+        )
+        .unwrap();
         assert_eq!((thumb.source_width, thumb.source_height), (128, 64));
         let name = format!("{}.png", hex(&md5(file_uri(&source).as_bytes())));
         assert!(cache.join("normal").join(&name).is_file());
@@ -1175,7 +1472,7 @@ mod tests {
             globs: Some(HashMap::new()),
             ..External::default()
         };
-        assert!(thumbnail(&text, &cache, &mut external, &cancel, None).is_none());
+        assert!(thumbnail(&text, &cache, DECODED_PIXELS, &mut external, &cancel, None).is_none());
         assert!(
             cache
                 .join("fail/crystal")
@@ -1189,7 +1486,7 @@ mod tests {
 
     #[test]
     fn thumbnailers_see_only_their_input() {
-        let root = std::env::temp_dir().join(format!("lattice-sandbox-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("crystal-ui-sandbox-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let input = root.join("picture.xyz");
@@ -1223,7 +1520,7 @@ mod tests {
 
     #[test]
     fn untrusted_places_are_outside_home_downloads_or_other_disks() {
-        let root = std::env::temp_dir().join(format!("lattice-trust-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("crystal-ui-trust-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("home/Downloads")).unwrap();
         std::fs::create_dir_all(root.join("elsewhere")).unwrap();
@@ -1267,7 +1564,8 @@ mod tests {
 
     #[test]
     fn thumbnails_are_private() {
-        let root = std::env::temp_dir().join(format!("lattice-thumb-mode-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("crystal-ui-thumb-mode-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cache = root.join("thumbnails");
         private_dirs(&cache, &cache.join("fail/crystal"));

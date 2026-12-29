@@ -20,6 +20,7 @@ use crate::icon::{IconCache, IconName};
 use crate::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack};
 use crate::text::{TextEngine, TextStyle};
 use crate::theme::{ColorToken, Theme, WidgetGlass};
+use crate::thumbs::{DECODED_PIXELS, ThumbBudget, Thumbs};
 use crate::tree::{Node, WidgetState};
 use crate::widgets::menu::header;
 use crate::widgets::overlays::{placed, scrim};
@@ -54,6 +55,10 @@ const ROW_HEIGHT: f32 = 36.0;
 /// 2× outputs; one preview is at most 440×280 pixels (480 KiB).
 const PREVIEW_WIDTH: f32 = 220.0;
 const PREVIEW_HEIGHT: f32 = 140.0;
+/// Maximum number of decoded row thumbnails held by an open [`FileChooser`].
+pub const THUMB_MAX_ENTRIES: usize = 32;
+/// Hard decoded RGBA byte cap for an open [`FileChooser`]'s thumbnail cache (1 MiB).
+pub const THUMB_MAX_BYTES: usize = 1024 * 1024;
 
 /// The files a chooser offers, such as `PNG images` with `["png"]`.
 /// Extensions are matched without case.
@@ -245,6 +250,8 @@ pub struct FileChooser {
     show_hidden: bool,
     selected: Option<usize>,
     preview: Option<Arc<Thumbnail>>,
+    /// Bounded freedesktop thumbnail cache for visible rows and fallback previews.
+    thumbs: Thumbs,
     /// Wakes the host when a worker finishes (`None` if no eventfd could
     /// be made: then reads run on the caller's thread).
     waker: Option<Arc<Waker>>,
@@ -297,6 +304,12 @@ impl FileChooser {
                 .map(|(dir, path)| (basename(&path), dir.glyph(), path)),
         );
         places.push(("Computer".into(), IconName::HardDrive, PathBuf::from("/")));
+        let waker = Waker::new().ok().map(Arc::new);
+        let thumb_budget = ThumbBudget::new(THUMB_MAX_ENTRIES, THUMB_MAX_BYTES, DECODED_PIXELS);
+        let thumbs = match &waker {
+            Some(waker) => Thumbs::with_budget(thumb_budget).with_waker(Arc::clone(waker)),
+            None => Thumbs::with_budget(thumb_budget),
+        };
         let mut chooser = Self {
             title: title.into(),
             accept: accept.into(),
@@ -309,7 +322,8 @@ impl FileChooser {
             show_hidden: false,
             selected: None,
             preview: None,
-            waker: Waker::new().ok().map(Arc::new),
+            thumbs,
+            waker,
             folder_job: None,
             preview_job: None,
             error: None,
@@ -334,11 +348,12 @@ impl FileChooser {
         chooser
     }
 
-    /// The descriptor to poll while a folder or preview is being read
-    /// elsewhere; call [`Self::poll`] when it is readable.
+    /// The descriptor to poll while a folder, preview, or thumbnail is being
+    /// read elsewhere; call [`Self::poll`] when it is readable.
     pub fn source(&self) -> Option<BorrowedFd<'_>> {
         let waker = self.waker.as_ref()?;
-        (self.folder_job.is_some() || self.preview_job.is_some()).then(|| waker.as_fd())
+        (self.folder_job.is_some() || self.preview_job.is_some() || self.thumbs.is_working())
+            .then(|| waker.as_fd())
     }
 
     /// Shows what the workers finished.
@@ -367,6 +382,9 @@ impl FileChooser {
             }
             changed = true;
         }
+        if self.thumbs.ready() {
+            changed = true;
+        }
         if changed {
             FileChooserEvent::Changed
         } else {
@@ -374,15 +392,16 @@ impl FileChooser {
         }
     }
 
-    /// Waits for the workers, for at most `timeout` (`None`: until they
-    /// finish), and shows what they read.
+    /// Waits for the folder and preview workers, for at most `timeout`
+    /// (`None`: until they finish), and shows what they read. Background
+    /// thumbnail generation is never awaited synchronously.
     fn wait(&mut self, timeout: Option<Duration>) {
         let Some(waker) = self.waker.clone() else {
             // The work already ran inline.
             self.poll();
             return;
         };
-        while self.source().is_some() {
+        while self.folder_job.is_some() || self.preview_job.is_some() {
             let mut fds = [crystal_sys::poll::PollFd::readable(waker.as_fd())];
             if !matches!(crystal_sys::poll::wait(&mut fds, timeout), Ok(ready) if ready > 0) {
                 return;
@@ -482,6 +501,32 @@ impl FileChooser {
             self.select(index);
             self.reveal(index);
         }
+        self.queue_thumbnails(true);
+    }
+
+    /// Updates the bounded thumbnail window for the currently visible rows.
+    fn queue_thumbnails(&mut self, changed: bool) {
+        let height = self.visible.get();
+        let height = if height > 0.0 {
+            height
+        } else {
+            12.0 * ROW_HEIGHT
+        };
+        let (_, first, last) = self.rows(height);
+        let dir = &self.dir;
+        self.thumbs.show(
+            dir,
+            &self.entries,
+            |entry| {
+                if entry.directory {
+                    std::borrow::Cow::Borrowed(Path::new(""))
+                } else {
+                    std::borrow::Cow::Owned(dir.join(&entry.name))
+                }
+            },
+            first..last,
+            changed,
+        );
     }
 
     fn select(&mut self, index: usize) {
@@ -513,7 +558,11 @@ impl FileChooser {
     fn reveal(&mut self, index: usize) {
         let top = index as f32 * ROW_HEIGHT;
         let visible = self.visible.get().max(ROW_HEIGHT);
-        self.offset = self.offset.max(top + ROW_HEIGHT - visible).min(top);
+        let next = self.offset.max(top + ROW_HEIGHT - visible).min(top);
+        if next != self.offset {
+            self.offset = next;
+            self.queue_thumbnails(false);
+        }
     }
 
     fn activate(&mut self, index: usize) -> FileChooserEvent {
@@ -564,6 +613,7 @@ impl FileChooser {
                 if (now_first, now_last) == (first, last) {
                     return FileChooserEvent::Unchanged;
                 }
+                self.queue_thumbnails(false);
             }
             FileChooserMsg::Confirm => return self.confirm(),
             FileChooserMsg::Cancel => return FileChooserEvent::Cancelled,
@@ -762,10 +812,22 @@ impl FileChooser {
         } else {
             format_bytes(entry.size)
         };
+        let leading = if !entry.directory
+            && let Some(thumbnail) = self.thumbs.get(&self.dir.join(&entry.name))
+        {
+            thumbnail.node(4.0).width_px(24.0).height_px(24.0)
+        } else {
+            Node::stack(
+                Stack::new(vec![Node::icon(Icon::sized(glyph, 16.0, color))])
+                    .with_align(Align::Center, Align::Center),
+            )
+            .width_px(24.0)
+            .height_px(24.0)
+        };
         let mut node = Node::panel_box(
             PanelBox::new(
                 Row::new(vec![
-                    Node::icon(Icon::sized(glyph, 16.0, color)),
+                    leading,
                     Node::label(Label::new(&entry.name).ellipsis(true)).grow(1.0),
                     Node::label(
                         Label::new(detail)
@@ -847,7 +909,8 @@ impl FileChooser {
     }
 
     fn preview_pane<M>(&self) -> Node<M> {
-        let picture = match &self.preview {
+        let cached = self.selection().and_then(|path| self.thumbs.get(&path));
+        let picture = match self.preview.as_ref().or(cached) {
             Some(thumbnail) => thumbnail.node(10.0),
             None => Node::stack(
                 Stack::new(vec![Node::icon(Icon::sized(
@@ -1171,6 +1234,12 @@ impl Thumbnail {
         &self.pixels
     }
 
+    /// Decoded RGBA pixel buffer size in bytes (`width * height * 4`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.pixels.len().saturating_mul(std::mem::size_of::<u32>())
+    }
+
     pub fn from_image(
         image: &crystal_renderer::ArgbImage,
         max_width: u32,
@@ -1487,5 +1556,28 @@ mod tests {
         };
         let t = Thumbnail::from_image(&small, 440, 280);
         assert_eq!((t.width, t.height), (8, 8));
+        assert_eq!(t.byte_len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn chooser_uses_bounded_thumbnail_cache_for_all_files() {
+        let dir = temp("thumbs");
+        write_png(&dir.join("sample.png"), 64, 32);
+        let mut chooser = FileChooser::new("Open", "Open", FileFilter::ALL, Some(&dir));
+        assert_eq!(chooser.thumbs.budget().max_entries, THUMB_MAX_ENTRIES);
+        assert_eq!(chooser.thumbs.budget().max_bytes, THUMB_MAX_BYTES);
+        // Wait briefly for the background thumbnail worker if it started.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while chooser.thumbs.is_working() && Instant::now() < deadline {
+            if let Some(fd) = chooser.source() {
+                let mut fds = [crystal_sys::poll::PollFd::readable(fd)];
+                let _ = crystal_sys::poll::wait(&mut fds, Some(Duration::from_millis(50)));
+            }
+            chooser.poll();
+        }
+        assert!(chooser.thumbs.len() <= THUMB_MAX_ENTRIES);
+        assert!(chooser.thumbs.decoded_bytes() <= THUMB_MAX_BYTES);
+        assert!(chooser.source().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
