@@ -42,5 +42,21 @@ void main() {
     vec3 color = texture(blurred, at / size).rgb;
     float luma = dot(color, vec3(77.0, 150.0, 29.0) / 256.0);
     color = clamp(vec3(luma) + (color - vec3(luma)) * pc.params.y, 0.0, 1.0);
+    // Adaptive contrast clamp (`extra2.w`: > 0.5 = Bright / dark text, < -0.5 = Dim / light text):
+    // leaves matching backdrops untouched and smoothly thickens frost over opposing-brightness
+    // windows (e.g. a light-mode app behind a Dim Start menu) so text stays WCAG AA legible.
+    if (pc.extra2.w > 0.5) {
+        float cl = dot(color, vec3(77.0, 150.0, 29.0) / 256.0);
+        if (cl < 0.78) {
+            float t = clamp((0.78 - cl) / 0.78, 0.0, 1.0) * 0.80;
+            color = mix(color, vec3(0.95, 0.96, 0.98), t);
+        }
+    } else if (pc.extra2.w < -0.5) {
+        float cl = dot(color, vec3(77.0, 150.0, 29.0) / 256.0);
+        if (cl > 0.18) {
+            float t = clamp((cl - 0.18) / 0.82, 0.0, 1.0) * 0.85;
+            color = mix(color, vec3(0.10, 0.11, 0.14), t);
+        }
+    }
     result = vec4(color * amount, amount);
 }

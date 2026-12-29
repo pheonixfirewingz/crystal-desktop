@@ -25,6 +25,10 @@ pub struct Canvas<'a> {
     /// `blit_window_buffer`, and the scaled and resampled blits); 255
     /// draws them as they are. Fills, shapes, glass, and text ignore it.
     pub(crate) opacity: u8,
+    /// When set, `glass_backdrop` and `glass_backdrop_from_cache` clamp
+    /// opposing-brightness backdrop pixels so text on this [`crate::Side`]
+    /// stays WCAG AA legible over any underlying window.
+    pub(crate) glass_side: Option<crate::Side>,
     pub(crate) damage_inline: [Rect; INLINE_DAMAGE_CAP],
     pub(crate) damage_len: usize,
     pub(crate) damage_overflow: Vec<Rect>,
@@ -68,6 +72,7 @@ impl<'a> Canvas<'a> {
                 height,
             },
             opacity: 255,
+            glass_side: None,
             damage_inline: [EMPTY_RECT; INLINE_DAMAGE_CAP],
             damage_len: 0,
             damage_overflow: Vec::new(),
@@ -120,6 +125,12 @@ impl<'a> Canvas<'a> {
     /// the `opacity` field); callers reset it to 255 when done.
     pub fn set_opacity(&mut self, opacity: u8) {
         self.opacity = opacity;
+    }
+
+    /// Sets the adaptive [`crate::Side`] for per-pixel glass backdrop contrast
+    /// clamping (`None` disables clamping).
+    pub fn set_glass_side(&mut self, side: Option<crate::Side>) {
+        self.glass_side = side;
     }
     pub fn opacity(&self) -> u8 {
         self.opacity

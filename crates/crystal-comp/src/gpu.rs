@@ -362,6 +362,8 @@ pub struct GpuPainter {
     view: ScreenView,
     /// Output pixels to bring up to date because `view` changed.
     view_damage: Vec<Rect>,
+    /// Active adaptive side for per-pixel glass backdrop contrast clamping.
+    glass_side: Option<crystal_renderer::Side>,
 }
 
 impl GpuPainter {
@@ -408,6 +410,7 @@ impl GpuPainter {
             post: None,
             view: ScreenView::default(),
             view_damage: Vec::new(),
+            glass_side: None,
         })
     }
 
@@ -1568,6 +1571,18 @@ impl GpuPainter {
         (push, None)
     }
 
+    pub fn set_glass_side(&mut self, side: Option<crystal_renderer::Side>) {
+        self.glass_side = side;
+    }
+
+    fn glass_side_flag(&self) -> f32 {
+        match self.glass_side {
+            Some(crystal_renderer::Side::Bright) => 1.0,
+            Some(crystal_renderer::Side::Dim) => -1.0,
+            None => 0.0,
+        }
+    }
+
     pub fn glass_from_cache(&mut self, rect: Rect, mask: Mask<'_>) {
         if !self.visible(rect) {
             return;
@@ -1577,7 +1592,7 @@ impl GpuPainter {
         };
         let (mut push, mask_surface) = self.glass_push(rect, mask);
         push.params[1] = 1.0;
-        push.extra2 = [0.0, 0.0, 4.0, 0.0];
+        push.extra2 = [0.0, 0.0, 4.0, self.glass_side_flag()];
         self.draw_glass((&image, content), mask_surface, &push);
         self.glass = Some((image, rebuilds, content));
     }
@@ -1664,7 +1679,12 @@ impl GpuPainter {
         // Only the top-left `small` of a reused, larger image is this blur.
         push.params[2] = small.0 as f32;
         push.params[3] = small.1 as f32;
-        push.extra2 = [region.x as f32, region.y as f32, factor as f32, 0.0];
+        push.extra2 = [
+            region.x as f32,
+            region.y as f32,
+            factor as f32,
+            self.glass_side_flag(),
+        ];
         // An unknown backdrop gets a content identity of its own, so glass
         // above it cannot be reused either.
         let content = match backdrop {

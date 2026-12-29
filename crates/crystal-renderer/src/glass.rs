@@ -541,6 +541,7 @@ impl Canvas<'_> {
         };
         lines.reset();
         let stride = self.width as usize;
+        let side = self.glass_side;
         for y in area.y..area.y + area.height as i32 {
             let (full_start, full_end) = mask.full_span(y);
             let row = tap(y - target.y, small.factor, small.height);
@@ -552,9 +553,20 @@ impl Canvas<'_> {
                 area.x,
                 y,
                 (full_start, full_end),
-                |index| crate::lerp_pixel(upper[index], lower[index], row.weight),
+                |index| {
+                    let px = crate::lerp_pixel(upper[index], lower[index], row.weight);
+                    match side {
+                        Some(s) => clamp_backdrop_for_side(px, s),
+                        None => px,
+                    }
+                },
                 |pixels, start| {
                     crate::lerp_row(pixels, &upper[start..], &lower[start..], row.weight);
+                    if let Some(s) = side {
+                        for px in pixels.iter_mut() {
+                            *px = clamp_backdrop_for_side(*px, s);
+                        }
+                    }
                 },
             );
         }
@@ -605,6 +617,7 @@ impl Canvas<'_> {
         };
         lines.reset();
         let stride = self.width as usize;
+        let side = self.glass_side;
         for y in target.y..target.y + target.height as i32 {
             let (full_start, full_end) = mask.full_span(y);
             let row = tap(y, 4, small.height);
@@ -616,15 +629,54 @@ impl Canvas<'_> {
                 target.x,
                 y,
                 (full_start, full_end),
-                |index| crate::lerp_pixel(upper[index], lower[index], row.weight),
+                |index| {
+                    let px = crate::lerp_pixel(upper[index], lower[index], row.weight);
+                    match side {
+                        Some(s) => clamp_backdrop_for_side(px, s),
+                        None => px,
+                    }
+                },
                 |pixels, start| {
                     crate::lerp_row(pixels, &upper[start..], &lower[start..], row.weight);
+                    if let Some(s) = side {
+                        for px in pixels.iter_mut() {
+                            *px = clamp_backdrop_for_side(*px, s);
+                        }
+                    }
                 },
             );
         }
         *hits += 1;
         self.push_damage(target);
     }
+}
+
+/// Adaptive per-pixel backdrop contrast clamp matching `shaders/glass.frag`:
+/// leaves matching backdrops untouched and smoothly thickens frost over
+/// opposing-brightness pixels so text on `side` stays WCAG AA legible.
+#[inline]
+pub fn clamp_backdrop_for_side(pixel: u32, side: crate::Side) -> u32 {
+    let r = ((pixel >> 16) & 0xff) as f32 / 255.0;
+    let g = ((pixel >> 8) & 0xff) as f32 / 255.0;
+    let b = (pixel & 0xff) as f32 / 255.0;
+    let cl = (77.0 * r + 150.0 * g + 29.0 * b) / 256.0;
+    let (nr, ng, nb) = match side {
+        crate::Side::Bright if cl < 0.78 => {
+            let t = ((0.78 - cl) / 0.78).clamp(0.0, 1.0) * 0.80;
+            let inv = 1.0 - t;
+            (r * inv + 0.95 * t, g * inv + 0.96 * t, b * inv + 0.98 * t)
+        }
+        crate::Side::Dim if cl > 0.18 => {
+            let t = ((cl - 0.18) / 0.82).clamp(0.0, 1.0) * 0.85;
+            let inv = 1.0 - t;
+            (r * inv + 0.10 * t, g * inv + 0.11 * t, b * inv + 0.14 * t)
+        }
+        _ => return pixel,
+    };
+    let ro = (nr * 255.0).round().clamp(0.0, 255.0) as u32;
+    let go = (ng * 255.0).round().clamp(0.0, 255.0) as u32;
+    let bo = (nb * 255.0).round().clamp(0.0, 255.0) as u32;
+    (pixel & 0xff00_0000) | (ro << 16) | (go << 8) | bo
 }
 
 /// Salt that keeps glass and plain-blur signatures of one region apart.

@@ -199,6 +199,14 @@ impl Painter<'_> {
         }
     }
 
+    /// Sets the adaptive side for per-pixel glass backdrop contrast clamping.
+    pub fn set_glass_side(&mut self, side: Option<crystal_renderer::Side>) {
+        match self {
+            Self::Software(canvas) => canvas.set_glass_side(side),
+            Self::Gpu(gpu) => gpu.set_glass_side(side),
+        }
+    }
+
     /// The cached, blurred wallpaper inside `mask`.
     pub fn glass_from_cache(&mut self, rect: Rect, mask: Mask<'_>, cache: &mut GlassCache) {
         match self {

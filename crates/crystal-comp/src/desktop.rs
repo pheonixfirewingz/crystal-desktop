@@ -2351,6 +2351,7 @@ impl DesktopState {
     fn compose(&mut self, painter: &mut Painter<'_>, first_layer: usize) {
         let (w, h) = self.output_size;
         let tokens = self.tokens;
+        painter.set_glass_side(Some(tokens.side));
         // An opaque wallpaper replaces every pixel it covers, so clearing
         // under it first would only be overwritten.
         let wallpaper_covers = self.switcher.is_none()
