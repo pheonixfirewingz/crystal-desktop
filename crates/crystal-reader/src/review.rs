@@ -675,7 +675,9 @@ fn edit_echo(old: &str, new: &str, selection: Option<TextSelection>, echo: Echo)
         let end = selection
             .map(|s| s.caret as usize)
             .filter(|&caret| new.is_char_boundary(caret) && caret >= inserted.len())
-            .map_or(0, |caret| caret - inserted.len());
+            .map(|caret| caret - inserted.len())
+            .filter(|&end| new.is_char_boundary(end))
+            .unwrap_or(0);
         if let Some(word) = word_before(new, end) {
             parts.insert(0, word.to_owned());
         }
@@ -948,8 +950,8 @@ fn walk(snapshot: &A11ySnapshot, mut visit: impl FnMut(usize)) {
     }
     let mut stack = vec![0usize];
     while let Some(index) = stack.pop() {
-        visit(index);
         if let Some(node) = snapshot.nodes.get(index) {
+            visit(index);
             stack.extend(node.children.iter().rev().map(|&child| child as usize));
         }
     }

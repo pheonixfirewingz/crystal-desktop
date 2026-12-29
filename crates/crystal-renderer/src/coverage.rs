@@ -78,12 +78,13 @@ impl CornerMask {
 /// large rounded areas cost one comparison per pixel.
 #[inline]
 pub(crate) fn trivial_coverage(rect: Rect, corners: [i32; 4], x: i32, y: i32) -> Option<u8> {
-    let (x0, y0) = (rect.x, rect.y);
-    let (x1, y1) = (x0 + rect.width as i32, y0 + rect.height as i32);
+    let (x0, y0) = (i64::from(rect.x), i64::from(rect.y));
+    let (x1, y1) = (x0 + i64::from(rect.width), y0 + i64::from(rect.height));
+    let (x, y) = (i64::from(x), i64::from(y));
     if x >= x1 || y >= y1 || x < x0 || y < y0 {
         return Some(0);
     }
-    let [tl, tr, br, bl] = corners;
+    let [tl, tr, br, bl] = corners.map(i64::from);
     let in_row_band = y >= y0 + tl.max(tr) && y < y1 - br.max(bl);
     let in_column_band = x >= x0 + tl.max(bl) && x < x1 - tr.max(br);
     (in_row_band || in_column_band).then_some(255)
@@ -93,16 +94,18 @@ pub(crate) fn trivial_coverage(rect: Rect, corners: [i32; 4], x: i32, y: i32) ->
 /// as 255, so pixel loops can skip the coverage test there.
 #[inline]
 pub(crate) fn full_span(rect: Rect, corners: [i32; 4], y: i32) -> (i32, i32) {
-    let (x0, y0) = (rect.x, rect.y);
-    let (x1, y1) = (x0 + rect.width as i32, y0 + rect.height as i32);
+    let (x0, y0) = (i64::from(rect.x), i64::from(rect.y));
+    let (x1, y1) = (x0 + i64::from(rect.width), y0 + i64::from(rect.height));
+    let y = i64::from(y);
     if y < y0 || y >= y1 {
         return (0, 0);
     }
-    let [tl, tr, br, bl] = corners;
+    let [tl, tr, br, bl] = corners.map(i64::from);
+    let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     if y >= y0 + tl.max(tr) && y < y1 - br.max(bl) {
-        (x0, x1)
+        (clamp(x0), clamp(x1))
     } else {
-        (x0 + tl.max(bl), x1 - tr.max(br))
+        (clamp(x0 + tl.max(bl)), clamp(x1 - tr.max(br)))
     }
 }
 

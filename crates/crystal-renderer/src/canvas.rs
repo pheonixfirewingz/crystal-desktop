@@ -135,8 +135,8 @@ impl<'a> Canvas<'a> {
             return;
         }
         let opaque = if argb { 0 } else { 0xff00_0000 };
-        let source_x = (target.x - x) as usize;
-        let source_y = (target.y - y) as usize;
+        let source_x = (i64::from(target.x) - i64::from(x)) as usize;
+        let source_y = (i64::from(target.y) - i64::from(y)) as usize;
         let span = target.width as usize;
         for row in 0..target.height as usize {
             let src = (source_y + row) * width as usize + source_x;
@@ -608,8 +608,8 @@ impl<'a> Canvas<'a> {
             return;
         };
         let opaque_src = (color >> 24) == 255;
-        let src_x = (target.x - x) as usize;
-        let src_y = (target.y - y) as usize;
+        let src_x = (i64::from(target.x) - i64::from(x)) as usize;
+        let src_y = (i64::from(target.y) - i64::from(y)) as usize;
         for row in 0..target.height as usize {
             let m_row = (src_y + row) * width as usize + src_x;
             let p_row = (target.y as usize + row) * self.width as usize + target.x as usize;
@@ -670,8 +670,8 @@ impl<'a> Canvas<'a> {
         let sg_lin = lut.to_linear[sg as usize];
         let sb_lin = lut.to_linear[sb as usize];
 
-        let src_x = (target.x - x) as usize;
-        let src_y = (target.y - y) as usize;
+        let src_x = (i64::from(target.x) - i64::from(x)) as usize;
+        let src_y = (i64::from(target.y) - i64::from(y)) as usize;
         for row in 0..target.height as usize {
             let m_row = (src_y + row) * width as usize + src_x;
             let p_row = (target.y as usize + row) * self.width as usize + target.x as usize;
@@ -742,8 +742,8 @@ impl<'a> Canvas<'a> {
         let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
-        let source_x = (target.x - x) as usize;
-        let source_y = (target.y - y) as usize;
+        let source_x = (i64::from(target.x) - i64::from(x)) as usize;
+        let source_y = (i64::from(target.y) - i64::from(y)) as usize;
         let span = target.width as usize;
         for row in 0..target.height as usize {
             let src = (source_y + row) * width as usize + source_x;
@@ -793,11 +793,11 @@ impl<'a> Canvas<'a> {
         // corners curve.
         let shape = Rect {
             x,
-            y: y - radius as i32,
+            y: y.saturating_sub(radius as i32),
             width,
-            height: height + radius,
+            height: height.saturating_add(radius),
         };
-        let corner_top = y + height as i32 - radius as i32;
+        let corner_top = i64::from(y) + i64::from(height) - i64::from(radius);
         let stride = self.width as usize;
         let opaque = if argb { 0 } else { 0xff00_0000 };
         let opacity = self.opacity;
@@ -806,12 +806,14 @@ impl<'a> Canvas<'a> {
         }
         let fallback_color = scale_argb(fallback_color, opacity);
         // Columns that read the buffer; the rest show `fallback_color`.
-        let buffer_end =
-            (x + buffer_width.min(width) as i32).clamp(target.x, target.x + target.width as i32);
+        let buffer_end = (i64::from(x) + i64::from(buffer_width.min(width))).clamp(
+            i64::from(target.x),
+            i64::from(target.x) + i64::from(target.width),
+        ) as i32;
         for row in target.y..target.y + target.height as i32 {
-            let local_y = (row - y) as u32;
+            let local_y = (i64::from(row) - i64::from(y)) as u32;
             let destination_row = row as usize * stride;
-            if row < corner_top || radius == 0 {
+            if i64::from(row) < corner_top || radius == 0 {
                 // No rounded corner on this row: straight spans.
                 let (read_start, read_end) = if local_y < buffer_height {
                     (target.x, buffer_end)
@@ -819,8 +821,8 @@ impl<'a> Canvas<'a> {
                     (target.x, target.x)
                 };
                 if read_end > read_start {
-                    let source_start =
-                        local_y as usize * buffer_width as usize + (read_start - x) as usize;
+                    let source_start = local_y as usize * buffer_width as usize
+                        + (i64::from(read_start) - i64::from(x)) as usize;
                     let count = (read_end - read_start) as usize;
                     let start = destination_row + read_start as usize;
                     let destination = &mut self.pixels[start..start + count];
@@ -849,7 +851,7 @@ impl<'a> Canvas<'a> {
                 continue;
             }
             for column in target.x..target.x + target.width as i32 {
-                let local_x = (column - x) as u32;
+                let local_x = (i64::from(column) - i64::from(x)) as u32;
                 let mut pixel = if local_x < buffer_width && local_y < buffer_height {
                     scale_argb(
                         source[local_y as usize * buffer_width as usize + local_x as usize]
@@ -862,7 +864,8 @@ impl<'a> Canvas<'a> {
                 if pixel >> 24 == 0 {
                     continue;
                 }
-                let in_corner = column < x + radius as i32 || column >= x + (width - radius) as i32;
+                let in_corner = i64::from(column) < i64::from(x) + i64::from(radius)
+                    || i64::from(column) >= i64::from(x) + i64::from(width - radius);
                 if in_corner {
                     let coverage = rounded_coverage(shape, radius, column, row);
                     if coverage == 0 {
@@ -886,8 +889,8 @@ impl<'a> Canvas<'a> {
         let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
-        let source_x = (target.x - x) as usize;
-        let source_y = (target.y - y) as usize;
+        let source_x = (i64::from(target.x) - i64::from(x)) as usize;
+        let source_y = (i64::from(target.y) - i64::from(y)) as usize;
         let span = target.width as usize;
         for row in 0..target.height as usize {
             let src = (source_y + row) * width as usize + source_x;
@@ -1041,8 +1044,8 @@ impl<'a> Canvas<'a> {
             return;
         };
         let radius = radius.min(target_width / 2).min(target_height / 2) as i32;
-        let right = x + target_width as i32;
-        let bottom = y + target_height as i32;
+        let right = i64::from(x) + i64::from(target_width);
+        let bottom = i64::from(y) + i64::from(target_height);
         let opacity = self.opacity;
         if opacity == 0 {
             return;
@@ -1065,7 +1068,7 @@ impl<'a> Canvas<'a> {
         let target_left = target.x;
         let target_right = target.x + target.width as i32;
         for row in target.y..target.y + target.height as i32 {
-            let local_y = (row - y) as f32 * step_y;
+            let local_y = (i64::from(row) - i64::from(y)) as f32 * step_y;
             let fixed_y = ((local_y * 256.0) as i32).clamp(0, max_y << 8);
             let y0 = (fixed_y >> 8) as u32;
             let y1 = (y0 + 1).min(max_y as u32);
@@ -1078,7 +1081,7 @@ impl<'a> Canvas<'a> {
                 src_row0
             };
             let sample_at = |column: i32| -> u32 {
-                let local_x = (column - x) as f32 * step_x;
+                let local_x = (i64::from(column) - i64::from(x)) as f32 * step_x;
                 if exact {
                     exact_row[local_x as usize]
                 } else {
@@ -1094,12 +1097,18 @@ impl<'a> Canvas<'a> {
                 }
             };
             let vertical_corner = match corners {
-                RoundCorners::All => row < y + radius || row >= bottom - radius,
-                RoundCorners::Bottom => row >= bottom - radius,
+                RoundCorners::All => {
+                    i64::from(row) < i64::from(y) + i64::from(radius)
+                        || i64::from(row) >= bottom - i64::from(radius)
+                }
+                RoundCorners::Bottom => i64::from(row) >= bottom - i64::from(radius),
             };
             let (inner_start, inner_end) = if vertical_corner && radius > 0 {
-                let s = (x + radius).clamp(target_left, target_right);
-                let e = (right - radius).clamp(s, target_right);
+                let s = (i64::from(x) + i64::from(radius))
+                    .clamp(i64::from(target_left), i64::from(target_right))
+                    as i32;
+                let e =
+                    (right - i64::from(radius)).clamp(i64::from(s), i64::from(target_right)) as i32;
                 (s, e)
             } else {
                 (target_left, target_right)
@@ -1767,5 +1776,38 @@ mod tests {
                 "{rect:?} r {radius} blur {blur} {offset:?} {clip:?}"
             );
         }
+    }
+
+    #[test]
+    fn blits_survive_extreme_coordinates_without_overflow() {
+        let mut pixels = vec![0xff00_0000; 16 * 16];
+        let src = vec![0xff11_2233; 4 * 4];
+        let mut canvas = Canvas::new(&mut pixels, 16, 16);
+        canvas.blit_scaled(
+            -10,
+            -10,
+            u32::MAX,
+            u32::MAX,
+            4,
+            4,
+            &src,
+            false,
+            8,
+            RoundCorners::All,
+            None,
+        );
+        canvas.blit_window_buffer(
+            -10,
+            -10,
+            u32::MAX,
+            u32::MAX,
+            4,
+            4,
+            &src,
+            false,
+            8,
+            0xff44_5566,
+        );
+        assert_ne!(pixels[0], 0xff00_0000);
     }
 }
