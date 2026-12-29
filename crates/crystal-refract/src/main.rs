@@ -7,6 +7,7 @@ mod about;
 mod accounts;
 mod admin;
 mod defaults;
+mod displays;
 mod fingerprint;
 mod firmware;
 mod gui;

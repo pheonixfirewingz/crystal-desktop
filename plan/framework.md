@@ -44,6 +44,7 @@ pub trait App {
     fn on_config_error(&mut self, error: &ConfigError, cx: &mut UpdateCx) -> Redraw;
     fn accepts_files(&self) -> bool;                     // default false
     fn on_files(&mut self, paths: Vec<PathBuf>, cx: &mut UpdateCx) -> Redraw;
+    fn on_outputs(&mut self, outputs: &[OutputInfo], cx: &mut UpdateCx) -> Redraw; // every screen, main first
     // Also defaulted: on_drag_*/on_drop (custom DnD, e.g. Lattice), text_entry, on_preedit, on_input_method
 }
 ```
@@ -55,6 +56,7 @@ pub trait App {
   - Parse errors fire `on_config_error` and retain the last valid config (`Settings::file_is_valid`). Clones share one store and `Arc<Config>`. Omitting `RunOptions::config` (greeter, capture, tests) reads no file.
 - **Motion:** `config::animations_disabled()` is the sole reader of `CRYSTAL_DISABLE_ANIMATIONS` and `--no-animations`. `config::motion_policy` / `Settings::motion_policy` combines it with `animations` and power saver. Motion off disables caret blink.
 - **Caret blink:** Ticked by the runner on the last `set_focus(true)` field for 10 s after input, then held solid; no deadline when unfocused or motion off.
+- **Screens:** The runner binds every `wl_output` with its `zxdg_output_v1` (at most 16) and calls `on_outputs` whenever one comes, goes, or finishes a change (`done`): connector, model, mode and refresh, millimetres, logical position and size, so scale. `widgets::Arrangement` draws them as tiles at a fixed 320×180; the app drags with `ArrangementView` (one view per drag) and `snap` (beside a neighbour, sharing at least 64 units of edge, covering none).
 - **Dropped files:** When `accepts_files()` is true, the runner accepts `text/uri-list`, paints an accent border on a permanent wrapper panel around the primary view (hover repaints only the border), and delivers paths to `on_files`.
 
 ## GPU content

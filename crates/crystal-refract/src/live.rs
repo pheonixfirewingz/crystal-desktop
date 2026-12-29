@@ -768,32 +768,39 @@ impl Refract {
             shown("Brightness", "No backlight")
         }];
         brightness.extend(self.night_light_rows(c));
-        vec![
+        let arrangement = self.arrangement_section();
+        // With several screens, scale is chosen per screen above.
+        let mut screen = Vec::new();
+        if arrangement.is_none() {
+            screen.extend([
+                shown("Resolution", hw.display()),
+                self.choice(
+                    "Scale",
+                    "display_scale",
+                    c.preference("display_scale", crystal_config::DISPLAY_SCALE_CHOICES[0]),
+                    &crystal_config::DISPLAY_SCALE_CHOICES,
+                ),
+                shown(
+                    "Active scale",
+                    format!("{:.0}%", cx.scale().factor() * 100.0),
+                ),
+            ]);
+        }
+        screen.push(self.choice(
+            "Turn off screen",
+            "screen_off",
+            c.preference("screen_off", "After 5 minutes"),
+            SCREEN_OFF,
+        ));
+        let mut items: Vec<Item> = arrangement.into_iter().collect();
+        items.extend([
             section(
                 brightness,
                 "Night light warms the screen in the evening. The display applies it, so it costs nothing while the screen is still; Crystal wakes only when the schedule changes.",
             ),
             self.color_section(c),
             section(
-                vec![
-                    shown("Resolution", hw.display()),
-                    self.choice(
-                        "Scale",
-                        "display_scale",
-                        c.preference("display_scale", crystal_config::DISPLAY_SCALE_CHOICES[0]),
-                        &crystal_config::DISPLAY_SCALE_CHOICES,
-                    ),
-                    shown(
-                        "Active scale",
-                        format!("{:.0}%", cx.scale().factor() * 100.0),
-                    ),
-                    self.choice(
-                        "Turn off screen",
-                        "screen_off",
-                        c.preference("screen_off", "After 5 minutes"),
-                        SCREEN_OFF,
-                    ),
-                ],
+                screen,
                 "Crystal draws only when something changes. Scale applies immediately without restarting apps; Auto picks 100% at 1080p, 125% at 1440p, and 200% at 4K.",
             ),
             section(
@@ -805,15 +812,8 @@ impl Refract {
                 )],
                 "Automatic draws with the GPU when it supports Vulkan. Software draws the whole desktop on the CPU, apps included: use it if the GPU shows glitches. Applies the next time you sign in.",
             ),
-            section(
-                vec![
-                    shown("Screens", "1"),
-                    shown("Scanout memory", "Depends on output resolution"),
-                    shown("Memory ceiling", "128 MB at 1080p"),
-                ],
-                "Multiple screens arrive in v3.",
-            ),
-        ]
+        ]);
+        items
     }
 
     fn night_light_rows(&self, c: &Config) -> Vec<Item> {

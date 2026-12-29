@@ -36,6 +36,7 @@ pub mod gpu;
 pub mod icon;
 pub mod ipp;
 pub mod layout;
+pub mod outputs;
 pub mod pipewire;
 pub mod pulse;
 pub mod runner;
@@ -740,6 +741,12 @@ pub trait App {
         _point: Point,
         _cx: &mut UpdateCx,
     ) -> Redraw {
+        Redraw::None
+    }
+
+    /// The displays changed: one came, went, moved, or changed mode or
+    /// scale. The primary is first.
+    fn on_outputs(&mut self, _outputs: &[outputs::OutputInfo], _cx: &mut UpdateCx) -> Redraw {
         Redraw::None
     }
 

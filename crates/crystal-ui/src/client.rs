@@ -186,6 +186,8 @@ pub enum RuntimeEvent {
         width: u32,
         height: u32,
     },
+    /// The displays changed (one came, went, moved, or changed mode).
+    Outputs(Vec<crate::outputs::OutputInfo>),
     /// Preferred fractional scale (`wp_fractional_scale_v1`) or output scale changed.
     Scale {
         surface: SurfaceId,
@@ -552,6 +554,8 @@ pub struct WaylandRuntime {
     virtual_keyboard_manager: bool,
     /// A keymap has been uploaded to `VIRTUAL_KEYBOARD`.
     virtual_keyboard_ready: bool,
+    /// Every display (`wl_output` with its `zxdg_output_v1`).
+    outputs: crate::outputs::Outputs,
 }
 
 /// Where an app's GPU rendering goes: the compositor's render node
@@ -652,6 +656,7 @@ impl WaylandRuntime {
         connection.send(DISPLAY, 1, Arguments::new().new_id(REGISTRY))?;
         connection.send(DISPLAY, 0, Arguments::new().new_id(SYNC))?;
         let mut globals = HashMap::new();
+        let mut output_globals = Vec::new();
         loop {
             let message = connection.receive()?;
             match (message.sender_id, message.opcode) {
@@ -660,6 +665,9 @@ impl WaylandRuntime {
                     let name = reader.uint()?;
                     let interface = reader.string()?.to_owned();
                     let version = reader.uint()?;
+                    if interface == "wl_output" {
+                        output_globals.push((name, version));
+                    }
                     // Several displays announce several `wl_output`s: the
                     // first is the primary's.
                     globals.entry(interface).or_insert((name, version));
@@ -847,7 +855,8 @@ impl WaylandRuntime {
             }
         }
         connection.set_nonblocking(true)?;
-        Ok(Self {
+        let xdg_output_manager = globals.get("zxdg_output_manager_v1").copied();
+        let mut runtime = Self {
             connection,
             pending_messages,
             next_id,
@@ -895,7 +904,66 @@ impl WaylandRuntime {
             input_method_grab: None,
             virtual_keyboard_manager,
             virtual_keyboard_ready: false,
-        })
+            outputs: crate::outputs::Outputs::default(),
+        };
+        runtime.follow_outputs(&output_globals, xdg_output_manager)?;
+        Ok(runtime)
+    }
+
+    /// Follows every display: the primary's output is already bound as
+    /// `OUTPUT`, the others are bound here, each with its `zxdg_output_v1`.
+    fn follow_outputs(
+        &mut self,
+        globals: &[(u32, u32)],
+        manager: Option<(u32, u32)>,
+    ) -> io::Result<()> {
+        if globals.is_empty() {
+            return Ok(());
+        }
+        if let Some((name, version)) = manager {
+            let id = self.allocate_id();
+            let args = Arguments::new()
+                .uint(name)
+                .string("zxdg_output_manager_v1")
+                .uint(version.min(3))
+                .new_id(id);
+            self.connection.send(REGISTRY, 0, args)?;
+            self.outputs.set_manager(id);
+        }
+        for (index, &(name, version)) in globals.iter().enumerate() {
+            self.follow_output(name, version, index == 0)?;
+        }
+        Ok(())
+    }
+
+    /// Follows the `wl_output` global `name` (bound already as `OUTPUT`
+    /// when `primary`).
+    fn follow_output(&mut self, name: u32, version: u32, primary: bool) -> io::Result<()> {
+        let output = if primary {
+            OUTPUT
+        } else {
+            let id = self.allocate_id();
+            let args = Arguments::new()
+                .uint(name)
+                .string("wl_output")
+                .uint(version.min(4))
+                .new_id(id);
+            self.connection.send(REGISTRY, 0, args)?;
+            id
+        };
+        let xdg = self.allocate_id();
+        if !self
+            .outputs
+            .add(&mut self.connection, name, output, Some(xdg))?
+        {
+            self.free_ids.push(xdg);
+        }
+        Ok(())
+    }
+
+    /// Every display the compositor described, the primary first.
+    pub fn outputs(&self) -> Vec<crate::outputs::OutputInfo> {
+        self.outputs.list()
     }
 
     /// Whether the compositor granted `zwp_input_method_manager_v2` to this
@@ -2211,6 +2279,33 @@ impl WaylandRuntime {
         &mut self,
         mut message: crystal_wayland::Message,
     ) -> io::Result<Option<RuntimeEvent>> {
+        if self.outputs.owns(message.sender_id) {
+            let done = self.outputs.observe(&message)?;
+            // The primary's integer scale still reaches its surfaces below.
+            if (message.sender_id, message.opcode) != (OUTPUT, 3) {
+                return Ok(done.then(|| RuntimeEvent::Outputs(self.outputs.list())));
+            }
+        }
+        // Displays coming and going after the start.
+        match (message.sender_id, message.opcode) {
+            (REGISTRY, 0) => {
+                let mut reader = Reader::new(&message.body);
+                let name = reader.uint()?;
+                if reader.string()? == "wl_output" {
+                    let version = reader.uint()?;
+                    self.follow_output(name, version, false)?;
+                }
+                return Ok(None);
+            }
+            (REGISTRY, 1) => {
+                let name = Reader::new(&message.body).uint()?;
+                return Ok(self
+                    .outputs
+                    .remove(&mut self.connection, name)?
+                    .map(|_| RuntimeEvent::Outputs(self.outputs.list())));
+            }
+            _ => {}
+        }
         if let Some(&sid) = self.fractional_scale_to_id.get(&message.sender_id) {
             if message.opcode == 0 {
                 let scale_120 = Reader::new(&message.body).uint()?;

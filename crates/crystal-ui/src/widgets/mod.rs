@@ -4,6 +4,7 @@
 //! (menus, overlays, notification cards, settings rows, tabs, the find
 //! bar, the file chooser). Widget families are added here as the apps need them.
 
+pub mod arrangement;
 pub mod button;
 pub mod chip;
 pub mod composite;
@@ -26,6 +27,9 @@ pub mod qr;
 pub mod scrollbar;
 pub mod tabs;
 
+pub use arrangement::{
+    ARRANGEMENT_SIZE, ArrangedDisplay, Arrangement, ArrangementView, DisplayRect, snap,
+};
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
 pub use composite::{

@@ -352,6 +352,12 @@ impl<A: App> Runner<A> {
                 self.redraw_app(redraw);
                 self.finish(cx);
             }
+            RuntimeEvent::Outputs(outputs) => {
+                let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+                let redraw = self.app.on_outputs(&outputs, &mut cx);
+                self.redraw_app(redraw);
+                self.finish(cx);
+            }
             RuntimeEvent::InputMethod(event) => {
                 let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                 let redraw = self.app.on_input_method(event, &mut cx);

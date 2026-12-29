@@ -323,6 +323,8 @@ pub const PAGES: &[&[Page]] = &[
 #[derive(Clone)]
 pub enum Msg {
     Go(Page),
+    /// Refract › Displays › Arrangement.
+    Displays(crate::displays::DisplayMsg),
     History(isize),
     PhoneBack,
     Search,
@@ -601,6 +603,8 @@ pub struct Refract {
     dropdown_motion: Tween,
     storage_bar_motion: Tween,
     switches: HashMap<String, Tween>,
+    /// The screens and their arrangement.
+    pub displays: crate::displays::Displays,
 }
 
 pub fn run(page: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
@@ -675,6 +679,7 @@ impl Refract {
             dropdown_motion: Tween::settled(1.0),
             storage_bar_motion: Tween::settled(1.0),
             switches: HashMap::new(),
+            displays: crate::displays::Displays::default(),
         }
     }
 
@@ -1518,15 +1523,7 @@ impl Refract {
     }
 
     fn save(&mut self, key: &str, value: String) {
-        let result = (|| {
-            self.store.reload()?;
-            let mut c = self.store.current().clone();
-            apply(&mut c, key, value);
-            if c != *self.store.current() {
-                self.store.save(c)?;
-            }
-            Ok::<_, crystal_config::ConfigError>(())
-        })();
+        let result = self.save_entries(vec![(key.to_owned(), value)]);
         self.status = match result {
             Ok(()) => {
                 let config = self.store.current();
@@ -1543,6 +1540,29 @@ impl Refract {
             }
             Err(e) => Some(e.to_string()),
         };
+    }
+}
+
+impl Refract {
+    /// Writes several preferences in one save.
+    fn save_entries(
+        &mut self,
+        entries: Vec<(String, String)>,
+    ) -> Result<(), crystal_config::ConfigError> {
+        self.store.reload()?;
+        let mut c = self.store.current().clone();
+        for (key, value) in entries {
+            apply(&mut c, &key, value);
+        }
+        if c != *self.store.current() {
+            self.store.save(c)?;
+        }
+        Ok(())
+    }
+
+    /// Writes preferences the system needs nothing else done for.
+    pub(crate) fn save_all(&mut self, entries: Vec<(String, String)>) {
+        self.status = self.save_entries(entries).err().map(|e| e.to_string());
     }
 }
 
@@ -1672,6 +1692,19 @@ impl App for Refract {
         Redraw::View
     }
 
+    fn on_outputs(
+        &mut self,
+        outputs: &[crystal_ui::outputs::OutputInfo],
+        _: &mut UpdateCx,
+    ) -> Redraw {
+        self.displays.set_outputs(outputs);
+        if self.page() == Page::Display {
+            Redraw::View
+        } else {
+            Redraw::None
+        }
+    }
+
     fn on_config_error(&mut self, error: &ConfigError, _: &mut UpdateCx) -> Redraw {
         self.status = Some(error.to_string());
         Redraw::View
@@ -1794,6 +1827,7 @@ impl App for Refract {
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
         match msg {
+            Msg::Displays(msg) => self.on_displays(msg),
             Msg::Go(..)
             | Msg::History(..)
             | Msg::PhoneBack

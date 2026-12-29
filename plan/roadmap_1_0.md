@@ -54,9 +54,13 @@ Cannot be implemented or verified without the target hardware:
 - [ ] **Multi-monitor & docks** (`crates/crystal-comp/src/drm/mod.rs`)
   - Live test the multi-display DRM backend on docks (HDMI/DP/USB-C, MST),
     two displays on one CRTC-poor GPU, and hotplug while blanked or on another VT.
-  - Per-screen taskbar, Start, and Quick Settings (`crystal-shell` surfaces per
-    `wl_output`), banners on the focused screen, and per-screen wallpaper
-    choice; screenshots and capture of displays other than the primary.
+  - Live test per-screen taskbars and Refract › Displays arrangement on the
+    eDP + 4K HDMI machine (drag, 200% on the 4K, pointer crossing).
+  - Keyboard arrangement in Refract › Displays (arrows move the selected
+    screen); the tiles take the pointer only.
+  - Banners on the focused screen, per-screen wallpaper choice, and choosing
+    the main display; screenshots and capture of displays other than the
+    primary.
   - Rotation, mirror/single modes, saved profiles in Refract › Displays, window
     restore on reconnect, and lid-closed docked mode.
 - [ ] **Multi-GPU & VRR**
