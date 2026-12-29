@@ -52,12 +52,13 @@ history lives in git.
 Cannot be implemented or verified without the target hardware:
 
 - [ ] **Multi-monitor & docks** (`crates/crystal-comp/src/drm/mod.rs`)
-  - Replace single-output selection with multi-output DRM management (internal +
-    HDMI/DP/USB-C docks), free-CRTC allocation (`crtc_for`), hotplug via
-    udev/DRM, independent refresh rates/scales/rotation, extend/mirror/single
-    modes, saved profiles in `config.json` & Refract › Displays, per-output
-    workspaces/tiling/taskbar, window restore on reconnect, and lid-closed docked
-    mode.
+  - Live test the multi-display DRM backend on docks (HDMI/DP/USB-C, MST),
+    two displays on one CRTC-poor GPU, and hotplug while blanked or on another VT.
+  - Per-screen taskbar, Start, and Quick Settings (`crystal-shell` surfaces per
+    `wl_output`), banners on the focused screen, and per-screen wallpaper
+    choice; screenshots and capture of displays other than the primary.
+  - Rotation, mirror/single modes, saved profiles in Refract › Displays, window
+    restore on reconnect, and lid-closed docked mode.
 - [ ] **Multi-GPU & VRR**
   - Variable refresh rate (VRR / FreeSync / G-Sync) per output.
   - Hybrid GPU (PRIME / Optimus): secondary GPU buffer import and "Launch using
