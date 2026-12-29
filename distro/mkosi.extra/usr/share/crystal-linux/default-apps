@@ -1,4 +1,4 @@
 # Flatpak apps installed from Flathub on boot, each once
 # (crystal-linux-default-apps.service).
-# Bazaar: the app store.
-io.github.kolunmi.Bazaar
+# Bazaar is shipped natively in the image (mkosi.conf) so it is available
+# immediately on boot without waiting for a Flathub download.
