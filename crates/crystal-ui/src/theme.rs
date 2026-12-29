@@ -7,8 +7,20 @@
 
 use crate::geom::Scale;
 use crate::tree::Tree;
-use crystal_renderer::{Canvas, CornerRadii, GlassElevation, MAX_GLASS_REGIONS};
+use crystal_renderer::{Canvas, CornerRadii, GlassCache, GlassElevation, MAX_GLASS_REGIONS};
 pub use crystal_renderer::{GlassKind, GlassRegion, Side, ThemeWire, Tokens, pick_side};
+use std::cell::RefCell;
+
+thread_local! {
+    static LOCAL_BACKDROP_BLUR: RefCell<Option<GlassCache>> = const { RefCell::new(None) };
+}
+
+/// Installs (or clears) the pre-blurred ¼-scale wallpaper used by
+/// [`WidgetGlass::LocalGlass`] for kiosk surfaces that paint their own
+/// wallpaper.
+pub fn set_local_backdrop_blur(cache: Option<GlassCache>) {
+    LOCAL_BACKDROP_BLUR.with_borrow_mut(|slot| *slot = cache);
+}
 
 /// Semantic adaptive color slot resolved against [`Tokens`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,6 +149,11 @@ pub enum WidgetGlass {
     None,
     /// Standard shell/popover glass (`panel` region + gradient tint/rim/edge/shade).
     Glass { floating: bool },
+    /// In-surface frosted glass for kiosk surfaces that draw their own
+    /// wallpaper (e.g. `crystal-greeter`): samples the local `GlassCache`
+    /// backdrop blur (when set) and composites `glass_strong` with a floating
+    /// shadow so text meets WCAG AA even over busy photo wallpapers.
+    LocalGlass,
     /// Window frame / title bar (`frame` glass region).
     WindowFrame,
     /// Window sidebar (`sidebar` glass region).
@@ -155,7 +172,7 @@ impl WidgetGlass {
     /// Maps this widget glass role to the `crystal_glass_v1` wire [`GlassKind`].
     pub const fn glass_kind(self) -> Option<GlassKind> {
         match self {
-            Self::None => None,
+            Self::None | Self::LocalGlass => None,
             Self::Glass { .. } | Self::Panel => Some(GlassKind::Panel),
             Self::WindowFrame => Some(GlassKind::Frame),
             Self::Sidebar => Some(GlassKind::Sidebar),
@@ -200,6 +217,27 @@ impl WidgetGlass {
                     tokens.glass_strong_colors(elevation)
                 };
                 canvas.glass_tint(rect_px, radii_px, colors);
+            }
+            Self::LocalGlass => {
+                if tokens.glass_enabled {
+                    let size = canvas.size();
+                    LOCAL_BACKDROP_BLUR.with_borrow_mut(|slot| {
+                        if let Some(cache) = slot.as_mut()
+                            && cache.size() == size
+                        {
+                            canvas.glass_backdrop_from_cache(
+                                rect_px,
+                                crystal_renderer::GlassMask::Corners(radii_px),
+                                cache,
+                            );
+                        }
+                    });
+                }
+                canvas.glass_tint(
+                    rect_px,
+                    radii_px,
+                    tokens.glass_strong_colors(GlassElevation::Floating),
+                );
             }
             Self::WindowFrame => {
                 canvas.rounded_fill_corners(rect_px, radii_px, tokens.window_glass);

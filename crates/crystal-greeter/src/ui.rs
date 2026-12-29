@@ -379,12 +379,22 @@ impl Greeter {
             ((size.height / divisor) as u32).max(1),
         );
         let pixels = crystal_ui::wallpaper::pixels(width, height, &self.wallpaper);
+        if !is_preset {
+            let mut cache = crystal_renderer::GlassCache::default();
+            cache.rebuild(&pixels, width, height, 28, 1);
+            crystal_ui::theme::set_local_backdrop_blur(Some(cache));
+        } else {
+            crystal_ui::theme::set_local_backdrop_blur(None);
+        }
         let image = crystal_renderer::ArgbImage {
             width,
             height,
             pixels,
         };
-        self.background = Some((size, Arc::new(Thumbnail::from_image(&image, width, height))));
+        self.background = Some((
+            size,
+            Arc::new(Thumbnail::from_image_cover(&image, width, height)),
+        ));
     }
 
     /// Sends to the daemon; a full socket queues the message, and only a
@@ -862,7 +872,7 @@ impl Greeter {
         }
         Node::panel_box(
             PanelBox::new(Column::new(rows).with_gap(12.0).node())
-                .with_glass(WidgetGlass::Glass { floating: false })
+                .with_glass(WidgetGlass::LocalGlass)
                 .with_radii(Radii::uniform(20.0))
                 .with_padding(Insets::all(20.0)),
         )
@@ -943,7 +953,7 @@ impl App for Greeter {
                 .with_align(Align::Center)
                 .node(),
             )
-            .with_glass(WidgetGlass::Glass { floating: false })
+            .with_glass(WidgetGlass::LocalGlass)
             .with_radii(Radii::uniform(20.0))
             .with_padding(Insets::xy(28.0, 14.0)),
         );
@@ -1004,7 +1014,7 @@ impl App for Greeter {
                         .with_align(Align::End)
                         .node(),
                 )
-                .with_glass(WidgetGlass::Glass { floating: false })
+                .with_glass(WidgetGlass::LocalGlass)
                 .with_radii(Radii::uniform(14.0))
                 .with_padding(Insets::all(6.0)),
             );
