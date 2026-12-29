@@ -127,7 +127,14 @@ mod tests {
             let ready = ready_all(&sends);
             sends.advance(&ready, now);
         }
-        reader.read_to_end(&mut received).unwrap();
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => received.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
         assert_eq!(&received[..], &payload[..]);
     }
 

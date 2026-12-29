@@ -310,7 +310,15 @@ mod tests {
 
     #[test]
     fn a_hung_up_shell_is_reaped_through_its_descriptor() {
-        let pty = Pty::spawn(c"sh", &[c"sh", c"-c", c"trap '' HUP; sleep 0.2"], &[]).unwrap();
+        let pty = Pty::spawn(
+            c"sh",
+            &[c"sh", c"-c", c"trap '' HUP; echo R; sleep 0.2"],
+            &[],
+        )
+        .unwrap();
+        let mut ready = [crate::poll::PollFd::readable(pty.master().as_fd())];
+        crate::poll::wait(&mut ready, Some(std::time::Duration::from_secs(5))).unwrap();
+        assert!(ready[0].is_ready(), "the shell installed its HUP trap");
         let stat = format!("/proc/{}/stat", pty.child);
         // It ignores the hangup, so it is still running afterwards.
         let child = pty.hang_up().expect("the shell outlives the hangup");
