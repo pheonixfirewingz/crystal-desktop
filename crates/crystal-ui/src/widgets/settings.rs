@@ -75,14 +75,7 @@ pub fn footnote<M>(text: &str) -> Node<M> {
 pub fn hero<M>(graphic: Node<M>, title: &str, subtitle: &str) -> Node<M> {
     Column::new(vec![
         graphic,
-        Node::label(
-            Label::new(title).with_style(
-                TextStyle::body()
-                    .with_size(24.0)
-                    .with_weight(FontWeight::Bold)
-                    .with_ellipsis(true),
-            ),
-        ),
+        Node::label(Label::new(title).with_style(TextStyle::heading().with_ellipsis(true))),
         value(subtitle),
     ])
     .with_align(Align::Center)
@@ -329,14 +322,7 @@ pub fn toolbar_back<M>(label: &str, msg: M) -> Node<M> {
 }
 
 pub fn toolbar<M>(leading: Vec<Node<M>>, title: &str, compact: bool) -> Node<M> {
-    let title = Node::label(
-        Label::new(title).with_style(
-            TextStyle::body()
-                .with_size(if compact { 16.0 } else { 15.0 })
-                .with_weight(FontWeight::Semibold)
-                .with_ellipsis(true),
-        ),
-    );
+    let title = Node::label(Label::new(title).with_style(TextStyle::subhead().with_ellipsis(true)));
     let leading = Row::new(leading)
         .with_align(Align::Center)
         .with_gap(4.0)
@@ -635,10 +621,11 @@ impl crate::widgets::CustomWidget for WallpaperPreview {
             None,
         );
         if !self.label.is_empty() {
-            let style = TextStyle::caption()
+            let base = TextStyle::small();
+            let style = base
                 .with_weight(FontWeight::Semibold)
                 .with_ellipsis(true)
-                .with_size(12.0 * theme.text_scale());
+                .with_size(crate::text::scaled_text_size(base.size, theme.text_scale()));
             // The name's box grows with the text so it is never clipped.
             let k = crate::text::control_scale();
             let label = crate::geom::Rect::new(
@@ -766,13 +753,7 @@ pub fn color_dot_row<M>(label: &str, color: ColorToken, control: Node<M>) -> Nod
 /// and a segmented usage bar across the full column width.
 pub fn storage_hero<M>(used: &str, detail: &str, segments: &[(f32, ColorToken)]) -> Node<M> {
     Column::new(vec![
-        Node::label(
-            Label::new(used).with_style(
-                TextStyle::body()
-                    .with_size(24.0)
-                    .with_weight(FontWeight::Bold),
-            ),
-        ),
+        Node::label(Label::new(used).with_style(TextStyle::heading())),
         value(detail),
         segmented_bar(segments),
     ])

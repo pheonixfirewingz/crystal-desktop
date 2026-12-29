@@ -150,8 +150,7 @@ impl Badge {
     }
 
     fn style() -> TextStyle {
-        TextStyle::caption()
-            .with_size(10.0)
+        TextStyle::micro()
             .with_weight(FontWeight::Bold)
             .with_tabular(true)
             .with_align(TextAlign::Center)

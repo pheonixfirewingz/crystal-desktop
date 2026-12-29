@@ -913,8 +913,7 @@ impl App for Greeter {
                     ),
                     Node::label(
                         Label::new(&self.clock.1).with_style(
-                            TextStyle::body()
-                                .with_size(17.0)
+                            TextStyle::subhead()
                                 .with_weight(FontWeight::Medium)
                                 .with_align(TextAlign::Center),
                         ),
