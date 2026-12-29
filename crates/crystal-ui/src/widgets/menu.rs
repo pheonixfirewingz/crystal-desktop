@@ -5,7 +5,7 @@ use crate::event::{Breakpoint, Key, KeyEvent};
 use crate::geom::{Insets, Point, Radii, Rect, Size};
 use crate::icon::IconName;
 use crate::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack};
-use crate::text::{FontWeight, TextStyle, view_text_width};
+use crate::text::{FontWeight, TextRole, TextStyle, view_text_width};
 use crate::theme::ColorToken;
 use crate::tree::Node;
 use crate::widgets::overlays::{Tooltip, glass, placed, scrim};
@@ -614,7 +614,11 @@ impl ActionSheet {
                 control(
                     Row::new(vec![
                         glyph(IconName::ChevronLeft, 14.0, ColorToken::Accent),
-                        text(label, 16.0, ColorToken::Accent),
+                        text(
+                            label,
+                            TextStyle::subhead().with_weight(FontWeight::Regular),
+                            ColorToken::Accent,
+                        ),
                     ])
                     .with_gap(10.0)
                     .with_align(Align::Center)
@@ -699,12 +703,9 @@ impl ActionSheet {
         .semantics(crate::a11y::Semantics::role(crate::a11y::Role::Menu));
         let cancel = glass(
             Node::label(
-                Label::new("Cancel").accent().with_style(
-                    TextStyle::body()
-                        .with_size(17.0)
-                        .with_weight(FontWeight::Semibold)
-                        .with_align(crate::text::TextAlign::Center),
-                ),
+                Label::new("Cancel")
+                    .accent()
+                    .with_style(TextStyle::subhead().with_align(crate::text::TextAlign::Center)),
             )
             .fill_width(),
             16.0,
@@ -730,8 +731,8 @@ fn clamp_inside(pos: f32, extent: f32, size: f32) -> f32 {
 }
 
 /// Desktop menu row label and shortcut sizes, shared by drawing and sizing.
-const LABEL_SIZE: f32 = 13.5;
-const SHORTCUT_SIZE: f32 = 11.5;
+const LABEL_SIZE: f32 = TextRole::Body.logical_size();
+const SHORTCUT_SIZE: f32 = TextRole::Note.logical_size();
 
 fn context_width<'a, Msg: 'a>(
     strip: usize,
@@ -808,7 +809,7 @@ fn strip_rows<Msg: Clone, M: Clone>(
                         color,
                     );
                     let mut button = if compact {
-                        let children = vec![icon, text(&action.label, 12.0, color)];
+                        let children = vec![icon, text(&action.label, TextStyle::small(), color)];
                         Node::panel_box(
                             PanelBox::new(
                                 Column::new(children)
@@ -927,7 +928,18 @@ fn menu_row<Msg: Clone, M: Clone>(
             |name| glyph(name, 16.0, color),
         ));
     }
-    children.push(text(label, if compact { 16.0 } else { LABEL_SIZE }, color).grow(1.0));
+    children.push(
+        text(
+            label,
+            if compact {
+                TextStyle::subhead().with_weight(FontWeight::Regular)
+            } else {
+                TextStyle::body()
+            },
+            color,
+        )
+        .grow(1.0),
+    );
     if sub {
         children.push(glyph(
             IconName::ChevronRight,
@@ -939,7 +951,7 @@ fn menu_row<Msg: Clone, M: Clone>(
             children.push(glyph(icon, 16.0, color));
         }
     } else if let Some(shortcut) = shortcut {
-        children.push(text(shortcut, SHORTCUT_SIZE, hint_color));
+        children.push(text(shortcut, TextStyle::note(), hint_color));
     }
     let mut panel = PanelBox::new(
         Row::new(children)
@@ -996,10 +1008,10 @@ pub(super) fn glyph<M>(name: IconName, size: f32, color: ColorToken) -> Node<M> 
     Node::icon(Icon::sized(name, size, color))
 }
 
-pub(super) fn text<M>(value: &str, size: f32, color: ColorToken) -> Node<M> {
+pub(super) fn text<M>(value: &str, style: TextStyle, color: ColorToken) -> Node<M> {
     Node::label(
         Label::new(value)
-            .with_style(TextStyle::body().with_size(size))
+            .with_style(style)
             .ellipsis(true)
             .with_color(color),
     )
@@ -1007,14 +1019,12 @@ pub(super) fn text<M>(value: &str, size: f32, color: ColorToken) -> Node<M> {
 
 pub(super) fn header<M>(title: &str, subtitle: Option<&str>, icon: Option<IconName>) -> Node<M> {
     let mut labels = vec![Node::label(
-        Label::new(title).ellipsis(true).with_style(
-            TextStyle::body()
-                .with_size(15.0)
-                .with_weight(FontWeight::Semibold),
-        ),
+        Label::new(title)
+            .ellipsis(true)
+            .with_style(TextStyle::subhead()),
     )];
     if let Some(subtitle) = subtitle {
-        labels.push(text(subtitle, 12.5, ColorToken::Text2));
+        labels.push(text(subtitle, TextStyle::small(), ColorToken::Text2));
     }
     let mut children = Vec::new();
     if let Some(icon) = icon {

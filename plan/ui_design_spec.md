@@ -340,13 +340,15 @@ faces, a bounded glyph cache, and no other fonts in the shell.
 
 | Token | Size / weight | Use |
 |---|---|---|
+| `micro` | 10px / 600 | unread badges, taskbar battery indicator |
 | `caption` | 11px / 400 | timestamps, secondary taskbar text |
 | `note` | 11.5px / 400 | footnotes, dense table cells (Quartz) |
 | `small` | 12px / 400 | notification bodies, pills, taskbar clock, calendar |
 | `body` | 13px / 400 | default text, menus, title bars |
 | `label` | 13px / 600 | notification titles, section headers |
+| `subhead` | 15px / 600 | dialog and popover headers, toolbars, compact action sheets, metric headlines |
 | `title` | 20px / 600 | settings page titles |
-| `heading` | 22px / 700 | Quartz page headers |
+| `heading` | 22px / 700 | Quartz page headers, hero figures |
 | `clock` | 52px / 300 | notification centre clock |
 
 Digits that change in place (the clock, battery, counters) use tabular

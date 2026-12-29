@@ -79,6 +79,8 @@ pub fn view_text_width(text: &str, size: f32) -> f32 {
 /// Typographic hierarchy tokens from `plan/ui_design_spec.md`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TextRole {
+    /// `10px` / Semibold: unread badges, compact status indicators.
+    Micro,
     /// `11px` / Regular: timestamps, secondary taskbar text.
     Caption,
     /// `11.5px` / Regular: footnotes, dense table cells.
@@ -89,6 +91,8 @@ pub enum TextRole {
     Body,
     /// `13px` / Semibold: notification titles, section headers.
     Label,
+    /// `15px` / Semibold: dialog and popover headers, toolbars, metric headlines.
+    Subhead,
     /// `20px` / Semibold: settings page titles.
     Title,
     /// `22px` / Bold: Quartz page headers.
@@ -102,11 +106,13 @@ pub enum TextRole {
 impl TextRole {
     pub const fn logical_size(self) -> f32 {
         match self {
+            Self::Micro => 10.0,
             Self::Caption => 11.0,
             Self::Note => 11.5,
             Self::Small => 12.0,
             Self::Body => 13.0,
             Self::Label => 13.0,
+            Self::Subhead => 15.0,
             Self::Title => 20.0,
             Self::Heading => 22.0,
             Self::Clock => 52.0,
@@ -119,7 +125,7 @@ impl TextRole {
             Self::Caption | Self::Note | Self::Small | Self::Body | Self::Custom(_) => {
                 FontWeight::Regular
             }
-            Self::Label | Self::Title => FontWeight::Semibold,
+            Self::Micro | Self::Label | Self::Subhead | Self::Title => FontWeight::Semibold,
             Self::Heading => FontWeight::Bold,
             Self::Clock => FontWeight::Light,
         }
@@ -188,6 +194,10 @@ impl TextStyle {
         }
     }
 
+    pub const fn micro() -> Self {
+        Self::from_role(TextRole::Micro)
+    }
+
     pub const fn caption() -> Self {
         Self::from_role(TextRole::Caption)
     }
@@ -206,6 +216,10 @@ impl TextStyle {
 
     pub const fn label() -> Self {
         Self::from_role(TextRole::Label)
+    }
+
+    pub const fn subhead() -> Self {
+        Self::from_role(TextRole::Subhead)
     }
 
     pub const fn title() -> Self {
@@ -740,7 +754,17 @@ mod tests {
 
     #[test]
     fn double_text_doubles_the_ramp_but_not_the_clock() {
-        for role in [TextRole::Caption, TextRole::Body, TextRole::Heading] {
+        for role in [
+            TextRole::Micro,
+            TextRole::Caption,
+            TextRole::Note,
+            TextRole::Small,
+            TextRole::Body,
+            TextRole::Label,
+            TextRole::Subhead,
+            TextRole::Title,
+            TextRole::Heading,
+        ] {
             let size = role.logical_size();
             assert_eq!(scaled_text_size(size, 2.0), size * 2.0);
         }

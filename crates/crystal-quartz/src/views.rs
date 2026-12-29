@@ -106,11 +106,7 @@ fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
         ),
         Node::column(vec![
             Node::label(
-                Label::new("Quartz").with_style(
-                    TextStyle::body()
-                        .with_size(15.0)
-                        .with_weight(FontWeight::Bold),
-                ),
+                Label::new("Quartz").with_style(TextStyle::subhead().with_weight(FontWeight::Bold)),
             ),
             Node::label(
                 Label::new("Task Manager")
@@ -196,12 +192,7 @@ fn top_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
     let tight = content_width < 660.0;
     let very_tight = content_width < 480.0;
     let title = Node::label(
-        Label::new(app.page.label()).with_style(
-            TextStyle::body()
-                .with_size(if tight { 15.0 } else { 17.0 })
-                .with_weight(FontWeight::Semibold)
-                .with_ellipsis(true),
-        ),
+        Label::new(app.page.label()).with_style(TextStyle::subhead().with_ellipsis(true)),
     );
 
     let search_w = if very_tight {
@@ -962,13 +953,8 @@ fn selected_process_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
     let is_stopped = proc_row.state == ProcessState::Stopped;
     let mut items = vec![
         Node::label(
-            Label::new(format!("{} (PID {})", proc_row.name, proc_row.pid)).with_style(
-                TextStyle::body()
-                    .with_size(12.5)
-                    .with_weight(FontWeight::Semibold)
-                    .with_tabular(true)
-                    .with_ellipsis(true),
-            ),
+            Label::new(format!("{} (PID {})", proc_row.name, proc_row.pid))
+                .with_style(TextStyle::label().with_tabular(true).with_ellipsis(true)),
         )
         .grow(1.0),
         Node::button(
@@ -1192,12 +1178,9 @@ fn perf_tile(
                 Column::new(vec![
                     Row::new(vec![
                         Node::label(
-                            Label::new(title).with_color(fg).with_style(
-                                TextStyle::body()
-                                    .with_size(12.5)
-                                    .with_weight(FontWeight::Semibold)
-                                    .with_ellipsis(true),
-                            ),
+                            Label::new(title)
+                                .with_color(fg)
+                                .with_style(TextStyle::label().with_ellipsis(true)),
                         )
                         .grow(1.0),
                         Node::label(
@@ -1248,7 +1231,7 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
             Node::label(
                 Label::new(&t.summary.cpu_model)
                     .secondary()
-                    .with_style(TextStyle::body().with_size(12.5).with_ellipsis(true)),
+                    .with_style(TextStyle::small().with_ellipsis(true)),
             ),
         ])
         .grow(1.0),
@@ -1379,12 +1362,8 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     let header = Row::new(vec![
         Node::label(Label::new("Memory").with_style(TextStyle::heading())).grow(1.0),
         Node::label(
-            Label::new(format_kib(mem.total_kib)).with_style(
-                TextStyle::body()
-                    .with_size(16.0)
-                    .with_weight(FontWeight::Semibold)
-                    .with_tabular(true),
-            ),
+            Label::new(format_kib(mem.total_kib))
+                .with_style(TextStyle::subhead().with_tabular(true)),
         ),
     ])
     .with_align(Align::Center)
@@ -1579,12 +1558,8 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
             Node::label(Label::new(format!("GPU {idx}")).with_style(TextStyle::heading()))
                 .grow(1.0),
             Node::label(
-                Label::new(format!("{:.0}%", gpu.utilization_percent)).with_style(
-                    TextStyle::body()
-                        .with_size(16.0)
-                        .with_weight(FontWeight::Semibold)
-                        .with_tabular(true),
-                ),
+                Label::new(format!("{:.0}%", gpu.utilization_percent))
+                    .with_style(TextStyle::subhead().with_tabular(true)),
             ),
         ])
         .with_align(Align::Center)
@@ -1593,7 +1568,7 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
         Node::label(
             Label::new(&gpu.name)
                 .secondary()
-                .with_style(TextStyle::body().with_size(12.5).with_ellipsis(true)),
+                .with_style(TextStyle::small().with_ellipsis(true)),
         )
         .fill_width(),
     ])
@@ -1717,14 +1692,7 @@ fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
     let header = Column::new(vec![
         Row::new(vec![
             Node::label(Label::new("Power & Energy").with_style(TextStyle::heading())).grow(1.0),
-            Node::label(
-                Label::new(headline).with_style(
-                    TextStyle::body()
-                        .with_size(16.0)
-                        .with_weight(FontWeight::Semibold)
-                        .with_tabular(true),
-                ),
-            ),
+            Node::label(Label::new(headline).with_style(TextStyle::subhead().with_tabular(true))),
         ])
         .with_align(Align::Center)
         .node()
@@ -1732,7 +1700,7 @@ fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
         Node::label(
             Label::new(subtitle)
                 .secondary()
-                .with_style(TextStyle::body().with_size(12.5)),
+                .with_style(TextStyle::small()),
         )
         .fill_width(),
     ])
@@ -1886,32 +1854,27 @@ fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
 }
 
 fn stat_grid(items: Vec<(&str, String)>) -> Node<Msg> {
-    let cards: Vec<Node<Msg>> = items
-        .into_iter()
-        .map(|(k, v)| {
-            Node::panel_box(
-                PanelBox::new(
-                    Column::new(vec![
-                        Node::label(Label::new(k).secondary().with_style(TextStyle::note())),
-                        Node::label(
-                            Label::new(v).with_style(
-                                TextStyle::body()
-                                    .with_size(14.0)
-                                    .with_weight(FontWeight::Semibold)
-                                    .with_tabular(true)
-                                    .with_ellipsis(true),
-                            ),
-                        ),
-                    ])
-                    .with_gap(3.0)
-                    .node()
-                    .padding(Insets::xy(12.0, 9.0)),
+    let cards: Vec<Node<Msg>> =
+        items
+            .into_iter()
+            .map(|(k, v)| {
+                Node::panel_box(
+                    PanelBox::new(
+                        Column::new(vec![
+                            Node::label(Label::new(k).secondary().with_style(TextStyle::note())),
+                            Node::label(Label::new(v).with_style(
+                                TextStyle::label().with_tabular(true).with_ellipsis(true),
+                            )),
+                        ])
+                        .with_gap(3.0)
+                        .node()
+                        .padding(Insets::xy(12.0, 9.0)),
+                    )
+                    .with_glass(WidgetGlass::Panel)
+                    .with_radii(Radii::uniform(10.0)),
                 )
-                .with_glass(WidgetGlass::Panel)
-                .with_radii(Radii::uniform(10.0)),
-            )
-        })
-        .collect();
+            })
+            .collect();
     Node::grid(Grid::auto_fill(160.0 * k(), cards).with_gap(8.0)).fill_width()
 }
 
@@ -2198,7 +2161,7 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                     Node::label(
                         Label::new(&p.name)
                             .with_color(fg)
-                            .with_style(TextStyle::body().with_size(12.5).with_ellipsis(true)),
+                            .with_style(TextStyle::small().with_ellipsis(true)),
                     )
                     .grow(1.0),
                     tabular_cell(p.pid.to_string(), fg2, 68.0),
@@ -2321,8 +2284,7 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 };
                 let name_node = Node::label(
                     Label::new(&svc.name).with_style(
-                        TextStyle::body()
-                            .with_size(12.5)
+                        TextStyle::small()
                             .with_weight(FontWeight::Medium)
                             .with_ellipsis(true),
                     ),
@@ -2401,13 +2363,7 @@ fn run_task_dialog(field: &TextField, error: Option<&str>, viewport_width: f32) 
                     .with_size(16.0)
                     .with_color(ColorToken::Accent),
             ),
-            Node::label(
-                Label::new("Create new task").with_style(
-                    TextStyle::body()
-                        .with_size(16.0)
-                        .with_weight(FontWeight::Semibold),
-                ),
-            ),
+            Node::label(Label::new("Create new task").with_style(TextStyle::subhead())),
         ])
         .with_gap(8.0)
         .with_align(Align::Center)
@@ -2415,7 +2371,7 @@ fn run_task_dialog(field: &TextField, error: Option<&str>, viewport_width: f32) 
         Node::label(
             Label::new("Type the name of a program or command and Quartz will launch it.")
                 .secondary()
-                .with_style(TextStyle::caption().with_size(12.5)),
+                .with_style(TextStyle::small()),
         ),
         FieldBox::new(field.node_with(Msg::RunDialogPointer))
             .focused(true)

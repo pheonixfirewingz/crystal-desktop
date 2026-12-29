@@ -10,7 +10,7 @@ use crystal_ui::{
     geom::{Insets, Point, Radii},
     icon::IconName as I,
     layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack},
-    text::{FontWeight, TextStyle},
+    text::TextStyle,
     theme::{ColorToken as C, WidgetGlass},
     tree::Node,
     widgets::{
@@ -1086,7 +1086,7 @@ impl Lattice {
                 let mut body = vec![
                     Node::label(
                         Label::new(dest_name)
-                            .with_style(TextStyle::body().with_size(13.5))
+                            .with_style(TextStyle::body())
                             .ellipsis(true),
                     ),
                     Node::label(
@@ -1193,11 +1193,7 @@ impl Lattice {
             Node::icon(Icon::sized(I::FileZipper, 20.0, title_color)),
             Node::label(
                 Label::new(title)
-                    .with_style(
-                        TextStyle::body()
-                            .with_size(15.0)
-                            .with_weight(FontWeight::Semibold),
-                    )
+                    .with_style(TextStyle::subhead())
                     .ellipsis(true),
             )
             .grow(1.0),

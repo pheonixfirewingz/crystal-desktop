@@ -917,14 +917,7 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
     rows.push(
         Row::new(vec![
             pill_button(None, "−15", false, Msg::Alarm(Some(-15))),
-            Node::label(
-                Label::new(alarm_text).with_style(
-                    TextStyle::body()
-                        .with_size(15.0)
-                        .with_weight(FontWeight::Semibold)
-                        .with_tabular(true),
-                ),
-            ),
+            Node::label(Label::new(alarm_text).with_style(TextStyle::subhead().with_tabular(true))),
             pill_button(None, "+15", false, Msg::Alarm(Some(15))),
             Node::column(Vec::new()).grow(1.0),
             pill_button(

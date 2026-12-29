@@ -1075,8 +1075,7 @@ impl Setup {
         let mut rows = vec![
             Node::label(
                 Label::new(title).with_style(
-                    TextStyle::title()
-                        .with_size(22.0)
+                    TextStyle::heading()
                         .with_weight(FontWeight::Semibold)
                         .with_align(TextAlign::Center),
                 ),

@@ -9,7 +9,7 @@ use crystal_ui::geom::{Insets, Point};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Row, Scroll};
 use crystal_ui::task::Task;
-use crystal_ui::text::{FontWeight, TextStyle};
+use crystal_ui::text::TextStyle;
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::settings::{
@@ -1231,11 +1231,7 @@ impl Refract {
         let mut rows = Vec::new();
         if phone {
             rows.push(Node::label(
-                Label::new("Settings").with_style(
-                    TextStyle::body()
-                        .with_size(32.0)
-                        .with_weight(FontWeight::Bold),
-                ),
+                Label::new("Settings").with_style(TextStyle::heading().with_size(32.0)),
             ));
         }
         rows.push(

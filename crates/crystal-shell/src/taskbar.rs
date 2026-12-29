@@ -566,13 +566,7 @@ fn battery_indicator(battery: crystal_sys::power::Battery, power_saver: bool) ->
     }
     inside.push(Node::label(
         Label::new(battery.percent.to_string())
-            .with_style(
-                TextStyle::caption()
-                    .with_size(10.0)
-                    .with_weight(FontWeight::Semibold)
-                    .with_tabular(true)
-                    .with_line_height(1.0),
-            )
+            .with_style(TextStyle::micro().with_tabular(true).with_line_height(1.0))
             .with_color(tone),
     ));
     let body_width = match (battery.charging, power_saver) {

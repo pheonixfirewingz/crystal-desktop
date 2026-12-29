@@ -5,7 +5,7 @@ use crate::emoji::{self, Group, Item};
 use crate::engine::{Candidates, PageDirection};
 use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::layout::{Align, Column, Grid, PanelBox, PressStyle, Row};
-use crystal_ui::text::{TextAlign, TextStyle};
+use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{Label, SearchField, popover};
 
@@ -41,7 +41,7 @@ fn cell(child: Node<Msg>, selected: bool, msg: Msg) -> Node<Msg> {
 
 /// Candidate text size.
 pub fn candidate_style() -> TextStyle {
-    TextStyle::body().with_size(16.0)
+    TextStyle::subhead().with_weight(FontWeight::Regular)
 }
 
 /// Label text size.
@@ -336,7 +336,8 @@ impl Picker {
                 .map(|(index, (icon, _))| {
                     Node::panel_box(
                         PanelBox::new(Node::label(
-                            Label::new(icon).with_style(TextStyle::body().with_size(15.0)),
+                            Label::new(icon)
+                                .with_style(TextStyle::subhead().with_weight(FontWeight::Regular)),
                         ))
                         .pressable(PressStyle::Selection)
                         .selected(!searching && index == self.tab)
@@ -356,7 +357,7 @@ impl Picker {
                 cell(
                     Node::label(
                         Label::new(self.shown[index].text)
-                            .with_style(TextStyle::body().with_size(22.0))
+                            .with_style(TextStyle::heading().with_weight(FontWeight::Regular))
                             .align(TextAlign::Center),
                     )
                     .fill_width(),

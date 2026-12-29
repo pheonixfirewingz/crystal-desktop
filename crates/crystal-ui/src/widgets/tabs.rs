@@ -161,7 +161,11 @@ impl<Msg: Clone> Tabs<Msg> {
         } else {
             Insets::new(6.0, 8.0, 4.0, 8.0)
         };
-        let label_size = if compact { 13.0 } else { 12.0 };
+        let label_style = if compact {
+            TextStyle::body()
+        } else {
+            TextStyle::small()
+        };
 
         let mut pills = Vec::with_capacity(self.items.len() + usize::from(self.on_new.is_some()));
         for (idx, item) in self.items.into_iter().enumerate() {
@@ -185,8 +189,7 @@ impl<Msg: Clone> Tabs<Msg> {
             let mut label_node = Node::label(
                 Label::new(item.label)
                     .with_style(
-                        TextStyle::caption()
-                            .with_size(label_size)
+                        label_style
                             .with_weight(if is_active {
                                 FontWeight::Medium
                             } else {

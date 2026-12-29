@@ -10,7 +10,7 @@ use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
 use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, PanelBox, PressStyle, Row, Scroll};
-use crystal_ui::text::{FontWeight, TextStyle, TextWrap};
+use crystal_ui::text::{TextStyle, TextWrap};
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
@@ -211,13 +211,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                 .with_box_size(18.0)
                 .with_color(ColorToken::Accent),
         ),
-        Node::label(
-            Label::new("Clipboard").with_style(
-                TextStyle::body()
-                    .with_size(15.0)
-                    .with_weight(FontWeight::Semibold),
-            ),
-        ),
+        Node::label(Label::new("Clipboard").with_style(TextStyle::subhead())),
     ];
     if !count_text.is_empty() {
         header_children.push(
