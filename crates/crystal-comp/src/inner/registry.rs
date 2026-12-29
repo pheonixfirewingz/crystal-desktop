@@ -380,12 +380,8 @@ pub(super) fn dispatch(
                     if let Some(state) = OutputState::of_head(context, head) {
                         send_output(connection, objects, id, &state, version)?;
                     }
-                    // Surfaces already shown are on this output too.
-                    let mut shown: Vec<u32> = context.on_output.iter().copied().collect();
-                    shown.sort_unstable();
-                    for surface in shown {
-                        connection.send(surface, 0, Arguments::new().object(id))?;
-                    }
+                    // Surfaces already shown on its display enter it.
+                    context.outputs_dirty = true;
                 }
                 Some(&Object::ColorManager { version }) => {
                     color_management::send_capabilities(connection, id, version, context)?;

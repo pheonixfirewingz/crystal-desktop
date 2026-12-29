@@ -80,7 +80,7 @@ use self::input::{
     set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
     sync_surfaces_into_wm, sync_surfaces_into_wm_if_changed, sync_wm_to_surfaces_and_configure,
     takes_hit, toggle_floating_maximize, toggle_start, track_held, unlock_session,
-    update_pointer_focus,
+    update_pointer_focus, update_surface_heads,
 };
 
 use self::a11y_dispatch::{
@@ -533,6 +533,8 @@ enum RoutedInput {
         maximized: Option<bool>,
         fullscreen: Option<bool>,
     },
+    /// A surface of the client moved onto or off a display.
+    Outputs,
 }
 
 /// An interactive resize. Crystal picks the size and tells the client in
@@ -759,6 +761,9 @@ struct InputHub {
     /// Where every display shows the desktop (logical), the primary first;
     /// empty until the compositor lays them out.
     head_areas: Vec<Rect>,
+    /// The displays each surface overlaps, as bits of indices into
+    /// `head_areas`; kept only while there is more than one display.
+    surface_heads: HashMap<(u64, u32), u64>,
     shell_ready: bool,
     /// Super is down and nothing else was pressed since: releasing it
     /// toggles the start menu.
@@ -2340,6 +2345,9 @@ impl InnerServer {
             hub.wm.set_heads(&areas, output, reserved, Instant::now());
             hub.head_areas = areas;
             hub.active_workspace = hub.wm.active_workspace();
+            if hub.head_areas.len() < 2 {
+                hub.surface_heads.clear();
+            }
             let focus = hub.wm.focused();
             set_keyboard_focus(&mut hub, focus);
             sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
@@ -3643,6 +3651,8 @@ impl InnerServer {
                         {
                             hub.active_workspace = hub.wm.active_workspace();
                             sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        } else {
+                            update_surface_heads(&mut hub, &surfaces);
                         }
                         if let Some(target) = drag.snap_target {
                             let id = (drag.client, drag.surface);
@@ -5314,6 +5324,13 @@ struct ClientContext<'a> {
     on_output: HashSet<u32>,
     /// `wl_surface.enter` (true) or `leave` (false) still to send.
     output_changes: Vec<(u32, bool)>,
+    /// The outputs each surface was last told it entered.
+    surface_outputs: HashMap<u32, Vec<u32>>,
+    /// The preferred scale each surface was last sent while there is more
+    /// than one display.
+    surface_scales: HashMap<u32, u32>,
+    /// Surfaces may be on other outputs now.
+    outputs_dirty: bool,
     /// `set_input_region` requests applied by the next commit, in buffer
     /// coordinates (`None` resets to infinite).
     pending_input_regions: HashMap<u32, Option<InputRegion>>,
@@ -5472,6 +5489,9 @@ fn serve_client_with_security(
         pending_stacks: HashMap::new(),
         on_output: HashSet::new(),
         output_changes: Vec::new(),
+        surface_outputs: HashMap::new(),
+        surface_scales: HashMap::new(),
+        outputs_dirty: false,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
@@ -5960,8 +5980,8 @@ fn send_pending_state(
     foreign::send_pending(connection, objects, context)?;
     send_pending_keymap(connection, objects, keymap)?;
     send_pending_output(connection, objects, context)?;
-    send_surface_outputs(connection, objects, context)?;
     send_pending_input(connection, objects, context)?;
+    send_surface_outputs(connection, objects, context)?;
     send_pending_clipboard(connection, objects, context)?;
     send_shell_state(connection, objects, context)?;
     send_capture_results(connection, objects, context)?;

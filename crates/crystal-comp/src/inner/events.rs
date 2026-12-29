@@ -13,6 +13,7 @@ use super::{
 };
 use crate::sync::Locked;
 use crate::wm;
+use crystal_renderer::Rect;
 use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection};
 use std::collections::{HashMap, VecDeque};
@@ -634,6 +635,7 @@ pub(super) fn send_pending_heads(
         return Ok(());
     }
     context.last_heads_generation = generation;
+    context.outputs_dirty = true;
     let mut registries: Vec<u32> = objects
         .iter()
         .filter_map(|(&id, object)| matches!(object, Object::Registry).then_some(id))
@@ -708,33 +710,151 @@ pub(super) fn announce_head(
     )
 }
 
-/// Sends `wl_surface.enter` for surfaces that got content and `leave` for
-/// surfaces that lost it. There is one output, so a surface with content
-/// is on it.
+/// Sends `wl_surface.enter` and `leave` so every surface with content is
+/// on the outputs of the displays it overlaps (all of them while the
+/// compositor has not placed it), and, with more than one display, the
+/// largest of their scales as the surface's preferred scale.
 pub(super) fn send_surface_outputs(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
-    if context.output_changes.is_empty() {
+    if context.output_changes.is_empty() && !context.outputs_dirty {
         return Ok(());
     }
-    let mut outputs: Vec<u32> = objects
-        .iter()
-        .filter_map(|(&id, object)| matches!(object, Object::Output { .. }).then_some(id))
-        .collect();
-    outputs.sort_unstable();
+    context.outputs_dirty = false;
+    let is_surface = |id: u32| matches!(objects.get(&id), Some(Object::Surface { .. }));
+    let is_output = |id: u32| matches!(objects.get(&id), Some(Object::Output { .. }));
     for (surface, entered) in std::mem::take(&mut context.output_changes) {
-        if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+        if entered {
             continue;
         }
-        for &output in &outputs {
-            connection.send(
-                surface,
-                if entered { 0 } else { 1 },
-                Arguments::new().object(output),
-            )?;
+        context.surface_scales.remove(&surface);
+        let Some(sent) = context.surface_outputs.remove(&surface) else {
+            continue;
+        };
+        if is_surface(surface) {
+            for output in sent.into_iter().filter(|&output| is_output(output)) {
+                connection.send(surface, 1, Arguments::new().object(output))?;
+            }
         }
+    }
+    let mut outputs: Vec<(u32, u32)> = objects
+        .iter()
+        .filter_map(|(&id, object)| match *object {
+            Object::Output { head, .. } => Some((id, head)),
+            _ => None,
+        })
+        .collect();
+    outputs.sort_unstable();
+    let heads: Vec<(u32, u32, Rect)> = context
+        .gpu
+        .heads
+        .locked()
+        .heads
+        .iter()
+        .map(|head| (head.id, head.scale_120, head.logical))
+        .collect();
+    // Where every shown surface is, when the compositor placed it.
+    let mut shown: Vec<(u32, Option<Rect>)> = {
+        let surfaces = context.shared.locked();
+        context
+            .on_output
+            .iter()
+            .map(|&surface| {
+                let rect = surfaces
+                    .iter()
+                    .find(|s| s.client_id == context.client_id && s.surface_id == surface)
+                    .filter(|s| s.width > 0 && s.height > 0)
+                    .map(|s| Rect {
+                        x: s.x,
+                        y: s.y,
+                        width: s.width,
+                        height: s.height,
+                    });
+                (surface, rect)
+            })
+            .collect()
+    };
+    shown.sort_unstable_by_key(|&(surface, _)| surface);
+    let primary_scale = context.output_scale_120.load(Ordering::Acquire);
+    for (surface, rect) in shown {
+        if !is_surface(surface) {
+            continue;
+        }
+        let on: Vec<(u32, u32)> = match rect {
+            Some(rect) if heads.len() > 1 => heads
+                .iter()
+                .filter(|(_, _, area)| area.intersect(rect).is_some())
+                .map(|&(id, scale, _)| (id, scale))
+                .collect(),
+            _ => Vec::new(),
+        };
+        // Off every display (a hidden workspace): it stays where it was.
+        if on.is_empty()
+            && heads.len() > 1
+            && context
+                .surface_outputs
+                .get(&surface)
+                .is_some_and(|sent| !sent.is_empty())
+        {
+            continue;
+        }
+        let wanted: Vec<u32> = outputs
+            .iter()
+            .filter(|(_, head)| on.is_empty() || on.iter().any(|(id, _)| id == head))
+            .map(|&(output, _)| output)
+            .collect();
+        let sent = context.surface_outputs.entry(surface).or_default();
+        sent.retain(|&output| is_output(output));
+        for &output in sent.iter().filter(|output| !wanted.contains(output)) {
+            connection.send(surface, 1, Arguments::new().object(output))?;
+        }
+        for &output in wanted.iter().filter(|output| !sent.contains(output)) {
+            connection.send(surface, 0, Arguments::new().object(output))?;
+        }
+        *sent = wanted;
+        if heads.len() < 2 && !context.surface_scales.contains_key(&surface) {
+            continue;
+        }
+        let scale = on
+            .iter()
+            .map(|&(_, scale)| scale)
+            .max()
+            .unwrap_or(primary_scale);
+        if context.surface_scales.insert(surface, scale) != Some(scale) {
+            send_preferred_scale(connection, objects, surface, scale)?;
+        }
+    }
+    if heads.len() < 2 {
+        context.surface_scales.clear();
+    }
+    Ok(())
+}
+
+/// Sends `surface` its preferred scale: `wp_fractional_scale_v1` and,
+/// from `wl_surface` version 6, the integer buffer scale.
+fn send_preferred_scale(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    surface: u32,
+    scale_120: u32,
+) -> io::Result<()> {
+    let fractional: Vec<u32> = objects
+        .iter()
+        .filter_map(|(&id, object)| {
+            matches!(object, Object::FractionalScale { surface: s } if *s == surface).then_some(id)
+        })
+        .collect();
+    for id in fractional {
+        connection.send(id, 0, Arguments::new().uint(scale_120))?;
+    }
+    if matches!(objects.get(&surface), Some(Object::Surface { version, .. }) if *version >= 6) {
+        connection.send(
+            surface,
+            2,
+            Arguments::new().int(integer_output_scale(scale_120)),
+        )?;
     }
     Ok(())
 }
@@ -773,6 +893,9 @@ pub(super) fn send_pending_output(
         send_output(connection, objects, id, &state, version)?;
     }
     if scale_changed {
+        // Surfaces on other displays get their own scale again.
+        context.surface_scales.clear();
+        context.outputs_dirty = true;
         let fractional_ids: Vec<u32> = objects
             .iter()
             .filter_map(|(id, object)| {
@@ -1595,6 +1718,7 @@ pub(super) fn send_pending_input(
                     connection.send(xdg, 0, Arguments::new().uint(serial))?;
                 }
             }
+            RoutedInput::Outputs => context.outputs_dirty = true,
             RoutedInput::WindowState {
                 surface,
                 maximized,

@@ -789,7 +789,11 @@ fn dispatch_fractional_scale(
             objects.insert(new_id, Object::FractionalScale { surface });
             connection.register_interface(new_id, "wp_fractional_scale_v1");
             // Denominator is 120 per wp_fractional_scale_v1 spec (120 = 1.0x).
-            let scale_120 = context.output_scale_120.load(Ordering::Acquire);
+            let scale_120 = context
+                .surface_scales
+                .get(&surface)
+                .copied()
+                .unwrap_or_else(|| context.output_scale_120.load(Ordering::Acquire));
             connection.send(new_id, 0, Arguments::new().uint(scale_120))?;
         }
         (Some(Object::FractionalScale { .. }), 0) => {

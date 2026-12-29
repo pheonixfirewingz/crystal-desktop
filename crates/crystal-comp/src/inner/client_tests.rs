@@ -2689,3 +2689,92 @@ fn releasing_one_data_device_keeps_the_clipboard_of_the_others() {
     drop(client);
     let _ = thread.join().unwrap();
 }
+
+#[test]
+fn a_surface_is_on_the_outputs_of_the_displays_it_overlaps() {
+    use crate::outputs::{HeadInfo, Layout, PlacedHead};
+    const OUTPUT: u32 = 70;
+    const SIDE_OUTPUT: u32 = 71;
+    const FRACTIONAL_MANAGER: u32 = 82;
+    const FRACTIONAL: u32 = 83;
+    let server = test_server(Vec::new());
+    let head = |name: &str, size, scale_120, logical| PlacedHead {
+        info: HeadInfo::sized(name, size),
+        scale_120,
+        logical,
+    };
+    let side = crystal_renderer::Rect {
+        x: 800,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let primary = crystal_renderer::Rect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    server.set_heads(&Layout {
+        heads: vec![
+            head("eDP-1", (800, 600), 120, primary),
+            head("HDMI-A-1", (3840, 2160), 240, side),
+        ],
+    });
+    let (mut client, thread) = app(&server, APP);
+    for (name, id) in [
+        (GLOBAL_OUTPUT, OUTPUT),
+        (GLOBAL_EXTRA_OUTPUT + 1, SIDE_OUTPUT),
+    ] {
+        let args = Arguments::new()
+            .uint(name)
+            .string("wl_output")
+            .uint(4)
+            .new_id(id);
+        client.send(2, 0, args).unwrap();
+    }
+    map_app_surface(&mut client);
+    bind_through(
+        &mut client,
+        80,
+        &[("wp_fractional_scale_manager_v1", 1, FRACTIONAL_MANAGER)],
+    );
+    let args = Arguments::new().new_id(FRACTIONAL).object(SURFACE);
+    client.send(FRACTIONAL_MANAGER, 1, args).unwrap();
+    let surface_events = |events: Vec<Message>| -> Vec<(u32, u16, u32)> {
+        events
+            .into_iter()
+            .filter(|event| [SURFACE, FRACTIONAL].contains(&event.sender_id))
+            .map(|event| {
+                let value = Reader::new(&event.body).uint().unwrap();
+                (event.sender_id, event.opcode, value)
+            })
+            .collect()
+    };
+    // Shown on the primary, at its scale.
+    assert_eq!(
+        surface_events(sync(&mut client, 90)),
+        [(FRACTIONAL, 0, 120)]
+    );
+    // Moved onto the other display: it leaves one output, enters the
+    // other, and is asked for that display's scale.
+    {
+        let mut surfaces = server.surfaces.locked();
+        let shown = surfaces
+            .iter_mut()
+            .find(|s| (s.client_id, s.surface_id) == (APP, SURFACE))
+            .unwrap();
+        shown.x = 900;
+        update_surface_heads(&mut server.input.locked(), &surfaces);
+    }
+    assert_eq!(
+        surface_events(sync(&mut client, 92)),
+        [
+            (SURFACE, 1, OUTPUT),
+            (SURFACE, 0, SIDE_OUTPUT),
+            (FRACTIONAL, 0, 240)
+        ]
+    );
+    drop(client);
+    let _ = thread.join().unwrap();
+}

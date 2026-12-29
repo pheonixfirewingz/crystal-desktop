@@ -178,7 +178,7 @@ pub(super) fn sync_wm_to_surfaces_and_configure(
         surface.floating = w.floating;
         // Hidden windows are told they are suspended (xdg_toplevel v6),
         // so they stop drawing frames nobody sees.
-        let suspended = w.minimized || w.workspace != hub.active_workspace || hub.session_locked;
+        let suspended = w.minimized || !hub.wm.shows_window(id, w.workspace) || hub.session_locked;
         let suspension_changed = if suspended {
             hub.suspended.insert(id)
         } else {
@@ -218,6 +218,47 @@ pub(super) fn sync_wm_to_surfaces_and_configure(
     hub.suspended
         .retain(|id| surfaces.iter().any(|s| (s.client_id, s.surface_id) == *id));
     follow_anchors(surfaces);
+    update_surface_heads(hub, surfaces);
+}
+
+/// Notes which displays every surface overlaps and wakes the clients whose
+/// surfaces moved onto or off one. A surface on none (hidden off every
+/// display) keeps the displays it was on. Nothing to do with one display.
+pub(super) fn update_surface_heads(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
+    if hub.head_areas.len() < 2 {
+        return;
+    }
+    let mut moved: Vec<u64> = Vec::new();
+    for surface in surfaces {
+        if surface.width == 0 || surface.height == 0 {
+            continue;
+        }
+        let rect = Rect {
+            x: surface.x,
+            y: surface.y,
+            width: surface.width,
+            height: surface.height,
+        };
+        let mask = hub
+            .head_areas
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, area)| area.intersect(rect).is_some())
+            .fold(0u64, |mask, (index, _)| mask | 1 << index);
+        if mask == 0 {
+            continue;
+        }
+        let id = (surface.client_id, surface.surface_id);
+        if hub.surface_heads.insert(id, mask) != Some(mask) && !moved.contains(&id.0) {
+            moved.push(id.0);
+        }
+    }
+    hub.surface_heads
+        .retain(|id, _| surfaces.iter().any(|s| (s.client_id, s.surface_id) == *id));
+    for client in moved {
+        queue_input(hub, client, RoutedInput::Outputs);
+    }
 }
 
 /// Stacking rank shared by rendering (`InnerServer::surfaces`) and hit
