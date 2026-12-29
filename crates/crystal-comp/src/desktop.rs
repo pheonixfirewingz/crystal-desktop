@@ -364,8 +364,10 @@ pub struct OutputColor {
     /// Calibration curves from the display's ICC profile.
     pub calibration: Option<Arc<crystal_renderer::color::Vcgt>>,
     /// Send an HDR signal (when the display and renderer can), with SDR
-    /// white at this luminance in cd/m².
+    /// white at this luminance in cd/m², to the displays `hdr_displays`
+    /// names.
     pub hdr_sdr_white: Option<u32>,
+    pub hdr_displays: HdrDisplays,
     /// The screen-wide colour filter, for a display that can apply it
     /// itself ([`Backend::filters_color`]).
     pub filter: ColorFilter,
@@ -377,7 +379,26 @@ impl Default for OutputColor {
             gains: [1.0; 3],
             calibration: None,
             hdr_sdr_white: None,
+            hdr_displays: HdrDisplays::default(),
             filter: ColorFilter::Off,
+        }
+    }
+}
+
+/// The displays to send HDR to: the main one, and others by connector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HdrDisplays {
+    pub main: bool,
+    pub others: Vec<String>,
+}
+
+impl HdrDisplays {
+    /// Whether display `connector`, the main one when `main`, wants HDR.
+    pub fn wants(&self, main: bool, connector: &str) -> bool {
+        if main {
+            self.main
+        } else {
+            self.others.iter().any(|name| name == connector)
         }
     }
 }

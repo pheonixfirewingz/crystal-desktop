@@ -709,7 +709,7 @@ impl Refract {
         self.storage_bar_motion.value(self.anim_now)
     }
 
-    fn animate_switch(&mut self, key: &str, to_on: bool) {
+    pub(crate) fn animate_switch(&mut self, key: &str, to_on: bool) {
         let policy = self.motion_policy();
         let now = Instant::now();
         self.anim_now = now;
@@ -1698,6 +1698,10 @@ impl App for Refract {
         _: &mut UpdateCx,
     ) -> Redraw {
         self.displays.set_outputs(outputs);
+        self.displays.hdr = outputs
+            .iter()
+            .map(|output| crate::hardware::connector_supports_hdr(&output.name))
+            .collect();
         if self.page() == Page::Display {
             Redraw::View
         } else {

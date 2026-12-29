@@ -1162,6 +1162,22 @@ fn connected_connectors() -> Option<Vec<std::path::PathBuf>> {
     Some(connectors)
 }
 
+/// Whether the display on connector `name` (`HDMI-A-1`) says in its EDID
+/// that it accepts HDR10 (PQ).
+pub fn connector_supports_hdr(name: &str) -> bool {
+    if deterministic() {
+        return false;
+    }
+    let suffix = format!("-{name}");
+    connected_connectors()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(&suffix))
+        .and_then(|path| std::fs::read(path.join("edid")).ok())
+        .and_then(|bytes| crystal_renderer::color::parse_edid(&bytes))
+        .is_some_and(|edid| edid.supports_pq())
+}
+
 /// The built-in panel's native mode, from the kernel's connector list.
 fn native_mode() -> Option<String> {
     let connectors = connected_connectors()?;

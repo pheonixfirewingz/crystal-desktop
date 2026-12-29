@@ -305,6 +305,9 @@ pub struct DrmBackend {
     current: usize,
     /// Displays were connected or disconnected since the session asked.
     heads_changed: bool,
+    /// The colour the session asked for last, for displays that connect
+    /// later.
+    color: OutputColor,
     /// Kernel uevents of the DRM subsystem: connector hotplug.
     hotplug: Option<crystal_sys::uevent::UeventSocket>,
     /// The Vulkan device every head's renderer shares, while in use.
@@ -526,6 +529,7 @@ impl DrmBackend {
             parked,
             current: 0,
             heads_changed: false,
+            color: OutputColor::default(),
             hotplug,
             gpu_device,
             pointer_locked: false,
@@ -727,6 +731,9 @@ impl DrmBackend {
         self.parked = std::iter::once(None).chain(heads.map(Some)).collect();
         self.current = 0;
         self.heads_changed = true;
+        // New displays (and a new main one) take the session's colour.
+        let color = self.color.clone();
+        self.set_color(&color);
     }
 
     /// Moves the current head out for a rescan, leaving an inert stand-in
@@ -995,7 +1002,9 @@ impl DrmBackend {
 
     /// The current head's share of [`Backend::set_color`].
     fn set_head_color(&mut self, color: &OutputColor) {
-        if self.head.color.wanted == *color {
+        // A display that became (or stopped being) the main one may need
+        // HDR switched though the colour is the same.
+        if self.head.color.wanted == *color && !self.hdr_switch_wanted() {
             return;
         }
         let encoding_changed = self.head.color.wanted.hdr_sdr_white != color.hdr_sdr_white
@@ -1020,7 +1029,11 @@ impl DrmBackend {
 
     /// HDR is wanted, possible, and not yet on (or the reverse).
     fn hdr_switch_wanted(&self) -> bool {
-        let wanted = self.head.color.wanted.hdr_sdr_white.is_some()
+        let color = &self.head.color.wanted;
+        let wanted = color.hdr_sdr_white.is_some()
+            && color
+                .hdr_displays
+                .wants(self.current == 0, &self.head.output.name)
             && self.head.color.hdr_capable
             && self.head.gpu.is_some();
         wanted != self.head.color.hdr_active
@@ -2287,6 +2300,7 @@ impl Backend for DrmBackend {
     }
 
     fn set_color(&mut self, color: &OutputColor) {
+        self.color = color.clone();
         self.each_head(|backend| backend.set_head_color(color));
     }
 

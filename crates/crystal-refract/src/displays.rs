@@ -12,6 +12,7 @@ use crate::pages::{Item, section, shown};
 use crystal_ui::geom::Point;
 use crystal_ui::layout::{Justify, Row};
 use crystal_ui::outputs::OutputInfo;
+use crystal_ui::widgets::settings::row;
 use crystal_ui::widgets::{ArrangedDisplay, Arrangement, ArrangementView, DisplayRect, snap};
 
 /// What the arrangement page does.
@@ -22,6 +23,8 @@ pub enum DisplayMsg {
     Up(Point),
     /// A scale choice for the selected screen.
     Scale(String),
+    /// Turns HDR on or off for the selected screen.
+    Hdr(bool),
 }
 
 /// A screen being dragged.
@@ -44,6 +47,8 @@ pub struct Displays {
     /// Every screen the compositor described, the main one first.
     pub outputs: Vec<OutputInfo>,
     pub selected: usize,
+    /// Which screens' EDID accepts HDR10 (PQ), by index.
+    pub hdr: Vec<bool>,
     drag: Option<Drag>,
 }
 
@@ -62,6 +67,19 @@ fn scale_key(outputs: &[OutputInfo], index: usize) -> String {
         0 => "display_scale".into(),
         _ => format!("display_scale:{}", outputs[index].name),
     }
+}
+
+/// The preference sending HDR to screen `index`.
+fn hdr_key(outputs: &[OutputInfo], index: usize) -> String {
+    match index {
+        0 => "hdr".into(),
+        _ => format!("hdr:{}", outputs[index].name),
+    }
+}
+
+/// Whether any screen is set to get HDR.
+pub(crate) fn any_hdr(config: &crystal_config::Config) -> bool {
+    crystal_config::DisplayColor::from_config(config).any_hdr()
 }
 
 /// A screen's name for people: its model, else its connector.
@@ -189,6 +207,12 @@ impl Refract {
                 self.save_all(vec![(key, choice)]);
                 true
             }
+            DisplayMsg::Hdr(on) => {
+                let key = hdr_key(&self.displays.outputs, self.displays.selected);
+                self.animate_switch(&key, on);
+                self.save_all(vec![(key, if on { "on" } else { "off" }.into())]);
+                true
+            }
         };
         if changed {
             crystal_ui::Redraw::View
@@ -254,6 +278,16 @@ impl Refract {
         } else {
             format!("{} × {}", output.mode.0, output.mode.1)
         };
+        let hdr_key = hdr_key(&displays.outputs, displays.selected);
+        let hdr_on = config.preference(&hdr_key, "off") == "on";
+        let hdr = if displays.hdr.get(displays.selected) == Some(&true) || hdr_on {
+            row(
+                "HDR",
+                self.switch(&hdr_key, hdr_on, Msg::Displays(DisplayMsg::Hdr(!hdr_on))),
+            )
+        } else {
+            shown("HDR", "This screen does not support HDR")
+        };
         Some(section(
             vec![
                 Row::new(vec![arrangement])
@@ -274,8 +308,9 @@ impl Refract {
                     "Active scale",
                     format!("{}%", (output.scale_120() * 100 + 60) / 120),
                 ),
+                hdr,
             ],
-            "Drag the screens to match where they stand on your desk; the pointer moves between them where their edges touch. Select a screen to change its scale.",
+            "Drag the screens to match where they stand on your desk; the pointer moves between them where their edges touch. Select a screen to change its scale or HDR. HDR needs the Automatic renderer and switches immediately.",
         ))
     }
 }

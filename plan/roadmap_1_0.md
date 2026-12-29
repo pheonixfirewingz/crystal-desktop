@@ -71,6 +71,10 @@ Cannot be implemented or verified without the target hardware:
   - Tablet pads (`zwp_tablet_pad_v2`: express keys, rings, strips, dials) and
     per-output tablet mapping.
   - `wp_drm_lease_device_v1` for VR headsets.
+  - Live test HDR on the PDM280UHD over HDMI (EDID: PQ, BT.2020, 486 cd/m²;
+    i915 connector has `HDR_OUTPUT_METADATA`, `Colorspace`, `max bpc`), and
+    describe each display (not just the main one) to `wp_color_management_v1`
+    clients on it.
   - Real HDR display, touchscreens, and multi-vendor GPU verification (Intel,
     AMD, NVIDIA proprietary & NVK, Vulkan + software fallback).
 

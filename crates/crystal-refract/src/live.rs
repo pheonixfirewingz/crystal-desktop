@@ -881,9 +881,13 @@ impl Refract {
             .as_ref()
             .is_some_and(crystal_renderer::color::EdidInfo::supports_pq);
         let hdr_on = c.preference("hdr", "off") == "on";
-        if hdr_display || hdr_on {
-            rows.push(self.toggle_row("HDR", "hdr", hdr_on));
-            if hdr_on {
+        // With several screens, HDR is chosen per screen in Arrangement.
+        let several = self.displays.outputs.len() > 1;
+        if several || hdr_display || hdr_on {
+            if !several {
+                rows.push(self.toggle_row("HDR", "hdr", hdr_on));
+            }
+            if crate::displays::any_hdr(c) {
                 let current =
                     c.preference("hdr_sdr_white", crystal_config::HDR_SDR_WHITE_CHOICES[2]);
                 rows.push(

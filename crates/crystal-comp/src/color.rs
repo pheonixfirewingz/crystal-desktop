@@ -57,7 +57,11 @@ impl ColorController {
         OutputColor {
             gains,
             calibration,
-            hdr_sdr_white: display.hdr.then_some(display.sdr_white_nits),
+            hdr_sdr_white: display.any_hdr().then_some(display.sdr_white_nits),
+            hdr_displays: crate::desktop::HdrDisplays {
+                main: display.hdr,
+                others: display.hdr_displays,
+            },
             filter: match config.preference("color_filter", "Off") {
                 "Greyscale" => ColorFilter::Greyscale,
                 "Inverted" => ColorFilter::Inverted,
@@ -200,6 +204,12 @@ mod tests {
             color.gains
         );
         assert_eq!(color.hdr_sdr_white, Some(250));
+        assert!(color.hdr_displays.wants(true, "eDP-1"));
+        assert!(!color.hdr_displays.wants(false, "HDMI-A-1"));
+        let other = controller.update(&config(&[("hdr:HDMI-A-1", "on")]), false);
+        assert_eq!(other.hdr_sdr_white, Some(203));
+        assert!(!other.hdr_displays.wants(true, "eDP-1"));
+        assert!(other.hdr_displays.wants(false, "HDMI-A-1"));
         assert_eq!(controller.deadline(), None);
         assert!(!controller.due());
 

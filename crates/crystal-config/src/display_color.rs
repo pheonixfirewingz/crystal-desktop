@@ -177,8 +177,11 @@ impl NightLight {
 /// HDR and colour-profile preferences for the display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayColor {
-    /// Send an HDR (BT.2100 PQ) signal when the display accepts one.
+    /// Send an HDR (BT.2100 PQ) signal to the main display when it
+    /// accepts one (`hdr`).
     pub hdr: bool,
+    /// The other displays to send HDR to, by connector (`hdr:<connector>`).
+    pub hdr_displays: Vec<String>,
     /// Luminance of SDR white in HDR mode, cd/m².
     pub sdr_white_nits: u32,
     /// The display's ICC profile.
@@ -186,10 +189,23 @@ pub struct DisplayColor {
 }
 
 impl DisplayColor {
+    /// Whether any display should get an HDR signal.
+    pub fn any_hdr(&self) -> bool {
+        self.hdr || !self.hdr_displays.is_empty()
+    }
+
     pub fn from_config(config: &Config) -> Self {
         let profile = config.preference("color_profile", "").trim();
         Self {
             hdr: config.preference("hdr", "off") == "on",
+            hdr_displays: config
+                .preferences
+                .iter()
+                .filter(|(_, value)| value.as_str() == "on")
+                .filter_map(|(key, _)| key.strip_prefix("hdr:"))
+                .take(16)
+                .map(str::to_owned)
+                .collect(),
             sdr_white_nits: config
                 .preference("hdr_sdr_white", HDR_SDR_WHITE_CHOICES[2])
                 .parse::<u32>()
@@ -591,6 +607,7 @@ mod tests {
             color,
             DisplayColor {
                 hdr: false,
+                hdr_displays: Vec::new(),
                 sdr_white_nits: 203,
                 icc_profile: None
             }
@@ -603,5 +620,10 @@ mod tests {
         assert!(color.hdr);
         assert_eq!(color.sdr_white_nits, 480);
         assert_eq!(color.icc_profile, None);
+        assert!(color.hdr_displays.is_empty());
+        let color =
+            DisplayColor::from_config(&config(&[("hdr:HDMI-A-1", "on"), ("hdr:DP-1", "off")]));
+        assert!(!color.hdr && color.any_hdr());
+        assert_eq!(color.hdr_displays, ["HDMI-A-1"]);
     }
 }
