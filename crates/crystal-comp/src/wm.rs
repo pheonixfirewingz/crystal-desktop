@@ -179,18 +179,19 @@ pub struct SnapLayoutPopup {
 
 /// Computes the anchored rect for the snap layout popover below `button_rect`,
 /// clamped inside `output`.
-pub fn snap_popup_rect(button_rect: Rect, output: (u32, u32)) -> Rect {
-    let w = SNAP_POPUP_WIDTH.min(output.0.saturating_sub(16));
-    let h = SNAP_POPUP_HEIGHT.min(output.1.saturating_sub(16));
+pub fn snap_popup_rect(button_rect: Rect, display: Rect) -> Rect {
+    let w = SNAP_POPUP_WIDTH.min(display.width.saturating_sub(16));
+    let h = SNAP_POPUP_HEIGHT.min(display.height.saturating_sub(16));
+    let (min_x, min_y) = (display.x + 8, display.y + 8);
     let ideal_x = button_rect.x + button_rect.width as i32 - w as i32 + 24;
-    let max_x = (output.0 as i32 - w as i32 - 8).max(8);
-    let x = ideal_x.clamp(8, max_x);
+    let max_x = (display.x + display.width as i32 - w as i32 - 8).max(min_x);
+    let x = ideal_x.clamp(min_x, max_x);
     let below_y = button_rect.y + button_rect.height as i32 + 6;
-    let max_y = (output.1 as i32 - h as i32 - 8).max(8);
+    let max_y = (display.y + display.height as i32 - h as i32 - 8).max(min_y);
     let y = if below_y <= max_y {
         below_y
     } else {
-        (button_rect.y - h as i32 - 6).max(8)
+        (button_rect.y - h as i32 - 6).max(min_y)
     };
     Rect {
         x,
@@ -518,6 +519,22 @@ impl PhoneDrag {
     pub fn scales(self) -> bool {
         self.dy > 0.0 && self.dy > self.dx.abs()
     }
+}
+
+/// `frame` moved from area `from` to area `to`: at the same place relative
+/// to the area, kept inside it.
+pub fn move_frame(frame: Rect, from: Rect, to: Rect) -> Rect {
+    if from == to {
+        return frame;
+    }
+    clamp_floating_frame(
+        to,
+        Rect {
+            x: frame.x - from.x + to.x,
+            y: frame.y - from.y + to.y,
+            ..frame
+        },
+    )
 }
 
 /// Usable desktop area between reserved top and bottom edges.
@@ -897,6 +914,16 @@ pub struct WindowManager {
     /// Windows minimized by Show Desktop (`Super+D`) on the active workspace,
     /// restored if Show Desktop is toggled again before the user focuses another window.
     show_desktop_hidden: Vec<WindowId>,
+    /// Displays beyond the primary: where each shows the desktop
+    /// (logical). Empty with one display.
+    heads: Vec<Rect>,
+    /// The workspace each display shows, the primary first. The focused
+    /// display's entry is stale: it shows `active_workspace`.
+    shown: Vec<u8>,
+    /// The display with the focus (the pointer's): `0` is the primary.
+    focused_head: usize,
+    /// The display each workspace was last shown on.
+    home: [u8; WORKSPACE_COUNT],
 }
 
 impl Default for WindowManager {
@@ -924,7 +951,233 @@ impl WindowManager {
             phone: false,
             phone_drag: None,
             show_desktop_hidden: Vec::new(),
+            heads: Vec::new(),
+            shown: vec![0],
+            focused_head: 0,
+            home: [0; WORKSPACE_COUNT],
         }
+    }
+
+    /// Lays workspaces out on the displays: `areas` is every display's
+    /// logical area, the primary (at the origin, reserved for the shell)
+    /// first. A new display shows the lowest workspace no display shows,
+    /// an empty one when there is one; windows on a display that went move
+    /// to the primary's workspace.
+    pub fn set_heads(
+        &mut self,
+        areas: &[Rect],
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) {
+        let heads: Vec<Rect> = areas.iter().skip(1).copied().collect();
+        if heads == self.heads {
+            return;
+        }
+        let old_count = self.head_count();
+        let new_count = heads.len() + 1;
+        let mut shown = self.shown_workspaces();
+        // Windows on displays that went join the primary's workspace.
+        for head in new_count..old_count {
+            let gone = shown[head];
+            let from = self.head_area(head, output, reserved);
+            let primary = work_area(output, reserved);
+            for w in self.windows.iter_mut().filter(|w| w.workspace == gone) {
+                w.workspace = shown[0];
+                w.float_frame = move_frame(w.float_frame, from, primary);
+                w.remembered_float_frame = move_frame(w.remembered_float_frame, from, primary);
+            }
+        }
+        shown.truncate(new_count);
+        let old_heads = std::mem::replace(&mut self.heads, heads);
+        // Workspaces at home on a display that went, or moved, follow.
+        for ws in 0..WORKSPACE_COUNT as u8 {
+            let home = usize::from(self.home[usize::from(ws)]);
+            if home == 0 {
+                continue;
+            }
+            let from = old_heads.get(home - 1).copied();
+            let to = self.heads.get(home - 1).copied();
+            if from == to {
+                continue;
+            }
+            let target = to.unwrap_or_else(|| work_area(output, reserved));
+            if let Some(from) = from {
+                for w in self.windows.iter_mut().filter(|w| w.workspace == ws) {
+                    w.float_frame = move_frame(w.float_frame, from, target);
+                    w.remembered_float_frame = move_frame(w.remembered_float_frame, from, target);
+                }
+            }
+            if to.is_none() {
+                self.home[usize::from(ws)] = 0;
+            }
+        }
+        while shown.len() < new_count {
+            let occupied = |ws: u8| self.windows.iter().any(|w| w.workspace == ws);
+            let free = (0..WORKSPACE_COUNT as u8).filter(|ws| !shown.contains(ws));
+            let next = free
+                .clone()
+                .find(|&ws| !occupied(ws))
+                .or_else(|| free.clone().next())
+                .unwrap_or(MAX_WORKSPACE);
+            self.home[usize::from(next)] = shown.len() as u8;
+            shown.push(next);
+        }
+        if self.focused_head >= new_count {
+            self.focused_head = 0;
+        }
+        self.active_workspace = shown[self.focused_head];
+        self.shown = shown;
+        self.workspace_slide = None;
+        if !self.focused.is_some_and(|id| self.window_on_shown(id)) {
+            self.focused = self.top_window(self.active_workspace);
+        }
+        self.relayout_all(output, reserved, now);
+    }
+
+    /// How many displays there are.
+    pub fn head_count(&self) -> usize {
+        self.heads.len() + 1
+    }
+
+    /// The workspace each display shows, the primary first.
+    pub fn shown_workspaces(&self) -> Vec<u8> {
+        let mut shown = self.shown.clone();
+        shown.resize(self.head_count(), 0);
+        shown[self.focused_head] = self.active_workspace;
+        shown
+    }
+
+    /// The display showing `workspace`, if any.
+    fn head_showing(&self, workspace: u8) -> Option<usize> {
+        if workspace == self.active_workspace {
+            return Some(self.focused_head);
+        }
+        (0..self.head_count()).find(|&head| {
+            head != self.focused_head && self.shown.get(head).copied() == Some(workspace)
+        })
+    }
+
+    /// The display `workspace` belongs to: the one showing it, else the
+    /// one it was last shown on.
+    pub fn workspace_head(&self, workspace: u8) -> usize {
+        self.head_showing(workspace).unwrap_or_else(|| {
+            usize::from(self.home[usize::from(workspace.min(MAX_WORKSPACE))]).min(self.heads.len())
+        })
+    }
+
+    /// Display `head`'s usable area: the primary's minus the shell's
+    /// reservations, any other's whole.
+    pub fn head_area(&self, head: usize, output: (u32, u32), reserved: (u32, u32)) -> Rect {
+        match head.checked_sub(1).and_then(|index| self.heads.get(index)) {
+            Some(&area) => area,
+            None => work_area(output, reserved),
+        }
+    }
+
+    /// Display `head`'s whole area (fullscreen windows).
+    pub fn head_rect(&self, head: usize, output: (u32, u32)) -> Rect {
+        match head.checked_sub(1).and_then(|index| self.heads.get(index)) {
+            Some(&area) => area,
+            None => Rect {
+                x: 0,
+                y: 0,
+                width: output.0.max(1),
+                height: output.1.max(1),
+            },
+        }
+    }
+
+    /// The usable area of the display `workspace` belongs to.
+    pub fn workspace_area(&self, workspace: u8, output: (u32, u32), reserved: (u32, u32)) -> Rect {
+        self.head_area(self.workspace_head(workspace), output, reserved)
+    }
+
+    /// The display window `id` is on (the focused one for an unknown
+    /// window).
+    pub fn window_head(&self, id: WindowId) -> usize {
+        self.window(id)
+            .map_or(self.focused_head, |w| self.workspace_head(w.workspace))
+    }
+
+    /// The usable area of the display window `id` is on.
+    pub fn window_area(&self, id: WindowId, output: (u32, u32), reserved: (u32, u32)) -> Rect {
+        self.head_area(self.window_head(id), output, reserved)
+    }
+
+    /// The display showing logical point `(x, y)`, if any.
+    pub fn head_at(&self, x: f64, y: f64, output: (u32, u32)) -> Option<usize> {
+        (0..self.head_count()).find(|&head| {
+            let rect = self.head_rect(head, output);
+            x >= f64::from(rect.x)
+                && y >= f64::from(rect.y)
+                && x < f64::from(rect.x) + f64::from(rect.width)
+                && y < f64::from(rect.y) + f64::from(rect.height)
+        })
+    }
+
+    /// The focus follows the pointer onto display `head`: its workspace
+    /// becomes the active one. Returns whether that changed.
+    pub fn focus_head(&mut self, head: usize) -> bool {
+        if head == self.focused_head || head >= self.head_count() || self.phone {
+            return false;
+        }
+        self.shown.resize(self.head_count(), 0);
+        self.shown[self.focused_head] = self.active_workspace;
+        self.focused_head = head;
+        self.active_workspace = self.shown[head];
+        self.workspace_slide = None;
+        if !self
+            .focused
+            .and_then(|id| self.window(id))
+            .is_some_and(|w| w.workspace == self.active_workspace)
+        {
+            self.focused = self.top_window(self.active_workspace);
+        }
+        true
+    }
+
+    pub const fn focused_head(&self) -> usize {
+        self.focused_head
+    }
+
+    fn window_on_shown(&self, id: WindowId) -> bool {
+        self.window(id)
+            .is_some_and(|w| self.head_showing(w.workspace).is_some())
+    }
+
+    /// Window `id` was dropped with its centre at `(x, y)`: on another
+    /// display it joins the workspace that display shows. Returns whether
+    /// it moved.
+    pub fn window_dropped(
+        &mut self,
+        id: WindowId,
+        (x, y): (f64, f64),
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        if self.heads.is_empty() || self.phone {
+            return false;
+        }
+        let Some(head) = self.head_at(x, y, output) else {
+            return false;
+        };
+        let Some(w) = self.window(id) else {
+            return false;
+        };
+        let from = w.workspace;
+        if self.workspace_head(from) == head {
+            return false;
+        }
+        let target = self.shown_workspaces()[head];
+        if let Some(w) = self.window_mut(id) {
+            w.workspace = target;
+        }
+        self.relayout_workspace(from, output, reserved, now, false);
+        self.relayout_workspace(target, output, reserved, now, false);
+        self.focus_head(head);
+        true
     }
 
     pub const fn is_phone(&self) -> bool {
@@ -1026,7 +1279,7 @@ impl WindowManager {
         if self.phone {
             self.phone_front() == Some(id)
         } else {
-            workspace == self.active_workspace
+            self.head_showing(workspace).is_some()
         }
     }
 
@@ -1345,7 +1598,7 @@ impl WindowManager {
         if self.phone {
             return phone_area(output);
         }
-        let area = work_area(output, reserved);
+        let area = self.workspace_area(self.active_workspace, output, reserved);
         match self.layout_mode {
             LayoutMode::Tiling => {
                 let tiled_count = self
@@ -1402,7 +1655,7 @@ impl WindowManager {
         if self.contains(id) {
             return false;
         }
-        let area = work_area(output, reserved);
+        let area = self.workspace_area(self.active_workspace, output, reserved);
         let clamped_float = clamp_floating_frame(area, float_frame);
         self.next_z += 1;
         let z = self.next_z;
@@ -1602,7 +1855,7 @@ impl WindowManager {
         if self.layout_mode != LayoutMode::Tiling || self.phone {
             return false;
         }
-        let area = work_area(output, reserved);
+        let area = self.window_area(id, output, reserved);
         let from = self.display_frame_at(id, now);
         self.next_z += 1;
         let z = self.next_z;
@@ -1719,10 +1972,30 @@ impl WindowManager {
         if target == self.active_workspace || self.phone {
             return false;
         }
+        // Shown on another display: the focus goes there.
+        if let Some(head) = self.head_showing(target) {
+            self.focus_head(head);
+            self.focused = self.top_window(target);
+            return true;
+        }
         let from = self.active_workspace;
+        // Brought to this display from the one it was last on.
+        let here = self.focused_head;
+        let previous = self.workspace_head(target);
+        if previous != here {
+            let from_area = self.head_area(previous, output, reserved);
+            let to_area = self.head_area(here, output, reserved);
+            for w in self.windows.iter_mut().filter(|w| w.workspace == target) {
+                w.float_frame = move_frame(w.float_frame, from_area, to_area);
+                w.remembered_float_frame = move_frame(w.remembered_float_frame, from_area, to_area);
+            }
+        }
+        self.home[usize::from(target)] = here as u8;
         self.active_workspace = target;
         self.relayout_workspace(target, output, reserved, now, false);
-        let duration = if self.animations_enabled {
+        // Windows slide across the primary only; elsewhere they would
+        // slide over the neighbouring display.
+        let duration = if self.animations_enabled && self.heads.is_empty() {
             WORKSPACE_SLIDE_DURATION
         } else {
             Duration::ZERO
@@ -1777,6 +2050,15 @@ impl WindowManager {
         }
         let from = w.workspace;
         w.workspace = target;
+        let (from_head, to_head) = (self.workspace_head(from), self.workspace_head(target));
+        if from_head != to_head {
+            let from_area = self.head_area(from_head, output, reserved);
+            let to_area = self.head_area(to_head, output, reserved);
+            if let Some(w) = self.window_mut(id) {
+                w.float_frame = move_frame(w.float_frame, from_area, to_area);
+                w.remembered_float_frame = move_frame(w.remembered_float_frame, from_area, to_area);
+            }
+        }
         self.relayout_workspace(from, output, reserved, now, from == self.active_workspace);
         self.relayout_workspace(
             target,
@@ -1879,7 +2161,7 @@ impl WindowManager {
         reserved: (u32, u32),
         now: Instant,
     ) -> bool {
-        let area = work_area(output, reserved);
+        let area = self.window_area(id, output, reserved);
         let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
         };
@@ -1966,7 +2248,7 @@ impl WindowManager {
         reserved: (u32, u32),
         now: Instant,
     ) -> bool {
-        let area = work_area(output, reserved);
+        let area = self.window_area(id, output, reserved);
         let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
         };
@@ -2065,7 +2347,7 @@ impl WindowManager {
         reserved: (u32, u32),
         now: Instant,
     ) -> bool {
-        let area = work_area(output, reserved);
+        let area = self.window_area(id, output, reserved);
         let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
         };
@@ -2109,13 +2391,9 @@ impl WindowManager {
         now: Instant,
         animate: bool,
     ) {
-        let area = work_area(output, reserved);
-        let full_output = Rect {
-            x: 0,
-            y: 0,
-            width: output.0.max(1),
-            height: output.1.max(1),
-        };
+        let head = self.workspace_head(workspace);
+        let area = self.head_area(head, output, reserved);
+        let full_output = self.head_rect(head, output);
         if self.phone {
             let phone = phone_area(output);
             for w in &mut self.windows {
@@ -2283,7 +2561,7 @@ impl WindowManager {
     /// Whether a window on `workspace` should be drawn at `now` (either on the
     /// active workspace or on the leaving workspace during a 240 ms slide).
     pub fn is_workspace_visible_at(&self, workspace: u8, now: Instant) -> bool {
-        if workspace == self.active_workspace {
+        if self.head_showing(workspace).is_some() {
             return true;
         }
         self.workspace_slide
@@ -2446,6 +2724,72 @@ mod tests {
 
     const FHD: (u32, u32) = (1920, 1080);
     const RESERVE: (u32, u32) = (0, Theme::TASKBAR_RESERVE);
+
+    #[test]
+    fn every_display_shows_its_own_workspace() {
+        let now = Instant::now();
+        let mut wm = WindowManager::new();
+        let primary = Rect {
+            x: 0,
+            y: 0,
+            width: FHD.0,
+            height: FHD.1,
+        };
+        let side = Rect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let on = |wm: &WindowManager, id: WindowId, area: Rect| {
+            let frame = wm.window(id).unwrap().target_frame;
+            frame.x >= area.x
+                && frame.y >= area.y
+                && frame.x + frame.width as i32 <= area.x + area.width as i32
+                && frame.y + frame.height as i32 <= area.y + area.height as i32
+        };
+        let frame = Rect {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        wm.set_heads(&[primary, side], FHD, RESERVE, now);
+        assert_eq!(wm.shown_workspaces(), vec![0, 1]);
+        wm.insert_window((1, 1), frame, FHD, RESERVE, now);
+        assert!(on(&wm, (1, 1), primary));
+        // The focus follows the pointer; new windows open where it is.
+        assert_eq!(wm.head_at(2000.0, 10.0, FHD), Some(1));
+        assert!(wm.focus_head(1));
+        assert_eq!(wm.active_workspace(), 1);
+        assert_eq!(wm.focused(), None);
+        wm.insert_window((2, 1), frame, FHD, RESERVE, now);
+        assert!(on(&wm, (2, 1), side));
+        assert!(wm.shows_window((1, 1), 0) && wm.shows_window((2, 1), 1));
+        // Super+1 focuses the display that shows workspace 1.
+        assert!(wm.set_workspace(0, FHD, RESERVE, now));
+        assert_eq!(wm.focused_head(), 0);
+        assert_eq!(wm.focused(), Some((1, 1)));
+        // Another workspace comes to the focused display.
+        assert!(wm.set_workspace(2, FHD, RESERVE, now));
+        assert_eq!(wm.shown_workspaces(), vec![2, 1]);
+        assert!(!wm.shows_window((1, 1), 0));
+        assert!(wm.set_workspace(0, FHD, RESERVE, now));
+        // Super+Shift+2 sends a window to the display showing workspace 2.
+        assert!(wm.move_to_workspace((1, 1), 1, FHD, RESERVE, now));
+        assert!(on(&wm, (1, 1), side));
+        // Dropped on the primary, a window joins the workspace shown there.
+        assert!(wm.window_dropped((2, 1), (300.0, 300.0), FHD, RESERVE, now));
+        assert_eq!(wm.window((2, 1)).unwrap().workspace, 0);
+        assert!(on(&wm, (2, 1), work_area(FHD, RESERVE)));
+        assert_eq!(wm.focused_head(), 0);
+        // Unplugged, its windows come to the primary.
+        wm.set_heads(&[primary], FHD, RESERVE, now);
+        assert_eq!(wm.head_count(), 1);
+        assert_eq!(wm.window((1, 1)).unwrap().workspace, 0);
+        assert!(on(&wm, (1, 1), work_area(FHD, RESERVE)));
+        assert!(!wm.focus_head(1));
+    }
 
     #[test]
     fn dialogs_float_stack_above_their_parent_and_modal_ones_take_focus() {
@@ -3052,7 +3396,15 @@ mod tests {
             width: 40,
             height: 30,
         };
-        let popup_rect = snap_popup_rect(btn, FHD);
+        let popup_rect = snap_popup_rect(
+            btn,
+            Rect {
+                x: 0,
+                y: 0,
+                width: FHD.0,
+                height: FHD.1,
+            },
+        );
         let zones = snap_popup_zones(popup_rect);
         assert_eq!(zones.len(), 11);
         for (zr, target) in &zones {

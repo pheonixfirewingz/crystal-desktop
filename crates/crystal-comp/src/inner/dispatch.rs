@@ -2309,7 +2309,7 @@ pub(super) fn move_dragged_toplevel(
     }
     (window.x, window.y) = position;
     let wanted = frame_of(content_rect(window), false, false, window.client_decorated);
-    let frame = wm::reachable_frame(wm::work_area(output, reserved), wanted);
+    let frame = wm::reachable_frame(hub.wm.window_area(id, output, reserved), wanted);
     window.x += frame.x - wanted.x;
     window.y += frame.y - wanted.y;
     if let Some(w) = hub.wm.window_mut(id) {

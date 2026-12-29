@@ -9,7 +9,7 @@ use super::{
     xdg_role_surface,
 };
 use crate::sync::Locked;
-use crate::wm::{self, ResizeEdges};
+use crate::wm::ResizeEdges;
 use crystal_renderer::Rect;
 use crystal_wayland::{Arguments, Connection, Message, Reader};
 use std::collections::HashMap;
@@ -551,7 +551,7 @@ pub(super) fn dispatch(
                     let mut surfaces = context.shared.locked();
                     let mut hub = context.input.locked();
                     let reserved = (hub.reserved_top, hub.reserved_bottom);
-                    let area = wm::work_area(output, reserved);
+                    let area = hub.wm.window_area(id, output, reserved);
                     if hub.wm.set_size_limits(id, limits.0, limits.1, area)
                         && let Some(ws) = hub.wm.window(id).map(|w| w.workspace)
                     {

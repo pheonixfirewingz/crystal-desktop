@@ -1955,7 +1955,8 @@ impl InnerServer {
             hub.snap_hover = None;
             if hub.wm.is_window_floating(win_id) && !hub.wm.is_phone() {
                 let output = unpack_size(self.output_size.load(Ordering::Acquire));
-                let popup_rect = wm::snap_popup_rect(button_rect, output);
+                let display = hub.wm.head_rect(hub.wm.window_head(win_id), output);
+                let popup_rect = wm::snap_popup_rect(button_rect, display);
                 hub.snap_popup = Some(wm::SnapLayoutPopup {
                     window: win_id,
                     button_rect,
@@ -2332,7 +2333,18 @@ impl InnerServer {
             shared.generation += 1;
             let areas: Vec<Rect> = shared.heads.iter().map(|head| head.logical).collect();
             drop(shared);
-            self.input.locked().head_areas = areas;
+            let output = unpack_size(self.output_size.load(Ordering::Acquire));
+            let mut surfaces = self.surfaces.locked();
+            let mut hub = self.input.locked();
+            let reserved = (hub.reserved_top, hub.reserved_bottom);
+            hub.wm.set_heads(&areas, output, reserved, Instant::now());
+            hub.head_areas = areas;
+            hub.active_workspace = hub.wm.active_workspace();
+            let focus = hub.wm.focused();
+            set_keyboard_focus(&mut hub, focus);
+            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+            drop(hub);
+            drop(surfaces);
             self.bell.ring_clients();
         }
     }
@@ -2854,6 +2866,18 @@ impl InnerServer {
                 }
                 hub.pointer_x = x;
                 hub.pointer_y = y;
+                // The focus follows the pointer from display to display.
+                if hub.dragging.is_none()
+                    && hub.resizing.is_none()
+                    && hub.swap_dragging.is_none()
+                    && let Some(head) = hub.wm.head_at(x, y, output)
+                    && hub.wm.focus_head(head)
+                {
+                    hub.active_workspace = hub.wm.active_workspace();
+                    let next_focus = hub.wm.focused();
+                    set_keyboard_focus(&mut hub, next_focus);
+                    sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                }
                 if let Some((start_x, start_y)) = hub.home_swipe {
                     // The front app follows the finger.
                     hub.wm.set_phone_drag(Some(PhoneDrag {
@@ -2986,7 +3010,14 @@ impl InnerServer {
                     }
                     let new_x = (x - drag.offset_x) as i32;
                     let new_y = (y - drag.offset_y) as i32;
-                    let area = wm::work_area(output, reserved);
+                    // The display under the pointer bounds the window.
+                    let area = hub.wm.head_at(x, y, output).map_or_else(
+                        || {
+                            hub.wm
+                                .window_area((drag.client, drag.surface), output, reserved)
+                        },
+                        |head| hub.wm.head_area(head, output, reserved),
+                    );
                     let window = surfaces.iter_mut().find(|window| {
                         window.client_id == drag.client && window.surface_id == drag.surface
                     });
@@ -3045,11 +3076,13 @@ impl InnerServer {
                 if !hub.wm.is_phone() && hub.active_panel.is_none() {
                     let w = f64::from(output.0);
                     let h = f64::from(output.1);
+                    // A corner another display adjoins is a way through.
+                    let open_right = hub.wm.head_at(w, y, output).is_none();
                     let in_corner = [
                         x <= 4.0 && y <= 4.0,
-                        x >= w - 5.0 && y <= 4.0,
+                        open_right && x >= w - 5.0 && y <= 4.0,
                         x <= 4.0 && y >= h - 5.0,
-                        x >= w - 5.0 && y >= h - 5.0,
+                        open_right && x >= w - 5.0 && y >= h - 5.0,
                     ];
                     let far_from_corner = [
                         x > 24.0 || y > 24.0,
@@ -3118,7 +3151,7 @@ impl InnerServer {
                         let zone = wm::snap_popup_zone_at(popup.rect, ix, iy);
                         popup.hovered_zone = zone;
                         hub.snap_popup = Some(popup);
-                        let area = wm::work_area(output, reserved);
+                        let area = hub.wm.window_area(popup.window, output, reserved);
                         hub.wm
                             .set_snap_preview(zone.map(|t| wm::snap_rect(area, t)));
                         update_pointer_focus(&mut hub, None);
@@ -3596,6 +3629,21 @@ impl InnerServer {
                     }
                     if let Some(drag) = hub.dragging.take() {
                         hub.wm.set_snap_preview(None);
+                        // Dropped on another display: the window joins the
+                        // workspace shown there.
+                        let pointer = (hub.pointer_x, hub.pointer_y);
+                        if drag.moved
+                            && hub.wm.window_dropped(
+                                (drag.client, drag.surface),
+                                pointer,
+                                output,
+                                reserved,
+                                now,
+                            )
+                        {
+                            hub.active_workspace = hub.wm.active_workspace();
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
                         if let Some(target) = drag.snap_target {
                             let id = (drag.client, drag.surface);
                             if hub.wm.snap_window(id, target, output, reserved, now) {
@@ -4195,7 +4243,20 @@ impl InnerServer {
                                 set_keyboard_focus(&mut hub, next_focus);
                                 sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
                             }
-                        } else if hub.wm.set_workspace(target_ws, output, reserved, now) {
+                        } else {
+                            let head = hub.wm.focused_head();
+                            if !hub.wm.set_workspace(target_ws, output, reserved, now) {
+                                return;
+                            }
+                            // The focus went to another display: so does the
+                            // pointer, or the focus would follow it back.
+                            if hub.wm.focused_head() != head {
+                                let rect = hub.wm.head_rect(hub.wm.focused_head(), output);
+                                hub.pointer_warp = Some((
+                                    f64::from(rect.x) + f64::from(rect.width) / 2.0,
+                                    f64::from(rect.y) + f64::from(rect.height) / 2.0,
+                                ));
+                            }
                             hub.active_workspace = hub.wm.active_workspace();
                             hub.pointer_focus = None;
                             let next_focus = hub.wm.focused();

@@ -179,15 +179,18 @@ pub(super) fn send_toplevel_configure(
     );
     let (suspended, area) = {
         let input = context.input.locked();
+        let id = (context.client_id, surface);
         let suspended = input.session_locked
             || input
                 .wm
-                .window((context.client_id, surface))
-                .is_some_and(|w| w.minimized || w.workspace != input.active_workspace);
+                .window(id)
+                .is_some_and(|w| w.minimized || !input.wm.shows_window(id, w.workspace));
         let output = unpack_size(context.output_size.load(Ordering::Acquire));
         (
             suspended,
-            wm::work_area(output, (input.reserved_top, input.reserved_bottom)),
+            input
+                .wm
+                .window_area(id, output, (input.reserved_top, input.reserved_bottom)),
         )
     };
     if suspended {
@@ -255,7 +258,7 @@ pub(super) fn configure_window(
     let transient = transient_of(objects, context.client_id, toplevel)
         .0
         .is_some();
-    let (is_phone, area, tile) = {
+    let (is_phone, area, full, tile) = {
         let input = context.input.locked();
         let output = (width as u32, height as u32);
         let reserved = (input.reserved_top, input.reserved_bottom);
@@ -276,7 +279,15 @@ pub(super) fn configure_window(
             }
             _ => None,
         };
-        (input.wm.is_phone(), wm::work_area(output, reserved), tile)
+        // The display the window is on; a new window opens on the
+        // focused one.
+        let head = input.wm.window_head(key);
+        (
+            input.wm.is_phone(),
+            input.wm.head_area(head, output, reserved),
+            input.wm.head_rect(head, output),
+            tile,
+        )
     };
     let effective_maximized = maximized && !is_phone && tile.is_none();
     // Client-decorated windows draw their own title bar.
@@ -297,7 +308,9 @@ pub(super) fn configure_window(
     if tile.is_some() {
         states.extend(STATES_TILED);
     }
-    let (configured_width, configured_height) = if fullscreen {
+    let (configured_width, configured_height) = if fullscreen && !is_phone {
+        (full.width as i32, full.height as i32)
+    } else if fullscreen {
         (width, height)
     } else if let Some(tile) = tile {
         tile
@@ -1900,7 +1913,10 @@ fn place_surface(
         }
         SurfaceKind::Application => {
             let input = context.input.locked();
-            let area = wm::work_area(output, (input.reserved_top, input.reserved_bottom));
+            let reserved = (input.reserved_top, input.reserved_bottom);
+            let area = input
+                .wm
+                .head_area(input.wm.focused_head(), output, reserved);
             centered_position(area, (width, height), index)
         }
         SurfaceKind::Subsurface => subsurface_position.unwrap_or((0, 0)),
@@ -2020,7 +2036,7 @@ fn map_new_window(
     let parent = transient
         .0
         .filter(|&parent| input.wm.contains(parent) && !input.wm.is_phone());
-    let area = wm::work_area(output, reserved);
+    let area = input.wm.workspace_area(workspace, output, reserved);
     // A toplevel being dragged opens under the pointer; a
     // dialog opens centred over its parent.
     let dragged = {

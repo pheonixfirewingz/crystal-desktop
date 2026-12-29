@@ -558,7 +558,7 @@ pub(super) fn stacked_candidates<'a>(
                 && if wm.is_phone() {
                     wm.shows_window(id, surface.workspace)
                 } else {
-                    surface.workspace == workspace
+                    surface.workspace == workspace || wm.shows_window(id, surface.workspace)
                 }
         }
         // Input method popups are hidden while no text field is active.
