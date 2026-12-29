@@ -1121,21 +1121,28 @@ impl GpuPainter {
             }
             None => (SDR_WHITE_NITS, 1.0),
         };
+        let (tf, tf_param) = match color.transfer {
+            Transfer::Srgb => (0.0, 0.0),
+            Transfer::Pq => (1.0, 0.0),
+            Transfer::Linear => (2.0, 1.0),
+            // Windows scRGB: 1.0 is 80 cd/m²; composition 1.0 is SDR white.
+            Transfer::WindowsScrgb => (2.0, 80.0 / white),
+            Transfer::Gamma22 => (3.0, 0.0),
+            Transfer::Bt1886 => (4.0, 0.0),
+            Transfer::Hlg => (5.0, 0.0),
+            Transfer::Power(eexp) => (6.0, eexp as f32 / 10_000.0),
+        };
         push.extra2 = [
-            match color.transfer {
-                Transfer::Srgb => 0.0,
-                Transfer::Pq => 1.0,
-                Transfer::Linear => 2.0,
-                Transfer::Gamma22 => 3.0,
-                Transfer::Bt1886 => 4.0,
-            },
+            tf,
             match color.primaries {
                 ColorPrimaries::Srgb => 0.0,
                 ColorPrimaries::Bt2020 => 1.0,
                 ColorPrimaries::DisplayP3 => 2.0,
+                ColorPrimaries::DciP3 => 3.0,
+                ColorPrimaries::AdobeRgb => 4.0,
             },
             white,
-            0.0,
+            tf_param,
         ];
         push.params = [0.0, color.max_nits as f32, headroom, 0.0];
     }
@@ -2912,6 +2919,116 @@ mod tests {
         assert!(
             channel(3) >= channel(2),
             "highlights are not darker than white"
+        );
+    }
+
+    /// HLG, Windows scRGB, and pure power-curve surfaces convert accurately
+    /// into the composition space.
+    #[test]
+    fn hlg_scrgb_and_power_surfaces_convert_on_gpu() {
+        use crate::desktop::{ColorPrimaries, SurfaceColor, Transfer};
+        use crystal_renderer::color::linear_to_srgb;
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (3, 1);
+        let mut gpu = GpuPainter::new(device, w, h).unwrap();
+        gpu.add_offscreen_target().unwrap();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let grey = |code: u32| 0xff00_0000 | (code << 16) | (code << 8) | code;
+        let glass = GlassCache::default();
+
+        // HLG: 0.75 (~191/255) is BT.2408 reference white (203 cd/m² -> ~255).
+        let hlg_pixels = [0, 128, 191].map(grey);
+        let mut window = layer(
+            1,
+            LayerKind::Wallpaper,
+            full,
+            hlg_pixels.to_vec(),
+            false,
+            vec![],
+        );
+        window.color = Some(SurfaceColor {
+            transfer: Transfer::Hlg,
+            primaries: ColorPrimaries::Srgb,
+            max_nits: 1000,
+        });
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.window(&window, (w, h), 0, 0);
+        gpu.finish().unwrap();
+        let out = gpu.read_target(0).unwrap();
+        assert_eq!(out[0] & 0xff, 0, "HLG black stays black");
+        assert!(
+            (out[2] & 0xff) >= 230,
+            "HLG 0.75 reference white maps near white, got {}",
+            out[2] & 0xff
+        );
+
+        // Windows scRGB: 1.0 (80 cd/m²) maps to 80 / 203 linear (~0.394 -> sRGB ~169).
+        let scrgb_pixels = [0, 128, 255].map(grey);
+        let mut window = layer(
+            2,
+            LayerKind::Wallpaper,
+            full,
+            scrgb_pixels.to_vec(),
+            false,
+            vec![],
+        );
+        window.color = Some(SurfaceColor {
+            transfer: Transfer::WindowsScrgb,
+            primaries: ColorPrimaries::Srgb,
+            max_nits: 1000,
+        });
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.window(&window, (w, h), 0, 0);
+        gpu.finish().unwrap();
+        let out = gpu.read_target(0).unwrap();
+        let expected_80 = (linear_to_srgb(80.0 / 203.0) * 255.0).round() as i64;
+        let got_80 = i64::from(out[2] & 0xff);
+        assert!(
+            (got_80 - expected_80).abs() <= 6,
+            "Windows scRGB 1.0 (80 nits) became {got_80}, expected ~{expected_80}"
+        );
+
+        // Power curve gamma 2.2: 0.5^2.2 = 0.2176 -> sRGB ~128.
+        let power_pixels = [0, 128, 255].map(grey);
+        let mut window = layer(
+            3,
+            LayerKind::Wallpaper,
+            full,
+            power_pixels.to_vec(),
+            false,
+            vec![],
+        );
+        window.color = Some(SurfaceColor {
+            transfer: Transfer::Power(22_000),
+            primaries: ColorPrimaries::Srgb,
+            max_nits: 0,
+        });
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.window(&window, (w, h), 0, 0);
+        gpu.finish().unwrap();
+        let out = gpu.read_target(0).unwrap();
+        let expected_mid = (linear_to_srgb((128.0_f64 / 255.0).powf(2.2)) * 255.0).round() as i64;
+        let got_mid = i64::from(out[1] & 0xff);
+        assert!(
+            (got_mid - expected_mid).abs() <= 6,
+            "power 2.2 midtone became {got_mid}, expected ~{expected_mid}"
         );
     }
 

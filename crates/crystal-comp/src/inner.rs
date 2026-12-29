@@ -176,6 +176,7 @@ const GLOBAL_COLOR_REPRESENTATION: u32 = 54;
 const GLOBAL_POINTER_GESTURES: u32 = 55;
 const GLOBAL_TABLET_MANAGER: u32 = 56;
 const GLOBAL_CAPTURE_LAUNCHER: u32 = 57;
+const GLOBAL_FROG_COLOR_MANAGEMENT: u32 = 58;
 /// `wl_output` globals of displays beyond the primary are named this plus
 /// their [`HeadState::id`].
 const GLOBAL_EXTRA_OUTPUT: u32 = 1000;
@@ -4684,6 +4685,8 @@ enum Object {
         description: Option<color_management::Description>,
         version: u32,
     },
+    FrogColorManager,
+    FrogColorSurface(Box<color_management::FrogSurface>),
     SinglePixelBufferManager,
     SinglePixelBuffer {
         pixel: u32,
@@ -4899,6 +4902,8 @@ fn object_interface(object: &Object) -> &'static str {
         Object::ColorFeedback { .. } => "wp_color_management_surface_feedback_v1",
         Object::ColorParams(_) => "wp_image_description_creator_params_v1",
         Object::ImageDescription { .. } => "wp_image_description_v1",
+        Object::FrogColorManager => "frog_color_management_factory_v1",
+        Object::FrogColorSurface(_) => "frog_color_managed_surface",
         Object::SinglePixelBufferManager => "wp_single_pixel_buffer_manager_v1",
         Object::CursorShapeManager { .. } => "wp_cursor_shape_manager_v1",
         Object::CursorShapeDevice { .. } => "wp_cursor_shape_device_v1",

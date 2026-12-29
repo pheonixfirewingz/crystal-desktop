@@ -17,6 +17,14 @@ const mat3 P3_TO_BT709 = mat3(
     1.224940, -0.224940, 0.000000,
     -0.042057, 1.042057, 0.000000,
     -0.019638, -0.078636, 1.098274);
+const mat3 DCI_P3_TO_BT709 = mat3(
+    1.157516, -0.154962, -0.002554,
+    -0.041500, 1.045568, -0.004068,
+    -0.018050, -0.078578, 1.096628);
+const mat3 ADOBE_RGB_TO_BT709 = mat3(
+    1.398356, -0.398356, 0.000000,
+    0.000000, 1.000000, 0.000000,
+    0.000000, -0.042929, 1.042929);
 
 vec3 srgb_decode(vec3 c) {
     vec3 a = abs(c);
@@ -46,6 +54,21 @@ vec3 pq_decode(vec3 signal) {
 vec3 pq_encode(vec3 nits) {
     vec3 y = pow(clamp(nits / 10000.0, 0.0, 1.0), vec3(PQ_M1));
     return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), vec3(PQ_M2));
+}
+
+const float HLG_A = 0.17883277;
+const float HLG_B = 1.0 - 4.0 * HLG_A;
+const float HLG_C = 0.55991073;
+
+// BT.2100 HLG signal to cd/m² on a 1000 cd/m² reference display.
+vec3 hlg_decode(vec3 signal) {
+    vec3 s = clamp(signal, 0.0, 1.0);
+    vec3 lo = (s * s) / 3.0;
+    vec3 hi = (exp((s - HLG_C) / HLG_A) + HLG_B) / 12.0;
+    vec3 scene = mix(lo, hi, greaterThan(s, vec3(0.5)));
+    float ys = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+    float ootf = ys > 0.0 ? pow(ys, 0.2) : 0.0;
+    return scene * ootf * 1000.0;
 }
 
 // Compresses linear light (1.0 = SDR white) whose brightest channel may

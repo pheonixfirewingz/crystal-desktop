@@ -2887,7 +2887,7 @@ fn vk_format(format: Format) -> u32 {
         Format::Abgr8888 | Format::Xbgr8888 => vk::FORMAT_R8G8B8A8_UNORM,
         Format::Argb2101010 | Format::Xrgb2101010 => vk::FORMAT_A2R10G10B10_UNORM_PACK32,
         Format::Abgr2101010 | Format::Xbgr2101010 => vk::FORMAT_A2B10G10R10_UNORM_PACK32,
-        Format::Abgr16161616f => vk::FORMAT_R16G16B16A16_SFLOAT,
+        Format::Abgr16161616f | Format::Xbgr16161616f => vk::FORMAT_R16G16B16A16_SFLOAT,
     }
 }
 

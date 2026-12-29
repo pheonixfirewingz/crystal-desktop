@@ -1,16 +1,15 @@
-//! `wp_color_management_v1` (versions 1 to 3): clients learn the output's image
-//! description (sRGB, or BT.2100 PQ while HDR is on, with the display's own
-//! gamut and luminance as the target) and may describe their surfaces
-//! parametrically. The GPU renderer converts described surfaces into the
-//! composition space; the software renderer only takes sRGB-like content,
-//! so with it only sRGB and gamma 2.2 are offered.
+//! `wp_color_management_v1` (versions 1 to 3): clients learn each output's
+//! image description (sRGB, or BT.2100 PQ while HDR is on, with the display's
+//! own gamut and luminance as the target) and may describe their surfaces
+//! parametrically or via the Windows-scRGB / Windows-BT.2100 presets. The GPU
+//! renderer converts described surfaces into the composition space; the
+//! software renderer only takes sRGB-like content, so with it only sRGB and
+//! gamma 2.2 are offered.
 //!
-//! ICC creators and Windows scRGB are not offered (no `icc_v2_v4` or
-//! `windows_scrgb` feature); asking for them is a protocol error, as the
-//! protocol requires. Windows-BT.2100 (version 3) is BT.2020 with PQ, so
-//! the GPU renderer takes it. Version 2 replaces the ambiguous sRGB
-//! transfer function with gamma 2.2, which is what Crystal shows anyway,
-//! and sends 64-bit identities.
+//! ICC creators are not offered (no `icc_v2_v4` feature); asking for one is a
+//! protocol error, as the protocol requires. Version 2 replaces the ambiguous
+//! sRGB transfer function with gamma 2.2 / `compound_power_2_4` and sends
+//! 64-bit identities.
 
 use super::{
     Arguments, ClientContext, Connection, Message, Object, Reader, ensure_new_id, protocol_error,
@@ -20,7 +19,7 @@ use super::{
 // Codes below are the `<enum name="error">` entry each message names.
 use crate::desktop::{ColorPrimaries, SurfaceColor, Transfer};
 use crate::sync::Locked;
-use crystal_renderer::color::Primaries;
+use crystal_renderer::color::{Chromaticity, Primaries};
 use std::collections::HashMap;
 use std::io;
 
@@ -29,19 +28,83 @@ pub(super) const MANAGER_VERSION: u32 = 3;
 // wp_color_manager_v1 enums.
 const INTENT_PERCEPTUAL: u32 = 0;
 const FEATURE_PARAMETRIC: u32 = 1;
+const FEATURE_SET_PRIMARIES: u32 = 2;
+const FEATURE_SET_TF_POWER: u32 = 3;
 const FEATURE_SET_LUMINANCES: u32 = 4;
 const FEATURE_SET_MASTERING_DISPLAY_PRIMARIES: u32 = 5;
+const FEATURE_EXTENDED_TARGET_VOLUME: u32 = 6;
+const FEATURE_WINDOWS_SCRGB: u32 = 7;
 const FEATURE_WINDOWS_BT2100: u32 = 8;
 const PRIMARIES_SRGB: u32 = 1;
 const PRIMARIES_BT2020: u32 = 6;
+const PRIMARIES_DCI_P3: u32 = 8;
 const PRIMARIES_DISPLAY_P3: u32 = 9;
+const PRIMARIES_ADOBE_RGB: u32 = 10;
 const TF_BT1886: u32 = 1;
 const TF_GAMMA22: u32 = 2;
 const TF_EXT_LINEAR: u32 = 5;
 const TF_SRGB: u32 = 9;
+const TF_EXT_SRGB: u32 = 10;
 const TF_ST2084_PQ: u32 = 11;
-/// PQ content that states no peak is assumed to be mastered for this.
+const TF_HLG: u32 = 13;
+const TF_COMPOUND_POWER_2_4: u32 = 14;
+/// PQ / HLG / scRGB content that states no peak is assumed to be mastered for this.
 const DEFAULT_PQ_PEAK_NITS: u32 = 1000;
+/// `wp_image_description_v1.cause.unsupported`.
+const CAUSE_UNSUPPORTED: u32 = 1;
+
+// frog_color_managed_surface enums (frog-color-management-v1).
+const FROG_TF_UNDEFINED: u32 = 0;
+const FROG_TF_SRGB: u32 = 1;
+const FROG_TF_GAMMA22: u32 = 2;
+const FROG_TF_ST2084_PQ: u32 = 3;
+const FROG_TF_SCRGB_LINEAR: u32 = 4;
+const FROG_PRIMARIES_UNDEFINED: u32 = 0;
+const FROG_PRIMARIES_REC709: u32 = 1;
+const FROG_PRIMARIES_REC2020: u32 = 2;
+const FROG_INTENT_PERCEPTUAL: u32 = 0;
+
+/// Per-surface state for `frog_color_managed_surface`.
+pub(super) struct FrogSurface {
+    surface: u32,
+    transfer: Option<Transfer>,
+    primaries: Option<ColorPrimaries>,
+    max_nits: Option<u32>,
+}
+
+impl FrogSurface {
+    fn new(surface: u32) -> Self {
+        Self {
+            surface,
+            transfer: None,
+            primaries: None,
+            max_nits: None,
+        }
+    }
+
+    fn surface_color(&self) -> Option<SurfaceColor> {
+        if self.transfer.is_none() && self.primaries.is_none() {
+            return None;
+        }
+        let transfer = self.transfer.unwrap_or(Transfer::Srgb);
+        let primaries = self.primaries.unwrap_or(match transfer {
+            Transfer::Pq => ColorPrimaries::Bt2020,
+            _ => ColorPrimaries::Srgb,
+        });
+        let max_nits = match transfer {
+            Transfer::Pq | Transfer::WindowsScrgb => {
+                self.max_nits.unwrap_or(DEFAULT_PQ_PEAK_NITS).min(10_000)
+            }
+            _ => self.max_nits.unwrap_or(0).min(10_000),
+        };
+        let color = SurfaceColor {
+            transfer,
+            primaries,
+            max_nits,
+        };
+        (!color.is_srgb()).then_some(color)
+    }
+}
 
 /// The output's image description, published by the compositor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,8 +115,9 @@ pub struct OutputDescription {
     pub target_primaries: Option<Primaries>,
     /// SDR white in HDR mode, cd/m².
     pub sdr_white_nits: u32,
-    /// The display's peak and black, from its EDID.
+    /// The display's peak, full-frame average, and black, from its EDID.
     pub max_nits: Option<u32>,
+    pub max_fall_nits: Option<u32>,
     pub min_nits_10000: Option<u32>,
 }
 
@@ -64,6 +128,7 @@ impl Default for OutputDescription {
             target_primaries: None,
             sdr_white_nits: crystal_renderer::color::DEFAULT_SDR_WHITE_NITS,
             max_nits: None,
+            max_fall_nits: None,
             min_nits_10000: None,
         }
     }
@@ -119,6 +184,7 @@ impl Description {
                 (
                     output.sdr_white_nits,
                     output.max_nits,
+                    output.max_fall_nits,
                     output.min_nits_10000,
                 )
                     .hash(&mut hasher);
@@ -134,6 +200,7 @@ pub(super) struct Params {
     version: u32,
     transfer: Option<Transfer>,
     primaries: Option<ColorPrimaries>,
+    primaries_unsupported: bool,
     luminances: Option<(u32, u32, u32)>,
     mastering_primaries: bool,
     mastering_max_nits: Option<u32>,
@@ -142,38 +209,98 @@ pub(super) struct Params {
 }
 
 impl Params {
-    fn finish(&self) -> io::Result<SurfaceColor> {
+    fn finish(&self) -> io::Result<Option<SurfaceColor>> {
         let (Some(transfer), Some(primaries)) = (self.transfer, self.primaries) else {
             return Err(protocol_error_code(
                 0,
                 "wp_image_description_creator_params_v1: incomplete_set",
             ));
         };
+        if self.primaries_unsupported {
+            return Ok(None);
+        }
         let stated = self
             .max_cll
             .or(self.mastering_max_nits)
             .or(self.luminances.map(|(_, max, _)| max));
         let max_nits = match transfer {
-            Transfer::Pq => stated.unwrap_or(DEFAULT_PQ_PEAK_NITS).min(10_000),
-            _ => stated.unwrap_or(0),
+            Transfer::Pq | Transfer::Hlg | Transfer::WindowsScrgb => {
+                stated.unwrap_or(DEFAULT_PQ_PEAK_NITS).min(10_000)
+            }
+            _ => stated.unwrap_or(0).min(10_000),
         };
-        Ok(SurfaceColor {
+        Ok(Some(SurfaceColor {
             transfer,
             primaries,
             max_nits,
-        })
+        }))
     }
 }
 
+/// Maps arbitrary CIE 1931 xy primaries from `set_primaries` to the closest
+/// gamut the GPU shader converts, rejecting degenerate or non-physical values.
+fn match_primaries(primaries: Primaries) -> Option<ColorPrimaries> {
+    let points = [
+        primaries.red,
+        primaries.green,
+        primaries.blue,
+        primaries.white,
+    ];
+    if points
+        .iter()
+        .any(|c| !c.x.is_finite() || !c.y.is_finite() || c.y <= 0.0)
+    {
+        return None;
+    }
+    let area = (primaries.red.x - primaries.blue.x) * (primaries.green.y - primaries.blue.y)
+        - (primaries.green.x - primaries.blue.x) * (primaries.red.y - primaries.blue.y);
+    if area.abs() < 1e-4 {
+        return None;
+    }
+    let distance = |candidate: Primaries| -> f64 {
+        let dist = |a: Chromaticity, b: Chromaticity| (a.x - b.x).hypot(a.y - b.y);
+        dist(primaries.red, candidate.red)
+            + dist(primaries.green, candidate.green)
+            + dist(primaries.blue, candidate.blue)
+            + dist(primaries.white, candidate.white)
+    };
+    let candidates = [
+        (Primaries::SRGB, ColorPrimaries::Srgb),
+        (Primaries::BT2020, ColorPrimaries::Bt2020),
+        (Primaries::DISPLAY_P3, ColorPrimaries::DisplayP3),
+        (Primaries::DCI_P3, ColorPrimaries::DciP3),
+        (Primaries::ADOBE_RGB, ColorPrimaries::AdobeRgb),
+    ];
+    candidates
+        .into_iter()
+        .min_by(|(a, _), (b, _)| distance(*a).total_cmp(&distance(*b)))
+        .map(|(_, named)| named)
+}
+
 /// Converting non-sRGB content needs the GPU renderer.
-fn converts(context: &ClientContext<'_>) -> bool {
+pub(super) fn converts(context: &ClientContext<'_>) -> bool {
     context.gpu.dmabuf.locked().is_some()
 }
 
 fn supported_transfers(context: &ClientContext<'_>, version: u32) -> &'static [u32] {
     match (converts(context), version >= 2) {
-        (true, false) => &[TF_SRGB, TF_GAMMA22, TF_BT1886, TF_EXT_LINEAR, TF_ST2084_PQ],
-        (true, true) => &[TF_GAMMA22, TF_BT1886, TF_EXT_LINEAR, TF_ST2084_PQ],
+        (true, false) => &[
+            TF_SRGB,
+            TF_EXT_SRGB,
+            TF_GAMMA22,
+            TF_BT1886,
+            TF_EXT_LINEAR,
+            TF_ST2084_PQ,
+            TF_HLG,
+        ],
+        (true, true) => &[
+            TF_GAMMA22,
+            TF_COMPOUND_POWER_2_4,
+            TF_BT1886,
+            TF_EXT_LINEAR,
+            TF_ST2084_PQ,
+            TF_HLG,
+        ],
         (false, false) => &[TF_SRGB, TF_GAMMA22],
         (false, true) => &[TF_GAMMA22],
     }
@@ -186,7 +313,13 @@ fn offers_bt2100(context: &ClientContext<'_>, version: u32) -> bool {
 
 fn supported_primaries(context: &ClientContext<'_>) -> &'static [u32] {
     if converts(context) {
-        &[PRIMARIES_SRGB, PRIMARIES_BT2020, PRIMARIES_DISPLAY_P3]
+        &[
+            PRIMARIES_SRGB,
+            PRIMARIES_BT2020,
+            PRIMARIES_DCI_P3,
+            PRIMARIES_DISPLAY_P3,
+            PRIMARIES_ADOBE_RGB,
+        ]
     } else {
         &[PRIMARIES_SRGB]
     }
@@ -200,15 +333,26 @@ pub(super) fn send_capabilities(
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
     connection.send(id, 0, Arguments::new().uint(INTENT_PERCEPTUAL))?;
+    let gpu = converts(context);
+    let gpu_features: &[u32] = if gpu {
+        &[
+            FEATURE_PARAMETRIC,
+            FEATURE_SET_PRIMARIES,
+            FEATURE_SET_TF_POWER,
+            FEATURE_SET_LUMINANCES,
+            FEATURE_SET_MASTERING_DISPLAY_PRIMARIES,
+            FEATURE_EXTENDED_TARGET_VOLUME,
+            FEATURE_WINDOWS_SCRGB,
+        ]
+    } else {
+        &[
+            FEATURE_PARAMETRIC,
+            FEATURE_SET_LUMINANCES,
+            FEATURE_SET_MASTERING_DISPLAY_PRIMARIES,
+        ]
+    };
     let bt2100 = offers_bt2100(context, version).then_some(FEATURE_WINDOWS_BT2100);
-    for feature in [
-        FEATURE_PARAMETRIC,
-        FEATURE_SET_LUMINANCES,
-        FEATURE_SET_MASTERING_DISPLAY_PRIMARIES,
-    ]
-    .into_iter()
-    .chain(bt2100)
-    {
+    for feature in gpu_features.iter().copied().chain(bt2100) {
         connection.send(id, 1, Arguments::new().uint(feature))?;
     }
     for &tf in supported_transfers(context, version) {
@@ -256,25 +400,74 @@ fn surface_output(context: &ClientContext<'_>, surface: u32) -> OutputDescriptio
     )
 }
 
-/// Sends `preferred_changed` to `surface`'s feedback objects.
+/// Sends `preferred_metadata` on a `frog_color_managed_surface`.
+fn send_frog_preferred_metadata(
+    connection: &mut Connection,
+    id: u32,
+    output: &OutputDescription,
+) -> io::Result<()> {
+    let coord = |value: f64| (value * 50_000.0).round().clamp(0.0, 65_535.0) as u32;
+    let (tf, primaries, max_lum, min_lum, max_fall) = if output.hdr {
+        let max = output.max_nits.unwrap_or(DEFAULT_PQ_PEAK_NITS).min(65_535);
+        (
+            FROG_TF_ST2084_PQ,
+            output.target_primaries.unwrap_or(Primaries::BT2020),
+            max,
+            output.min_nits_10000.unwrap_or(50).min(65_535),
+            output.max_fall_nits.unwrap_or(max).min(65_535),
+        )
+    } else {
+        (
+            FROG_TF_GAMMA22,
+            output.target_primaries.unwrap_or(Primaries::SRGB),
+            0,
+            0,
+            0,
+        )
+    };
+    connection.send(
+        id,
+        0,
+        Arguments::new()
+            .uint(tf)
+            .uint(coord(primaries.red.x))
+            .uint(coord(primaries.red.y))
+            .uint(coord(primaries.green.x))
+            .uint(coord(primaries.green.y))
+            .uint(coord(primaries.blue.x))
+            .uint(coord(primaries.blue.y))
+            .uint(coord(primaries.white.x))
+            .uint(coord(primaries.white.y))
+            .uint(max_lum)
+            .uint(min_lum)
+            .uint(max_fall),
+    )
+}
+
+/// Sends `preferred_changed` / `preferred_metadata` to `surface`'s feedback
+/// and `frog_color_managed_surface` objects.
 pub(super) fn send_preferred_changed(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
     context: &ClientContext<'_>,
     surface: u32,
 ) -> io::Result<()> {
-    let identity = Description::Output(surface_output(context, surface)).identity();
+    let output = surface_output(context, surface);
+    let identity = Description::Output(output).identity();
     for (&id, object) in objects {
-        match *object {
+        match object {
             // preferred_changed2 from version 2, preferred_changed before.
             Object::ColorFeedback {
                 surface: s,
                 version,
-            } if s == surface && version >= 2 => {
+            } if *s == surface && *version >= 2 => {
                 connection.send(id, 1, Arguments::new().uint(0).uint(identity))?;
             }
-            Object::ColorFeedback { surface: s, .. } if s == surface => {
+            Object::ColorFeedback { surface: s, .. } if *s == surface => {
                 connection.send(id, 0, Arguments::new().uint(identity))?;
+            }
+            Object::FrogColorSurface(frog) if frog.surface == surface => {
+                send_frog_preferred_metadata(connection, id, &output)?;
             }
             _ => {}
         }
@@ -383,6 +576,11 @@ fn send_information(
     {
         connection.send(id, 9, Arguments::new().uint(max))?;
     }
+    if output.hdr
+        && let Some(fall) = output.max_fall_nits
+    {
+        connection.send(id, 10, Arguments::new().uint(fall))?;
+    }
     connection.send(id, 0, Arguments::new())?;
     connection.unregister_interface(id);
     Ok(())
@@ -437,7 +635,7 @@ pub(super) fn dispatch(
             objects.insert(new_id, Object::ColorFeedback { surface, version });
             connection.register_interface(new_id, "wp_color_management_surface_feedback_v1");
         }
-        (Some(Object::ColorManager { .. }), 4 | 6) => {
+        (Some(Object::ColorManager { .. }), 4) => {
             return Err(protocol_error_code(
                 0,
                 "wp_color_manager_v1: unsupported_feature",
@@ -452,6 +650,29 @@ pub(super) fn dispatch(
             };
             objects.insert(new_id, Object::ColorParams(Box::new(params)));
             connection.register_interface(new_id, "wp_image_description_creator_params_v1");
+        }
+        // create_windows_scrgb: sRGB/BT.709 primaries, extended linear where
+        // 1.0 is 80 cd/m² and 125.0 is 10000 cd/m².
+        (Some(&Object::ColorManager { version }), 6) => {
+            if !converts(context) {
+                return Err(protocol_error_code(
+                    0,
+                    "wp_color_manager_v1: unsupported_feature",
+                ));
+            }
+            let new_id = reader.uint()?;
+            let color = SurfaceColor {
+                transfer: Transfer::WindowsScrgb,
+                primaries: ColorPrimaries::Srgb,
+                max_nits: DEFAULT_PQ_PEAK_NITS,
+            };
+            new_description(
+                connection,
+                objects,
+                new_id,
+                version,
+                Description::Surface(color),
+            )?;
         }
 
         // get_image_description (version 2): nothing Crystal offers makes
@@ -582,52 +803,127 @@ pub(super) fn dispatch(
                     let color = params.finish()?;
                     let version = params.version;
                     destroy(connection, objects);
-                    let description = Description::Surface(color);
-                    new_description(connection, objects, new_id, version, description)?;
+                    if let Some(color) = color {
+                        let description = Description::Surface(color);
+                        new_description(connection, objects, new_id, version, description)?;
+                    } else {
+                        ensure_new_id(objects, new_id)?;
+                        objects.insert(
+                            new_id,
+                            Object::ImageDescription {
+                                description: None,
+                                version,
+                            },
+                        );
+                        connection.register_interface(new_id, "wp_image_description_v1");
+                        connection.send(
+                            new_id,
+                            0,
+                            Arguments::new()
+                                .uint(CAUSE_UNSUPPORTED)
+                                .string("unsupported primaries"),
+                        )?;
+                    }
                 }
                 1 => {
                     let tf = reader.uint()?;
                     if params.transfer.is_some() {
                         return Err(already());
                     }
+                    if !supported_transfers(context, params.version).contains(&tf) {
+                        return Err(protocol_error_code(
+                            3,
+                            "wp_image_description_creator_params_v1: invalid_tf",
+                        ));
+                    }
                     params.transfer = Some(match tf {
-                        TF_SRGB => Transfer::Srgb,
+                        TF_SRGB | TF_EXT_SRGB | TF_COMPOUND_POWER_2_4 => Transfer::Srgb,
                         // On the software renderer gamma 2.2 shows as sRGB.
                         TF_GAMMA22 if converts(context) => Transfer::Gamma22,
                         TF_GAMMA22 => Transfer::Srgb,
-                        TF_BT1886 if converts(context) => Transfer::Bt1886,
-                        TF_EXT_LINEAR if converts(context) => Transfer::Linear,
-                        TF_ST2084_PQ if converts(context) => Transfer::Pq,
-                        _ => {
-                            return Err(protocol_error_code(
-                                3,
-                                "wp_image_description_creator_params_v1: invalid_tf",
-                            ));
-                        }
+                        TF_BT1886 => Transfer::Bt1886,
+                        TF_EXT_LINEAR => Transfer::Linear,
+                        TF_ST2084_PQ => Transfer::Pq,
+                        TF_HLG => Transfer::Hlg,
+                        _ => unreachable!("checked against supported_transfers"),
                     });
                 }
-                2 | 4 => {
-                    return Err(protocol_error_code(
-                        2,
-                        "wp_image_description_creator_params_v1: unsupported_feature",
-                    ));
+                2 => {
+                    if !converts(context) {
+                        return Err(protocol_error_code(
+                            2,
+                            "wp_image_description_creator_params_v1: unsupported_feature",
+                        ));
+                    }
+                    let eexp = reader.uint()?;
+                    if params.transfer.is_some() {
+                        return Err(already());
+                    }
+                    if !(10_000..=100_000).contains(&eexp) {
+                        return Err(protocol_error_code(
+                            3,
+                            "wp_image_description_creator_params_v1: invalid_tf",
+                        ));
+                    }
+                    params.transfer = Some(Transfer::Power(eexp));
                 }
                 3 => {
                     let primaries = reader.uint()?;
                     if params.primaries.is_some() {
                         return Err(already());
                     }
+                    if !supported_primaries(context).contains(&primaries) {
+                        return Err(protocol_error_code(
+                            4,
+                            "wp_image_description_creator_params_v1: invalid_primaries_named",
+                        ));
+                    }
                     params.primaries = Some(match primaries {
                         PRIMARIES_SRGB => ColorPrimaries::Srgb,
-                        PRIMARIES_BT2020 if converts(context) => ColorPrimaries::Bt2020,
-                        PRIMARIES_DISPLAY_P3 if converts(context) => ColorPrimaries::DisplayP3,
-                        _ => {
-                            return Err(protocol_error_code(
-                                4,
-                                "wp_image_description_creator_params_v1: invalid_primaries_named",
-                            ));
-                        }
+                        PRIMARIES_BT2020 => ColorPrimaries::Bt2020,
+                        PRIMARIES_DCI_P3 => ColorPrimaries::DciP3,
+                        PRIMARIES_DISPLAY_P3 => ColorPrimaries::DisplayP3,
+                        PRIMARIES_ADOBE_RGB => ColorPrimaries::AdobeRgb,
+                        _ => unreachable!("checked against supported_primaries"),
                     });
+                }
+                4 => {
+                    if !converts(context) {
+                        return Err(protocol_error_code(
+                            2,
+                            "wp_image_description_creator_params_v1: unsupported_feature",
+                        ));
+                    }
+                    let coord =
+                        |r: &mut Reader<'_>| -> io::Result<f64> { Ok(f64::from(r.int()?) * 1e-6) };
+                    let primaries = Primaries {
+                        red: Chromaticity {
+                            x: coord(&mut reader)?,
+                            y: coord(&mut reader)?,
+                        },
+                        green: Chromaticity {
+                            x: coord(&mut reader)?,
+                            y: coord(&mut reader)?,
+                        },
+                        blue: Chromaticity {
+                            x: coord(&mut reader)?,
+                            y: coord(&mut reader)?,
+                        },
+                        white: Chromaticity {
+                            x: coord(&mut reader)?,
+                            y: coord(&mut reader)?,
+                        },
+                    };
+                    if params.primaries.is_some() {
+                        return Err(already());
+                    }
+                    match match_primaries(primaries) {
+                        Some(matched) => params.primaries = Some(matched),
+                        None => {
+                            params.primaries = Some(ColorPrimaries::Srgb);
+                            params.primaries_unsupported = true;
+                        }
+                    }
                 }
                 5 => {
                     let (min, max, reference) = (reader.uint()?, reader.uint()?, reader.uint()?);
@@ -635,7 +931,10 @@ pub(super) fn dispatch(
                         return Err(already());
                     }
                     // min is in 0.0001 cd/m², max and reference in cd/m².
-                    if u64::from(max) * 10_000 <= u64::from(min) || reference == 0 {
+                    if u64::from(max) * 10_000 <= u64::from(min)
+                        || u64::from(reference) * 10_000 <= u64::from(min)
+                        || reference == 0
+                    {
                         return Err(protocol_error_code(
                             5,
                             "wp_image_description_creator_params_v1: invalid_luminance",
@@ -703,13 +1002,103 @@ pub(super) fn dispatch(
             ensure_new_id(objects, new_id)?;
             send_information(connection, new_id, version, &output)?;
         }
+
+        // frog_color_management_factory_v1
+        (Some(Object::FrogColorManager), 0) => destroy(connection, objects),
+        (Some(Object::FrogColorManager), 1) => {
+            let surface = reader.uint()?;
+            let new_id = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            surface_exists(objects, surface)?;
+            objects.insert(
+                new_id,
+                Object::FrogColorSurface(Box::new(FrogSurface::new(surface))),
+            );
+            connection.register_interface(new_id, "frog_color_managed_surface");
+            let output = surface_output(context, surface);
+            send_frog_preferred_metadata(connection, new_id, &output)?;
+        }
+
+        // frog_color_managed_surface
+        (Some(Object::FrogColorSurface(_)), opcode) => {
+            if opcode == 0 {
+                let surface = match objects.get(&id) {
+                    Some(Object::FrogColorSurface(frog)) => frog.surface,
+                    _ => unreachable!("matched above"),
+                };
+                if matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                    context.pending_surface_colors.insert(surface, None);
+                }
+                destroy(connection, objects);
+                return Ok(());
+            }
+            let Some(Object::FrogColorSurface(frog)) = objects.get_mut(&id) else {
+                unreachable!("matched above");
+            };
+            let surface = frog.surface;
+            match opcode {
+                1 => {
+                    let tf = reader.uint()?;
+                    frog.transfer = match tf {
+                        FROG_TF_UNDEFINED => None,
+                        FROG_TF_SRGB => Some(Transfer::Srgb),
+                        FROG_TF_GAMMA22 => Some(Transfer::Gamma22),
+                        FROG_TF_ST2084_PQ => Some(Transfer::Pq),
+                        FROG_TF_SCRGB_LINEAR => Some(Transfer::WindowsScrgb),
+                        _ => {
+                            return Err(protocol_error(
+                                "frog_color_managed_surface: invalid transfer_function",
+                            ));
+                        }
+                    };
+                }
+                2 => {
+                    let primaries = reader.uint()?;
+                    frog.primaries = match primaries {
+                        FROG_PRIMARIES_UNDEFINED => None,
+                        FROG_PRIMARIES_REC709 => Some(ColorPrimaries::Srgb),
+                        FROG_PRIMARIES_REC2020 => Some(ColorPrimaries::Bt2020),
+                        _ => {
+                            return Err(protocol_error(
+                                "frog_color_managed_surface: invalid primaries",
+                            ));
+                        }
+                    };
+                }
+                3 => {
+                    let intent = reader.uint()?;
+                    if intent != FROG_INTENT_PERCEPTUAL {
+                        return Err(protocol_error(
+                            "frog_color_managed_surface: invalid render_intent",
+                        ));
+                    }
+                }
+                4 => {
+                    for _ in 0..8 {
+                        reader.uint()?;
+                    }
+                    let max_mastering = reader.uint()?;
+                    let _min_mastering = reader.uint()?;
+                    let max_cll = reader.uint()?;
+                    let _max_fall = reader.uint()?;
+                    frog.max_nits = (max_cll > 0)
+                        .then_some(max_cll)
+                        .or((max_mastering > 0).then_some(max_mastering));
+                }
+                _ => return Err(protocol_error("invalid frog_color_managed_surface request")),
+            }
+            let color = frog.surface_color();
+            if matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                context.pending_surface_colors.insert(surface, color);
+            }
+        }
         _ => return Err(protocol_error("invalid wp_color_management_v1 request")),
     }
     Ok(())
 }
 
-/// A display's description changed: tells every output and surface
-/// feedback object of this client.
+/// A display's description changed: tells every output, surface feedback,
+/// and `frog_color_managed_surface` object of this client.
 pub(super) fn send_output_changed(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
@@ -718,12 +1107,13 @@ pub(super) fn send_output_changed(
     let mut outputs = false;
     let mut surfaces = Vec::new();
     for (&id, object) in objects {
-        match *object {
+        match object {
             Object::ColorOutput { .. } => {
                 connection.send(id, 0, Arguments::new())?;
                 outputs = true;
             }
-            Object::ColorFeedback { surface, .. } => surfaces.push(surface),
+            Object::ColorFeedback { surface, .. } => surfaces.push(*surface),
+            Object::FrogColorSurface(frog) => surfaces.push(frog.surface),
             _ => {}
         }
     }

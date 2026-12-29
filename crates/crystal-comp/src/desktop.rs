@@ -426,17 +426,26 @@ pub enum Transfer {
     Pq,
     /// Linear light, 1.0 at SDR white.
     Linear,
+    /// Windows scRGB extended linear: 1.0 at 80 cd/m², 125.0 at 10000 cd/m².
+    WindowsScrgb,
     Gamma22,
     /// BT.1886 (a 2.4 power on an ideal display).
     Bt1886,
+    /// Rec. ITU-R BT.2100 Hybrid Log-Gamma (1000 cd/m² nominal display).
+    Hlg,
+    /// Pure power curve with exponent `eexp / 10000.0` (1.0..=10.0), mirrored
+    /// for negative values.
+    Power(u32),
 }
 
-/// Primaries a colour-managed surface may use (all with a D65 white).
+/// Primaries a colour-managed surface may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorPrimaries {
     Srgb,
     Bt2020,
     DisplayP3,
+    DciP3,
+    AdobeRgb,
 }
 
 /// A surface's colour description from `wp_color_management_v1`.

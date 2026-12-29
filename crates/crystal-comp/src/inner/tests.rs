@@ -1,6 +1,9 @@
 use crate::sync::Locked;
 /// Globals every client sees (the shell and dma-buf add one each).
 const PUBLIC_GLOBALS: usize = 50;
+/// Globals added when the GPU renderer is active (`zwp_linux_dmabuf_v1` and
+/// `frog_color_management_factory_v1`).
+const GPU_GLOBALS: usize = 2;
 use super::clipboard::{CLIP_FILES, CLIP_IMAGE, descends_from, files_entry, image_entry};
 use super::input::surface_stack_key;
 use super::*;
@@ -3478,7 +3481,8 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     let mut client = Connection::from_stream(client_stream).unwrap();
     client.send(1, 1, Arguments::new().new_id(2)).unwrap();
     let mut globals = HashMap::new();
-    let extra = 1 + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
+    let extra =
+        GPU_GLOBALS + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
     for _ in 0..PUBLIC_GLOBALS + extra {
         let message = client.receive().unwrap();
         let mut reader = Reader::new(&message.body);
@@ -3743,7 +3747,8 @@ fn fullscreen_windows_are_told_what_the_display_scans_out() {
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     let shared = server.client_shared();
     let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));
-    let extra = 1 + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
+    let extra =
+        GPU_GLOBALS + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
     let mut client = Connection::from_stream(client_stream).unwrap();
     client
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -5999,7 +6004,7 @@ fn core_v6_v9_and_modern_desktop_protocols_work_end_to_end() {
     let device = (226u64 << 8) | 128;
     let has_syncobj = crystal_sys::drm::SyncobjDevice::open_device(device).is_ok();
     let mut globals = HashMap::new();
-    for _ in 0..PUBLIC_GLOBALS + 1 + usize::from(has_syncobj) {
+    for _ in 0..PUBLIC_GLOBALS + GPU_GLOBALS + usize::from(has_syncobj) {
         let msg = client.receive().unwrap();
         let mut r = Reader::new(&msg.body);
         let name = r.uint().unwrap();
@@ -6695,7 +6700,7 @@ fn color_client(gpu_renderer: bool) -> ColorClient {
     let mut client = Connection::from_stream(client_stream).unwrap();
     client.send(1, 1, Arguments::new().new_id(2)).unwrap();
     let mut globals = HashMap::new();
-    for _ in 0..PUBLIC_GLOBALS + usize::from(gpu_renderer) {
+    for _ in 0..PUBLIC_GLOBALS + if gpu_renderer { GPU_GLOBALS } else { 0 } {
         let msg = client.receive().unwrap();
         let mut r = Reader::new(&msg.body);
         let name = r.uint().unwrap();
@@ -6774,9 +6779,9 @@ fn color_management_describes_the_output_and_hdr_surfaces() {
     assert!(globals.contains_key("wp_color_manager_v1"));
     color_bind(&mut client, &globals, "wp_color_manager_v1", 1, 3);
     let (features, tfs, primaries) = color_capabilities(&mut client, 3);
-    assert_eq!(features, vec![1, 4, 5]);
-    assert_eq!(tfs, vec![9, 2, 1, 5, 11]);
-    assert_eq!(primaries, vec![1, 6, 9]);
+    assert_eq!(features, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(tfs, vec![9, 10, 2, 1, 5, 11, 13]);
+    assert_eq!(primaries, vec![1, 6, 8, 9, 10]);
     color_bind(&mut client, &globals, "wl_compositor", 6, 4);
     color_bind(&mut client, &globals, "wl_output", 4, 5);
     color_bind(&mut client, &globals, "wl_shm", 1, 6);
@@ -7540,7 +7545,8 @@ fn linux_dmabuf_v6_feedback_has_no_main_device_and_flags_sampling() {
     let mut client = Connection::from_stream(client_stream).unwrap();
     client.send(1, 1, Arguments::new().new_id(2)).unwrap();
     let mut globals = HashMap::new();
-    let extra = 1 + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
+    let extra =
+        GPU_GLOBALS + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
     for _ in 0..PUBLIC_GLOBALS + extra {
         let message = client.receive().unwrap();
         let mut reader = Reader::new(&message.body);
@@ -7577,9 +7583,9 @@ fn color_management_v3_and_software_rendering_capabilities() {
     let (mut client, globals, _, _, _, thread) = color_client(true);
     color_bind(&mut client, &globals, "wp_color_manager_v1", 3, 3);
     let (features, tfs, _) = color_capabilities(&mut client, 3);
-    assert_eq!(features, vec![1, 4, 5, 8]);
-    // The ambiguous sRGB transfer function is gone from version 2.
-    assert_eq!(tfs, vec![2, 1, 5, 11]);
+    assert_eq!(features, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    // The ambiguous sRGB transfer function is replaced by compound_power_2_4 from version 2.
+    assert_eq!(tfs, vec![2, 14, 1, 5, 11, 13]);
     color_bind(&mut client, &globals, "wl_output", 4, 5);
     // The output's description: ready2, and gamma 2.2 in its information.
     client
@@ -7611,10 +7617,12 @@ fn color_management_v3_and_software_rendering_capabilities() {
     drop(client);
     let _ = thread.join();
 
-    // Software rendering offers only sRGB and rejects PQ as invalid_tf.
+    // Software rendering offers only sRGB, omits frog, and rejects PQ / scRGB.
     let (mut client, globals, _, _, _, thread) = color_client(false);
+    assert!(!globals.contains_key("frog_color_management_factory_v1"));
     color_bind(&mut client, &globals, "wp_color_manager_v1", 1, 3);
-    let (_, tfs, primaries) = color_capabilities(&mut client, 3);
+    let (features, tfs, primaries) = color_capabilities(&mut client, 3);
+    assert_eq!(features, vec![1, 4, 5]);
     assert_eq!(tfs, vec![9, 2]);
     assert_eq!(primaries, vec![1]);
     client.send(3, 5, Arguments::new().new_id(4)).unwrap();
@@ -7622,6 +7630,186 @@ fn color_management_v3_and_software_rendering_capabilities() {
     color_disconnected(&mut client, 5);
     drop(client);
     let _ = thread.join();
+}
+
+#[test]
+fn gamescope_wp_color_management_scrgb_hlg_power_and_custom_primaries() {
+    let (mut client, globals, surfaces, _, _, thread) = color_client(true);
+    assert!(globals.contains_key("frog_color_management_factory_v1"));
+    color_bind(&mut client, &globals, "wp_color_manager_v1", 3, 3);
+    let (features, tfs, primaries) = color_capabilities(&mut client, 3);
+    // Every capability Gamescope's Wayland backend requires for HDR.
+    for required in [1, 2, 3, 4, 5, 6, 7, 8] {
+        assert!(features.contains(&required), "missing feature {required}");
+    }
+    assert!(tfs.contains(&11) && tfs.contains(&13) && tfs.contains(&14));
+    assert!(primaries.contains(&1) && primaries.contains(&6));
+
+    color_bind(&mut client, &globals, "wl_compositor", 6, 4);
+    color_bind(&mut client, &globals, "wl_shm", 1, 6);
+    client.send(4, 0, Arguments::new().new_id(7)).unwrap();
+    client
+        .send(3, 2, Arguments::new().new_id(8).object(7))
+        .unwrap();
+    let mut file = memfd().unwrap();
+    file.write_all(&[0x80; 4 * 4]).unwrap();
+    client
+        .send_fd(6, 0, Arguments::new().new_id(9).int(16), file.as_fd())
+        .unwrap();
+    client
+        .send(
+            9,
+            0,
+            Arguments::new()
+                .new_id(10)
+                .int(0)
+                .int(2)
+                .int(2)
+                .int(8)
+                .uint(0),
+        )
+        .unwrap();
+    client
+        .send(7, 1, Arguments::new().object(10).int(0).int(0))
+        .unwrap();
+
+    // create_windows_scrgb -> Transfer::WindowsScrgb.
+    client.send(3, 6, Arguments::new().new_id(11)).unwrap();
+    client
+        .send(8, 1, Arguments::new().object(11).uint(0))
+        .unwrap();
+    client.send(7, 6, Arguments::new()).unwrap();
+    let events = color_sync(&mut client, 100);
+    assert!(events.iter().any(|m| (m.sender_id, m.opcode) == (11, 2)));
+    assert_eq!(
+        surfaces.locked()[0].color,
+        Some(crate::desktop::SurfaceColor {
+            transfer: crate::desktop::Transfer::WindowsScrgb,
+            primaries: crate::desktop::ColorPrimaries::Srgb,
+            max_nits: 1000,
+        })
+    );
+
+    // Parametric custom primaries (near BT.2020) + HLG transfer.
+    client.send(3, 5, Arguments::new().new_id(12)).unwrap();
+    client.send(12, 1, Arguments::new().uint(13)).unwrap();
+    client
+        .send(
+            12,
+            4,
+            Arguments::new()
+                .int(708_000)
+                .int(292_000)
+                .int(170_000)
+                .int(797_000)
+                .int(131_000)
+                .int(46_000)
+                .int(312_700)
+                .int(329_000),
+        )
+        .unwrap();
+    client.send(12, 0, Arguments::new().new_id(13)).unwrap();
+    client
+        .send(8, 1, Arguments::new().object(13).uint(0))
+        .unwrap();
+    client.send(7, 6, Arguments::new()).unwrap();
+    color_sync(&mut client, 101);
+    assert_eq!(
+        surfaces.locked()[0].color,
+        Some(crate::desktop::SurfaceColor {
+            transfer: crate::desktop::Transfer::Hlg,
+            primaries: crate::desktop::ColorPrimaries::Bt2020,
+            max_nits: 1000,
+        })
+    );
+
+    // Parametric pure power curve (gamma 2.2 = 22000) + Display P3.
+    client.send(3, 5, Arguments::new().new_id(14)).unwrap();
+    client.send(14, 2, Arguments::new().uint(22_000)).unwrap();
+    client.send(14, 3, Arguments::new().uint(9)).unwrap();
+    client.send(14, 0, Arguments::new().new_id(15)).unwrap();
+    client
+        .send(8, 1, Arguments::new().object(15).uint(0))
+        .unwrap();
+    client.send(7, 6, Arguments::new()).unwrap();
+    color_sync(&mut client, 102);
+    assert_eq!(
+        surfaces.locked()[0].color,
+        Some(crate::desktop::SurfaceColor {
+            transfer: crate::desktop::Transfer::Power(22_000),
+            primaries: crate::desktop::ColorPrimaries::DisplayP3,
+            max_nits: 0,
+        })
+    );
+
+    // Degenerate custom primaries fail gracefully with `failed(unsupported)`.
+    client.send(3, 5, Arguments::new().new_id(16)).unwrap();
+    client.send(16, 1, Arguments::new().uint(2)).unwrap();
+    client
+        .send(
+            16,
+            4,
+            Arguments::new()
+                .int(0)
+                .int(0)
+                .int(0)
+                .int(0)
+                .int(0)
+                .int(0)
+                .int(312_700)
+                .int(329_000),
+        )
+        .unwrap();
+    client.send(16, 0, Arguments::new().new_id(17)).unwrap();
+    let events = color_sync(&mut client, 103);
+    let failed = events
+        .iter()
+        .find(|m| m.sender_id == 17 && m.opcode == 0)
+        .expect("degenerate primaries send failed");
+    assert_eq!(Reader::new(&failed.body).uint().unwrap(), 1);
+
+    drop(client);
+    let _ = thread.join();
+}
+
+#[test]
+fn fp16_dmabuf_accepts_eight_byte_stride_and_rejects_four_byte_stride() {
+    let ab4h = crystal_sys::gpu::Format::Abgr16161616f.fourcc();
+    let xb4h = crystal_sys::gpu::Format::Xbgr16161616f.fourcc();
+    assert_eq!(
+        crystal_sys::gpu::Format::from_fourcc(ab4h),
+        Some(crystal_sys::gpu::Format::Abgr16161616f)
+    );
+    assert_eq!(
+        crystal_sys::gpu::Format::from_fourcc(xb4h),
+        Some(crystal_sys::gpu::Format::Xbgr16161616f)
+    );
+    assert!(crystal_sys::gpu::Format::Xbgr16161616f.opaque());
+    assert!(!crystal_sys::gpu::Format::Abgr16161616f.opaque());
+
+    let support = DmabufSupport {
+        main_device: 0,
+        formats: vec![(ab4h, 0)],
+        scanout: Vec::new(),
+        table: memfd().unwrap(),
+        syncobj: None,
+    };
+    let make_plane = |stride: u32, size: usize| {
+        let mut file = memfd().unwrap();
+        file.write_all(&vec![0u8; size]).unwrap();
+        DmabufPlane {
+            fd: file.into(),
+            offset: 0,
+            stride,
+            modifier: 0,
+        }
+    };
+    // 4x2 FP16 needs stride >= 32 bytes; 16 bytes (width * 4) must be rejected.
+    let too_small =
+        dispatch::client_dmabuf_for_test(&support, vec![make_plane(16, 64)], 4, 2, ab4h);
+    assert!(too_small.is_err(), "FP16 buffer with 4 bpp stride rejected");
+    let valid = dispatch::client_dmabuf_for_test(&support, vec![make_plane(32, 64)], 4, 2, ab4h);
+    assert!(valid.is_ok(), "FP16 buffer with 8 bpp stride accepted");
 }
 
 /// The shell and the Lattice desktop live all session and never reuse

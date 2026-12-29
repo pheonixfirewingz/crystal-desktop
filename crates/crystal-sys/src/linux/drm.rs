@@ -646,8 +646,8 @@ impl Cursor {
 pub struct Card {
     /// Shared with [`SyncobjDevice`]s made by [`Card::syncobj_device`].
     file: Arc<File>,
-    /// The connector's `max bpc` before HDR raised it (`u64::MAX`: none).
-    saved_max_bpc: std::sync::atomic::AtomicU64,
+    /// Each connector's `max bpc` before HDR raised it, keyed by connector id.
+    saved_max_bpc: std::sync::Mutex<std::collections::HashMap<u32, u64>>,
 }
 
 impl Card {
@@ -659,7 +659,7 @@ impl Card {
             .open(path)?;
         Ok(Self {
             file: Arc::new(file),
-            saved_max_bpc: std::sync::atomic::AtomicU64::new(u64::MAX),
+            saved_max_bpc: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -1286,7 +1286,6 @@ impl Card {
         output: &Output,
         metadata: Option<&crate::drm::HdrMetadata>,
     ) -> io::Result<()> {
-        use std::sync::atomic::Ordering;
         let unsupported = || {
             io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1317,8 +1316,12 @@ impl Card {
             if let Some(default) = enum_value("Default") {
                 self.set_connector_property(output, colorspace.id, default)?;
             }
-            let saved = self.saved_max_bpc.swap(u64::MAX, Ordering::AcqRel);
-            if let (Some(property), true) = (max_bpc, saved != u64::MAX) {
+            let saved = self
+                .saved_max_bpc
+                .lock()
+                .expect("saved_max_bpc lock poisoned")
+                .remove(&output.connector);
+            if let (Some(property), Some(saved)) = (max_bpc, saved) {
                 self.set_connector_property(output, property.id, saved)?;
             }
             return Ok(());
@@ -1357,12 +1360,11 @@ impl Card {
             {
                 let (low, high) = property.range.unwrap_or((8, 16));
                 if (low..=high).contains(&10) {
-                    let _ = self.saved_max_bpc.compare_exchange(
-                        u64::MAX,
-                        property.value,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
+                    self.saved_max_bpc
+                        .lock()
+                        .expect("saved_max_bpc lock poisoned")
+                        .entry(output.connector)
+                        .or_insert(property.value);
                     self.set_connector_property(output, property.id, 10)?;
                 }
             }

@@ -628,7 +628,9 @@ pub(super) fn dispatch(
         | Object::ColorSurface { .. }
         | Object::ColorFeedback { .. }
         | Object::ColorParams(_)
-        | Object::ImageDescription { .. } => {
+        | Object::ImageDescription { .. }
+        | Object::FrogColorManager
+        | Object::FrogColorSurface(_) => {
             color_management::dispatch(connection, objects, &message, context)?;
         }
         Object::TextInputManager { .. }
@@ -2028,7 +2030,8 @@ fn client_dmabuf(
         return Err(Unsupported("unsupported dma-buf flags"));
     }
     let (width, height) = (width as u32, height as u32);
-    if plane.stride < width * 4 {
+    let min_stride = u64::from(width) * format.bytes_per_pixel() as u64;
+    if u64::from(plane.stride) < min_stride {
         return Err(Invalid(
             error::DMABUF_PARAMS_OUT_OF_BOUNDS,
             "dma-buf stride too small",
@@ -2056,6 +2059,17 @@ fn client_dmabuf(
         }],
     })
     .y_inverted(flags & Y_INVERT != 0))
+}
+
+#[cfg(test)]
+pub(super) fn client_dmabuf_for_test(
+    support: &DmabufSupport,
+    planes: Vec<DmabufPlane>,
+    width: i32,
+    height: i32,
+    fourcc: u32,
+) -> Result<ClientBuffer, &'static str> {
+    client_dmabuf(support, planes, width, height, fourcc, 0).map_err(|_| "refused")
 }
 
 /// The surface is a fullscreen window.

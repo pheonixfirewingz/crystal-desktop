@@ -642,6 +642,9 @@ fn output_description(
         max_nits: hdr
             .and_then(|hdr| hdr.max_nits)
             .map(|nits| nits.round() as u32),
+        max_fall_nits: hdr
+            .and_then(|hdr| hdr.max_frame_average_nits)
+            .map(|nits| nits.round() as u32),
         min_nits_10000: hdr
             .and_then(|hdr| hdr.min_nits)
             .map(|nits| (nits * 10_000.0).round() as u32),

@@ -2899,3 +2899,154 @@ fn each_display_and_the_surfaces_on_it_get_its_own_colour() {
     drop(client);
     let _ = thread.join().unwrap();
 }
+
+#[test]
+fn frog_color_management_tracks_surface_display_and_sets_hdr_color() {
+    use super::color_management::OutputDescription;
+    use crate::outputs::{HeadInfo, Layout, PlacedHead};
+    const FROG_FACTORY: u32 = 81;
+    const FROG_SURFACE: u32 = 82;
+    let server = test_server(Vec::new());
+    // Enable GPU dmabuf support so frog_color_management_factory_v1 is offered.
+    *server.gpu.dmabuf.locked() = Some(Arc::new(DmabufSupport {
+        main_device: 0,
+        formats: vec![(crystal_sys::gpu::Format::Abgr16161616f.fourcc(), 0)],
+        scanout: Vec::new(),
+        table: super::tests::memfd().unwrap(),
+        syncobj: None,
+    }));
+    let head = |name: &str, logical| PlacedHead {
+        info: HeadInfo::sized(name, (800, 600)),
+        scale_120: 120,
+        logical,
+    };
+    server.set_heads(&Layout {
+        heads: vec![
+            head(
+                "eDP-1",
+                crystal_renderer::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                },
+            ),
+            head(
+                "HDMI-A-1",
+                crystal_renderer::Rect {
+                    x: 800,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                },
+            ),
+        ],
+    });
+    server.set_head_colors(vec![(
+        "HDMI-A-1".into(),
+        OutputDescription {
+            hdr: true,
+            max_nits: Some(486),
+            max_fall_nits: Some(320),
+            min_nits_10000: Some(50),
+            ..OutputDescription::default()
+        },
+    )]);
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    bind_through(
+        &mut client,
+        80,
+        &[("frog_color_management_factory_v1", 1, FROG_FACTORY)],
+    );
+
+    // Binding the frog surface on the SDR panel delivers gamma_22 with 0 max_lum.
+    client
+        .send(
+            FROG_FACTORY,
+            1,
+            Arguments::new().object(SURFACE).new_id(FROG_SURFACE),
+        )
+        .unwrap();
+    let events = sync(&mut client, 83);
+    let preferred = events
+        .iter()
+        .find(|m| m.sender_id == FROG_SURFACE && m.opcode == 0)
+        .expect("initial preferred_metadata");
+    let mut reader = Reader::new(&preferred.body);
+    assert_eq!(reader.uint().unwrap(), 2, "SDR prefers gamma_22");
+    for _ in 0..8 {
+        reader.uint().unwrap();
+    }
+    assert_eq!(reader.uint().unwrap(), 0, "SDR max_luminance is 0");
+
+    // Moving the surface onto the HDR 4K screen sends ST2084 PQ metadata.
+    {
+        let mut surfaces = server.surfaces.locked();
+        let shown = surfaces
+            .iter_mut()
+            .find(|s| (s.client_id, s.surface_id) == (APP, SURFACE))
+            .unwrap();
+        shown.x = 900;
+        update_surface_heads(&mut server.input.locked(), &surfaces);
+    }
+    let events = sync(&mut client, 84);
+    let preferred = events
+        .iter()
+        .find(|m| m.sender_id == FROG_SURFACE && m.opcode == 0)
+        .expect("HDR preferred_metadata on move");
+    let mut reader = Reader::new(&preferred.body);
+    assert_eq!(reader.uint().unwrap(), 3, "HDR prefers st2084_pq");
+    for _ in 0..8 {
+        reader.uint().unwrap();
+    }
+    assert_eq!(reader.uint().unwrap(), 486, "HDR max_luminance");
+    assert_eq!(reader.uint().unwrap(), 50, "HDR min_luminance");
+    assert_eq!(reader.uint().unwrap(), 320, "HDR max_fall");
+
+    // Setting scrgb_linear + HDR metadata commits Transfer::WindowsScrgb.
+    client
+        .send(FROG_SURFACE, 1, Arguments::new().uint(4))
+        .unwrap();
+    client
+        .send(FROG_SURFACE, 2, Arguments::new().uint(1))
+        .unwrap();
+    client
+        .send(
+            FROG_SURFACE,
+            4,
+            Arguments::new()
+                .uint(35_400)
+                .uint(14_600)
+                .uint(8_500)
+                .uint(39_850)
+                .uint(6_550)
+                .uint(2_300)
+                .uint(15_635)
+                .uint(16_450)
+                .uint(1000)
+                .uint(50)
+                .uint(750)
+                .uint(300),
+        )
+        .unwrap();
+    client.send(SURFACE, 6, Arguments::new()).unwrap();
+    sync(&mut client, 85);
+    {
+        let surfaces = server.surfaces.locked();
+        let shown = surfaces
+            .iter()
+            .find(|s| (s.client_id, s.surface_id) == (APP, SURFACE))
+            .unwrap();
+        assert_eq!(
+            shown.color,
+            Some(crate::desktop::SurfaceColor {
+                transfer: crate::desktop::Transfer::WindowsScrgb,
+                primaries: crate::desktop::ColorPrimaries::Srgb,
+                max_nits: 750,
+            })
+        );
+    }
+    drop(client);
+    let _ = thread.join().unwrap();
+}

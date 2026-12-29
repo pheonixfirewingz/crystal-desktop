@@ -64,6 +64,27 @@ impl Primaries {
         blue: xy(0.131, 0.046),
         white: Chromaticity::D65,
     };
+    /// Display P3 (SMPTE EG 432-1, D65 white).
+    pub const DISPLAY_P3: Self = Self {
+        red: xy(0.680, 0.320),
+        green: xy(0.265, 0.690),
+        blue: xy(0.150, 0.060),
+        white: Chromaticity::D65,
+    };
+    /// DCI-P3 (SMPTE RP 431-2, DCI theatrical white).
+    pub const DCI_P3: Self = Self {
+        red: xy(0.680, 0.320),
+        green: xy(0.265, 0.690),
+        blue: xy(0.150, 0.060),
+        white: xy(0.314, 0.351),
+    };
+    /// Adobe RGB (ISO 12640-4, D65 white).
+    pub const ADOBE_RGB: Self = Self {
+        red: xy(0.640, 0.330),
+        green: xy(0.210, 0.710),
+        blue: xy(0.150, 0.060),
+        white: Chromaticity::D65,
+    };
 
     /// The matrix from linear RGB in these primaries to CIE XYZ.
     pub fn to_xyz(&self) -> [[f64; 3]; 3] {

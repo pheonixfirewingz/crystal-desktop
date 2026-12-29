@@ -1532,8 +1532,7 @@ pub mod gpu {
 
     /// The pixel formats Crystal renders, samples, and accepts from
     /// clients, named after their DRM fourcc codes. The 10-bit formats are
-    /// GPU-only (client dma-bufs and HDR scan-out); the half-float one is
-    /// the HDR composition buffer and never leaves the compositor.
+    /// Pixel format for GPU images, client dma-bufs, and HDR scan-out.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Format {
         Argb8888,
@@ -1545,11 +1544,12 @@ pub mod gpu {
         Abgr2101010,
         Xbgr2101010,
         Abgr16161616f,
+        Xbgr16161616f,
     }
 
     impl Format {
         /// Formats clients may share as dma-bufs.
-        pub const ALL: [Self; 8] = [
+        pub const ALL: [Self; 10] = [
             Self::Argb8888,
             Self::Xrgb8888,
             Self::Abgr8888,
@@ -1558,6 +1558,8 @@ pub mod gpu {
             Self::Xrgb2101010,
             Self::Abgr2101010,
             Self::Xbgr2101010,
+            Self::Abgr16161616f,
+            Self::Xbgr16161616f,
         ];
 
         /// The DRM fourcc code.
@@ -1572,6 +1574,7 @@ pub mod gpu {
                 Self::Abgr2101010 => *b"AB30",
                 Self::Xbgr2101010 => *b"XB30",
                 Self::Abgr16161616f => *b"AB4H",
+                Self::Xbgr16161616f => *b"XB4H",
             };
             u32::from_le_bytes(code)
         }
@@ -1585,7 +1588,7 @@ pub mod gpu {
         /// Bytes per pixel.
         pub const fn bytes_per_pixel(self) -> usize {
             match self {
-                Self::Abgr16161616f => 8,
+                Self::Abgr16161616f | Self::Xbgr16161616f => 8,
                 _ => 4,
             }
         }
@@ -1594,7 +1597,11 @@ pub mod gpu {
         pub const fn opaque(self) -> bool {
             matches!(
                 self,
-                Self::Xrgb8888 | Self::Xbgr8888 | Self::Xrgb2101010 | Self::Xbgr2101010
+                Self::Xrgb8888
+                    | Self::Xbgr8888
+                    | Self::Xrgb2101010
+                    | Self::Xbgr2101010
+                    | Self::Xbgr16161616f
             )
         }
     }

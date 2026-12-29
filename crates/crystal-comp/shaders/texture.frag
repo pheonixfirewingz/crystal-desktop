@@ -7,12 +7,14 @@
 // x and y, then 128 mirror x and 64 mirror y across the buffer. extra.xy:
 // the shown size, extra.zw: where the shown window starts, both in the
 // turned buffer.
-// Colour-managed surfaces (wp_color_management_v1) are converted to the
-// composition space (extended sRGB, see color.glsl): extra2.x transfer
-// function (1 PQ, 2 linear, 3 gamma 2.2, 4 BT.1886), extra2.y primaries
-// (0 sRGB, 1 BT.2020, 2 Display P3), extra2.z SDR white in cd/m², params.y
-// the content's peak in cd/m², params.z the target's headroom above SDR
-// white (1 on an SDR target).
+// Colour-managed surfaces (wp_color_management_v1 / frog_color_management_v1)
+// are converted to the composition space (extended sRGB, see color.glsl):
+// extra2.x transfer function (0 sRGB/ext-sRGB, 1 PQ, 2 linear scaled by
+// extra2.w, 3 gamma 2.2, 4 BT.1886, 5 HLG, 6 power curve with exponent
+// extra2.w), extra2.y primaries (0 sRGB, 1 BT.2020, 2 Display P3, 3 DCI-P3,
+// 4 Adobe RGB), extra2.z SDR white in cd/m², extra2.w transfer parameter,
+// params.y the content's peak in cd/m², params.z the target's headroom above
+// SDR white (1 on an SDR target).
 // Outside the buffer the fallback `color` shows.
 #include "common.glsl"
 #include "sdf.glsl"
@@ -31,11 +33,15 @@ vec4 to_composition(vec4 texel) {
     if (tf == 1) {
         linear = pq_decode(c) / white;
     } else if (tf == 2) {
-        linear = c;
+        linear = c * pc.extra2.w;
     } else if (tf == 3) {
         linear = pow(max(c, 0.0), vec3(2.2));
     } else if (tf == 4) {
         linear = pow(max(c, 0.0), vec3(2.4));
+    } else if (tf == 5) {
+        linear = hlg_decode(c) / white;
+    } else if (tf == 6) {
+        linear = sign(c) * pow(abs(c), vec3(pc.extra2.w));
     } else {
         linear = srgb_decode(c);
     }
@@ -44,6 +50,10 @@ vec4 to_composition(vec4 texel) {
         linear = linear * BT2020_TO_BT709;
     } else if (primaries == 2) {
         linear = linear * P3_TO_BT709;
+    } else if (primaries == 3) {
+        linear = linear * DCI_P3_TO_BT709;
+    } else if (primaries == 4) {
+        linear = linear * ADOBE_RGB_TO_BT709;
     }
     float headroom = pc.params.z;
     float peak = max(pc.params.y / white, 1.0);

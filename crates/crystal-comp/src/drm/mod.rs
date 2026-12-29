@@ -1750,6 +1750,9 @@ fn close_head(card: &Card, head: &mut Head, session_active: bool) {
         }
     }
     if session_active {
+        if std::mem::take(&mut head.color.hdr_active) {
+            let _ = card.set_hdr(&head.output, None);
+        }
         let _ = card.set_crtc(&head.output, None);
     }
     for framebuffer in head.framebuffers.iter_mut().filter_map(Option::take) {
