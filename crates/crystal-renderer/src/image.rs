@@ -433,14 +433,14 @@ pub(crate) fn box_sample(
     x: u32,
     y: u32,
 ) -> u32 {
-    let x0 = x * width / target_width;
-    let x1 = ((x + 1) * width)
-        .div_ceil(target_width)
-        .clamp(x0 + 1, width);
-    let y0 = y * height / target_height;
-    let y1 = ((y + 1) * height)
-        .div_ceil(target_height)
-        .clamp(y0 + 1, height);
+    let x0 = (u64::from(x) * u64::from(width) / u64::from(target_width)) as u32;
+    let x1 = ((u64::from(x) + 1) * u64::from(width))
+        .div_ceil(u64::from(target_width))
+        .clamp(u64::from(x0) + 1, u64::from(width)) as u32;
+    let y0 = (u64::from(y) * u64::from(height) / u64::from(target_height)) as u32;
+    let y1 = ((u64::from(y) + 1) * u64::from(height))
+        .div_ceil(u64::from(target_height))
+        .clamp(u64::from(y0) + 1, u64::from(height)) as u32;
     let mut sum = [0u32; 4];
     for sy in y0..y1 {
         for sx in x0..x1 {
@@ -517,6 +517,20 @@ mod box_tests {
         assert_eq!(
             downscale_argb_box(&source, 4, 2, 2, 1),
             [0xff80_8080, 0x8010_2030]
+        );
+    }
+
+    #[test]
+    fn box_sample_avoids_u32_multiplication_overflow() {
+        // Large virtual dimensions whose (x + 1) * width exceeds u32::MAX.
+        // Only the sampled pixel at (0, 0) needs to exist when x = 0, so test
+        // near the right edge of a 1-row buffer of width 70_000 downscaled to 65_000.
+        let width = 70_000u32;
+        let target_width = 65_000u32;
+        let source = vec![0xff12_3456; width as usize];
+        assert_eq!(
+            box_sample(&source, width, 1, target_width, 1, target_width - 1, 0),
+            0xff12_3456
         );
     }
 }

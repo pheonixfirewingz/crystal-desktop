@@ -573,3 +573,20 @@ fn typing_echo_follows_the_setting() {
         [("eggs and bread", true)]
     );
 }
+
+#[test]
+fn word_echo_survives_misaligned_caret_in_multibyte_text() {
+    // "é" is 2 bytes; if an untrusted app inserts " " (1 byte) but reports
+    // caret = 2 (a valid char boundary, yet `caret - inserted.len() = 1`
+    // lands mid-codepoint), word echo must not panic.
+    let (mut reader, _) = reading(document(1, "é", 2, 2));
+    reader.set_echo(Echo::Words);
+    let out = update(&mut reader, document(2, "é ", 2, 2));
+    assert!(spoken(&out).is_empty());
+
+    // With the expected caret after the space, word echo speaks "é".
+    let (mut reader, _) = reading(document(1, "é", 2, 2));
+    reader.set_echo(Echo::Words);
+    let out = update(&mut reader, document(2, "é ", 3, 3));
+    assert_eq!(spoken(&out), [("é", true)]);
+}

@@ -384,7 +384,7 @@ impl Canvas<'_> {
                 if colors.glass_hi == colors.glass || rect.height <= 1 {
                     colors.glass_hi
                 } else {
-                    let dy = (y - rect.y).max(0) as u32;
+                    let dy = (i64::from(y) - i64::from(rect.y)).max(0) as u32;
                     if dy >= gradient_max {
                         colors.glass
                     } else {
@@ -1219,7 +1219,7 @@ impl<'a> PreparedMask<'a> {
     fn full_span(&self, y: i32) -> (i32, i32) {
         match *self {
             Self::Rounded { rect, top, bottom } => {
-                let radius = if y < rect.y + rect.height as i32 / 2 {
+                let radius = if i64::from(y) < i64::from(rect.y) + i64::from(rect.height / 2) {
                     top
                 } else {
                     bottom
@@ -1236,7 +1236,7 @@ impl<'a> PreparedMask<'a> {
     fn coverage(&self, x: i32, y: i32) -> u8 {
         match *self {
             Self::Rounded { rect, top, bottom } => {
-                let radius = if y < rect.y + rect.height as i32 / 2 {
+                let radius = if i64::from(y) < i64::from(rect.y) + i64::from(rect.height / 2) {
                     top
                 } else {
                     bottom
@@ -2259,6 +2259,43 @@ mod tests {
         assert!(
             centre_r > base_r && centre_r < base_r + 50,
             "shimmer should be subtle: base_r={base_r}, centre_r={centre_r}"
+        );
+    }
+
+    #[test]
+    fn glass_backdrops_survive_extreme_client_rects() {
+        let mut wallpaper = vec![0xff40_6080; 32 * 32];
+        let mut glass_cache = GlassCache::default();
+        glass_cache.rebuild(&wallpaper, 32, 32, 16, 1);
+        let mut blur_cache = BlurCache::default();
+        let extreme = Rect {
+            x: -10,
+            y: -10,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        let mut canvas = Canvas::new(&mut wallpaper, 32, 32);
+        canvas.glass_backdrop_from_cache(
+            extreme,
+            GlassMask::Rounded {
+                top: 12,
+                bottom: 12,
+            },
+            &mut glass_cache,
+        );
+        canvas.glass_backdrop(
+            extreme,
+            12,
+            GlassMask::Rounded {
+                top: 12,
+                bottom: 12,
+            },
+            &mut blur_cache,
+        );
+        canvas.glass_backdrop_from_cache(
+            extreme,
+            GlassMask::Corners(CornerRadii::uniform(12.0)),
+            &mut glass_cache,
         );
     }
 }

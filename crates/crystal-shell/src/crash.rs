@@ -43,9 +43,20 @@ struct Pending {
     due: Instant,
 }
 
+struct ReapedChild(Child);
+
+impl Drop for ReapedChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 struct Running {
     pending: Pending,
-    child: Child,
+    child: ReapedChild,
     exit: OwnedFd,
     path: PathBuf,
 }
@@ -209,7 +220,7 @@ impl Crashes {
         };
         self.running = Some(Running {
             pending,
-            child,
+            child: ReapedChild(child),
             exit,
             path,
         });
@@ -221,7 +232,7 @@ impl Crashes {
         let Some(running) = &mut self.running else {
             return;
         };
-        let status = match running.child.try_wait() {
+        let status = match running.child.0.try_wait() {
             Ok(None) => return,
             Ok(Some(status)) => Some(status),
             Err(_) => None,
