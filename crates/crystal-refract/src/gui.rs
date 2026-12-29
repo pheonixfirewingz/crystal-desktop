@@ -2077,6 +2077,33 @@ impl App for Refract {
                     }
                 }
             }
+        } else if self.page() == Page::Display
+            && self.displays.outputs.len() > 1
+            && self.selected.is_none()
+        {
+            if let Some(digit) = key.text.and_then(|c| c.to_digit(10))
+                && digit >= 1
+                && self.displays.select(digit as usize - 1)
+            {
+                return Some(Redraw::View);
+            }
+            if key.modifiers.shift {
+                let delta = match key.key {
+                    Key::Left => Some((-1, 0)),
+                    Key::Right => Some((1, 0)),
+                    Key::Up => Some((0, -1)),
+                    Key::Down => Some((0, 1)),
+                    _ => None,
+                };
+                if let Some((dx, dy)) = delta {
+                    if let Some(entries) = self.displays.nudge(dx, dy) {
+                        self.save_all(entries);
+                        return Some(Redraw::View);
+                    }
+                    return Some(Redraw::None);
+                }
+            }
+            return None;
         } else {
             return None;
         }

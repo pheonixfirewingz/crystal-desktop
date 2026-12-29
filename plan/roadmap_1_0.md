@@ -55,9 +55,8 @@ Cannot be implemented or verified without the target hardware:
   - Live test the multi-display DRM backend on docks (HDMI/DP/USB-C, MST),
     two displays on one CRTC-poor GPU, and hotplug while blanked or on another VT.
   - Live test per-screen taskbars and Refract › Displays arrangement on the
-    eDP + 4K HDMI machine (drag, 200% on the 4K, pointer crossing).
-  - Keyboard arrangement in Refract › Displays (arrows move the selected
-    screen); the tiles take the pointer only.
+    eDP + 4K HDMI machine (drag, keyboard `1`–`9`/`Shift+Arrows`, 200% on the
+    4K, pointer crossing).
   - Banners on the focused screen, per-screen wallpaper choice, and choosing
     the main display; screenshots and capture of displays other than the
     primary.

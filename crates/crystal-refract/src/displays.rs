@@ -169,20 +169,89 @@ impl Displays {
         if !drag.moved {
             return None;
         }
-        let origin = drag.rects[0];
-        Some(
-            self.outputs
-                .iter()
-                .zip(&drag.rects)
-                .skip(1)
-                .map(|(output, rect)| {
-                    (
-                        format!("display_position:{}", output.name),
-                        format!("{},{}", rect.x - origin.x, rect.y - origin.y),
-                    )
-                })
-                .collect(),
-        )
+        Some(self.positions_for(&drag.rects))
+    }
+
+    fn positions_for(&self, rects: &[DisplayRect]) -> Vec<(String, String)> {
+        let origin = rects[0];
+        self.outputs
+            .iter()
+            .zip(rects)
+            .skip(1)
+            .map(|(output, rect)| {
+                (
+                    format!("display_position:{}", output.name),
+                    format!("{},{}", rect.x - origin.x, rect.y - origin.y),
+                )
+            })
+            .collect()
+    }
+
+    /// Selects screen `index` if present.
+    pub fn select(&mut self, index: usize) -> bool {
+        if index >= self.outputs.len() || self.selected == index {
+            return false;
+        }
+        self.selected = index;
+        self.drag = None;
+        true
+    }
+
+    /// Moves the selected screen in direction `(dx, dy)` using the keyboard:
+    /// slides along a shared edge when free, or jumps to the opposite side of
+    /// its neighbours when pushed into them.
+    pub fn nudge(&mut self, dx: i32, dy: i32) -> Option<Vec<(String, String)>> {
+        if self.outputs.len() < 2 || (dx == 0 && dy == 0) {
+            return None;
+        }
+        self.drag = None;
+        let mut rects = self.rects();
+        let moving = rects[self.selected];
+        let others: Vec<DisplayRect> = rects
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| index != self.selected)
+            .map(|(_, rect)| *rect)
+            .collect();
+        let step = 120;
+        let slide = DisplayRect::new(
+            moving.x + dx * step,
+            moving.y + dy * step,
+            moving.width,
+            moving.height,
+        );
+        let placed = snap(&others, slide, 0)
+            .filter(|&rect| rect != moving)
+            .or_else(|| {
+                let min_x = others.iter().map(|r| r.x).min().unwrap_or(0);
+                let max_x = others.iter().map(|r| r.x + r.width).max().unwrap_or(0);
+                let min_y = others.iter().map(|r| r.y).min().unwrap_or(0);
+                let max_y = others.iter().map(|r| r.y + r.height).max().unwrap_or(0);
+                let jump = DisplayRect::new(
+                    match dx.cmp(&0) {
+                        std::cmp::Ordering::Less => min_x - moving.width,
+                        std::cmp::Ordering::Greater => max_x,
+                        std::cmp::Ordering::Equal => moving.x,
+                    },
+                    match dy.cmp(&0) {
+                        std::cmp::Ordering::Less => min_y - moving.height,
+                        std::cmp::Ordering::Greater => max_y,
+                        std::cmp::Ordering::Equal => moving.y,
+                    },
+                    moving.width,
+                    moving.height,
+                );
+                snap(&others, jump, 60).filter(|&rect| rect != moving)
+            })?;
+        rects[self.selected] = placed;
+        let entries = self.positions_for(&rects);
+        // Update local positions immediately so consecutive key presses build
+        // on the new placement even before the compositor's wl_output updates.
+        let origin = rects[0];
+        for (output, rect) in self.outputs.iter_mut().zip(&rects) {
+            output.position = (rect.x - origin.x, rect.y - origin.y);
+        }
+        Some(entries)
     }
 }
 
@@ -310,7 +379,7 @@ impl Refract {
                 ),
                 hdr,
             ],
-            "Drag the screens to match where they stand on your desk; the pointer moves between them where their edges touch. Select a screen to change its scale or HDR. HDR needs the Automatic renderer and switches immediately.",
+            "Drag the screens (or press 1–9 and Shift+Arrows) to match where they stand on your desk; the pointer moves between them where their edges touch. Select a screen to change its scale or HDR. HDR needs the Automatic renderer and switches immediately.",
         ))
     }
 }
@@ -384,5 +453,29 @@ mod tests {
         assert_eq!(displays.drop(), None);
         assert_eq!(scale_key(&displays.outputs, 0), "display_scale");
         assert_eq!(scale_key(&displays.outputs, 1), "display_scale:HDMI-A-1");
+    }
+
+    #[test]
+    fn keyboard_nudge_hops_across_neighbours_and_slides_along_shared_edges() {
+        let mut displays = two();
+        assert!(displays.select(1));
+        assert_eq!(displays.selected, 1);
+        // Pushing left from the right side hops screen 2 to the left of screen 1.
+        assert_eq!(
+            displays.nudge(-1, 0),
+            Some(vec![("display_position:HDMI-A-1".into(), "-1920,0".into())])
+        );
+        // Pushing down slides screen 2 down along the shared vertical edge.
+        assert_eq!(
+            displays.nudge(0, 1),
+            Some(vec![(
+                "display_position:HDMI-A-1".into(),
+                "-1920,120".into()
+            )])
+        );
+        // Pushing right hops back to the right side of screen 1.
+        let right = displays.nudge(1, 0).unwrap();
+        assert_eq!(right[0].0, "display_position:HDMI-A-1");
+        assert!(right[0].1.starts_with("1920,"));
     }
 }
