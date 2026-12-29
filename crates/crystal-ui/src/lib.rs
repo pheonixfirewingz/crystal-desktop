@@ -50,8 +50,8 @@ pub mod wallpaper;
 pub mod widgets;
 
 use anim::{Animator, MotionPolicy};
+pub use client::{InputMethodEvent, SurfaceId, SurfaceRoleSpec, SurfaceSpec, WireArg};
 use client::{RuntimeEvent, WaylandRuntime};
-pub use client::{SurfaceId, SurfaceRoleSpec, SurfaceSpec, WireArg};
 use crystal_config::ConfigError;
 use crystal_renderer::{Canvas, GlassRegion, Tokens};
 use crystal_sys::fd::BorrowedFd;
@@ -251,6 +251,19 @@ enum SurfaceAction {
     Fullscreen(SurfaceId, bool),
     Fit(SurfaceId, Fit),
     ShellRequest(u16, Vec<WireArg>),
+    InputMethodGrabKeyboard,
+    InputMethodReleaseKeyboard,
+    InputMethodCommit {
+        serial: u32,
+        commit: Option<String>,
+        preedit: Option<(String, i32, i32)>,
+        delete: Option<(u32, u32)>,
+    },
+    VirtualKeyboardKeymap(String),
+    VirtualKeyboardKey {
+        key: u32,
+        pressed: bool,
+    },
     SetClipboard(String),
     SetClipboardData(Vec<String>, Vec<u8>),
     RequestClipboard,
@@ -463,6 +476,49 @@ impl UpdateCx {
     /// Sends a raw `crystal_shell_v1` request (trusted shell only).
     pub fn shell_request(&mut self, opcode: u16, args: Vec<WireArg>) {
         self.actions.push(SurfaceAction::ShellRequest(opcode, args));
+    }
+
+    /// Grabs the seat's keyboard through `zwp_input_method_v2` (input-method
+    /// client only).
+    pub fn input_method_grab_keyboard(&mut self) {
+        self.actions.push(SurfaceAction::InputMethodGrabKeyboard);
+    }
+
+    /// Releases the active `zwp_input_method_keyboard_grab_v2` (input-method
+    /// client only).
+    pub fn input_method_release_keyboard(&mut self) {
+        self.actions.push(SurfaceAction::InputMethodReleaseKeyboard);
+    }
+
+    /// Commits pending text changes on `zwp_input_method_v2` (input-method
+    /// client only).
+    pub fn input_method_commit(
+        &mut self,
+        serial: u32,
+        commit: Option<String>,
+        preedit: Option<(String, i32, i32)>,
+        delete: Option<(u32, u32)>,
+    ) {
+        self.actions.push(SurfaceAction::InputMethodCommit {
+            serial,
+            commit,
+            preedit,
+            delete,
+        });
+    }
+
+    /// Uploads the XKB keymap to `zwp_virtual_keyboard_v1` (input-method
+    /// client only).
+    pub fn virtual_keyboard_keymap(&mut self, keymap: String) {
+        self.actions
+            .push(SurfaceAction::VirtualKeyboardKeymap(keymap));
+    }
+
+    /// Forwards a key press or release through `zwp_virtual_keyboard_v1`
+    /// (input-method client only).
+    pub fn virtual_keyboard_key(&mut self, key: u32, pressed: bool) {
+        self.actions
+            .push(SurfaceAction::VirtualKeyboardKey { key, pressed });
     }
 
     /// Offers UTF-8 `text` as the Wayland clipboard selection.
@@ -689,6 +745,12 @@ pub trait App {
 
     /// A raw `crystal_shell_v1` event (trusted shell only).
     fn on_protocol(&mut self, _opcode: u16, _body: &[u8], _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// A `zwp_input_method_v2`, keyboard-grab, or `zwp_input_popup_surface_v2`
+    /// event (input-method client only).
+    fn on_input_method(&mut self, _event: InputMethodEvent, _cx: &mut UpdateCx) -> Redraw {
         Redraw::None
     }
 
@@ -1352,7 +1414,13 @@ pub fn run_with_options<A: App>(
     options: RunOptions,
     app: A,
 ) -> io::Result<()> {
-    event_loop::Runner::new(primary, options, app)?.run()
+    event_loop::Runner::new(Some(primary), options, app)?.run()
+}
+
+/// Runs `app` with no initial surfaces, opening and closing surfaces on
+/// demand through [`UpdateCx::open_surface`] and [`UpdateCx::close_surface`].
+pub fn run_without_surface<A: App>(options: RunOptions, app: A) -> io::Result<()> {
+    event_loop::Runner::new(None, options, app)?.run()
 }
 
 /// An app-kept text entry with the keyboard ([`App::text_entry`]).

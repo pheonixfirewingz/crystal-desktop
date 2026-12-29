@@ -15,6 +15,7 @@ pub enum Msg {
     Page(PageDirection),
     Pick(usize),
     Tab(usize),
+    Scroll(i32),
 }
 
 /// Popup padding and gaps, logical pixels.
@@ -410,6 +411,7 @@ impl Picker {
             .with_gap(6.0)
             .node(),
         )
+        .on_scroll(Msg::Scroll(-1), Msg::Scroll(1))
     }
 }
 

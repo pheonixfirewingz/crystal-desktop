@@ -4,7 +4,7 @@ use crate::geom::DamageList;
 use crystal_renderer::{GlassRegion, Rect, Tokens};
 use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection, Reader};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,13 @@ const FRACTIONAL_SCALE_MANAGER: u32 = 24;
 const OUTPUT: u32 = 25;
 const TEXT_INPUT_MANAGER: u32 = 26;
 const TEXT_INPUT: u32 = 27;
+const INPUT_METHOD_MANAGER: u32 = 28;
+const INPUT_METHOD: u32 = 29;
+const VIRTUAL_KEYBOARD_MANAGER: u32 = 30;
+const VIRTUAL_KEYBOARD: u32 = 31;
 const FIRST_DYNAMIC_ID: u32 = 32;
+const KEYMAP_FORMAT_XKB_V1: u32 = 1;
+const MAX_KEYMAP_BYTES: usize = 1 << 20;
 /// App sources [`WaylandRuntime::wait`] watches beside the Wayland socket,
 /// a paste, a drop and the clipboard sends; each has one bit of the ready
 /// mask.
@@ -123,6 +129,9 @@ pub enum SurfaceRoleSpec {
         role: u32,
         position: (i32, i32),
     },
+    /// Input-method popup surface (`zwp_input_popup_surface_v2`), anchored
+    /// to the active text cursor by the compositor.
+    InputPopup,
 }
 
 /// One argument of a raw protocol request sent with
@@ -304,6 +313,47 @@ pub enum RuntimeEvent {
         commit: Option<String>,
         preedit: Option<(String, Option<usize>)>,
     },
+    /// A `zwp_input_method_v2`, keyboard-grab, or `zwp_input_popup_surface_v2`
+    /// event (only delivered to the compositor's input-method connection).
+    InputMethod(InputMethodEvent),
+}
+
+/// Events from `zwp_input_method_v2`, its keyboard grab, and
+/// `zwp_input_popup_surface_v2`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputMethodEvent {
+    Activate,
+    Deactivate,
+    Surrounding {
+        text: String,
+        cursor: u32,
+        anchor: u32,
+    },
+    ContentType {
+        hint: u32,
+        purpose: u32,
+    },
+    Done,
+    /// Another input method serves the seat.
+    Unavailable,
+    Keymap(String),
+    Key {
+        key: u32,
+        pressed: bool,
+    },
+    Modifiers([u32; 4]),
+    Repeat {
+        rate: i32,
+        delay: i32,
+    },
+    /// The text cursor rectangle in popup-local coordinates.
+    CursorRect {
+        surface: SurfaceId,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
 }
 
 /// What a text field tells the input method ([`WaylandRuntime::sync_text_input`]).
@@ -417,6 +467,7 @@ struct RuntimeSurface {
     xdg_surface: Option<u32>,
     xdg_toplevel: Option<u32>,
     xdg_popup: Option<u32>,
+    input_popup: Option<u32>,
     pending_size: (u32, u32),
     size: (u32, u32),
     logical_size: (u32, u32),
@@ -437,6 +488,8 @@ struct RuntimeSurface {
 /// slots and damage commits.
 pub struct WaylandRuntime {
     connection: Connection,
+    /// Messages read during connection setup before switching to nonblocking.
+    pending_messages: VecDeque<crystal_wayland::Message>,
     next_id: u32,
     /// Ids the server released (`wl_display.delete_id`), reused first.
     free_ids: Vec<u32>,
@@ -445,6 +498,7 @@ pub struct WaylandRuntime {
     xdg_surface_to_id: HashMap<u32, SurfaceId>,
     toplevel_to_id: HashMap<u32, SurfaceId>,
     popup_to_id: HashMap<u32, SurfaceId>,
+    input_popup_to_id: HashMap<u32, SurfaceId>,
     fractional_scale_to_id: HashMap<u32, SurfaceId>,
     callbacks: HashMap<u32, SurfaceId>,
     buffer_to_slot: HashMap<u32, (SurfaceId, usize)>,
@@ -490,6 +544,14 @@ pub struct WaylandRuntime {
     /// What was last enabled and committed.
     text_input_sent: Option<TextInputState>,
     text_input_pending: TextInputPending,
+    /// `zwp_input_method_v2` is bound (input-method client only).
+    input_method: bool,
+    /// Active `zwp_input_method_keyboard_grab_v2` object id.
+    input_method_grab: Option<u32>,
+    /// `zwp_virtual_keyboard_manager_v1` is bound.
+    virtual_keyboard_manager: bool,
+    /// A keymap has been uploaded to `VIRTUAL_KEYBOARD`.
+    virtual_keyboard_ready: bool,
 }
 
 /// Where an app's GPU rendering goes: the compositor's render node
@@ -604,9 +666,15 @@ impl WaylandRuntime {
                 _ => {}
             }
         }
+        let input_method =
+            globals.contains_key("zwp_input_method_manager_v2") && globals.contains_key("wl_seat");
         // First, while nothing else is bound: the round trip below reads
         // only its own events, and must not swallow keymaps or theme state.
-        let gpu = discover_gpu(&mut connection, &globals)?;
+        let gpu = if input_method {
+            None
+        } else {
+            discover_gpu(&mut connection, &globals)?
+        };
         bind(&mut connection, &globals, "wl_compositor", 4, COMPOSITOR)?;
         bind(&mut connection, &globals, "wl_shm", 1, SHM)?;
         if globals.contains_key("xdg_wm_base") {
@@ -635,11 +703,14 @@ impl WaylandRuntime {
         if globals.contains_key("wl_seat") {
             bind(&mut connection, &globals, "wl_seat", 7, SEAT)?;
             connection.send(SEAT, 0, Arguments::new().new_id(POINTER))?;
-            connection.send(SEAT, 1, Arguments::new().new_id(KEYBOARD))?;
-            connection.register_fd_event(KEYBOARD, 0, 1);
+            if !input_method {
+                connection.send(SEAT, 1, Arguments::new().new_id(KEYBOARD))?;
+                connection.register_fd_event(KEYBOARD, 0, 1);
+            }
         }
-        let data_device =
-            globals.contains_key("wl_data_device_manager") && globals.contains_key("wl_seat");
+        let data_device = !input_method
+            && globals.contains_key("wl_data_device_manager")
+            && globals.contains_key("wl_seat");
         if data_device {
             bind(
                 &mut connection,
@@ -703,8 +774,9 @@ impl WaylandRuntime {
         }
         // Composed input and the emoji picker reach text fields through
         // the compositor's input method.
-        let text_input =
-            globals.contains_key("zwp_text_input_manager_v3") && globals.contains_key("wl_seat");
+        let text_input = !input_method
+            && globals.contains_key("zwp_text_input_manager_v3")
+            && globals.contains_key("wl_seat");
         if text_input {
             bind(
                 &mut connection,
@@ -719,16 +791,71 @@ impl WaylandRuntime {
                 Arguments::new().new_id(TEXT_INPUT).object(SEAT),
             )?;
         }
+        let virtual_keyboard_manager =
+            input_method && globals.contains_key("zwp_virtual_keyboard_manager_v1");
+        let mut next_id = FIRST_DYNAMIC_ID;
+        let mut pending_messages = VecDeque::new();
+        if input_method {
+            bind(
+                &mut connection,
+                &globals,
+                "zwp_input_method_manager_v2",
+                1,
+                INPUT_METHOD_MANAGER,
+            )?;
+            connection.send(
+                INPUT_METHOD_MANAGER,
+                0,
+                Arguments::new().object(SEAT).new_id(INPUT_METHOD),
+            )?;
+            if virtual_keyboard_manager {
+                bind(
+                    &mut connection,
+                    &globals,
+                    "zwp_virtual_keyboard_manager_v1",
+                    1,
+                    VIRTUAL_KEYBOARD_MANAGER,
+                )?;
+                connection.send(
+                    VIRTUAL_KEYBOARD_MANAGER,
+                    0,
+                    Arguments::new().object(SEAT).new_id(VIRTUAL_KEYBOARD),
+                )?;
+            }
+            // Read the initial state (an already-active text field, theme,
+            // output scale) so the first turn sees it before rendering.
+            let sync = next_id;
+            next_id += 1;
+            connection.send(DISPLAY, 0, Arguments::new().new_id(sync))?;
+            loop {
+                let message = connection.receive()?;
+                if (message.sender_id, message.opcode) == (sync, 0) {
+                    break;
+                }
+                if (message.sender_id, message.opcode) == (DISPLAY, 0) {
+                    let mut reader = Reader::new(&message.body);
+                    let _object = reader.uint()?;
+                    let _code = reader.uint()?;
+                    return Err(io::Error::other(format!(
+                        "Wayland error: {}",
+                        reader.string()?
+                    )));
+                }
+                pending_messages.push_back(message);
+            }
+        }
         connection.set_nonblocking(true)?;
         Ok(Self {
             connection,
-            next_id: FIRST_DYNAMIC_ID,
+            pending_messages,
+            next_id,
             free_ids: Vec::new(),
             surfaces: HashMap::new(),
             wl_surface_to_id: HashMap::new(),
             xdg_surface_to_id: HashMap::new(),
             toplevel_to_id: HashMap::new(),
             popup_to_id: HashMap::new(),
+            input_popup_to_id: HashMap::new(),
             fractional_scale_to_id: HashMap::new(),
             callbacks: HashMap::new(),
             buffer_to_slot: HashMap::new(),
@@ -762,7 +889,104 @@ impl WaylandRuntime {
             text_input_surface: None,
             text_input_sent: None,
             text_input_pending: TextInputPending::default(),
+            input_method,
+            input_method_grab: None,
+            virtual_keyboard_manager,
+            virtual_keyboard_ready: false,
         })
+    }
+
+    /// Whether the compositor granted `zwp_input_method_manager_v2` to this
+    /// connection.
+    pub fn has_input_method(&self) -> bool {
+        self.input_method
+    }
+
+    /// Grabs the seat's keyboard through `zwp_input_method_v2`. Idempotent
+    /// while a grab is already active.
+    pub fn input_method_grab_keyboard(&mut self) -> io::Result<()> {
+        if !self.input_method || self.input_method_grab.is_some() {
+            return Ok(());
+        }
+        let grab = self.allocate_id();
+        self.connection
+            .send(INPUT_METHOD, 5, Arguments::new().new_id(grab))?;
+        self.connection.register_fd_event(grab, 0, 1);
+        self.input_method_grab = Some(grab);
+        Ok(())
+    }
+
+    /// Releases the active `zwp_input_method_keyboard_grab_v2`, if any.
+    pub fn input_method_release_keyboard(&mut self) -> io::Result<()> {
+        if let Some(grab) = self.input_method_grab.take() {
+            self.connection.send(grab, 0, Arguments::new())?;
+        }
+        Ok(())
+    }
+
+    /// Sends pending text changes on `zwp_input_method_v2` and commits them
+    /// with `serial`.
+    pub fn input_method_commit(
+        &mut self,
+        serial: u32,
+        commit: Option<&str>,
+        preedit: Option<(&str, i32, i32)>,
+        delete: Option<(u32, u32)>,
+    ) -> io::Result<()> {
+        if !self.input_method {
+            return Ok(());
+        }
+        if let Some((before, after)) = delete {
+            self.connection
+                .send(INPUT_METHOD, 2, Arguments::new().uint(before).uint(after))?;
+        }
+        if let Some(text) = commit {
+            self.connection
+                .send(INPUT_METHOD, 0, Arguments::new().string(text))?;
+        }
+        if let Some((text, begin, end)) = preedit {
+            self.connection.send(
+                INPUT_METHOD,
+                1,
+                Arguments::new().string(text).int(begin).int(end),
+            )?;
+        }
+        self.connection
+            .send(INPUT_METHOD, 3, Arguments::new().uint(serial))
+    }
+
+    /// Uploads the XKB keymap to `zwp_virtual_keyboard_v1` so forwarded keys
+    /// match the grabbed keyboard's layout.
+    pub fn virtual_keyboard_keymap(&mut self, text: &str) -> io::Result<()> {
+        if !self.virtual_keyboard_manager {
+            return Ok(());
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        let file = crystal_sys::shm::sealed_memfd("crystal-ime-keymap", &bytes)?;
+        self.connection.send_fd(
+            VIRTUAL_KEYBOARD,
+            0,
+            Arguments::new()
+                .uint(KEYMAP_FORMAT_XKB_V1)
+                .uint(bytes.len() as u32),
+            file.as_fd(),
+        )?;
+        self.virtual_keyboard_ready = true;
+        Ok(())
+    }
+
+    /// Forwards a key event to the active client through
+    /// `zwp_virtual_keyboard_v1`.
+    pub fn virtual_keyboard_key(&mut self, key: u32, pressed: bool) -> io::Result<()> {
+        if !self.virtual_keyboard_ready {
+            return Ok(());
+        }
+        self.connection.send(
+            VIRTUAL_KEYBOARD,
+            1,
+            Arguments::new().uint(0).uint(key).uint(u32::from(pressed)),
+        )
     }
 
     /// The surface the text input entered, where composed text goes.
@@ -1150,7 +1374,7 @@ impl WaylandRuntime {
         };
 
         let mut decoration = None;
-        let (xdg_surface, xdg_toplevel, xdg_popup, configured) = match &spec.role {
+        let (xdg_surface, xdg_toplevel, xdg_popup, input_popup, configured) = match &spec.role {
             SurfaceRoleSpec::Toplevel { title, app_id } => {
                 let xdg_surface = self.allocate_id();
                 let toplevel = self.allocate_id();
@@ -1186,7 +1410,7 @@ impl WaylandRuntime {
                 self.connection.send(wl_surface, 6, Arguments::new())?;
                 self.xdg_surface_to_id.insert(xdg_surface, id);
                 self.toplevel_to_id.insert(toplevel, id);
-                (Some(xdg_surface), Some(toplevel), None, false)
+                (Some(xdg_surface), Some(toplevel), None, None, false)
             }
             SurfaceRoleSpec::Popup {
                 parent,
@@ -1244,11 +1468,11 @@ impl WaylandRuntime {
                 self.connection.send(wl_surface, 6, Arguments::new())?;
                 self.xdg_surface_to_id.insert(xdg_surface, id);
                 self.popup_to_id.insert(popup, id);
-                (Some(xdg_surface), None, Some(popup), false)
+                (Some(xdg_surface), None, Some(popup), None, false)
             }
             SurfaceRoleSpec::Raw => {
                 self.connection.send(wl_surface, 6, Arguments::new())?;
-                (None, None, None, true)
+                (None, None, None, None, true)
             }
             SurfaceRoleSpec::Shell { role, position } => {
                 if self.crystal_shell {
@@ -1266,7 +1490,23 @@ impl WaylandRuntime {
                             .int(position.1),
                     )?;
                 }
-                (None, None, None, true)
+                (None, None, None, None, true)
+            }
+            SurfaceRoleSpec::InputPopup => {
+                if !self.input_method {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "the compositor offers no zwp_input_method_manager_v2",
+                    ));
+                }
+                let popup = self.allocate_id();
+                self.connection.send(
+                    INPUT_METHOD,
+                    4,
+                    Arguments::new().new_id(popup).object(wl_surface),
+                )?;
+                self.input_popup_to_id.insert(popup, id);
+                (None, None, None, Some(popup), true)
             }
         };
 
@@ -1278,6 +1518,7 @@ impl WaylandRuntime {
                 xdg_surface,
                 xdg_toplevel,
                 xdg_popup,
+                input_popup,
                 pending_size: spec.initial_size,
                 size: spec.initial_size,
                 logical_size: spec.initial_size,
@@ -1327,6 +1568,10 @@ impl WaylandRuntime {
         }
         if let Some(popup) = surf.xdg_popup {
             self.popup_to_id.remove(&popup);
+            let _ = self.connection.send(popup, 0, Arguments::new());
+        }
+        if let Some(popup) = surf.input_popup {
+            self.input_popup_to_id.remove(&popup);
             let _ = self.connection.send(popup, 0, Arguments::new());
         }
         if let Some(xdg) = surf.xdg_surface {
@@ -1557,6 +1802,11 @@ impl WaylandRuntime {
     }
 
     pub fn poll_event(&mut self) -> io::Result<Option<RuntimeEvent>> {
+        while let Some(message) = self.pending_messages.pop_front() {
+            if let Some(event) = self.handle(message)? {
+                return Ok(Some(event));
+            }
+        }
         while let Some(message) = self.connection.try_receive()? {
             if let Some(event) = self.handle(message)? {
                 return Ok(Some(event));
@@ -1575,7 +1825,7 @@ impl WaylandRuntime {
         timeout: Option<Duration>,
     ) -> io::Result<WaitResult> {
         use crystal_sys::poll::PollFd;
-        if self.connection.has_buffered_message() {
+        if !self.pending_messages.is_empty() || self.connection.has_buffered_message() {
             return Ok(WaitResult {
                 wayland_ready: true,
                 timed_out: false,
@@ -1974,6 +2224,21 @@ impl WaylandRuntime {
             }
             return Ok(None);
         }
+        if let Some(&sid) = self.input_popup_to_id.get(&message.sender_id) {
+            if message.opcode == 0 {
+                let mut reader = Reader::new(&message.body);
+                return Ok(Some(RuntimeEvent::InputMethod(
+                    InputMethodEvent::CursorRect {
+                        surface: sid,
+                        x: reader.int()?,
+                        y: reader.int()?,
+                        width: reader.int()?,
+                        height: reader.int()?,
+                    },
+                )));
+            }
+            return Ok(None);
+        }
         if let Some(&sid) = self.popup_to_id.get(&message.sender_id) {
             match message.opcode {
                 0 => {
@@ -2120,24 +2385,85 @@ impl WaylandRuntime {
                 let format = reader.uint()?;
                 let size = reader.uint()? as usize;
                 if let Some(fd) = message.fds.pop()
-                    && format == 1
-                    && size > 0
-                    && size <= 256 * 1024
+                    && let Some(text) = read_xkb_keymap(fd, format, size)
                 {
-                    let mut bytes = vec![0u8; size];
-                    if crystal_sys::fs::FileExt::read_exact_at(&File::from(fd), &mut bytes, 0)
-                        .is_ok()
-                    {
-                        if let Some(nul) = bytes.iter().position(|&b| b == 0) {
-                            bytes.truncate(nul);
-                        }
-                        if let Ok(text) = std::str::from_utf8(&bytes)
-                            && !text.is_empty()
-                        {
-                            return Ok(Some(RuntimeEvent::Keymap(text.to_owned())));
-                        }
-                    }
+                    return Ok(Some(RuntimeEvent::Keymap(text)));
                 }
+            }
+            (INPUT_METHOD, 0) if self.input_method => {
+                return Ok(Some(RuntimeEvent::InputMethod(InputMethodEvent::Activate)));
+            }
+            (INPUT_METHOD, 1) if self.input_method => {
+                return Ok(Some(RuntimeEvent::InputMethod(
+                    InputMethodEvent::Deactivate,
+                )));
+            }
+            (INPUT_METHOD, 2) if self.input_method => {
+                let mut reader = Reader::new(&message.body);
+                return Ok(Some(RuntimeEvent::InputMethod(
+                    InputMethodEvent::Surrounding {
+                        text: reader.string()?.to_owned(),
+                        cursor: reader.uint()?,
+                        anchor: reader.uint()?,
+                    },
+                )));
+            }
+            (INPUT_METHOD, 4) if self.input_method => {
+                let mut reader = Reader::new(&message.body);
+                return Ok(Some(RuntimeEvent::InputMethod(
+                    InputMethodEvent::ContentType {
+                        hint: reader.uint()?,
+                        purpose: reader.uint()?,
+                    },
+                )));
+            }
+            (INPUT_METHOD, 5) if self.input_method => {
+                return Ok(Some(RuntimeEvent::InputMethod(InputMethodEvent::Done)));
+            }
+            (INPUT_METHOD, 6) if self.input_method => {
+                return Ok(Some(RuntimeEvent::InputMethod(
+                    InputMethodEvent::Unavailable,
+                )));
+            }
+            (sender, 0) if self.input_method_grab == Some(sender) => {
+                let mut reader = Reader::new(&message.body);
+                let format = reader.uint()?;
+                let size = reader.uint()? as usize;
+                if let Some(fd) = message.fds.pop()
+                    && let Some(text) = read_xkb_keymap(fd, format, size)
+                {
+                    return Ok(Some(RuntimeEvent::InputMethod(InputMethodEvent::Keymap(
+                        text,
+                    ))));
+                }
+            }
+            (sender, 1) if self.input_method_grab == Some(sender) => {
+                let mut reader = Reader::new(&message.body);
+                let _serial = reader.uint()?;
+                let _time = reader.uint()?;
+                return Ok(Some(RuntimeEvent::InputMethod(InputMethodEvent::Key {
+                    key: reader.uint()?,
+                    pressed: reader.uint()? == 1,
+                })));
+            }
+            (sender, 2) if self.input_method_grab == Some(sender) => {
+                let mut reader = Reader::new(&message.body);
+                let _serial = reader.uint()?;
+                return Ok(Some(RuntimeEvent::InputMethod(
+                    InputMethodEvent::Modifiers([
+                        reader.uint()?,
+                        reader.uint()?,
+                        reader.uint()?,
+                        reader.uint()?,
+                    ]),
+                )));
+            }
+            (sender, 3) if self.input_method_grab == Some(sender) => {
+                let mut reader = Reader::new(&message.body);
+                return Ok(Some(RuntimeEvent::InputMethod(InputMethodEvent::Repeat {
+                    rate: reader.int()?,
+                    delay: reader.int()?,
+                })));
             }
             (TEXT_INPUT, 0) => {
                 let wl_surface = Reader::new(&message.body).uint()?;
@@ -2624,6 +2950,7 @@ impl WaylandRuntime {
         self.callbacks.remove(&id);
         self.data_offers.remove(&id);
         self.data_sources.remove(&id);
+        self.input_popup_to_id.remove(&id);
         if self.free_ids.len() < MAX_FREE_IDS {
             self.free_ids.push(id);
         }
@@ -2670,6 +2997,20 @@ fn from_fixed(value: i32) -> f64 {
 
 fn pipe() -> io::Result<(File, File)> {
     crystal_sys::pipe::nonblocking_read_pipe()
+}
+
+fn read_xkb_keymap(fd: crystal_sys::fd::OwnedFd, format: u32, size: usize) -> Option<String> {
+    if format != KEYMAP_FORMAT_XKB_V1 || size == 0 || size > MAX_KEYMAP_BYTES {
+        return None;
+    }
+    let mut bytes = vec![0u8; size];
+    crystal_sys::fs::FileExt::read_exact_at(&File::from(fd), &mut bytes, 0).ok()?;
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(nul);
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.is_empty())
 }
 
 #[cfg(test)]
@@ -2723,5 +3064,170 @@ mod tests {
         };
         assert_eq!(names(&provider.requests), owned(protocol::A11Y_REQUESTS));
         assert_eq!(names(&provider.events), owned(protocol::A11Y_EVENTS));
+    }
+
+    #[test]
+    fn input_popup_and_input_method_protocol_round_trip() {
+        let path =
+            std::env::temp_dir().join(format!("crystal-ui-ime-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = crystal_sys::net::UnixListener::bind(&path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = Connection::from_stream(stream).unwrap();
+
+            // 1. Registry + initial sync.
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (DISPLAY, 1));
+            let registry = Reader::new(&msg.body).uint().unwrap();
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (DISPLAY, 0));
+            let sync = Reader::new(&msg.body).uint().unwrap();
+            for (name, iface, ver) in [
+                (1u32, "wl_compositor", 4u32),
+                (2, "wl_shm", 1),
+                (3, "wl_seat", 7),
+                (4, "zwp_input_method_manager_v2", 1),
+                (5, "zwp_virtual_keyboard_manager_v1", 1),
+            ] {
+                conn.send(
+                    registry,
+                    0,
+                    Arguments::new().uint(name).string(iface).uint(ver),
+                )
+                .unwrap();
+            }
+            conn.send(sync, 0, Arguments::new().uint(0)).unwrap();
+
+            // 2. Bind globals, get_input_method, create_virtual_keyboard, sync.
+            let mut method_id = 0u32;
+            let mut vkbd_id = 0u32;
+            let mut vkbd_mgr_id = 0u32;
+            let mut method_mgr_id = 0u32;
+            loop {
+                let msg = conn.receive().unwrap();
+                match (msg.sender_id, msg.opcode) {
+                    (id, 0) if id == registry => {
+                        let mut r = Reader::new(&msg.body);
+                        let _name = r.uint().unwrap();
+                        let iface = r.string().unwrap();
+                        let _ver = r.uint().unwrap();
+                        let bound = r.uint().unwrap();
+                        if iface == "zwp_input_method_manager_v2" {
+                            method_mgr_id = bound;
+                        } else if iface == "zwp_virtual_keyboard_manager_v1" {
+                            vkbd_mgr_id = bound;
+                        }
+                    }
+                    (id, 0) if id == method_mgr_id && method_mgr_id != 0 => {
+                        let mut r = Reader::new(&msg.body);
+                        let _seat = r.uint().unwrap();
+                        method_id = r.uint().unwrap();
+                        // Emit initial Activate + Done before sync completes.
+                        conn.send(method_id, 0, Arguments::new()).unwrap();
+                        conn.send(method_id, 5, Arguments::new()).unwrap();
+                    }
+                    (id, 0) if id == vkbd_mgr_id && vkbd_mgr_id != 0 => {
+                        let mut r = Reader::new(&msg.body);
+                        let _seat = r.uint().unwrap();
+                        vkbd_id = r.uint().unwrap();
+                    }
+                    (DISPLAY, 0) => {
+                        let sync2 = Reader::new(&msg.body).uint().unwrap();
+                        conn.send(sync2, 0, Arguments::new().uint(0)).unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_ne!(method_id, 0);
+            assert_ne!(vkbd_id, 0);
+
+            // 3. Create InputPopup surface -> receive wl_compositor.create_surface + get_input_popup_surface.
+            let msg = conn.receive().unwrap();
+            assert_eq!(msg.opcode, 0);
+            let wl_surface = Reader::new(&msg.body).uint().unwrap();
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (method_id, 4));
+            let mut r = Reader::new(&msg.body);
+            let popup_id = r.uint().unwrap();
+            assert_eq!(r.uint().unwrap(), wl_surface);
+
+            // Send text_input_rectangle on popup.
+            conn.send(popup_id, 0, Arguments::new().int(10).int(20).int(2).int(18))
+                .unwrap();
+
+            // 4. Grab keyboard, commit text, release keyboard, destroy popup.
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (method_id, 5));
+            let grab_id = Reader::new(&msg.body).uint().unwrap();
+
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (method_id, 0));
+            assert_eq!(Reader::new(&msg.body).string().unwrap(), "👍");
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (method_id, 3));
+            assert_eq!(Reader::new(&msg.body).uint().unwrap(), 7);
+
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (grab_id, 0));
+
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (popup_id, 0));
+            let msg = conn.receive().unwrap();
+            assert_eq!((msg.sender_id, msg.opcode), (wl_surface, 0));
+        });
+
+        let mut rt = WaylandRuntime::connect_to_path(&path).unwrap();
+        assert!(rt.has_input_method());
+        assert_eq!(
+            rt.poll_event().unwrap(),
+            Some(RuntimeEvent::InputMethod(InputMethodEvent::Activate))
+        );
+        assert_eq!(
+            rt.poll_event().unwrap(),
+            Some(RuntimeEvent::InputMethod(InputMethodEvent::Done))
+        );
+
+        let sid = SurfaceId(1);
+        rt.create_surface(
+            sid,
+            &SurfaceSpec {
+                role: SurfaceRoleSpec::InputPopup,
+                initial_size: (200, 100),
+                min_size: None,
+                argb: true,
+            },
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let mut got_rect = None;
+        while started.elapsed() < Duration::from_secs(2) {
+            if let Some(ev) = rt.poll_event().unwrap() {
+                got_rect = Some(ev);
+                break;
+            }
+            let _ = rt.wait(&[], Some(Duration::from_millis(20))).unwrap();
+        }
+        assert_eq!(
+            got_rect,
+            Some(RuntimeEvent::InputMethod(InputMethodEvent::CursorRect {
+                surface: sid,
+                x: 10,
+                y: 20,
+                width: 2,
+                height: 18,
+            }))
+        );
+
+        rt.input_method_grab_keyboard().unwrap();
+        rt.input_method_commit(7, Some("👍"), None, None).unwrap();
+        rt.input_method_release_keyboard().unwrap();
+        rt.destroy_surface(sid).unwrap();
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

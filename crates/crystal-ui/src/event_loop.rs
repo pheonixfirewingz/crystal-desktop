@@ -41,7 +41,11 @@ pub(crate) struct Runner<A: App> {
 
 impl<A: App> Runner<A> {
     /// Connects, loads the fonts, and creates the initial surfaces.
-    pub(crate) fn new(primary: SurfaceSpec, mut options: RunOptions, app: A) -> io::Result<Self> {
+    pub(crate) fn new(
+        primary: Option<SurfaceSpec>,
+        mut options: RunOptions,
+        app: A,
+    ) -> io::Result<Self> {
         // Surface buffers are large; give them back to the system when freed.
         let _ = crystal_sys::process::return_large_allocations();
         if options.stats.is_none() {
@@ -95,7 +99,10 @@ impl<A: App> Runner<A> {
             app_redraw: Redraw::None,
             pending_actions: Vec::new(),
         };
-        let mut initial = vec![(SurfaceId::PRIMARY, primary)];
+        let mut initial = Vec::new();
+        if let Some(primary) = primary {
+            initial.push((SurfaceId::PRIMARY, primary));
+        }
         initial.extend(options.extra_surfaces);
         runner.create_initial_surfaces(initial)?;
         Ok(runner)
@@ -121,7 +128,7 @@ impl<A: App> Runner<A> {
             st.set_output_breakpoint(initial_breakpoint);
             if matches!(
                 spec.role,
-                SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. }
+                SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. } | SurfaceRoleSpec::InputPopup
             ) {
                 st.configure(phys_w, phys_h, scale);
             }
@@ -163,6 +170,7 @@ impl<A: App> Runner<A> {
         // 1. Drain all buffered Wayland events.
         self.drain_events()?;
         if !self.running {
+            let _ = self.process_surface_actions();
             return Ok(());
         }
         self.deliver_clipboard()?;
@@ -341,6 +349,12 @@ impl<A: App> Runner<A> {
             RuntimeEvent::Protocol { opcode, body } => {
                 let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                 let redraw = self.app.on_protocol(opcode, &body, &mut cx);
+                self.redraw_app(redraw);
+                self.finish(cx);
+            }
+            RuntimeEvent::InputMethod(event) => {
+                let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+                let redraw = self.app.on_input_method(event, &mut cx);
                 self.redraw_app(redraw);
                 self.finish(cx);
             }
@@ -1601,6 +1615,27 @@ fn process_surface_actions<Msg>(
                 }
             }
             SurfaceAction::ShellRequest(opcode, args) => runtime.shell_request(opcode, &args)?,
+            SurfaceAction::InputMethodGrabKeyboard => runtime.input_method_grab_keyboard()?,
+            SurfaceAction::InputMethodReleaseKeyboard => runtime.input_method_release_keyboard()?,
+            SurfaceAction::InputMethodCommit {
+                serial,
+                commit,
+                preedit,
+                delete,
+            } => runtime.input_method_commit(
+                serial,
+                commit.as_deref(),
+                preedit
+                    .as_ref()
+                    .map(|(text, begin, end)| (text.as_str(), *begin, *end)),
+                delete,
+            )?,
+            SurfaceAction::VirtualKeyboardKeymap(keymap) => {
+                runtime.virtual_keyboard_keymap(&keymap)?;
+            }
+            SurfaceAction::VirtualKeyboardKey { key, pressed } => {
+                runtime.virtual_keyboard_key(key, pressed)?;
+            }
             SurfaceAction::SetClipboard(text) => {
                 let _ = runtime.set_clipboard_text(&text);
             }

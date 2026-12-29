@@ -100,7 +100,9 @@ loop {
   and app deadlines. With no deadline, the loop sleeps with no timeout.
 - Rendering waits for the compositor's frame callback, so a hidden or
   unchanged window draws nothing.
-- `run_with_options` returns large freed allocations to the system
+- `run_with_options` (and `run_without_surface` for daemons such as
+  `crystal-ime` that open surfaces only on demand) returns large freed
+  allocations to the system
   (`crystal_sys::process::return_large_allocations`), so an app's `main`
   does not.
 
@@ -437,6 +439,14 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
   An entry the app keeps itself reports itself with `App::text_entry`
   (and may show composed text from `App::on_preedit`). State is sent only
   when it changed.
+- **Input method host** (`zwp_input_method_v2`, `zwp_virtual_keyboard_v1`,
+  `SurfaceRoleSpec::InputPopup`): when the compositor offers
+  `zwp_input_method_manager_v2` on an inherited connection (`crystal-ime`),
+  `WaylandRuntime` binds the input method and virtual keyboard, delivers
+  their events through `App::on_input_method` (`InputMethodEvent`), and
+  creates `zwp_input_popup_surface_v2` surfaces via
+  `SurfaceRoleSpec::InputPopup` sharing the same SHM buffer pool, damage
+  tracking, theme, glass, and pointer handling.
 
 ### Semantics and accessibility
 

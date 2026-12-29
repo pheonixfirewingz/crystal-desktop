@@ -13,29 +13,38 @@
 //! the emoji and symbol picker in that popup. Started with `--picker` and
 //! no engine, it exits when the picker closes.
 //!
-//! It sleeps in one poll on its Wayland connection, the session bus, and
-//! standard input; the only timers are a key's answer deadline and key
-//! repeat while a key is held.
+//! It runs on `crystal-ui`'s single-poll-set runner with no initial surface,
+//! opening a `SurfaceRoleSpec::InputPopup` surface only while candidates or
+//! the picker are visible; the only timers are a key's answer deadline and
+//! key repeat while a key is held.
 
 mod emoji;
 mod engine;
 mod fcitx;
 mod ibus;
 mod keys;
-mod render;
 mod ui;
-mod wl;
 
 use crystal_sys::fd::AsFd;
-use crystal_sys::poll::PollFd;
+use crystal_ui::tree::Node;
+use crystal_ui::{
+    App, InputMethodEvent, Redraw, RunOptions, Source, SourceSet, SurfaceId, SurfaceRoleSpec,
+    SurfaceSpec, UpdateCx, ViewCx, run_without_surface,
+};
 use engine::{Candidates, ContentType, Engine, Event, Preedit, Reply};
 use keys::{Decided, KeyQueue, Keyboard, Repeat};
-use render::Renderer;
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use ui::{Msg, Picker, PickerAction};
-use wl::{Wl, WlEvent};
+
+const POPUP: SurfaceId = SurfaceId(1);
+const SRC_ENGINE_CHILD: u32 = 1;
+const SRC_STDIN: u32 = 2;
+const SRC_ENGINE_BUS: u32 = 3;
 
 /// The text input's state, double-buffered until `done`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,7 +54,6 @@ struct Field {
 }
 
 struct Ime {
-    wl: Wl,
     engine: Option<Box<dyn Engine>>,
     /// Started for one pick: exit when the picker closes.
     picker_only: bool,
@@ -55,7 +63,7 @@ struct Ime {
     repeat: Repeat,
     /// Keys physically down: an engine's late answer never starts repeat
     /// for a key already released.
-    held: std::collections::HashSet<u32>,
+    held: HashSet<u32>,
     active: bool,
     /// `activate` (true) or `deactivate` (false) before the next `done`.
     pending_active: Option<bool>,
@@ -66,15 +74,15 @@ struct Ime {
     preedit: Preedit,
     candidates: Option<Candidates>,
     picker: Option<Picker>,
-    /// The picker was asked for before a field was active.
+    /// The picker was asked for at startup.
     picker_wanted: bool,
-    renderer: Renderer,
-    /// The popup needs drawing once its buffer is free.
-    dirty: bool,
+    /// Logical size of the currently open `InputPopup` surface, if any.
+    popup_size: Option<(u32, u32)>,
+    stdin: io::Stdin,
     stdin_open: bool,
     /// A command line read in part.
     command: Vec<u8>,
-    quit: bool,
+    failed: Arc<AtomicBool>,
 }
 
 impl Ime {
@@ -82,78 +90,31 @@ impl Ime {
         self.engine.is_some()
     }
 
-    fn handle_wayland(&mut self, event: WlEvent, now: Instant) -> io::Result<()> {
-        match event {
-            WlEvent::Activate => {
-                self.pending_active = Some(true);
-                self.pending_field = Field::default();
-            }
-            WlEvent::Deactivate => self.pending_active = Some(false),
-            WlEvent::Surrounding {
-                text,
-                cursor,
-                anchor,
-            } => {
-                let (cursor, anchor) = (cursor as usize, anchor as usize);
-                self.pending_field.surrounding = (text.is_char_boundary(cursor.min(text.len()))
-                    && cursor <= text.len()
-                    && anchor <= text.len())
-                .then_some((text, cursor, anchor));
-            }
-            WlEvent::ContentType { hint, purpose } => {
-                self.pending_field.content = ContentType { hint, purpose };
-            }
-            WlEvent::Done => self.done()?,
-            WlEvent::Unavailable => {
-                return Err(io::Error::other("another input method serves the seat"));
-            }
-            WlEvent::Keymap(text) => {
-                self.keyboard.set_keymap(&text);
-                if self.keymap.as_deref() != Some(text.as_str()) {
-                    self.wl.set_forward_keymap(&text)?;
-                    self.keymap = Some(text);
-                }
-            }
-            WlEvent::Modifiers(modifiers) => self.keyboard.set_modifiers(modifiers),
-            WlEvent::Repeat { rate, delay } => self.keyboard.repeat = (rate, delay),
-            WlEvent::Key { key, pressed } => self.key(key, pressed, now, false)?,
-            WlEvent::CursorRect { .. } | WlEvent::BufferReleased => {}
-            WlEvent::Theme(tokens) => {
-                self.renderer.set_tokens(tokens);
-                self.dirty |= self.wl.has_popup();
-            }
-            WlEvent::Scale(scale) => {
-                self.renderer.set_scale(scale);
-                self.dirty |= self.wl.has_popup();
-            }
-            WlEvent::PointerEnter { x, y } | WlEvent::PointerMotion { x, y } => {
-                let messages = self.renderer.pointer_motion(x, y);
-                self.messages(messages)?;
-            }
-            WlEvent::PointerLeave => {
-                let messages = self.renderer.pointer_leave();
-                self.messages(messages)?;
-            }
-            WlEvent::PointerButton { pressed } => {
-                let messages = self.renderer.pointer_button(pressed);
-                self.messages(messages)?;
-            }
-            WlEvent::PointerScroll { delta } => {
-                if let Some(picker) = self.picker.as_mut() {
-                    picker.scroll(if delta > 0.0 { 1 } else { -1 });
-                    self.dirty = true;
-                }
-            }
+    fn shutdown(&mut self, cx: &mut UpdateCx) {
+        self.release_keyboard(cx);
+        if self.popup_size.take().is_some() {
+            cx.close_surface(POPUP);
         }
-        if self.renderer.needs_redraw() {
-            self.dirty = true;
+        cx.quit();
+    }
+
+    fn engine_lost(&mut self, error: io::Error, cx: &mut UpdateCx) -> Redraw {
+        // The session bus went away: keys go straight to apps from now on.
+        eprintln!("crystal-ime: engine lost: {error}");
+        self.engine = None;
+        self.keys.forward_all();
+        self.flush_keys(cx);
+        self.candidates = None;
+        if self.picker.is_none() {
+            self.release_keyboard(cx);
         }
-        Ok(())
+        self.sync_popup(cx)
     }
 
     /// Applies the state the compositor sent since the last `done`.
-    fn done(&mut self) -> io::Result<()> {
+    fn done(&mut self, cx: &mut UpdateCx) -> Redraw {
         self.done = self.done.wrapping_add(1);
+        let mut redraw = Redraw::None;
         match self.pending_active.take() {
             Some(true) => {
                 self.active = true;
@@ -161,32 +122,37 @@ impl Ime {
                 self.preedit = Preedit::default();
                 self.candidates = None;
                 if let Some(engine) = self.engine.as_mut() {
-                    engine.focus_in()?;
-                    self.wl.grab_keyboard()?;
+                    if let Err(error) = engine.focus_in() {
+                        return self.engine_lost(error, cx);
+                    }
+                    cx.input_method_grab_keyboard();
                 }
                 if std::mem::take(&mut self.picker_wanted) {
-                    self.open_picker()?;
+                    redraw = redraw.max(self.open_picker(cx));
                 } else if let Some(picker) = self.picker.as_mut() {
                     // A free picker now types into the field.
                     picker.copies = false;
-                    self.dirty = true;
+                    redraw = redraw.max(self.sync_popup(cx));
                 }
             }
-            Some(false) => self.deactivate()?,
+            Some(false) => return self.deactivate(cx),
             None => {}
         }
         if !self.active {
-            return Ok(());
+            return redraw;
         }
         let field = std::mem::take(&mut self.pending_field);
         if let Some(engine) = self.engine.as_mut() {
-            if field.content != self.field.content || self.field == Field::default() {
-                engine.set_content_type(field.content)?;
+            if (field.content != self.field.content || self.field == Field::default())
+                && let Err(error) = engine.set_content_type(field.content)
+            {
+                return self.engine_lost(error, cx);
             }
             if let Some((text, cursor, anchor)) = field.surrounding.as_ref()
                 && field.surrounding != self.field.surrounding
+                && let Err(error) = engine.set_surrounding(text, *cursor, *anchor)
             {
-                engine.set_surrounding(text, *cursor, *anchor)?;
+                return self.engine_lost(error, cx);
             }
         }
         // Surrounding text is resent with every change; keep the last.
@@ -195,43 +161,52 @@ impl Ime {
             content: field.content,
         };
         self.field = field;
-        Ok(())
+        redraw
     }
 
-    fn deactivate(&mut self) -> io::Result<()> {
+    fn deactivate(&mut self, cx: &mut UpdateCx) -> Redraw {
         self.active = false;
         self.preedit = Preedit::default();
         self.candidates = None;
         self.picker = None;
         self.repeat.stop(None);
         if let Some(engine) = self.engine.as_mut() {
-            engine.focus_out()?;
-            engine.reset()?;
+            let err = engine.focus_out().and_then(|()| engine.reset());
+            if let Err(error) = err {
+                self.engine_lost(error, cx);
+            }
         }
         self.keys.forward_all();
-        self.flush_keys()?;
+        self.flush_keys(cx);
         if !self.engine_ready() {
-            self.release_keyboard()?;
+            self.release_keyboard(cx);
         }
-        self.update_popup()?;
+        let redraw = self.sync_popup(cx);
         if self.picker_only {
-            self.quit = true;
+            self.shutdown(cx);
         }
-        Ok(())
+        redraw
     }
 
     /// Ends the grab; the app gets releases for keys it holds.
-    fn release_keyboard(&mut self) -> io::Result<()> {
+    fn release_keyboard(&mut self, cx: &mut UpdateCx) {
         // Their releases go elsewhere now.
         self.held.clear();
         for key in self.keys.release_forwarded() {
-            self.wl.forward(key, false)?;
+            cx.virtual_keyboard_key(key, false);
         }
-        self.wl.release_keyboard()
+        cx.input_method_release_keyboard();
     }
 
     /// A key from the grab (or a repeat of a kept one).
-    fn key(&mut self, key: u32, pressed: bool, now: Instant, repeated: bool) -> io::Result<()> {
+    fn key(
+        &mut self,
+        key: u32,
+        pressed: bool,
+        now: Instant,
+        repeated: bool,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
         if !pressed {
             self.held.remove(&key);
             self.repeat.stop(Some(key));
@@ -241,12 +216,11 @@ impl Ime {
         }
         if self.picker.is_some() {
             if pressed {
-                self.picker_key(key, now, repeated)?;
-            } else {
-                self.keys.release(key);
-                self.flush_keys()?;
+                return self.picker_key(key, now, repeated, cx);
             }
-            return Ok(());
+            self.keys.release(key);
+            self.flush_keys(cx);
+            return Redraw::None;
         }
         let keysym = self.keyboard.keysym(key);
         let state = self.keyboard.x_state();
@@ -261,10 +235,11 @@ impl Ime {
             Some(Err(_)) | None if pressed => self.keys.press_forward(key),
             _ => self.keys.release(key),
         }
-        self.flush_keys()
+        self.flush_keys(cx);
+        Redraw::None
     }
 
-    fn picker_key(&mut self, key: u32, now: Instant, repeated: bool) -> io::Result<()> {
+    fn picker_key(&mut self, key: u32, now: Instant, repeated: bool, cx: &mut UpdateCx) -> Redraw {
         let keysym = self.keyboard.keysym(key);
         // Shortcuts (Control, Alt) are not typed into the search.
         let text = (!self.keyboard.shortcut_held())
@@ -272,38 +247,35 @@ impl Ime {
             .flatten();
         let shift = self.keyboard.x_state() & 1 != 0;
         let Some(picker) = self.picker.as_mut() else {
-            return Ok(());
+            return Redraw::None;
         };
         let action = picker.key(keysym, text.as_deref(), shift);
         if !repeated && !keys::is_modifier(keysym) {
             self.repeat.start(key, &self.keyboard, now);
         }
-        self.picker_action(action)
+        self.picker_action(action, cx)
     }
 
-    fn picker_action(&mut self, action: PickerAction) -> io::Result<()> {
+    fn picker_action(&mut self, action: PickerAction, cx: &mut UpdateCx) -> Redraw {
         match action {
-            PickerAction::None => Ok(()),
-            PickerAction::Redraw => {
-                self.dirty = true;
-                Ok(())
-            }
+            PickerAction::None => Redraw::None,
+            PickerAction::Redraw => self.sync_popup(cx),
             PickerAction::Commit(item) => {
                 if let Some(picker) = self.picker.as_mut() {
                     picker.remember(item);
                 }
-                self.wl.commit(self.done, Some(item.text), None, None)?;
-                self.close_picker()
+                cx.input_method_commit(self.done, Some(item.text.to_owned()), None, None);
+                self.close_picker(cx)
             }
-            PickerAction::Close => self.close_picker(),
+            PickerAction::Close => self.close_picker(cx),
         }
     }
 
     /// Sends decided keys to the app, in order, and repeats kept ones.
-    fn flush_keys(&mut self) -> io::Result<()> {
+    fn flush_keys(&mut self, cx: &mut UpdateCx) {
         for decided in self.keys.take_decided() {
             match decided {
-                Decided::Forward { key, pressed } => self.wl.forward(key, pressed)?,
+                Decided::Forward { key, pressed } => cx.virtual_keyboard_key(key, pressed),
                 Decided::Kept { key } => {
                     if self.held.contains(&key) && !keys::is_modifier(self.keyboard.keysym(key)) {
                         self.repeat.start(key, &self.keyboard, Instant::now());
@@ -311,118 +283,110 @@ impl Ime {
                 }
             }
         }
-        Ok(())
     }
 
     /// Opens the picker: into the active field, or with none active, in
     /// the middle of the screen with the pick copied to the clipboard
     /// (the compositor places it and copies the commit).
-    fn open_picker(&mut self) -> io::Result<()> {
-        if let Some(engine) = self.engine.as_mut() {
-            engine.reset()?;
+    fn open_picker(&mut self, cx: &mut UpdateCx) -> Redraw {
+        if let Some(engine) = self.engine.as_mut()
+            && let Err(error) = engine.reset()
+        {
+            self.engine_lost(error, cx);
         }
         if !self.preedit.text.is_empty() {
             self.preedit = Preedit::default();
-            self.wl.commit(self.done, None, None, None)?;
+            cx.input_method_commit(self.done, None, None, None);
         }
         self.candidates = None;
         let mut picker = Picker::new();
         picker.copies = !self.active;
         self.picker = Some(picker);
-        self.wl.grab_keyboard()?;
-        self.dirty = true;
-        Ok(())
+        cx.input_method_grab_keyboard();
+        self.sync_popup(cx)
     }
 
-    fn close_picker(&mut self) -> io::Result<()> {
+    fn close_picker(&mut self, cx: &mut UpdateCx) -> Redraw {
         self.picker = None;
         self.repeat.stop(None);
         if !self.engine_ready() {
-            self.release_keyboard()?;
+            self.release_keyboard(cx);
         }
-        self.update_popup()?;
+        let redraw = self.sync_popup(cx);
         if self.picker_only {
-            self.quit = true;
+            self.shutdown(cx);
         }
-        Ok(())
+        redraw
     }
 
-    fn messages(&mut self, messages: Vec<Msg>) -> io::Result<()> {
-        for message in messages {
-            match message {
-                Msg::Candidate(index) => {
-                    if let Some(engine) = self.engine.as_mut() {
-                        engine.select_candidate(index)?;
-                    }
-                }
-                Msg::Page(direction) => {
-                    if let Some(engine) = self.engine.as_mut() {
-                        engine.page(direction)?;
-                    }
-                }
-                Msg::Pick(_) | Msg::Tab(_) => {
-                    let action = self
-                        .picker
-                        .as_mut()
-                        .map_or(PickerAction::None, |picker| picker.click(&message));
-                    self.picker_action(action)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_engine(&mut self, replies: Vec<Reply>) -> io::Result<()> {
+    fn handle_engine(&mut self, replies: Vec<Reply>, cx: &mut UpdateCx) -> Redraw {
+        let mut redraw = Redraw::None;
         for reply in replies {
             match reply {
                 Reply::Key { serial, handled } => {
                     self.keys.answer(serial, handled);
-                    self.flush_keys()?;
+                    self.flush_keys(cx);
                 }
                 Reply::Restarted => {
                     self.keys.forward_all();
-                    self.flush_keys()?;
+                    self.flush_keys(cx);
                     self.candidates = None;
-                    self.dirty = true;
+                    redraw = redraw.max(self.sync_popup(cx));
                     if self.active
                         && let Some(engine) = self.engine.as_mut()
                     {
-                        engine.set_content_type(self.field.content)?;
-                        engine.focus_in()?;
-                        if let Some((text, cursor, anchor)) = self.field.surrounding.as_ref() {
-                            engine.set_surrounding(text, *cursor, *anchor)?;
+                        let res = engine
+                            .set_content_type(self.field.content)
+                            .and_then(|()| engine.focus_in())
+                            .and_then(|()| {
+                                if let Some((text, cursor, anchor)) =
+                                    self.field.surrounding.as_ref()
+                                {
+                                    engine.set_surrounding(text, *cursor, *anchor)
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                        if let Err(error) = res {
+                            return self.engine_lost(error, cx);
                         }
                     }
                 }
                 Reply::Event(_) if !self.active || self.picker.is_some() => {}
-                Reply::Event(event) => self.engine_event(event)?,
+                Reply::Event(event) => redraw = redraw.max(self.engine_event(event, cx)),
             }
         }
-        Ok(())
+        redraw
     }
 
-    fn engine_event(&mut self, event: Event) -> io::Result<()> {
+    fn engine_event(&mut self, event: Event, cx: &mut UpdateCx) -> Redraw {
         match event {
             Event::Commit(text) => {
                 let preedit = preedit_args(&self.preedit);
-                self.wl.commit(self.done, Some(&text), preedit, None)?;
+                cx.input_method_commit(self.done, Some(text), preedit, None);
+                Redraw::None
             }
             Event::Preedit(preedit) => {
                 if preedit == self.preedit {
-                    return Ok(());
+                    return Redraw::None;
                 }
                 self.preedit = preedit;
-                if self.field.content.purpose == engine::PURPOSE_TERMINAL {
+                let redraw = if self.field.content.purpose == engine::PURPOSE_TERMINAL {
                     // Terminals cannot draw it: the popup shows it.
-                    self.update_popup()?;
-                }
+                    self.sync_popup(cx)
+                } else {
+                    Redraw::None
+                };
                 let preedit = preedit_args(&self.preedit);
-                self.wl.commit(self.done, None, preedit, None)?;
+                cx.input_method_commit(self.done, None, preedit, None);
+                redraw
             }
             Event::Candidates(candidates) => {
                 if candidates != self.candidates {
                     self.candidates = candidates;
-                    self.update_popup()?;
+                    self.sync_popup(cx)
+                } else {
+                    Redraw::None
                 }
             }
             Event::DeleteSurrounding { offset, length } => {
@@ -433,18 +397,19 @@ impl Ime {
                     .map(|(text, cursor, _)| (text.as_str(), *cursor));
                 if let Some(delete) = engine::delete_bytes(surrounding, offset, length) {
                     let preedit = preedit_args(&self.preedit);
-                    self.wl.commit(self.done, None, preedit, Some(delete))?;
+                    cx.input_method_commit(self.done, None, preedit, Some(delete));
                 }
+                Redraw::None
             }
             Event::Forward {
                 keysym, release, ..
             } => {
                 if let Some(key) = self.keyboard.key_for(keysym) {
-                    self.wl.forward(key, !release)?;
+                    cx.virtual_keyboard_key(key, !release);
                 }
+                Redraw::None
             }
         }
-        Ok(())
     }
 
     /// The candidates to show; in a terminal, which cannot draw composed
@@ -463,46 +428,64 @@ impl Ime {
         Some(list)
     }
 
-    /// Shows, redraws, or removes the popup for what is open.
-    fn update_popup(&mut self) -> io::Result<()> {
-        let shown = self.shown_candidates();
-        let wanted = self.picker.is_some() || (self.active && shown.is_some());
-        if !wanted {
-            self.dirty = false;
-            self.wl.close_popup()?;
-            self.renderer.clear();
-            return Ok(());
-        }
-        self.wl.open_popup()?;
-        if !self.wl.popup_ready() {
-            self.dirty = true;
-            return Ok(());
-        }
-        self.dirty = false;
-        let (node, size) = if let Some(picker) = self.picker.as_ref() {
-            (picker.view(), ui::PICKER_SIZE)
-        } else if let Some(list) = shown.as_ref() {
-            let renderer = &mut self.renderer;
-            let size = ui::candidates_size(list, |text, style| renderer.measure(text, style));
-            (ui::candidates(list), size)
+    /// Opens, resizes, invalidates, or closes the `InputPopup` surface for
+    /// what is currently visible.
+    fn sync_popup(&mut self, cx: &mut UpdateCx) -> Redraw {
+        let wanted = if self.picker.is_some() {
+            Some(ui::PICKER_SIZE)
+        } else if self.active {
+            self.shown_candidates().map(|list| {
+                ui::candidates_size(&list, |text, style| {
+                    crystal_ui::text::view_text_width(text, style.size)
+                })
+            })
         } else {
-            return Ok(());
+            None
         };
-        let frame = self.renderer.render(node, size)?;
-        self.wl
-            .show_popup(frame.width, frame.height, size, frame.pixels, frame.glass)
+        match (wanted, self.popup_size) {
+            (None, Some(_)) => {
+                self.popup_size = None;
+                cx.close_surface(POPUP);
+                Redraw::None
+            }
+            (None, None) => Redraw::None,
+            (Some(size), None) => {
+                self.popup_size = Some(size);
+                cx.open_surface(
+                    POPUP,
+                    SurfaceSpec {
+                        role: SurfaceRoleSpec::InputPopup,
+                        initial_size: size,
+                        min_size: None,
+                        argb: true,
+                    },
+                );
+                Redraw::View
+            }
+            (Some(size), Some(old)) => {
+                if size != old {
+                    self.popup_size = Some(size);
+                    cx.resize_surface(POPUP, size.0, size.1);
+                }
+                cx.invalidate_surface(POPUP, Redraw::View);
+                Redraw::View
+            }
+        }
     }
 
     /// `p` lines from the compositor ask for the picker.
-    fn read_commands(&mut self) -> io::Result<()> {
+    fn read_commands(&mut self, cx: &mut UpdateCx) -> Redraw {
         let mut buffer = [0u8; 64];
-        let count = io::stdin().lock().read(&mut buffer)?;
-        if count == 0 {
-            // The compositor is gone.
-            self.stdin_open = false;
-            self.quit = true;
-            return Ok(());
-        }
+        let count = match self.stdin.lock().read(&mut buffer) {
+            Ok(0) | Err(_) => {
+                // The compositor is gone.
+                self.stdin_open = false;
+                self.shutdown(cx);
+                return Redraw::None;
+            }
+            Ok(count) => count,
+        };
+        let mut redraw = Redraw::None;
         self.command.extend_from_slice(&buffer[..count]);
         while let Some(end) = self.command.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.command.drain(..=end).collect();
@@ -510,9 +493,9 @@ impl Ime {
             match parse_command(&line) {
                 Some(Command::Picker) => {
                     if self.picker.is_some() {
-                        self.close_picker()?;
+                        redraw = redraw.max(self.close_picker(cx));
                     } else {
-                        self.open_picker()?;
+                        redraw = redraw.max(self.open_picker(cx));
                     }
                 }
                 Some(Command::X11(display)) => {
@@ -531,104 +514,173 @@ impl Ime {
         if self.command.len() > 256 {
             self.command.clear();
         }
-        Ok(())
+        redraw
+    }
+}
+
+impl App for Ime {
+    type Msg = Msg;
+
+    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
+        if std::mem::take(&mut self.picker_wanted) {
+            return self.open_picker(cx);
+        }
+        Redraw::None
     }
 
-    fn run(&mut self) -> io::Result<()> {
-        // The state sent when the input method was made (a field may be
-        // active already).
-        for event in self.wl.read()? {
-            self.handle_wayland(event, Instant::now())?;
+    fn view(&self, _cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
+        if let Some(picker) = self.picker.as_ref() {
+            picker.view()
+        } else if let Some(list) = self.shown_candidates() {
+            ui::candidates(&list)
+        } else {
+            Node::column(Vec::new())
         }
-        // Asked for at start and no field became active: a free picker.
-        if std::mem::take(&mut self.picker_wanted) {
-            self.open_picker()?;
-        }
-        while !self.quit {
-            let now = Instant::now();
-            self.keys.expire(now);
-            self.flush_keys()?;
-            if let Some(key) = self.repeat.due(&self.keyboard, now) {
-                self.key(key, true, now, true)?;
-            }
-            if self.dirty && (!self.wl.has_popup() || self.wl.popup_ready()) {
-                self.update_popup()?;
-            }
-            if self.quit {
-                break;
-            }
-            let deadline = [self.keys.deadline(), self.repeat.deadline()]
-                .into_iter()
-                .flatten()
-                .min()
-                .map(|at| at.saturating_duration_since(Instant::now()));
-            let (wayland, commands, bus, child) = {
-                let mut fds = vec![PollFd::readable(self.wl.fd())];
-                let stdin = io::stdin();
-                let stdin_at = self.stdin_open.then(|| {
-                    fds.push(PollFd::readable(stdin.as_fd()));
-                    fds.len() - 1
-                });
-                let engine_at = self.engine.as_ref().map(|engine| {
-                    fds.push(PollFd::readable(engine.bus().as_fd()));
-                    fds.len() - 1
-                });
-                let child_at = self
-                    .engine
-                    .as_ref()
-                    .and_then(|engine| engine.child_fd())
-                    .map(|fd| {
-                        fds.push(PollFd::readable(fd));
-                        fds.len() - 1
-                    });
-                crystal_sys::poll::wait(&mut fds, deadline)?;
-                let ready = |at: Option<usize>| at.is_some_and(|at| fds[at].is_ready());
-                (
-                    fds[0].is_ready(),
-                    ready(stdin_at),
-                    ready(engine_at),
-                    ready(child_at),
-                )
-            };
-            if child && let Some(engine) = self.engine.as_mut() {
-                engine.reap();
-            }
-            if wayland {
-                for event in self.wl.read()? {
-                    self.handle_wayland(event, Instant::now())?;
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
+        match msg {
+            Msg::Candidate(index) => {
+                if let Some(engine) = self.engine.as_mut()
+                    && let Err(error) = engine.select_candidate(index)
+                {
+                    return self.engine_lost(error, cx);
                 }
+                Redraw::None
             }
-            if commands {
-                self.read_commands()?;
-            }
-            if bus {
-                match self.engine.as_mut().map(|engine| engine.read()) {
-                    Some(Ok(replies)) => self.handle_engine(replies)?,
-                    Some(Err(error)) => {
-                        // The session bus went away: keys go straight to
-                        // apps from now on.
-                        eprintln!("crystal-ime: engine lost: {error}");
-                        self.engine = None;
-                        self.keys.forward_all();
-                        self.flush_keys()?;
-                        self.candidates = None;
-                        if self.picker.is_none() {
-                            self.release_keyboard()?;
-                        }
-                        self.update_popup()?;
-                    }
-                    None => {}
+            Msg::Page(direction) => {
+                if let Some(engine) = self.engine.as_mut()
+                    && let Err(error) = engine.page(direction)
+                {
+                    return self.engine_lost(error, cx);
                 }
+                Redraw::None
+            }
+            Msg::Pick(_) | Msg::Tab(_) => {
+                let action = self
+                    .picker
+                    .as_mut()
+                    .map_or(PickerAction::None, |picker| picker.click(&msg));
+                self.picker_action(action, cx)
+            }
+            Msg::Scroll(rows) => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.scroll(rows);
+                    return self.sync_popup(cx);
+                }
+                Redraw::None
             }
         }
-        // Keys the app holds are released before the grab goes.
-        self.release_keyboard()?;
-        self.wl.close_popup()
+    }
+
+    fn on_input_method(&mut self, event: InputMethodEvent, cx: &mut UpdateCx) -> Redraw {
+        match event {
+            InputMethodEvent::Activate => {
+                self.pending_active = Some(true);
+                self.pending_field = Field::default();
+                Redraw::None
+            }
+            InputMethodEvent::Deactivate => {
+                self.pending_active = Some(false);
+                Redraw::None
+            }
+            InputMethodEvent::Surrounding {
+                text,
+                cursor,
+                anchor,
+            } => {
+                let (cursor, anchor) = (cursor as usize, anchor as usize);
+                self.pending_field.surrounding = (text.is_char_boundary(cursor.min(text.len()))
+                    && cursor <= text.len()
+                    && anchor <= text.len())
+                .then_some((text, cursor, anchor));
+                Redraw::None
+            }
+            InputMethodEvent::ContentType { hint, purpose } => {
+                self.pending_field.content = ContentType { hint, purpose };
+                Redraw::None
+            }
+            InputMethodEvent::Done => self.done(cx),
+            InputMethodEvent::Unavailable => {
+                eprintln!("crystal-ime: another input method serves the seat");
+                self.failed.store(true, Ordering::Relaxed);
+                self.shutdown(cx);
+                Redraw::None
+            }
+            InputMethodEvent::Keymap(text) => {
+                self.keyboard.set_keymap(&text);
+                if self.keymap.as_deref() != Some(text.as_str()) {
+                    cx.virtual_keyboard_keymap(text.clone());
+                    self.keymap = Some(text);
+                }
+                Redraw::None
+            }
+            InputMethodEvent::Modifiers(modifiers) => {
+                self.keyboard.set_modifiers(modifiers);
+                Redraw::None
+            }
+            InputMethodEvent::Repeat { rate, delay } => {
+                self.keyboard.repeat = (rate, delay);
+                Redraw::None
+            }
+            InputMethodEvent::Key { key, pressed } => {
+                self.key(key, pressed, Instant::now(), false, cx)
+            }
+            InputMethodEvent::CursorRect { .. } => Redraw::None,
+        }
+    }
+
+    fn sources(&self) -> SourceSet<'_> {
+        let mut set = SourceSet::new();
+        if let Some(fd) = self.engine.as_ref().and_then(|engine| engine.child_fd()) {
+            set.push(Source::new(SRC_ENGINE_CHILD, fd));
+        }
+        if self.stdin_open {
+            set.push(Source::new(SRC_STDIN, self.stdin.as_fd()));
+        }
+        if let Some(engine) = self.engine.as_ref() {
+            set.push(Source::new(SRC_ENGINE_BUS, engine.bus().as_fd()));
+        }
+        set
+    }
+
+    fn on_source(&mut self, source_id: u32, cx: &mut UpdateCx) -> Redraw {
+        match source_id {
+            SRC_ENGINE_CHILD => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.reap();
+                }
+                Redraw::None
+            }
+            SRC_STDIN => self.read_commands(cx),
+            SRC_ENGINE_BUS => match self.engine.as_mut().map(|engine| engine.read()) {
+                Some(Ok(replies)) => self.handle_engine(replies, cx),
+                Some(Err(error)) => self.engine_lost(error, cx),
+                None => Redraw::None,
+            },
+            _ => Redraw::None,
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        [self.keys.deadline(), self.repeat.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn on_deadline(&mut self, now: Instant, cx: &mut UpdateCx) -> Redraw {
+        self.keys.expire(now);
+        self.flush_keys(cx);
+        if let Some(key) = self.repeat.due(&self.keyboard, now) {
+            return self.key(key, true, now, true, cx);
+        }
+        Redraw::None
     }
 }
 
 /// The preedit as `set_preedit_string` takes it (none when empty).
-fn preedit_args(preedit: &Preedit) -> Option<(&str, i32, i32)> {
+fn preedit_args(preedit: &Preedit) -> Option<(String, i32, i32)> {
     if preedit.text.is_empty() {
         return None;
     }
@@ -638,7 +690,7 @@ fn preedit_args(preedit: &Preedit) -> Option<(&str, i32, i32)> {
             i32::try_from(e).unwrap_or(i32::MAX),
         )
     });
-    Some((preedit.text.as_str(), begin, end))
+    Some((preedit.text.clone(), begin, end))
 }
 
 /// A line on the command pipe from the compositor.
@@ -695,9 +747,9 @@ fn compositor_connection() -> io::Result<crystal_sys::net::UnixStream> {
     crystal_sys::net::take_inherited_stream(3)
 }
 
-fn run() -> io::Result<()> {
+fn run() -> io::Result<bool> {
     let options = options().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let wl = Wl::connect(compositor_connection()?)?;
+    let stream = Arc::new(compositor_connection()?);
     let engine = match options.engine.as_str() {
         "none" => None,
         name => match engine::open(name) {
@@ -712,15 +764,15 @@ fn run() -> io::Result<()> {
         // Nothing to do until the picker is asked for: stay small.
         eprintln!("crystal-ime: no engine; waiting for the picker");
     }
-    let mut ime = Ime {
-        wl,
+    let failed = Arc::new(AtomicBool::new(false));
+    let ime = Ime {
         engine,
         picker_only: options.picker && options.engine == "none",
         keyboard: Keyboard::default(),
         keymap: None,
         keys: KeyQueue::default(),
         repeat: Repeat::default(),
-        held: std::collections::HashSet::new(),
+        held: HashSet::new(),
         active: false,
         pending_active: None,
         field: Field::default(),
@@ -730,19 +782,27 @@ fn run() -> io::Result<()> {
         candidates: None,
         picker: None,
         picker_wanted: options.picker,
-        renderer: Renderer::new(),
-        dirty: false,
+        popup_size: None,
+        stdin: io::stdin(),
         stdin_open: true,
         command: Vec::new(),
-        quit: false,
+        failed: Arc::clone(&failed),
     };
-    ime.run()
+    run_without_surface(
+        RunOptions {
+            stream: Some(stream),
+            ui_font_only: true,
+            ..RunOptions::default()
+        },
+        ime,
+    )?;
+    Ok(!failed.load(Ordering::Relaxed))
 }
 
 fn main() -> ExitCode {
-    let _ = crystal_sys::process::return_large_allocations();
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("crystal-ime: {error}");
             ExitCode::FAILURE
