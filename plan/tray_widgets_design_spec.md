@@ -76,40 +76,37 @@ See `ui_design_spec.md` for tokens and the glass material.
 
 ## Usage panel
 
-The usage applet sits left of the status button: a microchip icon with the
-CPU percent, then a memory icon with memory in use (`7%  5.7 GB`). Phones
-do not show it.
+The usage applet sits left of the status button, stacked like the clock and
+date: a microchip icon with the CPU percent on top, and a memory icon with
+memory in use below (`7.0%` / `5.7 GiB`). Phones do not show it.
 
 - **Opening:** click the applet. The panel is 320px wide, 8px above the
   taskbar, right-aligned like Quick Settings, with the same glass, radius,
   padding, and motion. Escape, a click outside, or the applet again closes
   it.
 - **Layout, top to bottom:**
-  1. **CPU:** microchip icon, "CPU", and the percent; an `accent` usage bar;
-     "Average since the last update".
-  2. **Memory:** memory icon, "Memory", and the amount in use; a usage bar;
-     "5.7 GB of 16 GB in use". In use is total minus what the kernel reports
-     available (`MemAvailable`), the same as the `used` column of `free`.
-  3. **Apps:** a header ("Apps", with "CPU · Memory" on the right), then up
-     to six apps ranked by memory. Each row has the app glyph (the Crystal
-     logo for the desktop itself), the name, CPU percent, and memory
-     (`52 MB`, `1.2 GB`). An app's memory is its private memory: its
-     proportional share (Pss) of anonymous and shared-memory pages, so
-     multi-process apps are not counted twice. File pages (binaries,
-     libraries, fonts) are left out: the system drops them whenever any
-     app needs the memory. Processes are grouped by app: the compositor and
-     shell are one "Crystal" row, a process whose name matches an app's
-     command is that app, and anything else keeps its process name. Only
-     the user's own processes are listed, without the daemons that mount
+  1. **CPU:** microchip icon, "CPU", and the percent; an `accent` usage bar.
+  2. **Memory:** memory icon, "Memory", and `used / total` (`5.7 / 16.0 GiB`);
+     a usage bar. In use is total minus what the kernel reports available
+     (`MemAvailable`), the same as the `used` column of `free`.
+  3. **Apps:** a divider and header ("Apps", with microchip and memory column
+     icons aligned over the figures), then up to six apps ranked by memory.
+     Each row has the app glyph (the Crystal logo for the desktop itself), the
+     name, CPU percent, and memory (`52 MiB`, `1.2 GiB`). An app's memory is
+     its private memory: its proportional share (Pss) of anonymous and
+     shared-memory pages, so multi-process apps are not counted twice. File
+     pages (binaries, libraries, fonts) are left out: the system drops them
+     whenever any app needs the memory. Processes are grouped by app: the
+     compositor and shell are one "Crystal" row, a process whose name matches
+     an app's command is that app, and anything else keeps its process name.
+     Only the user's own processes are listed, without the daemons that mount
      AppImages.
-  4. A footnote: "Updates every 2 seconds".
-- **Energy:** the closed tray samples `/proc/stat` and `/proc/meminfo` (and,
-  with integrated graphics only, the user's GPU buffers, which memory in use
-  leaves out) on the minute boundary, on mains power and on battery alike, so an idle
-  desktop lets the CPU stay in deep sleep. It redraws the taskbar only when
-  the formatted CPU or memory text changes. While the usage panel is open,
-  it and the tray refresh every 2 seconds, with per-process `/proc` scans.
-  On phones (which hide the usage applet), the timer is off.
+- **Energy:** the closed tray samples `/proc/stat` and `/proc/meminfo` on the
+  minute boundary, on mains power and on battery alike, so an idle desktop lets
+  the CPU stay in deep sleep. It redraws the taskbar only when the formatted CPU
+  or memory text changes. While the usage panel is open, it and the tray refresh
+  every 2 seconds, with per-process `/proc` scans. On phones (which hide the
+  usage applet), the timer is off.
 
 ## Block sleep
 

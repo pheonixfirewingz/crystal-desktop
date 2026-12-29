@@ -3132,17 +3132,30 @@ pub mod system {
         counters
     }
 
-    /// Parses memory totals from a `/proc/meminfo`-style text.
-    ///
-    /// When `MemFree`, `Buffers`, and `Cached` are present, computes used
-    /// memory using `htop`'s formula (`MemTotal - MemFree - Buffers -
-    /// (Cached + SReclaimable - Shmem)`) so Crystal matches `htop`. Falls back
-    /// to `MemAvailable` when only minimal fields are present.
+    /// Parses `MemTotal` and `MemAvailable` from a `/proc/meminfo`-style text,
+    /// matching `free`'s `used` (`MemTotal - MemAvailable`). Falls back to
+    /// `parse_detailed_memory` when `MemAvailable` is absent.
     pub fn parse_memory(meminfo: &str) -> Option<Memory> {
-        let detailed = parse_detailed_memory(meminfo)?;
+        let field = |key: &str| {
+            meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix(key))?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        };
+        let total_kib = field("MemTotal:")?;
+        let available_kib = match field("MemAvailable:") {
+            Some(available) => available.min(total_kib),
+            None => {
+                let detailed = parse_detailed_memory(meminfo)?;
+                detailed.total_kib.saturating_sub(detailed.used_kib)
+            }
+        };
         Some(Memory {
-            total_kib: detailed.total_kib,
-            available_kib: detailed.total_kib.saturating_sub(detailed.used_kib),
+            total_kib,
+            available_kib,
         })
     }
 
@@ -3572,6 +3585,8 @@ CommitLimit:    12000000 kB
             assert_eq!(full_memory.used_kib, 2_500_000);
             assert_eq!(full_memory.swap_used_kib, 500_000);
             assert_eq!(full_memory.committed_kib, 5_000_000);
+            // parse_memory uses MemAvailable directly (16M - 13M = 3M), matching `free`.
+            assert_eq!(parse_memory(full_meminfo).unwrap().used_kib(), 3_000_000);
             assert_eq!(
                 parse_process_stat(
                     "42 (Web Content) R 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7 0 98765 1"

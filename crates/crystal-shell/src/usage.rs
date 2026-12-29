@@ -2,11 +2,9 @@
 //! memory in the taskbar, and a panel listing the apps using the most.
 //!
 //! While the panel is closed, CPU and memory for the taskbar are sampled on the
-//! minute and redrawn only when the shown text changes. That reads `/proc/stat`
-//! and `/proc/meminfo`, and on machines with only integrated GPUs also the
-//! user's GPU buffers (one `/proc` scan), which memory in use leaves out. While
-//! the panel is open, everything including the per-app process list refreshes
-//! every 2 seconds.
+//! minute and redrawn only when the shown text changes. That reads only
+//! `/proc/stat` and `/proc/meminfo`. While the panel is open, everything
+//! including the per-app process list refreshes every 2 seconds.
 
 use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
 use crystal_sys::system::common_cgroup;
@@ -14,12 +12,12 @@ use crystal_sys::system::{CpuTimes, Memory, ProcessInfo, ProcessUsage};
 use crystal_ui::apps::AppEntry;
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::{IconName, app_glyph};
-use crystal_ui::layout::{Align, Column, Row};
+use crystal_ui::layout::{Align, Column, Justify, Row};
 use crystal_ui::text::TextStyle;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::usage_bar;
-use crystal_ui::widgets::{Icon, Label, Logo, popover, section_header};
+use crystal_ui::widgets::{Divider, Icon, Label, Logo, popover};
 use std::collections::HashMap;
 
 /// Apps listed in the panel.
@@ -41,11 +39,6 @@ pub struct Usage {
     /// Tenths of a percent (`0..=1000`), or `None` until two samples exist.
     pub cpu_tenths: Option<u16>,
     pub memory: Option<Memory>,
-    /// Integrated GPU buffers living in RAM, subtracted from RAM just as
-    /// Quartz does so both show the same memory usage.
-    gpu_in_ram_kib: u64,
-    /// Cached once: whether all detected GPUs are integrated (no dedicated VRAM).
-    integrated_gpu: Option<bool>,
     pub apps: Vec<AppUsage>,
     last_cpu: Option<CpuTimes>,
     last_proc_cpu: Option<CpuTimes>,
@@ -57,90 +50,56 @@ impl Usage {
     /// Samples system and per-process use. Returns whether anything shown
     /// changed.
     pub fn sample(&mut self, apps: &[AppEntry], deterministic: bool) -> bool {
-        let before = (
-            self.cpu_tenths,
-            self.memory,
-            self.gpu_in_ram_kib,
-            self.apps.clone(),
-        );
+        let before = (self.cpu_tenths, self.memory, self.apps.clone());
         if deterministic {
             self.fixture();
         } else {
             self.measure(apps);
         }
-        before
-            != (
-                self.cpu_tenths,
-                self.memory,
-                self.gpu_in_ram_kib,
-                self.apps.clone(),
-            )
+        before != (self.cpu_tenths, self.memory, self.apps.clone())
     }
 
     /// Lightweight sample for the taskbar tray text (CPU and memory only,
-    /// without scanning `/proc` processes when there is no integrated GPU).
-    /// Returns whether the formatted tray text changed.
+    /// without scanning `/proc` processes). Returns whether the formatted tray
+    /// text changed.
     pub fn sample_tray(&mut self, deterministic: bool) -> bool {
         let before = (self.cpu_text(), self.memory_text());
         if deterministic {
             self.fixture();
         } else {
             let cpu = crystal_sys::system::cpu_times().ok();
-            let freq_scale = crystal_sys::system::cpu_freq_scale().unwrap_or(1.0);
             self.cpu_tenths = cpu
                 .zip(self.last_cpu)
-                .and_then(|(now, then)| rounded_cpu_tenths(now, then, freq_scale));
+                .and_then(|(now, then)| rounded_cpu_tenths(now, then));
             self.memory = crystal_sys::system::memory().ok();
-            self.gpu_in_ram_kib = if self.is_integrated_gpu() {
-                crystal_sys::system::gpu_memory_kib().unwrap_or(0)
-            } else {
-                0
-            };
             self.last_cpu = cpu;
         }
         before != (self.cpu_text(), self.memory_text())
     }
 
-    fn is_integrated_gpu(&mut self) -> bool {
-        *self.integrated_gpu.get_or_insert_with(|| {
-            crystal_sys::system::gpu_stats().ok().is_some_and(|gpus| {
-                !gpus.is_empty() && gpus.iter().all(|gpu| gpu.vram_total_bytes.is_none())
-            })
-        })
-    }
-
-    fn used_memory_kib(&self, memory: Memory) -> u64 {
-        memory.used_kib().saturating_sub(self.gpu_in_ram_kib)
-    }
-
     fn measure(&mut self, apps: &[AppEntry]) {
         let cpu = crystal_sys::system::cpu_times().ok();
-        let freq_scale = crystal_sys::system::cpu_freq_scale().unwrap_or(1.0);
         self.cpu_tenths = cpu
             .zip(self.last_cpu)
-            .and_then(|(now, then)| rounded_cpu_tenths(now, then, freq_scale));
+            .and_then(|(now, then)| rounded_cpu_tenths(now, then));
         self.memory = crystal_sys::system::memory().ok();
-        let total_ticks = cpu
-            .zip(self.last_proc_cpu)
-            .map_or(0, |(now, then)| now.total.saturating_sub(then.total));
+        // Per-process ticks are only comparable to `last_cpu` when the previous
+        // sample was also a full process sample; otherwise `sample_tray` ran in
+        // between and `last_ticks` is from an older window (e.g. hours ago).
+        let proc_window_fresh = self.last_proc_cpu.is_some() && self.last_proc_cpu == self.last_cpu;
+        let total_ticks = if proc_window_fresh {
+            cpu.zip(self.last_proc_cpu)
+                .map_or(0, |(now, then)| now.total.saturating_sub(then.total))
+        } else {
+            0
+        };
         let my_uid = crystal_sys::process::user_id();
-        let integrated = self.is_integrated_gpu();
         if let Ok(detailed) = crystal_sys::system::detailed_processes() {
-            self.gpu_in_ram_kib = if integrated {
-                detailed.iter().map(|p| p.gpu_kib).sum()
-            } else {
-                0
-            };
             let own = own_apps(&detailed, my_uid);
             self.apps = group_detailed(&own, &self.last_ticks, total_ticks, apps);
             self.last_ticks = own.iter().map(|p| (p.pid, p.cpu_ticks)).collect();
         } else {
             let processes = crystal_sys::system::processes().unwrap_or_default();
-            self.gpu_in_ram_kib = if integrated {
-                crystal_sys::system::gpu_memory_kib().unwrap_or(0)
-            } else {
-                0
-            };
             self.apps = group(&processes, &self.last_ticks, total_ticks, apps);
             self.last_ticks = processes.iter().map(|p| (p.pid, p.cpu_ticks)).collect();
         }
@@ -155,7 +114,6 @@ impl Usage {
             total_kib: 16 * 1024 * 1024,
             available_kib: 10_800_000,
         });
-        self.gpu_in_ram_kib = 0;
         let app = |name: &str, key: &str, cpu_tenths, memory_mib: u64| AppUsage {
             name: name.into(),
             key: key.into(),
@@ -178,10 +136,8 @@ impl Usage {
 
     /// `5.2 GiB` used.
     pub fn memory_text(&self) -> String {
-        self.memory.map_or_else(
-            || "–".into(),
-            |memory| gigabytes(self.used_memory_kib(memory)),
-        )
+        self.memory
+            .map_or_else(|| "–".into(), |memory| gigabytes(memory.used_kib()))
     }
 }
 
@@ -190,9 +146,9 @@ fn format_tenths_percent(tenths: u16) -> String {
     format!("{}.{}%", tenths / 10, tenths % 10)
 }
 
-/// Rounds frequency-scaled CPU utilization to the nearest tenth of a percent (`0.0%`–`100.0%`).
-fn rounded_cpu_tenths(now: CpuTimes, earlier: CpuTimes, freq_scale: f32) -> Option<u16> {
-    now.scaled_percent_f32_since(earlier, freq_scale)
+/// Rounds CPU utilization (`Δbusy / Δtotal`) to the nearest tenth of a percent (`0.0%`–`100.0%`).
+fn rounded_cpu_tenths(now: CpuTimes, earlier: CpuTimes) -> Option<u16> {
+    now.percent_f32_since(earlier)
         .map(|pct| (pct * 10.0).round().clamp(0.0, 1000.0) as u16)
 }
 
@@ -346,15 +302,15 @@ fn app_name(process: &str, apps: &[AppEntry]) -> (String, String) {
     }
 }
 
-/// `5.2 GiB`, always to a tenth below 10 GiB so the taskbar text keeps its
-/// width as memory use changes.
-fn gigabytes(kib: u64) -> String {
+/// `5.2` or `10.9`, always to a tenth of a gibibyte (without unit).
+fn gigabytes_number(kib: u64) -> String {
     let tenths = (kib * 10 + 524_288) / 1_048_576;
-    if tenths >= 100 {
-        format!("{} GiB", tenths / 10)
-    } else {
-        format!("{}.{} GiB", tenths / 10, tenths % 10)
-    }
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+/// `5.2 GiB` or `10.9 GiB`, always to a tenth of a gibibyte.
+fn gigabytes(kib: u64) -> String {
+    format!("{} GiB", gigabytes_number(kib))
 }
 
 /// `840 MiB` below one gibibyte, otherwise `1.2 GiB`.
@@ -374,7 +330,7 @@ fn caption(text: String) -> Node<Msg> {
     )
 }
 
-fn meter(icon: IconName, title: &str, value: String, fraction: f32, detail: String) -> Node<Msg> {
+fn meter(icon: IconName, title: &str, value: String, fraction: f32) -> Node<Msg> {
     Column::new(vec![
         Row::new(vec![
             Node::icon(
@@ -391,9 +347,37 @@ fn meter(icon: IconName, title: &str, value: String, fraction: f32, detail: Stri
         .node()
         .fill_width(),
         usage_bar(fraction),
-        caption(detail),
     ])
     .with_gap(6.0)
+    .node()
+    .fill_width()
+}
+
+fn apps_header() -> Node<Msg> {
+    let col_icon = |icon: IconName, width: f32| {
+        Row::new(vec![Node::icon(
+            Icon::new(icon)
+                .with_size(12.0)
+                .with_box_size(14.0)
+                .with_color(ColorToken::Text2),
+        )])
+        .with_align(Align::Center)
+        .with_justify(Justify::Center)
+        .node()
+        .width_px(width)
+    };
+    Row::new(vec![
+        Node::label(
+            Label::new("Apps")
+                .with_style(TextStyle::label())
+                .secondary(),
+        )
+        .grow(1.0),
+        col_icon(IconName::Microchip, 46.0),
+        col_icon(IconName::Memory, 64.0),
+    ])
+    .with_gap(10.0)
+    .with_align(Align::Center)
     .node()
     .fill_width()
 }
@@ -411,12 +395,19 @@ fn app_row(app: &AppUsage) -> Node<Msg> {
                 .with_color(color),
         )
     };
+    let col_value = |text: String, width: f32| {
+        Row::new(vec![caption(text)])
+            .with_align(Align::Center)
+            .with_justify(Justify::Center)
+            .node()
+            .width_px(width)
+    };
     Row::new(vec![
         leading,
         Node::label(Label::new(&app.name).with_style(TextStyle::body().with_ellipsis(true)))
             .grow(1.0),
-        caption(format_tenths_percent(app.cpu_tenths)).width_px(46.0),
-        caption(size_text(app.memory_kib)).width_px(64.0),
+        col_value(format_tenths_percent(app.cpu_tenths), 46.0),
+        col_value(size_text(app.memory_kib), 64.0),
     ])
     .with_gap(10.0)
     .with_align(Align::Center)
@@ -426,17 +417,21 @@ fn app_row(app: &AppUsage) -> Node<Msg> {
 
 pub fn view(shell: &Shell) -> Node<Msg> {
     let usage = &shell.usage;
-    let cpu_detail = if usage.cpu_tenths.is_some() {
-        "Average since the last update".to_owned()
-    } else {
-        "Measuring…".to_owned()
-    };
     let memory = usage.memory.unwrap_or_default();
-    let used_kib = usage.used_memory_kib(memory);
+    let used_kib = memory.used_kib();
     let memory_fraction = if memory.total_kib == 0 {
         0.0
     } else {
         used_kib as f32 / memory.total_kib as f32
+    };
+    let memory_value = if memory.total_kib > 0 {
+        format!(
+            "{} / {}",
+            gigabytes_number(used_kib),
+            gigabytes(memory.total_kib)
+        )
+    } else {
+        usage.memory_text()
     };
     let mut children = vec![
         meter(
@@ -444,24 +439,13 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             "CPU",
             usage.cpu_text(),
             f32::from(usage.cpu_tenths.unwrap_or(0)) / 1000.0,
-            cpu_detail,
         ),
-        meter(
-            IconName::Memory,
-            "Memory",
-            usage.memory_text(),
-            memory_fraction,
-            format!(
-                "{} of {} in use",
-                gigabytes(used_kib),
-                gigabytes(memory.total_kib)
-            ),
-        ),
-        section_header("Apps", Some("CPU · Memory")),
+        meter(IconName::Memory, "Memory", memory_value, memory_fraction),
+        Node::divider(Divider::horizontal()),
+        apps_header(),
     ];
     children.extend(usage.apps.iter().map(app_row));
-    children.push(caption("Updates every 2 seconds".into()));
-    let content = Column::new(children).with_gap(12.0).node();
+    let content = Column::new(children).with_gap(10.0).node();
     Column::new(vec![popover(content, 16.0).fill_width()])
         .with_padding(Insets::new(
             SHADOW_TOP as f32,
@@ -514,7 +498,7 @@ mod tests {
             ("T3 Code".into(), "t3code".into())
         );
         assert_eq!(gigabytes(5_452_595), "5.2 GiB");
-        assert_eq!(gigabytes(16 * 1_048_576), "16 GiB");
+        assert_eq!(gigabytes(16 * 1_048_576), "16.0 GiB");
         assert_eq!(size_text(12_000), "12 MiB");
     }
 
@@ -548,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_rounds_to_tenths_and_memory_subtracts_integrated_gpu_buffers() {
+    fn cpu_rounds_to_tenths_and_memory_uses_total_minus_available() {
         let t0 = CpuTimes {
             busy: 100,
             total: 1000,
@@ -557,24 +541,21 @@ mod tests {
             busy: 116,
             total: 2000,
         };
-        // 1.6% at full clock rounds to 1.6% (16 tenths); at half clock to 0.8% (8 tenths).
-        assert_eq!(rounded_cpu_tenths(t1, t0, 1.0), Some(16));
-        assert_eq!(rounded_cpu_tenths(t1, t0, 0.5), Some(8));
+        assert_eq!(rounded_cpu_tenths(t1, t0), Some(16));
         assert_eq!(format_tenths_percent(16), "1.6%");
         assert_eq!(format_tenths_percent(0), "0.0%");
         assert_eq!(rounded_share_tenths(16, 1000), 16);
         assert_eq!(rounded_share_tenths(6, 1000), 6);
 
-        let mut usage = Usage {
+        let usage = Usage {
             memory: Some(Memory {
                 total_kib: 16 * 1_048_576,
                 available_kib: 10 * 1_048_576,
             }),
-            gpu_in_ram_kib: 1_048_576,
             ..Usage::default()
         };
-        assert_eq!(usage.memory_text(), "5.0 GiB");
-        usage.gpu_in_ram_kib = 0;
         assert_eq!(usage.memory_text(), "6.0 GiB");
+        assert_eq!(gigabytes(10_900_000), "10.4 GiB");
+        assert_eq!(gigabytes(11_429_478), "10.9 GiB");
     }
 }

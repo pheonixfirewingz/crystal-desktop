@@ -650,21 +650,53 @@ fn status_button(shell: &Shell) -> Node<Msg> {
     .on_click(Msg::StatusButton)
 }
 
-/// The usage applet: CPU and memory in use, opening the usage panel.
+/// The usage applet: CPU over memory in use (stacked like the clock and date),
+/// opening the usage panel.
 fn usage_button(shell: &Shell) -> Node<Msg> {
-    let figure = |text: String| {
-        Node::label(Label::new(text).with_style(TextStyle::small().with_tabular(true)))
-    };
+    let cpu_row = Row::new(vec![
+        Node::icon(
+            Icon::new(IconName::Microchip)
+                .with_size(11.0)
+                .with_box_size(13.0)
+                .with_color(ColorToken::Text),
+        ),
+        Node::label(
+            Label::new(shell.usage.cpu_text()).with_style(
+                TextStyle::small()
+                    .with_weight(FontWeight::Medium)
+                    .with_tabular(true)
+                    .with_line_height(1.2),
+            ),
+        ),
+    ])
+    .with_gap(5.0)
+    .with_align(Align::Center)
+    .node();
+    let mem_row = Row::new(vec![
+        Node::icon(
+            Icon::new(IconName::Memory)
+                .with_size(10.0)
+                .with_box_size(13.0)
+                .with_color(ColorToken::Text2),
+        ),
+        Node::label(
+            Label::new(shell.usage.memory_text())
+                .with_style(
+                    TextStyle::caption()
+                        .with_tabular(true)
+                        .with_line_height(1.2),
+                )
+                .secondary(),
+        ),
+    ])
+    .with_gap(5.0)
+    .with_align(Align::Center)
+    .node();
     taskbar_button(
-        Row::new(vec![
-            small_icon(IconName::Microchip, ColorToken::Text, false),
-            figure(shell.usage.cpu_text()),
-            small_icon(IconName::Memory, ColorToken::Text, false),
-            figure(shell.usage.memory_text()),
-        ])
-        .with_gap(6.0)
-        .with_align(Align::Center)
-        .node(),
+        Column::new(vec![cpu_row, mem_row])
+            .with_align(Align::Start)
+            .with_justify(Justify::Center)
+            .node(),
         10.0,
         shell.panel() == Some(Panel::Usage),
     )

@@ -1643,13 +1643,10 @@ fn usage_panel_and_tray_auto_update_on_desktop() {
         .expect("open usage panel must reschedule refresh");
     assert_eq!(second, first + USAGE_REFRESH);
 
-    // Closing the panel stops the 2-second refresh, on mains power too: the
-    // closed tray waits for the minute.
+    // Closing the panel immediately stops the 2-second refresh, on mains power
+    // too: the closed tray waits for the minute.
     let mut cx = UpdateCx::detached(TASKBAR);
     shell.update(Msg::UsageButton, &mut cx);
-    let due = shell.next_usage.unwrap();
-    let mut cx = UpdateCx::detached(TASKBAR);
-    shell.on_deadline(due, &mut cx);
     assert!(shell.next_usage.is_none());
 
     if let Some(battery) = &mut shell.status.battery {

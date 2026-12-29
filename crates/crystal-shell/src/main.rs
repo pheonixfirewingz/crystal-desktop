@@ -1294,7 +1294,7 @@ impl Shell {
                 }
             }
             if which == Panel::Usage && !self.deterministic && !self.compact() {
-                self.next_usage = Some(now + USAGE_REFRESH);
+                self.next_usage = open.then(|| now + USAGE_REFRESH);
             }
         }
         if panel.is_some() && self.menu.take().is_some() {
@@ -2717,6 +2717,12 @@ impl App for Shell {
             if !self.usage_live() {
                 self.next_usage = None;
                 self.usage_asleep = false;
+                if self.usage.cpu_tenths.is_none()
+                    && !self.compact()
+                    && self.usage.sample_tray(self.deterministic)
+                {
+                    self.invalidate_chrome(cx);
+                }
             } else if cx.frame_unseen() {
                 // Display is blanked or another VT is active: stop waking
                 // every 2s until the compositor presents a frame again.
@@ -2830,11 +2836,12 @@ fn main() -> Result<()> {
     // shell must never inherit it (it is taken close-on-exec).
     let stream = crystal_sys::net::take_inherited_stream(fd)?;
     let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
+    // Take the baseline CPU/memory sample before startup work so the second
+    // sample below already has a non-empty tick interval for the first frame.
+    let mut first_usage = usage::Usage::default();
+    first_usage.sample_tray(deterministic);
     let discovery = apps::discover();
     let apps = discovery.apps;
-    // The first sample gives memory at once; CPU needs a second one.
-    let mut first_usage = usage::Usage::default();
-    first_usage.sample(&apps, deterministic);
     eprintln!("crystal-shell: discovered {} applications", apps.len());
     let (config, config_error) = Settings::open()?;
     let notification_waker = Arc::new(crystal_sys::poll::Waker::new()?);
@@ -2885,6 +2892,12 @@ fn main() -> Result<()> {
     }
     let portal = (!deterministic).then(portal::Portal::start).flatten();
     let polkit = (!deterministic).then(polkit::PolkitAgent::start).flatten();
+    let status = Status::read();
+    // Second sample after startup work so the taskbar shows CPU% immediately
+    // instead of "–" until the first minute boundary.
+    first_usage.sample_tray(deterministic);
+    let initial_next_usage = (!deterministic && first_usage.cpu_tenths.is_none())
+        .then(|| Instant::now() + USAGE_REFRESH);
     let shell = Shell {
         portal,
         end_session: None,
@@ -2936,7 +2949,7 @@ fn main() -> Result<()> {
         route_status: (!deterministic)
             .then(|| crystal_sys::route::Monitor::links_only().ok())
             .flatten(),
-        status: Status::read(),
+        status,
         uevents: (!deterministic)
             .then(|| crystal_sys::uevent::UeventSocket::open().ok())
             .flatten(),
@@ -2985,8 +2998,9 @@ fn main() -> Result<()> {
         next_minute: next_minute_boundary(),
         next_frame: None,
         // The closed tray samples on the minute; only the open usage panel
-        // refreshes every 2 s (`set_panel`).
-        next_usage: None,
+        // refreshes every 2 s (`set_panel`), plus a one-shot fallback if
+        // startup was too fast for two distinct CPU tick samples.
+        next_usage: initial_next_usage,
         usage_asleep: false,
         wallpaper_applied: None,
         scale: crystal_ui::geom::Scale::ONE,
