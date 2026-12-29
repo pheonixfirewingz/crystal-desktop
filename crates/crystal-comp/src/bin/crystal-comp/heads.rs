@@ -37,6 +37,8 @@ pub(super) struct Heads {
     wallpaper: Option<HeldWallpaper>,
     /// The head whose flip reports the last drawn frame's presentation.
     pub shown_head: usize,
+    /// A kiosk program runs: only the primary shows anything.
+    kiosk: bool,
 }
 
 /// The scale of a head beyond the primary: `display_scale:<connector>`
@@ -143,6 +145,9 @@ impl Heads {
             desktop.set_frame_stats(options.frame_stats);
             desktop.set_deterministic_metrics(options.deterministic);
             desktop.set_blur_enabled(!options.no_blur);
+            // The kiosk program (the login screen) is on the primary
+            // alone; the other displays stay black.
+            desktop.set_kiosk_mode(options.kiosk.is_some());
             configure_head(&mut desktop, config, options);
             self.extra.push(ExtraHead {
                 desktop,
@@ -172,8 +177,18 @@ impl Heads {
                 head.logical.height,
             );
         }
-        backend.set_head_rects(&layout.desktop_rects());
-        inner.set_heads(&layout);
+        // A kiosk keeps the pointer and its window on the primary.
+        self.kiosk = options.kiosk.is_some();
+        if self.kiosk {
+            let primary = Layout {
+                heads: layout.heads.iter().take(1).cloned().collect(),
+            };
+            backend.set_head_rects(&primary.desktop_rects());
+            inner.set_heads(&primary);
+        } else {
+            backend.set_head_rects(&layout.desktop_rects());
+            inner.set_heads(&layout);
+        }
         self.shown_head = 0;
         self.layout = layout;
         true
@@ -214,7 +229,7 @@ impl Heads {
 
     /// Gives every extra head the layers it shows of `surfaces`.
     pub fn set_layers<B: Backend>(&mut self, backend: &mut B, surfaces: &[SurfaceSnapshot]) {
-        if self.extra.is_empty() {
+        if self.extra.is_empty() || self.kiosk {
             return;
         }
         let wallpaper = surfaces
