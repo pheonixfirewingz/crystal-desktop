@@ -13,8 +13,8 @@ use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::settings::{
-    PushStack, SIDEBAR_WIDTH, category, footnote, group, row, sidebar, switch_animated, toolbar,
-    toolbar_back, value,
+    PushStack, SIDEBAR_WIDTH, category, footnote, group, row, sidebar, sidebar_width,
+    switch_animated, toolbar, toolbar_back, value,
 };
 use crystal_ui::widgets::{
     Avatar, AvatarCache, Button, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg,
@@ -1227,6 +1227,7 @@ impl Refract {
     }
 
     fn navigation(&self, phone: bool) -> Node<Msg> {
+        let scale = crystal_ui::text::control_scale();
         let mut rows = Vec::new();
         if phone {
             rows.push(Node::label(
@@ -1239,7 +1240,7 @@ impl Refract {
         }
         rows.push(
             Node::search_field(SearchField::new(&self.query, "Search").focused(self.searching))
-                .height_px(if phone { 36.0 } else { 30.0 })
+                .height_px(if phone { 36.0 } else { 30.0 } * scale)
                 .fill_width()
                 .on_click(Msg::Search),
         );
@@ -1253,7 +1254,8 @@ impl Refract {
             .or_else(|| self.avatar.image());
         let account = Row::new(vec![
             Node::avatar(
-                Avatar::new(&self.name, if phone { 48.0 } else { 34.0 }).with_image(current_avatar),
+                Avatar::new(&self.name, if phone { 48.0 } else { 34.0 } * scale)
+                    .with_image(current_avatar),
             ),
             Node::column(vec![
                 Node::label(Label::new(&self.name).with_style(TextStyle::label())),
@@ -1724,11 +1726,12 @@ impl App for Refract {
             .node()
             .key(ID_CONTENT)
             .fill_width();
-        column.layout.max_width = Some(640.0);
+        column.layout.max_width = Some(crystal_ui::widgets::settings::content_width(640.0));
         let mut inner_items = Vec::with_capacity(2);
         if let Some(status) = &self.status {
             let mut status_node = footnote(status).key(ID_STATUS);
-            status_node.layout.max_width = Some(640.0);
+            status_node.layout.max_width =
+                Some(crystal_ui::widgets::settings::content_width(640.0));
             inner_items.push(status_node);
         }
         inner_items.push(column);
@@ -1772,7 +1775,7 @@ impl App for Refract {
             }
         } else {
             Node::row(vec![
-                sidebar(self.navigation(false), SIDEBAR_WIDTH).key(ID_SIDEBAR),
+                sidebar(self.navigation(false), sidebar_width(SIDEBAR_WIDTH)).key(ID_SIDEBAR),
                 detail,
             ])
             .fill_width()

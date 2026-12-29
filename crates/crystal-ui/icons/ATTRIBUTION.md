@@ -16,3 +16,7 @@ also surfaced in Refract -> About (`plan/ui_design_spec.md`).
 Exceptions: `quartz.svg` (Quartz) and `opal.svg` (Opal) are Crystal's own
 app glyphs, drawn in the same solid style, and are covered by Crystal
 Desktop's GPL-3.0-or-later license.
+
+`chevron-up.svg` is Font Awesome's `chevron-right.svg` turned a quarter
+turn counter-clockwise (the same shape as Font Awesome's `chevron-up`);
+the change is noted here as CC BY 4.0 asks.

@@ -24,7 +24,7 @@ pub use choices::{
     COLOR_FILTER_CHOICES, DEFAULT_DOUBLE_CLICK, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_RATE,
     DISPLAY_SCALE_CHOICES, DWELL_CHOICES, KEY_DELAY_CHOICES, MAGNIFICATION_CHOICES,
     MAGNIFIER_CHOICES, READER_ECHO_CHOICES, READER_RATE_CHOICES, READER_VOICE_CHOICES,
-    RENDERER_CHOICES, SCREEN_LOCK_CHOICES, SCREEN_LOCK_DEFAULT, aid_delay,
+    RENDERER_CHOICES, SCREEN_LOCK_CHOICES, SCREEN_LOCK_DEFAULT, TEXT_SIZE_CHOICES, aid_delay,
     default_scale_120_for_resolution, display_scale_120, double_click, double_click_ms,
     format_scale_120, magnification, pointer_size, pointer_speed, reader_rate, repeat_delay_ms,
     repeat_rate_hz, screen_lock, screen_off, text_scale,
@@ -1056,13 +1056,19 @@ impl Config {
         u32::from(self.blur)
     }
 
-    /// The blur actually applied: none while Power saver is on.
+    /// The blur actually applied: none while Power saver or Increase
+    /// contrast is on, so every surface is solid.
     pub fn effective_blur_radius(&self) -> u32 {
-        if self.quick.power_saver {
+        if self.quick.power_saver || self.high_contrast() {
             0
         } else {
             self.blur_radius()
         }
+    }
+
+    /// Refract › Accessibility › Increase contrast.
+    pub fn high_contrast(&self) -> bool {
+        self.preference("contrast", "off") == "on"
     }
 
     /// Whether motion runs: `animations`, and not while Power saver is on.
@@ -1102,6 +1108,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn increase_contrast_turns_the_blur_off() {
+        let mut config = Config::default();
+        assert!(config.effective_blur_radius() > 0);
+        config.preferences.insert("contrast".into(), "on".into());
+        assert!(config.high_contrast());
+        assert_eq!(config.effective_blur_radius(), 0);
+        assert_eq!(crate::text_scale("Double"), 2.0);
+    }
 
     #[test]
     fn vision_choices_resolve_to_factors_and_toolkit_variables() {

@@ -110,6 +110,14 @@ pub const OSD: SurfaceId = SurfaceId(10);
 /// Shared modal overlay surface for Polkit authentication and XDG portal dialogs.
 pub const MODAL: SurfaceId = SurfaceId(11);
 
+/// The taskbar and the phone's status strip are fixed-height bars: like
+/// Windows' taskbar, they follow Text size only up to Larger (130%), and
+/// the magnifier or display scale enlarges them further. Panels, menus,
+/// and banners take the full size.
+use crystal_ui::widgets::LARGE_TEXT_SCALE;
+
+const TEXT_SCALE_LIMITS: &[(SurfaceId, f32)] = &[(TASKBAR, 1.3), (STATUS_STRIP, 1.3)];
+
 /// Transparent margin around floating glass for its drop shadow (offset
 /// 0/12, blur 32, spread −8): 24px at the sides, 12px above, 36px below.
 pub const SHADOW_SIDE: i32 = 24;
@@ -665,6 +673,11 @@ pub struct Shell {
     wallpaper_applied: Option<(String, (u32, u32))>,
     scale: crystal_ui::geom::Scale,
     sent_panel: Option<(u32, bool)>,
+    /// The taskbar holds the keyboard (`Super+Shift+T`) until Esc, an
+    /// activation, or another panel.
+    taskbar_keyboard: bool,
+    /// Tab moved Start's keyboard focus off the search to a button.
+    start_tabbed: bool,
     pending_open: Option<String>,
     pending_desktop_menu: bool,
     auto_saver_armed: bool,
@@ -1212,11 +1225,43 @@ impl Shell {
 
     pub fn popover_surface_width(&self, panel: Panel) -> u32 {
         let width = match panel {
+            // Large text widens the centre on the desktop so the title and
+            // cards keep their lines (phones already use the full width).
+            Panel::Centre
+                if !self.compact() && crystal_ui::text::view_text_scale() > LARGE_TEXT_SCALE =>
+            {
+                let normal = notify::widths(self.output.0, false).1;
+                let wide = (normal as f32 * 1.75) as u32;
+                wide.min(self.output.0.saturating_sub(Theme::TASKBAR_MARGIN * 2))
+                    .max(normal)
+            }
             Panel::Centre => notify::widths(self.output.0, self.compact()).1,
             _ if self.compact() => self.output.0.saturating_sub(16),
+            Panel::Start if crystal_ui::text::view_text_scale() > LARGE_TEXT_SCALE => {
+                let wide = (Theme::START_WIDTH as f32 * 1.4).round() as u32;
+                wide.min(self.output.0.saturating_sub(Theme::TASKBAR_MARGIN * 2))
+                    .max(Theme::START_WIDTH)
+            }
             Panel::Start => Theme::START_WIDTH,
+            // Large text widens Quick Settings so its tiles stay two
+            // across and the panel fits the screen.
+            Panel::Quick if crystal_ui::text::view_text_scale() > LARGE_TEXT_SCALE => {
+                let wide = (Theme::QUICK_SETTINGS_WIDTH as f32 * 1.75) as u32;
+                wide.min(self.output.0.saturating_sub(Theme::TASKBAR_MARGIN * 2))
+                    .max(Theme::QUICK_SETTINGS_WIDTH)
+            }
             Panel::Quick => Theme::QUICK_SETTINGS_WIDTH,
+            Panel::Usage if crystal_ui::text::view_text_scale() > LARGE_TEXT_SCALE => {
+                let wide = (USAGE_WIDTH as f32 * 1.75) as u32;
+                wide.min(self.output.0.saturating_sub(Theme::TASKBAR_MARGIN * 2))
+                    .max(USAGE_WIDTH)
+            }
             Panel::Usage => USAGE_WIDTH,
+            Panel::Clipboard if crystal_ui::text::view_text_scale() > LARGE_TEXT_SCALE => {
+                let wide = (clipboard::WIDTH as f32 * 1.5) as u32;
+                wide.min(self.output.0.saturating_sub(Theme::TASKBAR_MARGIN * 2))
+                    .max(clipboard::WIDTH)
+            }
             Panel::Clipboard => clipboard::WIDTH,
         };
         width + SHADOW_SIDE as u32 * 2
@@ -1243,6 +1288,8 @@ impl Shell {
     }
 
     fn set_panel(&mut self, panel: Option<Panel>, cx: &mut UpdateCx) {
+        self.taskbar_keyboard = false;
+        self.start_tabbed = false;
         if panel != Some(Panel::Centre) {
             self.notifications.replying = None;
         }
@@ -1627,13 +1674,13 @@ impl Shell {
             match (self.menu.is_some(), self.panel()) {
                 (true, _) => (protocol::PANEL_MENU, true),
                 (false, Some(Panel::Start)) => (protocol::PANEL_START, true),
-                (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, false),
-                (false, Some(Panel::Centre)) => (
-                    protocol::PANEL_NOTIFICATION_CENTRE,
-                    self.notifications.replying.is_some(),
-                ),
+                // Both take the keyboard so Tab, Enter, Space, and the
+                // arrows reach every control (WCAG 2.1.1).
+                (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, true),
+                (false, Some(Panel::Centre)) => (protocol::PANEL_NOTIFICATION_CENTRE, true),
                 (false, Some(Panel::Usage)) => (protocol::PANEL_USAGE, false),
                 (false, Some(Panel::Clipboard)) => (protocol::PANEL_CLIPBOARD, true),
+                (false, None) if self.taskbar_keyboard => (protocol::PANEL_TASKBAR, true),
                 (false, None) => (protocol::PANEL_CLOSE, false),
             }
         };
@@ -1648,6 +1695,8 @@ impl Shell {
                 protocol::PANEL_MENU => MENU,
                 protocol::PANEL_CLIPBOARD => CLIPBOARD,
                 protocol::PANEL_NOTIFICATION_CENTRE => CENTRE,
+                protocol::PANEL_QUICK_SETTINGS => QUICK,
+                protocol::PANEL_TASKBAR => TASKBAR,
                 _ => START,
             })
         } else {
@@ -1743,6 +1792,12 @@ impl Shell {
         }
     }
 
+    /// Gives the keyboard back from the taskbar.
+    fn release_taskbar(&mut self, cx: &mut UpdateCx) {
+        self.taskbar_keyboard = false;
+        self.sync_panel(cx, false);
+    }
+
     fn close_all(&mut self, cx: &mut UpdateCx) {
         self.close_menu(cx);
         self.set_panel(None, cx);
@@ -1776,6 +1831,10 @@ impl Shell {
                 if self.panel() != Some(Panel::Clipboard) {
                     self.set_panel(Some(Panel::Clipboard), cx);
                 }
+            }
+            protocol::PANEL_TASKBAR => {
+                self.close_all(cx);
+                self.taskbar_keyboard = true;
             }
             protocol::PANEL_SWITCHER => {
                 self.close_all(cx);
@@ -2021,10 +2080,12 @@ impl App for Shell {
             MENU => self.menu.as_ref().map_or_else(
                 || Node::column(Vec::new()),
                 |menu| {
-                    menu.view(
-                        Size::new(self.output.0 as f32, self.output.1 as f32),
-                        Msg::Menu,
-                    )
+                    let height = if self.compact() {
+                        self.output.1
+                    } else {
+                        self.output.1.saturating_sub(Theme::TASKBAR_RESERVE)
+                    };
+                    menu.view(Size::new(self.output.0 as f32, height as f32), Msg::Menu)
                 },
             ),
             BANNER => notify::banner_view(self),
@@ -2386,6 +2447,18 @@ impl App for Shell {
             return Some(Redraw::None);
         }
         if surface == START && self.panel() == Some(Panel::Start) {
+            // Tab leaves the search for Start's buttons (account, power,
+            // pins); Enter and Space then press the focused one. Typing or
+            // an arrow returns to the search.
+            match key.key {
+                Key::Tab => {
+                    self.start_tabbed = true;
+                    return None;
+                }
+                Key::Enter | Key::Space if self.start_tabbed => return None,
+                Key::Escape => {}
+                _ => self.start_tabbed = false,
+            }
             let redraw = self.on_start_key(key, cx);
             cx.invalidate_surface(START, redraw);
             return Some(Redraw::None);
@@ -2395,6 +2468,29 @@ impl App for Shell {
             && self.notifications.replying.is_some()
         {
             self.on_reply_key(key, cx);
+            return Some(Redraw::None);
+        }
+        if surface == TASKBAR && self.taskbar_keyboard {
+            match key.key {
+                Key::Escape => {
+                    self.release_taskbar(cx);
+                    return Some(Redraw::None);
+                }
+                // The framework still sends the focused button's click;
+                // what it opens then takes the keyboard, or the window
+                // it activates gets it back.
+                Key::Enter | Key::Space => self.release_taskbar(cx),
+                _ => {}
+            }
+            return None;
+        }
+        // Quick Settings and the centre leave Tab, Enter, Space, and the
+        // arrows to the framework's focus; Esc closes them.
+        if key.key == Key::Escape
+            && ((surface == QUICK && self.panel() == Some(Panel::Quick))
+                || (surface == CENTRE && self.panel() == Some(Panel::Centre)))
+        {
+            self.set_panel(None, cx);
             return Some(Redraw::None);
         }
         if surface == CLIPBOARD && self.panel() == Some(Panel::Clipboard) {
@@ -3096,6 +3192,8 @@ fn main() -> Result<()> {
         wallpaper_applied: None,
         scale: crystal_ui::geom::Scale::ONE,
         sent_panel: None,
+        taskbar_keyboard: false,
+        start_tabbed: false,
         pending_open: std::env::var("CRYSTAL_OPEN_PANEL").ok(),
         pending_desktop_menu: std::env::var_os("CRYSTAL_OPEN_DESKTOP_MENU").is_some(),
         auto_saver_armed: true,
@@ -3107,6 +3205,7 @@ fn main() -> Result<()> {
     let options = RunOptions {
         stream: Some(Arc::new(stream)),
         config: Some(config),
+        text_scale_limits: TEXT_SCALE_LIMITS,
         ..RunOptions::default()
     };
     crystal_ui::run_with_options(

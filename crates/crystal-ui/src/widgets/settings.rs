@@ -45,7 +45,7 @@ pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
     .with_gap(10.0)
     .node()
     .padding(Insets::xy(14.0, 0.0))
-    .height_px(44.0)
+    .height_px(44.0 * crate::text::control_scale())
     .fill_width()
 }
 
@@ -68,7 +68,7 @@ pub fn footnote<M>(text: &str) -> Node<M> {
             .with_style(TextStyle::note().with_wrap(TextWrap::Word)),
     )
     .padding(Insets::xy(6.0, 0.0));
-    node.layout.max_width = Some(400.0);
+    node.layout.max_width = Some(content_width(400.0));
     node
 }
 
@@ -140,7 +140,8 @@ impl crate::widgets::CustomWidget for SwitchTrack {
         _: &crate::text::TextEngine,
         _: &crate::theme::Theme,
     ) -> crate::geom::Size {
-        c.constrain(crate::geom::Size::new(38.0, 22.0))
+        let s = crate::text::control_scale();
+        c.constrain(crate::geom::Size::new(38.0 * s, 22.0 * s))
     }
     fn paint(
         &self,
@@ -164,21 +165,24 @@ impl crate::widgets::CustomWidget for SwitchTrack {
             theme.color(ColorToken::OnAccent),
             p,
         );
+        // Drawn in proportion to its height, which grows with the text.
+        let k = (rect.height / 22.0).max(0.1);
         canvas.rounded_fill_corners(
             scale.to_physical_rect(rect),
-            Radii::uniform(12.0).to_physical(scale),
+            Radii::uniform(12.0 * k).to_physical(scale),
             track_color,
         );
-        let travel = (rect.width - 6.0 - 16.0).max(0.0);
+        let (inset, size) = (3.0 * k, 18.0 * k);
+        let travel = (rect.width - inset * 2.0 - size).max(0.0);
         let knob = crate::geom::Rect::new(
-            rect.x + 3.0 + travel * p,
-            rect.y + (rect.height - 16.0) * 0.5,
-            16.0,
-            16.0,
+            rect.x + inset + travel * p,
+            rect.y + (rect.height - size) * 0.5,
+            size,
+            size,
         );
         canvas.rounded_fill_corners(
             scale.to_physical_rect(knob),
-            Radii::uniform(8.0).to_physical(scale),
+            Radii::uniform(size / 2.0).to_physical(scale),
             knob_color,
         );
     }
@@ -187,8 +191,8 @@ impl crate::widgets::CustomWidget for SwitchTrack {
 pub fn switch_animated<M>(progress: f32, msg: M) -> Node<M> {
     let progress = progress.clamp(0.0, 1.0);
     Node::custom(std::sync::Arc::new(SwitchTrack { progress }))
-        .width_px(38.0)
-        .height_px(22.0)
+        .width_px(42.0 * crate::text::control_scale())
+        .height_px(24.0 * crate::text::control_scale())
         .on_click(msg)
         .semantics(
             crate::a11y::Semantics::role(crate::a11y::Role::Toggle).with_checked(progress >= 0.5),
@@ -205,7 +209,7 @@ pub fn select<M>(current: &str, open: M) -> Node<M> {
             .with_icon(IconName::ChevronRight)
             .on_click(open),
     )
-    .height_px(30.0)
+    .height_px(30.0 * crate::text::control_scale())
 }
 
 pub fn category<M>(
@@ -221,6 +225,9 @@ pub fn category<M>(
     } else {
         ColorToken::Text
     };
+    // Rows grow with the text (icons do on their own) so the padding
+    // stays even.
+    let scale = crate::text::control_scale();
     let mut children = vec![
         Node::icon(
             Icon::new(icon)
@@ -257,13 +264,26 @@ pub fn category<M>(
         .with_padding(Insets::xy(if phone { 14.0 } else { 8.0 }, 0.0))
         .with_radii(Radii::uniform(8.0)),
     )
-    .height_px(if phone { 46.0 } else { 30.0 })
+    .height_px(if phone { 46.0 } else { 30.0 } * scale)
     .fill_width()
     .on_click(msg)
 }
 
 /// Width of a settings-style sidebar (Refract).
 pub const SIDEBAR_WIDTH: f32 = 220.0;
+
+/// A sidebar `base` px wide at the default text size, widened for larger
+/// text (1.6× at double) so its labels keep fitting.
+pub fn sidebar_width(base: f32) -> f32 {
+    content_width(base)
+}
+
+/// A page column or paragraph `base` px wide at the default text size,
+/// widened like [`sidebar_width`] so larger text keeps its line lengths
+/// close (WCAG 1.4.4 without squeezed columns).
+pub fn content_width(base: f32) -> f32 {
+    base * (1.0 + (crate::text::control_scale() - 1.0) * 0.6)
+}
 
 /// A `width`-wide sidebar glass: `content` scrolls, and a vertical divider
 /// closes its trailing edge.
@@ -290,7 +310,7 @@ pub fn toolbar_back<M>(label: &str, msg: M) -> Node<M> {
     let content = Row::new(vec![
         Node::icon(
             Icon::new(IconName::ChevronLeft)
-                .with_size(12.0)
+                .with_size(12.0 * crate::text::control_scale())
                 .with_color(ColorToken::Accent),
         ),
         Node::label(Label::new(label).with_color(ColorToken::Accent)),
@@ -304,7 +324,7 @@ pub fn toolbar_back<M>(label: &str, msg: M) -> Node<M> {
             .with_radii(Radii::uniform(8.0))
             .with_padding(Insets::xy(5.0, 0.0)),
     )
-    .height_px(32.0)
+    .height_px(32.0 * crate::text::control_scale())
     .on_click(msg)
 }
 
@@ -337,7 +357,7 @@ pub fn toolbar<M>(leading: Vec<Node<M>>, title: &str, compact: bool) -> Node<M> 
             .node()
     };
     bar.padding(Insets::xy(12.0, 0.0))
-        .height_px(44.0)
+        .height_px(44.0 * crate::text::control_scale())
         .fill_width()
 }
 
@@ -428,12 +448,14 @@ impl crate::widgets::CustomWidget for Meter {
                 }
             }
             Self::Signal(level) => {
+                // Bars in proportion to the box, which grows with the text.
+                let k = rect.height / 12.0;
                 for i in 0..4 {
-                    let height = f32::from(i + 1) * 3.0;
+                    let height = f32::from(i + 1) * 3.0 * k;
                     fill(
-                        f32::from(i) * 5.0,
-                        12.0 - height,
-                        3.0,
+                        f32::from(i) * 5.0 * k,
+                        12.0 * k - height,
+                        3.0 * k,
                         height,
                         if i < *level {
                             ColorToken::Accent
@@ -467,8 +489,8 @@ pub fn usage_bar<M>(fraction: f32) -> Node<M> {
 
 pub fn signal_bars<M>(level: u8) -> Node<M> {
     Node::custom(std::sync::Arc::new(Meter::Signal(level)))
-        .width_px(19.0)
-        .height_px(12.0)
+        .width_px(19.0 * crate::text::control_scale())
+        .height_px(12.0 * crate::text::control_scale())
 }
 
 pub fn segmented<M>(options: impl IntoIterator<Item = (&'static str, bool, M)>) -> Node<M> {
@@ -499,22 +521,23 @@ pub fn swatches<M>(current: &str, select: impl Fn(&'static str) -> M) -> Node<M>
         choices
             .into_iter()
             .map(|(id, rgb)| {
+                let s = crate::text::control_scale();
                 let dot = Node::panel_box(
                     PanelBox::new(Node::column(vec![]))
                         .with_background(ColorToken::AccentChoice(rgb))
-                        .with_radii(Radii::uniform(12.0)),
+                        .with_radii(Radii::uniform(12.0 * s)),
                 )
-                .width_px(24.0)
-                .height_px(24.0);
+                .width_px(24.0 * s)
+                .height_px(24.0 * s);
                 Node::panel_box(
                     PanelBox::new(dot)
-                        .with_padding(Insets::all(2.0))
-                        .with_radii(Radii::uniform(14.0))
+                        .with_padding(Insets::all(2.0 * s))
+                        .with_radii(Radii::uniform(14.0 * s))
                         .pressable(PressStyle::Field)
                         .selected(current == id),
                 )
-                .width_px(28.0)
-                .height_px(28.0)
+                .width_px(28.0 * s)
+                .height_px(28.0 * s)
                 .on_click(select(id))
             })
             .collect(),
@@ -616,11 +639,13 @@ impl crate::widgets::CustomWidget for WallpaperPreview {
                 .with_weight(FontWeight::Semibold)
                 .with_ellipsis(true)
                 .with_size(12.0 * theme.text_scale());
+            // The name's box grows with the text so it is never clipped.
+            let k = crate::text::control_scale();
             let label = crate::geom::Rect::new(
-                rect.x + 8.0,
-                rect.y + rect.height - 22.0,
-                (rect.width - 16.0).max(0.0),
-                20.0,
+                rect.x + 8.0 * k,
+                rect.y + rect.height - 22.0 * k,
+                (rect.width - 16.0 * k).max(0.0),
+                20.0 * k,
             );
             let layout = text.layout_text(&self.label, style, Some(label.width), scale);
             text.draw_layout(
@@ -647,7 +672,7 @@ pub fn wallpaper_tile<M>(
                 label: label.into(),
             }))
             .fill_width()
-            .height_px(68.0),
+            .height_px(68.0 * crate::text::control_scale()),
         )
         .with_radii(Radii::uniform(12.0))
         .pressable(PressStyle::Field)
@@ -711,7 +736,7 @@ pub fn icon_row<M>(label: &str, icon: IconName, color: ColorToken, control: Node
     .with_gap(8.0)
     .node()
     .padding(Insets::xy(14.0, 0.0))
-    .height_px(44.0)
+    .height_px(44.0 * crate::text::control_scale())
     .fill_width()
 }
 
@@ -722,8 +747,8 @@ pub fn color_dot_row<M>(label: &str, color: ColorToken, control: Node<M>) -> Nod
             .with_background(color)
             .with_radii(Radii::uniform(5.0)),
     )
-    .width_px(10.0)
-    .height_px(10.0);
+    .width_px(10.0 * crate::text::control_scale())
+    .height_px(10.0 * crate::text::control_scale());
     Row::new(vec![
         dot,
         Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))).grow(1.0),
@@ -733,7 +758,7 @@ pub fn color_dot_row<M>(label: &str, color: ColorToken, control: Node<M>) -> Nod
     .with_gap(10.0)
     .node()
     .padding(Insets::xy(14.0, 0.0))
-    .height_px(44.0)
+    .height_px(44.0 * crate::text::control_scale())
     .fill_width()
 }
 
@@ -792,7 +817,9 @@ pub fn detail_row<M>(
         .on_click(msg),
         None => content.padding(Insets::xy(14.0, 0.0)),
     };
-    node = node.height_px(52.0).fill_width();
+    node = node
+        .height_px(52.0 * crate::text::control_scale())
+        .fill_width();
     node
 }
 
@@ -817,6 +844,6 @@ pub fn device_glyph<M>(icon: IconName, active: bool) -> Node<M> {
         .with_radii(Radii::uniform(15.0))
         .with_padding(Insets::all(7.0)),
     )
-    .width_px(30.0)
-    .height_px(30.0)
+    .width_px(30.0 * crate::text::control_scale())
+    .height_px(30.0 * crate::text::control_scale())
 }

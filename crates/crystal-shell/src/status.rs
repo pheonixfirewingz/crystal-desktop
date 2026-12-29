@@ -155,46 +155,39 @@ fn local_date() -> String {
     format_date(local.year, local.month, local.day)
 }
 
-/// The full date for the notification centre: `Thursday 19 November`.
+/// The date for the notification centre: the same short date as the
+/// taskbar (`Thu 19 Nov`), in the session's language.
 pub fn long_date() -> String {
     if deterministic() {
-        return "Thursday 19 November".into();
+        return "Thu 19 Nov".into();
     }
-    crystal_sys::time::local_time().map_or_else(String::new, |local| {
-        format_long_date(local.year, local.month, local.day)
-    })
+    local_date()
 }
 
-/// `Tue 27 Oct`.
+/// `Tue 27 Oct` (or the session language's short date).
 fn format_date(year: i32, month: u32, day: u32) -> String {
-    format!(
-        "{} {} {}",
-        calendar::weekday_short(calendar::weekday_of(year, month, day)),
+    crystal_config::calendar::short_date(
+        year,
+        month,
         day,
-        calendar::month_short(month)
-    )
-}
-
-/// `Tuesday 27 October`.
-fn format_long_date(year: i32, month: u32, day: u32) -> String {
-    format!(
-        "{} {} {}",
-        calendar::weekday_name(calendar::weekday_of(year, month, day)),
-        day,
-        calendar::month_name(month)
+        crystal_config::calendar::DateLanguage::current(),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn dates_carry_the_right_weekday() {
-        assert_eq!(format_date(2026, 10, 27), "Tue 27 Oct");
-        assert_eq!(format_date(2000, 2, 29), "Tue 29 Feb");
-        assert_eq!(format_date(1970, 1, 1), "Thu 1 Jan");
-        assert_eq!(format_long_date(2026, 11, 19), "Thursday 19 November");
-        assert_eq!(format_long_date(2000, 2, 29), "Tuesday 29 February");
+        let date = |y, m, d| {
+            crystal_config::calendar::short_date(
+                y,
+                m,
+                d,
+                crystal_config::calendar::DateLanguage::BritishEnglish,
+            )
+        };
+        assert_eq!(date(2026, 10, 27), "Tue 27 Oct");
+        assert_eq!(date(2000, 2, 29), "Tue 29 Feb");
+        assert_eq!(date(1970, 1, 1), "Thu 1 Jan");
     }
 }

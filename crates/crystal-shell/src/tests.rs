@@ -171,6 +171,8 @@ fn test_shell(name: &str) -> Shell {
         wallpaper_applied: None,
         scale: crystal_ui::geom::Scale::ONE,
         sent_panel: None,
+        taskbar_keyboard: false,
+        start_tabbed: false,
         pending_open: None,
         pending_desktop_menu: false,
         auto_saver_armed: true,
@@ -987,13 +989,16 @@ fn the_centre_groups_stacks_expands_and_clears_the_badge() {
     for expected in [
         "09:41",
         today.as_str(),
-        "Do not disturb",
-        "Clear all",
         "Tests passed",
         "2 more from Onyx",
         "Copy complete",
     ] {
         assert!(text.iter().any(|label| label == expected), "{expected}");
+    }
+    // No tabs, Do Not Disturb, or worded buttons: Do Not Disturb lives in
+    // Quick Settings and clearing is a round ✕ button.
+    for gone in ["Today", "Notifications", "Do not disturb", "Clear all"] {
+        assert!(!text.iter().any(|label| label == gone), "{gone}");
     }
     // Only the stack's top card is drawn in full, and clicking it expands the stack.
     assert!(!text.iter().any(|label| label == "Process exited"));
@@ -1020,13 +1025,7 @@ fn the_centre_groups_stacks_expands_and_clears_the_badge() {
     );
     centre.render_node(notify::centre_view(&shell));
     let text = labels(&centre);
-    for expected in [
-        "Show less",
-        "Clear",
-        "Process exited",
-        "Build finished",
-        "5 min ago",
-    ] {
+    for expected in ["Process exited", "Build finished", "5 min ago"] {
         assert!(text.iter().any(|label| label == expected), "{expected}");
     }
 
@@ -2266,4 +2265,367 @@ fn popover_opening_shimmer_runs_while_rising_then_clears_to_idle() {
     shell.config.save(cfg).unwrap();
     shell.update(Msg::StartButton, &mut cx);
     assert_eq!(shell.popover_shimmer(Panel::Start), None);
+}
+
+/// The `set_active_panel` arguments the shell last sent.
+fn active_panel_args(cx: &UpdateCx) -> Option<Vec<crystal_ui::WireArg>> {
+    cx.shell_requests()
+        .iter()
+        .rev()
+        .find(|(op, _)| *op == protocol::SHELL_REQ_SET_ACTIVE_PANEL)
+        .map(|(_, args)| args.clone())
+}
+
+#[test]
+fn quick_settings_and_the_centre_take_the_keyboard_and_esc_closes_them() {
+    use crystal_ui::WireArg;
+    let mut shell = test_shell("panel-keyboard");
+    let esc = KeyEvent::new(1, true, crystal_ui::event::Modifiers::default());
+    for (panel, which, surface) in [
+        (protocol::PANEL_QUICK_SETTINGS, Panel::Quick, QUICK),
+        (protocol::PANEL_NOTIFICATION_CENTRE, Panel::Centre, CENTRE),
+    ] {
+        let mut cx = UpdateCx::detached(TASKBAR);
+        shell.on_open_panel(panel, &mut cx);
+        assert_eq!(shell.panel(), Some(which));
+        assert_eq!(
+            active_panel_args(&cx),
+            Some(vec![WireArg::Uint(panel), WireArg::Surface(surface)])
+        );
+        // Tab is left to the framework's focus.
+        let tab = KeyEvent::new(15, true, crystal_ui::event::Modifiers::default());
+        assert!(shell.on_key(surface, &tab, &mut cx).is_none());
+        let mut cx = UpdateCx::detached(surface);
+        assert!(shell.on_key(surface, &esc, &mut cx).is_some());
+        assert_eq!(shell.panel(), None);
+    }
+}
+
+#[test]
+fn the_taskbar_takes_the_keyboard_until_esc_or_an_activation() {
+    use crystal_ui::WireArg;
+    let mut shell = test_shell("taskbar-keyboard");
+    let key = |code| KeyEvent::new(code, true, crystal_ui::event::Modifiers::default());
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_open_panel(protocol::PANEL_TASKBAR, &mut cx);
+    assert_eq!(
+        active_panel_args(&cx),
+        Some(vec![
+            WireArg::Uint(protocol::PANEL_TASKBAR),
+            WireArg::Surface(TASKBAR)
+        ])
+    );
+    // Tab moves the framework's focus; the shell keeps the keyboard.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    assert!(shell.on_key(TASKBAR, &key(15), &mut cx).is_none());
+    assert_eq!(active_panel_args(&cx), None);
+    // Enter gives the keyboard back and still lets the click through.
+    assert!(shell.on_key(TASKBAR, &key(28), &mut cx).is_none());
+    assert_eq!(
+        active_panel_args(&cx),
+        Some(vec![WireArg::Uint(protocol::PANEL_CLOSE), WireArg::Uint(0)])
+    );
+    // Esc gives it back too, and opening a panel replaces it.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_open_panel(protocol::PANEL_TASKBAR, &mut cx);
+    assert!(shell.on_key(TASKBAR, &key(1), &mut cx).is_some());
+    assert_eq!(
+        active_panel_args(&cx),
+        Some(vec![WireArg::Uint(protocol::PANEL_CLOSE), WireArg::Uint(0)])
+    );
+    shell.on_open_panel(protocol::PANEL_TASKBAR, &mut cx);
+    shell.on_open_panel(protocol::PANEL_QUICK_SETTINGS, &mut cx);
+    assert!(!shell.taskbar_keyboard);
+}
+
+#[test]
+fn tab_moves_start_off_the_search_and_enter_presses_the_focused_button() {
+    let mut shell = test_shell("start-tab");
+    let key = |code| KeyEvent::new(code, true, crystal_ui::event::Modifiers::default());
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_open_panel(protocol::PANEL_START, &mut cx);
+    let mut cx = UpdateCx::detached(START);
+    assert!(shell.on_key(START, &key(15), &mut cx).is_none());
+    assert!(shell.on_key(START, &key(28), &mut cx).is_none());
+    assert_eq!(shell.panel(), Some(Panel::Start));
+    // An arrow returns to the search, whose Enter the shell handles.
+    assert!(shell.on_key(START, &key(108), &mut cx).is_some());
+    assert!(!shell.start_tabbed);
+}
+
+#[test]
+fn wcag_shell_panels_names_targets_and_200_percent_fit() {
+    use crystal_renderer::{SoftwareFont, Tokens};
+    use crystal_ui::HeadlessSurface;
+    use crystal_ui::a11y::{Role, WINDOW_NODE_ID, snapshot};
+    use crystal_ui::geom::Scale;
+    use crystal_ui::text::with_text_scale;
+
+    fn check_surface(surface: &HeadlessSurface<Msg>, max_width: f32, context: &str) {
+        let snap = snapshot(&surface.surface.tree);
+        let mut interactive_nodes = Vec::new();
+        for (idx, item) in snap.nodes.iter().enumerate() {
+            if item.id == WINDOW_NODE_ID {
+                continue;
+            }
+            if item.rect.width > 0 {
+                let right = (item.rect.x + item.rect.width as i32) as f32;
+                assert!(
+                    item.rect.x >= -1 && right <= max_width + 1.0,
+                    "WCAG 1.4.10 fail in {context}: {:?} ({:?}) x={}..{right:.1} > {max_width:.1}",
+                    item.role,
+                    item.label,
+                    item.rect.x
+                );
+            }
+            let interactive = matches!(
+                item.role,
+                Role::Button | Role::Toggle | Role::Slider | Role::TextField | Role::MenuItem
+            );
+            if !interactive {
+                continue;
+            }
+            assert!(
+                !item.label.trim().is_empty(),
+                "WCAG 1.1.1 / 4.1.2 fail in {context}: {:?} has empty label",
+                item.role
+            );
+            assert!(
+                item.rect.width >= 24 && item.rect.height >= 24,
+                "WCAG 2.5.8 fail in {context}: {:?} ({:?}) target {}x{} < 24x24",
+                item.role,
+                item.label,
+                item.rect.width,
+                item.rect.height
+            );
+            interactive_nodes.push((idx as u32, item));
+        }
+        // Check ancestor relationship so nested controls (e.g., buttons inside a
+        // clickable notification card or clipboard card) are not flagged as overlaps.
+        let is_ancestor = |parent_idx: u32, target_idx: u32| -> bool {
+            let mut stack = snap.nodes[parent_idx as usize].children.clone();
+            while let Some(c) = stack.pop() {
+                if c == target_idx {
+                    return true;
+                }
+                stack.extend_from_slice(&snap.nodes[c as usize].children);
+            }
+            false
+        };
+        let visible_rect = |node_id: u64, raw: crystal_wayland::a11y::Rect| {
+            let mut x1 = raw.x as f32;
+            let mut y1 = raw.y as f32;
+            let mut x2 = (raw.x + raw.width as i32) as f32;
+            let mut y2 = (raw.y + raw.height as i32) as f32;
+            if let Some(mut idx) = surface
+                .surface
+                .tree
+                .index_of(crystal_ui::tree::WidgetId::from(node_id))
+            {
+                while let Some(parent) = surface.surface.tree.node(idx).and_then(|n| n.parent) {
+                    if let Some(pnode) = surface.surface.tree.node(parent)
+                        && matches!(
+                            pnode.kind,
+                            crystal_ui::tree::NodeKind::Container(
+                                crystal_ui::layout::ContainerKind::Scroll(_)
+                            )
+                        )
+                    {
+                        let r = pnode.cached_rect;
+                        x1 = x1.max(r.x);
+                        y1 = y1.max(r.y);
+                        x2 = x2.min(r.x + r.width);
+                        y2 = y2.min(r.y + r.height);
+                    }
+                    idx = parent;
+                }
+            }
+            if x2 > x1 + 1.0 && y2 > y1 + 1.0 {
+                Some((x1, y1, x2, y2))
+            } else {
+                None
+            }
+        };
+        for (i, &(idx_a, a)) in interactive_nodes.iter().enumerate() {
+            let Some((ax1, ay1, ax2, ay2)) = visible_rect(a.id, a.rect) else {
+                continue;
+            };
+            for &(idx_b, b) in &interactive_nodes[i + 1..] {
+                if is_ancestor(idx_a, idx_b) || is_ancestor(idx_b, idx_a) {
+                    continue;
+                }
+                let Some((bx1, by1, bx2, by2)) = visible_rect(b.id, b.rect) else {
+                    continue;
+                };
+                let ox = ax2.min(bx2) - ax1.max(bx1);
+                let oy = ay2.min(by2) - ay1.max(by1);
+                assert!(
+                    ox <= 1.0 || oy <= 1.0,
+                    "Interactive overlap in {context}: {:?} ({:?}, {:?}) vs {:?} ({:?}, {:?})",
+                    a.role,
+                    a.label,
+                    a.rect,
+                    b.role,
+                    b.label,
+                    b.rect
+                );
+            }
+        }
+    }
+
+    let make_shell = |output: (u32, u32), phone: PhoneMode| {
+        let mut shell = test_shell("wcag-shell");
+        shell.output = output;
+        shell.phone = phone;
+        shell.status.date = "Mon 28 Dec".into();
+        shell.status.clock = "12:34 PM".into();
+        shell.notifications.date = "Mon 28 Dec".into();
+        shell.usage.sample(&shell.apps, true);
+        let mut cx = UpdateCx::detached(TASKBAR);
+        shell.apply_notification_events(
+            [
+                show(1, "Onyx", "Build finished"),
+                show(2, "Lattice", "Copy complete"),
+                show(3, "Onyx", "Tests passed"),
+            ],
+            &mut cx,
+        );
+        shell.clipboard.items.push(clipboard::ClipboardItem {
+            id: 1,
+            text: "Copied accessibility note".into(),
+            pinned: false,
+            kind: clipboard::Kind::Text,
+            thumb: None,
+        });
+        shell
+    };
+
+    type PanelView = fn(&Shell) -> crystal_ui::tree::Node<Msg>;
+
+    for (mode_name, output, phone) in [
+        ("desktop", (1280, 720), PhoneMode::Off),
+        ("compact", (390, 844), PhoneMode::Home),
+    ] {
+        for scale in [1.0_f32, 2.0_f32] {
+            let mut shell = make_shell(output, phone);
+
+            let base_panels: [(&str, Panel, PanelView); 5] = [
+                ("start-idle", Panel::Start, start::view),
+                ("quick", Panel::Quick, quick::view),
+                ("centre-grouped", Panel::Centre, notify::centre_view),
+                ("usage", Panel::Usage, usage::view),
+                ("clipboard", Panel::Clipboard, clipboard::view),
+            ];
+            for (name, panel, build) in base_panels {
+                let width = with_text_scale(scale, || shell.popover_surface_width(panel));
+                let font = SoftwareFont::open_default_ui().expect("default UI font");
+                let mut surface = HeadlessSurface::new(width, output.1, Scale::ONE, font);
+                surface.set_tokens(Tokens::derive(0.84, None, None, false));
+                surface.set_text_scale(scale);
+                let node = with_text_scale(scale, || build(&shell));
+                surface.render_node(node);
+                check_surface(
+                    &surface,
+                    width as f32,
+                    &format!("{mode_name} {name} at {scale}x"),
+                );
+            }
+
+            // Start: All apps view and Search results view.
+            shell.start.all_apps = true;
+            let start_w = with_text_scale(scale, || shell.popover_surface_width(Panel::Start));
+            let mut start_all = HeadlessSurface::new(
+                start_w,
+                output.1,
+                Scale::ONE,
+                SoftwareFont::open_default_ui().expect("default UI font"),
+            );
+            start_all.set_tokens(Tokens::derive(0.84, None, None, false));
+            start_all.set_text_scale(scale);
+            let node = with_text_scale(scale, || start::view(&shell));
+            start_all.render_node(node);
+            check_surface(
+                &start_all,
+                start_w as f32,
+                &format!("{mode_name} start-all-apps at {scale}x"),
+            );
+
+            shell.start.all_apps = false;
+            shell.start.query = "o".into();
+            let mut start_search = HeadlessSurface::new(
+                start_w,
+                output.1,
+                Scale::ONE,
+                SoftwareFont::open_default_ui().expect("default UI font"),
+            );
+            start_search.set_tokens(Tokens::derive(0.84, None, None, false));
+            start_search.set_text_scale(scale);
+            let node = with_text_scale(scale, || start::view(&shell));
+            start_search.render_node(node);
+            check_surface(
+                &start_search,
+                start_w as f32,
+                &format!("{mode_name} start-search at {scale}x"),
+            );
+
+            // Notification Centre: expanded group + Today calendar tab.
+            let centre_w = with_text_scale(scale, || shell.popover_surface_width(Panel::Centre));
+            shell.notifications.expanded = vec!["Onyx".into()];
+            let mut centre_exp = HeadlessSurface::new(
+                centre_w,
+                output.1,
+                Scale::ONE,
+                SoftwareFont::open_default_ui().expect("default UI font"),
+            );
+            centre_exp.set_tokens(Tokens::derive(0.84, None, None, false));
+            centre_exp.set_text_scale(scale);
+            let node = with_text_scale(scale, || notify::centre_view(&shell));
+            centre_exp.render_node(node);
+            check_surface(
+                &centre_exp,
+                centre_w as f32,
+                &format!("{mode_name} centre-expanded at {scale}x"),
+            );
+
+            shell.notifications.tab = notify::CentreTab::Today;
+            let mut centre_today = HeadlessSurface::new(
+                centre_w,
+                output.1,
+                Scale::ONE,
+                SoftwareFont::open_default_ui().expect("default UI font"),
+            );
+            centre_today.set_tokens(Tokens::derive(0.84, None, None, false));
+            centre_today.set_text_scale(scale);
+            let node = with_text_scale(scale, || notify::centre_view(&shell));
+            centre_today.render_node(node);
+            check_surface(
+                &centre_today,
+                centre_w as f32,
+                &format!("{mode_name} centre-today at {scale}x"),
+            );
+
+            // Taskbar (caps text scale at 1.3x).
+            let tb_scale = scale.min(1.3);
+            let tb_h = if phone == PhoneMode::Off {
+                Theme::TASKBAR_HEIGHT
+            } else {
+                Theme::PHONE_TASKBAR_RESERVE
+            };
+            let mut tb = HeadlessSurface::new(
+                output.0,
+                tb_h,
+                Scale::ONE,
+                SoftwareFont::open_default_ui().expect("default UI font"),
+            );
+            tb.set_tokens(Tokens::derive(0.84, None, None, false));
+            tb.set_text_scale(tb_scale);
+            let tb_node = with_text_scale(tb_scale, || taskbar::view(&shell));
+            tb.render_node(tb_node);
+            check_surface(
+                &tb,
+                output.0 as f32,
+                &format!("{mode_name} taskbar at {tb_scale}x"),
+            );
+        }
+    }
 }

@@ -290,6 +290,7 @@ pub enum ShortcutAction {
     ToggleFullscreen,
     ToggleLayout,
     QuickSettings,
+    FocusTaskbar,
     Notifications,
     Overview,
     ShowDesktop,
@@ -316,7 +317,7 @@ pub enum ShortcutAction {
     SnapBottomRight,
 }
 
-pub const SHORTCUT_ACTIONS: [ShortcutAction; 34] = [
+pub const SHORTCUT_ACTIONS: [ShortcutAction; 35] = [
     ShortcutAction::StartSearch,
     ShortcutAction::OpenTerminal,
     ShortcutAction::OpenFiles,
@@ -327,6 +328,7 @@ pub const SHORTCUT_ACTIONS: [ShortcutAction; 34] = [
     ShortcutAction::ToggleFullscreen,
     ShortcutAction::ToggleLayout,
     ShortcutAction::QuickSettings,
+    ShortcutAction::FocusTaskbar,
     ShortcutAction::Notifications,
     ShortcutAction::Overview,
     ShortcutAction::ShowDesktop,
@@ -366,6 +368,7 @@ impl ShortcutAction {
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::ToggleLayout => "toggle_layout",
             Self::QuickSettings => "quick_settings",
+            Self::FocusTaskbar => "focus_taskbar",
             Self::Notifications => "notifications",
             Self::Overview => "overview",
             Self::ShowDesktop => "show_desktop",
@@ -405,6 +408,7 @@ impl ShortcutAction {
             Self::ToggleFullscreen => "Toggle fullscreen",
             Self::ToggleLayout => "Switch tiling / floating",
             Self::QuickSettings => "Quick Settings",
+            Self::FocusTaskbar => "Focus the taskbar",
             Self::Notifications => "Notification centre",
             Self::Overview => "Workspace overview",
             Self::ShowDesktop => "Show desktop",
@@ -436,6 +440,7 @@ impl ShortcutAction {
         match self {
             Self::StartSearch
             | Self::QuickSettings
+            | Self::FocusTaskbar
             | Self::Notifications
             | Self::Overview
             | Self::ShowDesktop
@@ -481,6 +486,7 @@ impl ShortcutAction {
             Self::ToggleFullscreen => KeyCombo::new(MOD_SUPER, 33), // F
             Self::ToggleLayout => KeyCombo::new(MOD_SUPER | MOD_SHIFT, 57), // Space
             Self::QuickSettings => KeyCombo::new(MOD_SUPER, 30), // A
+            Self::FocusTaskbar => KeyCombo::new(MOD_SUPER | MOD_SHIFT, 20), // T
             Self::Notifications => KeyCombo::new(MOD_SUPER, 49), // N
             Self::Overview => KeyCombo::new(MOD_SUPER, 15),    // Tab
             Self::ShowDesktop => KeyCombo::new(MOD_SUPER, 32), // D

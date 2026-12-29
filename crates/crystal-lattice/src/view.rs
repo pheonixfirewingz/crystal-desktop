@@ -40,6 +40,23 @@ const GROUP_HEADER_HEIGHT: f32 = 30.0;
 const GROUP_GAP: f32 = 2.0;
 const PLACE_ROW_HEIGHT: f32 = 32.0;
 
+/// The places sidebar's width, wider for larger text.
+fn sidebar_width() -> f32 {
+    crystal_ui::widgets::settings::sidebar_width(SIDEBAR_WIDTH)
+}
+
+/// How much fixed sizes grow with the text (1 to 2). Layout and hit
+/// testing both use it, so they agree.
+fn s() -> f32 {
+    crystal_ui::text::control_scale()
+}
+
+/// A desktop places row's height: 32px, growing with the text so the
+/// padding around a name stays even.
+fn place_row_height() -> f32 {
+    PLACE_ROW_HEIGHT * s()
+}
+
 struct FileGrid {
     columns: usize,
     row_height: f32,
@@ -50,14 +67,15 @@ impl FileGrid {
     fn new(entries: &[Entry], layout: Layout, page_width: f32) -> Self {
         let folders = entries.partition_point(|e| e.directory);
         let columns = match layout {
-            Layout::Grid => ((page_width - GRID_PADDING_H + GRID_COLUMN_GAP) / GRID_CELL_WIDTH)
-                .floor()
-                .max(1.0) as usize,
+            Layout::Grid => ((page_width - GRID_PADDING_H + GRID_COLUMN_GAP)
+                / (GRID_CELL_WIDTH * s()))
+            .floor()
+            .max(1.0) as usize,
             Layout::List => 1,
         };
         let row_height = match layout {
-            Layout::Grid => GRID_ROW_HEIGHT,
-            Layout::List => LIST_ROW_HEIGHT,
+            Layout::Grid => GRID_ROW_HEIGHT * s(),
+            Layout::List => LIST_ROW_HEIGHT * s(),
         };
         Self {
             columns,
@@ -143,12 +161,12 @@ impl Lattice {
         let sidebar = if compact {
             0.0
         } else {
-            SIDEBAR_WIDTH + SIDEBAR_DIVIDER
+            sidebar_width() + SIDEBAR_DIVIDER
         };
-        let page_w = (self.viewport.width - if compact { 0.0 } else { SIDEBAR_WIDTH }).max(1.0);
+        let page_w = (self.viewport.width - if compact { 0.0 } else { sidebar_width() }).max(1.0);
         let files_x0 = sidebar + PAGE_PAD_X + PANEL_PAD;
         let files_w = (page_w - 2.0 * PAGE_PAD_X - 2.0 * PANEL_PAD).max(1.0);
-        let files_y0 = tab_h + PAGE_PAD_TOP + TOOLBAR_HEIGHT + PAGE_GAP;
+        let files_y0 = tab_h + PAGE_PAD_TOP + TOOLBAR_HEIGHT * s() + PAGE_GAP;
         if point.x < files_x0 || point.x > files_x0 + files_w || point.y < files_y0 {
             return None;
         }
@@ -161,7 +179,7 @@ impl Lattice {
             if start == end {
                 continue;
             }
-            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
+            cursor += GROUP_HEADER_HEIGHT * s() + if group_count > 0 { GROUP_GAP } else { 0.0 };
             group_count += 1;
             if self.collapsed[group] {
                 continue;
@@ -208,12 +226,13 @@ impl Lattice {
             }
             return DropTarget::CurrentDir;
         }
-        if !compact && point.x < SIDEBAR_WIDTH {
+        if !compact && point.x < sidebar_width() {
             let places = self.place_entries();
-            // Places column: 12px top padding + ~18px "Places" caption, then 32px rows.
-            let y_places = tab_h + 12.0 + 18.0;
+            // Places column: 12px top padding + the "Places" caption
+            // (~18px, growing with the text), then the rows.
+            let y_places = tab_h + 12.0 + 18.0 * crystal_ui::text::control_scale();
             if point.y >= y_places {
-                let idx = ((point.y - y_places) / PLACE_ROW_HEIGHT).floor() as usize;
+                let idx = ((point.y - y_places) / place_row_height()).floor() as usize;
                 if let Some((path, _)) = places.get(idx) {
                     return DropTarget::Place(path.clone());
                 }
@@ -244,7 +263,7 @@ impl Lattice {
             let selected = path == self.path();
             let drop_here = self.drop_target.as_ref() == Some(&DropTarget::Place(path.clone()));
             let color = if selected { C::OnAccent } else { C::Text };
-            let point = Point::new(28.0, 42.0 + index as f32 * 32.0);
+            let point = Point::new(28.0, 42.0 + index as f32 * place_row_height());
             let msg = Msg::Context(Target::Place(path.clone()), point);
             let mut panel = PanelBox::new(
                 Row::new(vec![
@@ -271,7 +290,7 @@ impl Lattice {
             }
             let mut row = Node::panel_box(panel)
                 .fill_width()
-                .height_px(if compact { 44.0 } else { 32.0 })
+                .height_px(if compact { 44.0 } else { place_row_height() })
                 .on_click(Msg::Go(path.clone()))
                 .on_middle(Msg::NewTab(Some(path)))
                 .on_secondary(msg.clone());
@@ -439,7 +458,10 @@ impl Lattice {
             .then(|| self.thumbs.as_ref()?.get(&entry.path))
             .flatten();
         let image = if let Some(thumbnail) = thumbnail {
-            thumbnail.node(6.0).width_px(48.0).height_px(48.0)
+            thumbnail
+                .node(6.0)
+                .width_px(48.0 * s())
+                .height_px(48.0 * s())
         } else if entry.directory && is_grid {
             folder_icon(
                 self.emblem(&entry.path),
@@ -476,13 +498,13 @@ impl Lattice {
             Row::new(vec![
                 image,
                 name.grow(1.0),
-                label(date(entry)).width_px(if compact { 92.0 } else { 116.0 }),
+                label(date(entry)).width_px(if compact { 92.0 } else { 116.0 } * s()),
                 label(if entry.directory {
                     "File folder"
                 } else {
                     "File"
                 })
-                .width_px(64.0),
+                .width_px(64.0 * s()),
             ])
             .with_gap(8.0)
             .with_align(Align::Center)
@@ -507,7 +529,7 @@ impl Lattice {
         let mut node = Node::panel_box(panel)
             .key(format!("file-{index}-{}", entry.name))
             .fill_width()
-            .height_px(if is_grid { 88.0 } else { 34.0 })
+            .height_px(if is_grid { 88.0 } else { 34.0 } * s())
             .on_click(if editing.is_some() {
                 Msg::Inside
             } else if self.in_trash() {
@@ -544,7 +566,7 @@ impl Lattice {
             if start == end {
                 continue;
             }
-            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
+            cursor += GROUP_HEADER_HEIGHT * s() + if group_count > 0 { GROUP_GAP } else { 0.0 };
             group_count += 1;
             if !self.collapsed[group] {
                 cursor += GROUP_GAP;
@@ -567,7 +589,7 @@ impl Lattice {
             if start == end {
                 continue;
             }
-            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
+            cursor += GROUP_HEADER_HEIGHT * s() + if group_count > 0 { GROUP_GAP } else { 0.0 };
             group_count += 1;
             if self.collapsed[group] {
                 continue;
@@ -590,7 +612,7 @@ impl Lattice {
         let sidebar = if self.breakpoint.is_compact() {
             0.0
         } else {
-            SIDEBAR_WIDTH
+            sidebar_width()
         };
         let tab_height = Tabs::<Msg>::bar_height(self.breakpoint);
         let status = if self.status.is_some() { 24.0 } else { 0.0 };
@@ -642,7 +664,7 @@ impl Lattice {
                 .with_gap(PAGE_GAP)
                 .with_align(Align::Center)
                 .node()
-                .height_px(TOOLBAR_HEIGHT)
+                .height_px(TOOLBAR_HEIGHT * s())
                 .fill_width()
         };
         let grid = FileGrid::new(&self.entries, self.layout, width);
@@ -778,7 +800,7 @@ impl Lattice {
         };
         rows.extend(tabs);
         let mut body = Vec::new();
-        let sidebar = if compact { 0.0 } else { SIDEBAR_WIDTH };
+        let sidebar = if compact { 0.0 } else { sidebar_width() };
         if !compact {
             body.push(
                 Node::panel_box(PanelBox::new(self.places(false)).with_glass(WidgetGlass::Sidebar))
@@ -1262,7 +1284,7 @@ fn device_row(
         }),
     )
     .fill_width()
-    .height_px(if compact { 44.0 } else { PLACE_ROW_HEIGHT })
+    .height_px(if compact { 44.0 } else { place_row_height() })
     .on_click(open)
 }
 

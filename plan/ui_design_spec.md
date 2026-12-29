@@ -113,8 +113,8 @@ Crystal lays out in logical pixels and scales to the panel.
 | `window 2` (solid fallback for panels) | `#eceef3` | `#25272f` |
 | `text` | `#15171c` | `#f2f3f6` |
 | `text 2` (secondary) | `#4f5462` | `#b4b8c3` |
-| `text 3` (disabled, hints) | `#747982` | `#80848f` |
-| `accent` (configurable) | `#0a66e8` | `#4c96ff` |
+| `text 3` (disabled, hints) | `#676c75` | `#8d919c` |
+| `accent` (configurable) | `#0a62e0` | `#4c96ff` |
 | `on accent` (text on accent fill) | `#ffffff` | `#06142b` |
 | `close hover` | `#c42b1c` | `#c42b1c` |
 | `ok / warn / error` | `#127a3e / #a85500 / #c2271e` | `#3ad07a / #ffad33 / #ff5c50` |
@@ -255,7 +255,8 @@ still be easy to read, so a window has two layers:
 **Exception: Onyx.** The terminal keeps its classic see-through look: one
 even layer of the `window` color at 72% over the blur, with no reading
 layer and no line under the title bar. It is a little less legible than
-other apps, which is acceptable for a terminal. Users can install another
+other apps, which is acceptable for a terminal. Increase contrast and
+Reduce transparency make it solid. Users can install another
 terminal if they want something different. See `onyx_design_spec.md`.
 
 Text contrast on the reading layer and in bubbles must meet WCAG AA (4.5:1 for body text)
@@ -899,6 +900,7 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+right-drag | Resize a floating window | Hyprland |
 | Super+Shift+Space | Switch tiling ↔ floating | Crystal |
 | Super+A | Quick Settings | Windows |
+| Super+Shift+T | Focus the taskbar: Tab moves through its buttons, tray icons, and clock, Enter or Space activates, Esc gives the keyboard back | Windows (Win+T) |
 | Super+N | Notification centre | Windows |
 | Alt+Tab / Alt+Shift+Tab | Window switcher (desktop) | Windows |
 | Super+Tab | Overview (desktop, also via taskbar button), app switcher (phone layout) | Windows (Task View) |
@@ -1016,13 +1018,22 @@ see them.
 ### Notification centre
 
 - Opens from the clock button, Super+N, or (on phones) the left side of
-  the status strip. It slides down from the top center: 420px wide, a 26px
+  the status strip. It slides down from the top center: 420px wide (1.75×
+  with text larger than 130% on the desktop, within the screen), a 26px
   radius, glass, and a light scrim behind it (the compositor's `scrim`
   token, 18% black, so no full-screen buffer exists). Opening it clears the
   unread badge.
-- **Header:** a large clock (52px, light weight) over the full date, then
-  two pills: Notifications and Today.
-- **Bar:** a "Do not disturb" pill toggle and "Clear all".
+- **Header:** the short date over a large clock (52px, light weight)
+  (`Mon 28 Dec`, in the session language's own short form, e.g.
+  `Mo., 28. Dez.` or `12月28日(月)`). Pressing the date opens Today (the
+  date turns accent); pressing it again returns to the list. There are no
+  tabs, no Do not disturb toggle (it is in Quick Settings), and no worded
+  buttons.
+- **Clearing:** under the clock, "Notification Centre" (heading, left)
+  with one round ✕ button (32px, `surface`) on the right that clears
+  everything. The ✕ buttons (32px here, 26px on groups) grow with the
+  text size, up to double. Each group of two or more has its own round
+  ✕ under its header or stack, like branches of a tree.
 - **Now playing:** the current MPRIS player (track, player, previous,
   play/pause, next), also in Quick Settings and above the lock card.
   Players are followed through D-Bus signals only; playback keys go to it.
@@ -1036,9 +1047,9 @@ see them.
 - **List:** notifications grouped by app, newest first.
   - A group of one shows a single card.
   - A larger group collapses into a **stack**: the newest card with one or
-    two thinner cards peeking out underneath, and "N more from App" below.
-    Clicking the stack expands the group into a header ("Show less",
-    "Clear") followed by every card.
+    two thinner cards peeking out underneath, and below, right-aligned,
+    "N more from App" right beside the group's ✕. Clicking the stack expands the group into a
+    header (a ⌃ collapse button and the group's ✕) followed by every card.
   - Cards show ✕ on hover. Clicking a card opens the app.
 - **Empty state:** a bell icon and "No notifications".
 

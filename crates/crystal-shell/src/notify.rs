@@ -11,17 +11,18 @@
 //! survives a shell restart.
 
 use crate::apps::AppEntry;
-use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell, Toggle};
+use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
+use crystal_ui::a11y::{Role, Semantics};
 use crystal_ui::dbus::Urgency;
 use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::icon::{IconName, app_glyph};
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row, Scroll};
-use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
-use crystal_ui::theme::WidgetGlass;
+use crystal_ui::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll};
+use crystal_ui::text::{FontWeight, TextStyle};
+use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    CardStyle, Label, NotificationContent, NotificationFooter, Thumbnail, empty_state,
-    notification_card_with, notification_stack, pill_button, text_button,
+    CardStyle, IconButton, Label, NotificationContent, NotificationFooter, Thumbnail, empty_state,
+    notification_card_with, notification_stack,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -69,8 +70,9 @@ pub const CENTRE_DROP: f32 = 10.0;
 /// Space below the centre (`max-height: calc(100% - 84px)`).
 const CENTRE_RESERVE: f32 = 84.0;
 const COMPACT_CENTRE_RESERVE: f32 = 120.0;
-/// Height of the centre above its list: padding, clock, date, bar, gaps.
-const CENTRE_HEADER: f32 = 166.0;
+/// Height of the centre above its list: padding, date, clock, the title
+/// row with the clear button, gaps.
+const CENTRE_HEADER: f32 = 140.0;
 
 const MAX_APP: usize = 64;
 const MAX_TITLE: usize = 200;
@@ -455,6 +457,60 @@ impl Notifications {
 }
 
 /// Banner and centre widths for an output of `width`.
+/// The centre's header height: [`CENTRE_HEADER`] plus what large text
+/// adds to the date and the title (the clock keeps its size). On the
+/// desktop the centre widens so the title stays on one line; on a phone
+/// it wraps to two.
+fn centre_header(compact: bool) -> f32 {
+    let grow = if compact { 110.0 } else { 50.0 };
+    CENTRE_HEADER + (crystal_ui::text::view_text_scale() - 1.0).max(0.0) * grow
+}
+
+/// The inset of the clear buttons from the list's right edge, matching a
+/// card's padding.
+const GROUP_EDGE: f32 = 12.0;
+
+/// A round ✕ that clears notifications (`label` is what a screen reader
+/// says).
+fn clear_button(label: &str, msg: Msg) -> Node<Msg> {
+    Node::icon_button(
+        IconButton::new(IconName::Xmark, label)
+            .surface()
+            .round()
+            .with_size(26.0)
+            .with_icon_size(11.0)
+            .on_click(msg),
+    )
+}
+
+/// The centre's date. Pressing it shows Today (the calendar, timer, and
+/// alarm) and pressing it again goes back to the notifications.
+fn date_button(date: &str, tab: CentreTab) -> Node<Msg> {
+    let (next, label) = match tab {
+        CentreTab::Notifications => (CentreTab::Today, format!("{date}, show today")),
+        CentreTab::Today => (
+            CentreTab::Notifications,
+            format!("{date}, show notifications"),
+        ),
+    };
+    Node::panel_box(
+        PanelBox::new(Node::label(
+            Label::new(date)
+                .with_style(TextStyle::body().with_weight(FontWeight::Medium))
+                .with_color(if tab == CentreTab::Today {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::Text2
+                }),
+        ))
+        .pressable(PressStyle::Hover)
+        .with_radii(Radii::uniform(8.0))
+        .with_padding(Insets::xy(8.0, 4.0)),
+    )
+    .on_click(Msg::CentreTab(next))
+    .semantics(Semantics::role(Role::Button).with_label(label))
+}
+
 pub fn widths(width: u32, compact: bool) -> (u32, u32) {
     if compact {
         let width = width.saturating_sub(COMPACT_SIDE as u32 * 2).max(1);
@@ -709,11 +765,20 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
                         .secondary(),
                 )
                 .grow(1.0),
-                text_button("Show less", Msg::Collapse(app.clone())),
-                text_button("Clear", Msg::ClearApp(app.clone())),
+                Node::icon_button(
+                    IconButton::new(IconName::ChevronUp, "Show less")
+                        .with_size(26.0)
+                        .with_icon_size(11.0)
+                        .on_click(Msg::Collapse(app.clone())),
+                ),
+                clear_button(
+                    &format!("Clear {}", newest.app_name),
+                    Msg::ClearApp(app.clone()),
+                ),
             ])
+            .with_gap(4.0)
             .with_align(Align::Center)
-            .with_padding(Insets::xy(12.0, 0.0))
+            .with_padding(Insets::xy(GROUP_EDGE, 0.0))
             .node()
             .key(format!("head-{app}")),
         ];
@@ -727,9 +792,18 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
     let more = group.len() - 1;
     Column::new(vec![
         notification_stack(centre_card(shell, newest, Msg::Expand(app.clone())), more),
-        Node::label(
-            caption(format!("{more} more from {}", newest.app_name)).align(TextAlign::Center),
-        )
+        Row::new(vec![
+            Node::label(caption(format!("{more} more from {}", newest.app_name))),
+            clear_button(
+                &format!("Clear {}", newest.app_name),
+                Msg::ClearApp(app.clone()),
+            ),
+        ])
+        .with_gap(6.0)
+        .with_justify(Justify::End)
+        .with_align(Align::Center)
+        .with_padding(Insets::xy(GROUP_EDGE, 0.0))
+        .node()
         .fill_width(),
     ])
     .with_gap(2.0)
@@ -738,19 +812,16 @@ fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
     .key(format!("stack-{app}"))
 }
 
-/// The notification centre: clock and date, the Do not disturb and Clear
-/// all pills, and the grouped list (or the empty state).
+/// The notification centre: date (which opens Today) over the clock, a round
+/// clear-all button, and the grouped list (or the empty state).
 pub fn centre_view(shell: &Shell) -> Node<Msg> {
     let state = &shell.notifications;
+    // The date sits above the time, as on the lock screen.
     let header = Column::new(vec![
+        date_button(&state.date, state.tab),
         Node::label(
             Label::new(&shell.status.clock)
                 .with_style(TextStyle::clock().with_tabular(true).with_line_height(1.0)),
-        ),
-        Node::label(
-            Label::new(&state.date)
-                .with_style(TextStyle::body().with_weight(FontWeight::Medium))
-                .secondary(),
         ),
     ])
     .with_gap(2.0)
@@ -758,21 +829,6 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
     .with_padding(Insets::new(4.0, 0.0, 6.0, 0.0))
     .node()
     .fill_width();
-    let mut bar = vec![pill_button(
-        Some(IconName::Moon),
-        "Do not disturb",
-        shell.quick().do_not_disturb,
-        Msg::Toggle(Toggle::DoNotDisturb),
-    )];
-    if !state.list.is_empty() {
-        bar.push(pill_button(None, "Clear all", false, Msg::ClearAll));
-    }
-    let bar = Row::new(bar)
-        .with_align(Align::Center)
-        .with_justify(Justify::SpaceBetween)
-        .with_padding(Insets::xy(4.0, 0.0))
-        .node()
-        .fill_width();
     let list = if state.list.is_empty() {
         empty_state(IconName::Bell, "No notifications")
     } else {
@@ -796,37 +852,51 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
         .fill_width()
         .key("list");
     list.layout.max_height =
-        Some((shell.output.1 as f32 - reserve - CENTRE_HEADER - 40.0).max(120.0));
-    let tabs = Row::new(vec![
-        pill_button(
-            Some(IconName::Bell),
-            "Notifications",
-            state.tab == CentreTab::Notifications,
-            Msg::CentreTab(CentreTab::Notifications),
-        ),
-        pill_button(
-            Some(IconName::Calendar),
-            "Today",
-            state.tab == CentreTab::Today,
-            Msg::CentreTab(CentreTab::Today),
-        ),
-    ])
-    .with_gap(6.0)
-    .with_align(Align::Center)
-    .with_justify(Justify::Center)
-    .node()
-    .fill_width();
-    let mut rows = vec![header, tabs];
-    if state.tab == CentreTab::Today {
+        Some((shell.output.1 as f32 - reserve - centre_header(shell.compact()) - 40.0).max(120.0));
+    // Like iOS: no tabs or text buttons. Under the clock, the centre's
+    // name on the left and one round ✕ on the right that clears
+    // everything; each group's own ✕ sits under it on the same edge, like
+    // a tree.
+    let notifications_tab = state.tab == CentreTab::Notifications;
+    let mut title = vec![
+        Node::label(
+            // Two lines rather than cut off at large text sizes.
+            Label::new("Notification Centre")
+                .with_style(TextStyle::heading().with_ellipsis(true))
+                .wrap(Some(2)),
+        )
+        .grow(1.0),
+    ];
+    if notifications_tab && !state.list.is_empty() {
+        title.push(Node::icon_button(
+            IconButton::new(IconName::Xmark, "Clear all notifications")
+                .surface()
+                .round()
+                .with_size(32.0)
+                .with_icon_size(13.0)
+                .on_click(Msg::ClearAll),
+        ));
+    }
+    let mut title = Row::new(title)
+        .with_gap(6.0)
+        .with_align(Align::Center)
+        .with_padding(Insets::new(0.0, GROUP_EDGE - 3.0, 0.0, 4.0))
+        .node()
+        .fill_width();
+    // The same height with or without the ✕, so the list does not move.
+    title.layout.min_height = 32.0 * crystal_ui::text::control_scale();
+    let mut rows = vec![header, title];
+
+    if !notifications_tab {
         let mut today = Node::scroll(Scroll::vertical(crate::calendar::today_view(shell)))
             .fill_width()
             .key("today");
-        today.layout.max_height =
-            Some((shell.output.1 as f32 - reserve - CENTRE_HEADER - 40.0).max(160.0));
+        today.layout.max_height = Some(
+            (shell.output.1 as f32 - reserve - centre_header(shell.compact()) - 40.0).max(160.0),
+        );
         rows.extend(shell.media_card());
         rows.push(today);
     } else {
-        rows.push(bar);
         rows.extend(shell.media_card());
         rows.push(list);
     }

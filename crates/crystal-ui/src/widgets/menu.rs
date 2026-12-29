@@ -18,6 +18,20 @@ const MARGIN: f32 = 8.0;
 const PADDING: f32 = 6.0;
 const DESKTOP_ROW: f32 = 32.0;
 const SHEET_ROW: f32 = 50.0;
+
+/// Sizes below grow with the text (`control_scale`); layout, popup
+/// sizing, and focus scrolling all use these so they agree.
+fn g() -> f32 {
+    crate::text::control_scale()
+}
+
+fn desktop_row() -> f32 {
+    18.0 * g() + (DESKTOP_ROW - 18.0)
+}
+
+fn sheet_row() -> f32 {
+    SHEET_ROW * g()
+}
 const SHEET_DURATION: Duration = Duration::from_millis(260);
 const SCRIM_DURATION: Duration = Duration::from_millis(220);
 const PAGE_DURATION: Duration = Duration::from_millis(220);
@@ -257,14 +271,18 @@ impl<Msg: Clone> MenuState<Msg> {
         let strip = self.strip(level);
         let lines = strip.len().div_ceil(4) as f32;
         let before = if !compact {
-            lines * 34.0 + if lines > 0.0 { 9.0 } else { 0.0 }
+            lines * 34.0 * g() + if lines > 0.0 { 9.0 } else { 0.0 }
         } else if level > 0 {
-            SHEET_ROW + 6.0
+            sheet_row() + 6.0
         } else {
-            let header = if self.spec.title.is_some() { 65.0 } else { 0.0 };
+            let header = if self.spec.title.is_some() {
+                65.0 * g()
+            } else {
+                0.0
+            };
             header
                 + if lines > 0.0 {
-                    lines * 60.0 + 21.0 + 8.0 * (lines - 1.0)
+                    lines * 60.0 * g() + 21.0 + 8.0 * (lines - 1.0)
                 } else {
                     0.0
                 }
@@ -280,14 +298,18 @@ impl<Msg: Clone> MenuState<Msg> {
     fn reveal(&self, level: usize, compact: bool) -> Option<(f32, f32)> {
         let focus = self.focus.filter(|focus| focus.level == level)?;
         let range = match focus.slot {
-            Slot::Back => (0.0, SHEET_ROW),
+            Slot::Back => (0.0, sheet_row()),
             Slot::Cancel => return None,
             Slot::Strip(i) if compact => {
-                let header = if self.spec.title.is_some() { 65.0 } else { 0.0 };
-                let y = header + 10.0 + (i / 4) as f32 * 68.0;
-                (y, y + 60.0)
+                let header = if self.spec.title.is_some() {
+                    65.0 * g()
+                } else {
+                    0.0
+                };
+                let y = header + 10.0 + (i / 4) as f32 * 68.0 * g();
+                (y, y + 60.0 * g())
             }
-            Slot::Strip(i) => ((i / 4) as f32 * 34.0, (i / 4 + 1) as f32 * 34.0),
+            Slot::Strip(i) => ((i / 4) as f32 * 34.0 * g(), (i / 4 + 1) as f32 * 34.0 * g()),
             Slot::Row(i) => {
                 let y = self.row_top(level, i, compact);
                 (y, y + row_height(&self.items(level)[i], compact))
@@ -486,7 +508,7 @@ impl ContextMenu {
             let width = context_width(strip.len(), state.rows(level))
                 .min((viewport.width - MARGIN * 2.0).max(0.0));
             let has_rows = state.rows(level).next().is_some();
-            let strip_height = strip.len().div_ceil(4) as f32 * 34.0
+            let strip_height = strip.len().div_ceil(4) as f32 * 34.0 * g()
                 + if !strip.is_empty() && has_rows {
                     9.0
                 } else {
@@ -509,7 +531,7 @@ impl ContextMenu {
                     parent.x - width + 4.0
                 };
                 let row_y = state.row_top(level - 1, state.path[level - 1], false);
-                let y = parent.y + row_y.min((parent.height - DESKTOP_ROW - PADDING).max(0.0));
+                let y = parent.y + row_y.min((parent.height - desktop_row() - PADDING).max(0.0));
                 (x, y)
             };
             let x = clamp_inside(x, viewport.width, width);
@@ -550,9 +572,9 @@ impl ContextMenu {
                 };
                 let cell = width - PADDING * 2.0;
                 let count = (strip.len() - i / 4 * 4).min(4);
-                let step = (cell - 44.0) / count.saturating_sub(1).max(1) as f32;
-                let center = x + PADDING + 22.0 + (i % 4) as f32 * step;
-                let top = y + PADDING + (i / 4 + 1) as f32 * 34.0;
+                let step = (cell - 44.0 * g()) / count.saturating_sub(1).max(1) as f32;
+                let center = x + PADDING + 22.0 * g() + (i % 4) as f32 * step;
+                let top = y + PADDING + (i / 4 + 1) as f32 * 34.0 * g();
                 tooltip = Some(Tooltip::view(text, Point::new(center, top), viewport));
             }
         }
@@ -597,27 +619,27 @@ impl ActionSheet {
                     .with_gap(10.0)
                     .with_align(Align::Center)
                     .node(),
-                    SHEET_ROW,
+                    sheet_row(),
                     0.0,
                     Insets::xy(18.0, 0.0),
                     state.focus == Some(target),
                 )
                 .on_click(send(MenuEvent::Select(target))),
             );
-            natural_height += SHEET_ROW + 6.0;
+            natural_height += sheet_row() + 6.0;
             content.push(group_band());
         } else if let Some(title) = &state.spec.title {
             content.push(
                 header(title, state.spec.subtitle.as_deref(), state.spec.icon)
                     .padding(Insets::xy(16.0, 14.0))
-                    .height_px(64.0),
+                    .height_px(64.0 * crate::text::control_scale()),
             );
-            natural_height += 65.0;
+            natural_height += 65.0 * g();
             content.push(Node::divider(Divider::horizontal()));
         }
         if !strip.is_empty() {
             let buttons = strip_rows(state, level, true, send);
-            natural_height += buttons.len() as f32 * 60.0
+            natural_height += buttons.len() as f32 * 60.0 * g()
                 + 20.0
                 + 8.0 * buttons.len().saturating_sub(1) as f32
                 + 1.0;
@@ -639,7 +661,7 @@ impl ActionSheet {
                         Stack::new(vec![row, Node::divider(Divider::horizontal())])
                             .with_align(Align::Stretch, Align::Start),
                     )
-                    .height_px(SHEET_ROW),
+                    .height_px(sheet_row()),
                 );
             } else {
                 content.push(menu_row(state, level, i, item, true, send));
@@ -689,7 +711,7 @@ impl ActionSheet {
             Insets::ZERO,
         )
         .width_px(width)
-        .height_px(54.0)
+        .height_px(54.0 * crate::text::control_scale())
         .on_click(send(MenuEvent::Select(cancel_target)));
         let cancel = focus_box(cancel, 16.0, state.focus == Some(cancel_target));
         Node::stack(
@@ -728,18 +750,20 @@ fn context_width<'a, Msg: 'a>(
         })
         .fold(0.0, f32::max);
     let cells = strip.min(4);
-    let strip_width = cells as f32 * 44.0 + cells.saturating_sub(1) as f32 * 2.0 + PADDING * 2.0;
-    (natural + 68.0)
-        .max(strip_width)
-        .clamp(CONTEXT_MENU_MIN_WIDTH, MAX_WIDTH)
+    let strip_width =
+        cells as f32 * 44.0 * g() + cells.saturating_sub(1) as f32 * 2.0 + PADDING * 2.0;
+    (natural + 68.0 * g()).max(strip_width).clamp(
+        super::settings::content_width(CONTEXT_MENU_MIN_WIDTH),
+        super::settings::content_width(MAX_WIDTH),
+    )
 }
 
 fn row_height<Msg>(item: &MenuItem<Msg>, compact: bool) -> f32 {
     match (item, compact) {
         (MenuItem::Separator, true) => 6.0,
         (MenuItem::Separator, false) => 9.0,
-        (_, true) => SHEET_ROW,
-        (_, false) => DESKTOP_ROW,
+        (_, true) => sheet_row(),
+        (_, false) => desktop_row(),
     }
 }
 
@@ -797,19 +821,19 @@ fn strip_rows<Msg: Clone, M: Clone>(
                             .with_border(ColorToken::Edge)
                             .with_background(ColorToken::WindowPanel),
                         )
-                        .height_px(60.0)
+                        .height_px(60.0 * crate::text::control_scale())
                         .grow(1.0)
                     } else {
                         control(
                             Node::stack(
                                 Stack::new(vec![icon]).with_align(Align::Center, Align::Center),
                             ),
-                            34.0,
+                            34.0 * g(),
                             8.0,
                             Insets::ZERO,
                             false,
                         )
-                        .width_px(44.0)
+                        .width_px(44.0 * crate::text::control_scale())
                         .on_hover(
                             send(MenuEvent::Hover(target)),
                             send(MenuEvent::Leave(target)),
@@ -899,7 +923,7 @@ fn menu_row<Msg: Clone, M: Clone>(
     let mut children = Vec::new();
     if !compact {
         children.push(icon.map_or_else(
-            || Node::column(Vec::new()).width_px(16.0),
+            || Node::column(Vec::new()).width_px(16.0 * crate::text::control_scale()),
             |name| glyph(name, 16.0, color),
         ));
     }

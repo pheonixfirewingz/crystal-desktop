@@ -20,11 +20,52 @@ pub(crate) fn set_view_text_scale(scale: f32) {
     VIEW_TEXT_SCALE.set(scale);
 }
 
+/// Runs `f` with the thread-local view text scale set to `scale`
+/// (clamped to `0.75..=2.0`), restoring the previous scale on return or unwind.
+pub fn with_text_scale<R>(scale: f32, f: impl FnOnce() -> R) -> R {
+    struct Guard(f32);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            VIEW_TEXT_SCALE.set(self.0);
+        }
+    }
+    let _guard = Guard(VIEW_TEXT_SCALE.replace(scale.clamp(0.75, 2.0)));
+    f()
+}
+
+/// Text size enlarges text up to this many logical px; the type ramp's
+/// largest role below the clock (`Heading`, 22px) still reaches 200%.
+/// Display text already larger (the 52px centre clock) keeps its size, so
+/// it does not outgrow its panel.
+pub const MAX_SCALED_TEXT: f32 = 48.0;
+
+/// `size` under text scale `scale` (Refract › Accessibility › Text size).
+pub fn scaled_text_size(size: f32, scale: f32) -> f32 {
+    if scale <= 1.0 {
+        size * scale
+    } else {
+        (size * scale).min(size.max(MAX_SCALED_TEXT))
+    }
+}
+
+/// The text scale layout applies (Refract › Accessibility › Text size), for
+/// views that drop a line which cannot fit a fixed-height bar.
+pub fn view_text_scale() -> f32 {
+    VIEW_TEXT_SCALE.get()
+}
+
+/// How much fixed-size controls (sidebar rows, their icons, search
+/// fields) grow with the text size: 1 at default text, up to 2, so a row
+/// keeps its padding around text that has grown.
+pub fn control_scale() -> f32 {
+    view_text_scale().clamp(1.0, 2.0)
+}
+
 /// The logical width of one line of `text` in the UI face at `size`
 /// logical px, as layout will draw it. Falls back to an estimate of 0.55 em
 /// a character when no text engine exists on this thread.
 pub fn view_text_width(text: &str, size: f32) -> f32 {
-    let size = size * VIEW_TEXT_SCALE.get();
+    let size = scaled_text_size(size, VIEW_TEXT_SCALE.get());
     VIEW_MEASURE.with_borrow(|measure| match measure {
         Some(measure) => {
             // Measure at 4× and scale down, so rounding stays sub-pixel.
@@ -695,6 +736,16 @@ mod tests {
             single_substitution_gsub(*b"tnum", &[(2, 8), (3, 9)]),
         )
         .build()
+    }
+
+    #[test]
+    fn double_text_doubles_the_ramp_but_not_the_clock() {
+        for role in [TextRole::Caption, TextRole::Body, TextRole::Heading] {
+            let size = role.logical_size();
+            assert_eq!(scaled_text_size(size, 2.0), size * 2.0);
+        }
+        assert_eq!(scaled_text_size(TextRole::Clock.logical_size(), 2.0), 52.0);
+        assert_eq!(scaled_text_size(13.0, 1.0), 13.0);
     }
 
     #[test]

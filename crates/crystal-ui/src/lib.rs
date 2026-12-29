@@ -1158,15 +1158,26 @@ impl<Msg: Clone + 'static> HeadlessSurface<Msg> {
         self.surface.apply_tokens(tokens);
     }
 
+    /// Sets the surface's accessibility text scale (`0.75..=2.0`).
+    pub fn set_text_scale(&mut self, scale: f32) {
+        let clamped = scale.clamp(0.75, 2.0);
+        if self.surface.theme.set_text_scale(clamped) {
+            self.surface.tree.mark_all_layout_dirty();
+        }
+    }
+
     pub fn set_clear_color(&mut self, color: Option<u32>) {
         self.surface.clear_color = color;
         self.surface.damage.push(self.surface.full_rect_px());
     }
 
     pub fn render_node(&mut self, node: Node<Msg>) -> RenderedFrame {
-        self.surface.reconcile(node);
-        self.surface
-            .render(&mut self.text, &mut self.icons, self.now)
+        let scale = self.surface.theme.text_scale();
+        crate::text::with_text_scale(scale, || {
+            self.surface.reconcile(node);
+            self.surface
+                .render(&mut self.text, &mut self.icons, self.now)
+        })
     }
 
     pub fn view_cx(&self, surface: SurfaceId) -> ViewCx<'_, Msg> {
@@ -1181,9 +1192,14 @@ impl<Msg: Clone + 'static> HeadlessSurface<Msg> {
     }
 
     pub fn render_app<A: App<Msg = Msg>>(&mut self, app: &A) -> RenderedFrame {
-        let mut cx = self.view_cx(self.surface.id);
-        let node = app.view_surface(self.surface.id, &mut cx);
-        self.render_node(node)
+        let scale = self.surface.theme.text_scale();
+        crate::text::with_text_scale(scale, || {
+            let mut cx = self.view_cx(self.surface.id);
+            let node = app.view_surface(self.surface.id, &mut cx);
+            self.surface.reconcile(node);
+            self.surface
+                .render(&mut self.text, &mut self.icons, self.now)
+        })
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> Vec<Msg> {
@@ -1235,8 +1251,11 @@ impl<Msg: Clone + 'static> HeadlessSurface<Msg> {
     }
 
     pub fn render_dirty(&mut self) -> RenderedFrame {
-        self.surface
-            .render(&mut self.text, &mut self.icons, self.now)
+        let scale = self.surface.theme.text_scale();
+        crate::text::with_text_scale(scale, || {
+            self.surface
+                .render(&mut self.text, &mut self.icons, self.now)
+        })
     }
 
     pub fn size_px(&self) -> (u32, u32) {
@@ -1295,6 +1314,10 @@ pub struct RunOptions {
     /// [`App::on_config`]). Without it only the session's
     /// [`config::animations_disabled`] shapes the motion policy.
     pub config: Option<config::Settings>,
+    /// The largest text scale given surfaces take from Refract ›
+    /// Accessibility › Text size: fixed-height chrome such as the taskbar,
+    /// which the magnifier and display scale enlarge instead.
+    pub text_scale_limits: &'static [(SurfaceId, f32)],
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -1311,6 +1334,7 @@ impl std::fmt::Debug for RunOptions {
             .field("stats", &self.stats)
             .field("has_stream", &self.stream.is_some())
             .field("config", &self.config.is_some())
+            .field("text_scale_limits", &self.text_scale_limits)
             .finish()
     }
 }

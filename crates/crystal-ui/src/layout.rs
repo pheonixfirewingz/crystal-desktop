@@ -1099,6 +1099,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                         .offset
                         .unwrap_or(node.state.scroll_offset)
                         .clamp(0.0, max_scroll);
+                    node.state.scroll_arranged_offset = node.state.scroll_offset;
                     node.state.scroll_offset
                 };
                 let child_rect = match props.axis {
@@ -1939,6 +1940,64 @@ mod tests {
             &theme,
         );
         assert!(tree.measure_reuses > before_scroll_reuses);
+    }
+
+    #[test]
+    fn tab_scrolls_the_focused_control_into_view() {
+        use crate::event::{InputState, Key};
+        let text = test_text_engine();
+        let theme = Theme::default();
+        let mut tree: Tree<u32> = Tree::new();
+        tree.reconcile(
+            Node::scroll(Scroll::vertical(Node::column(
+                (0..12)
+                    .map(|i| {
+                        Node::button(Button::new(format!("Item {i}")))
+                            .fill_width()
+                            .height_px(30.0)
+                            .on_click(i)
+                            .key(format!("item-{i}"))
+                    })
+                    .collect(),
+            )))
+            .height_px(100.0)
+            .key("scroll"),
+        );
+        let layout = |tree: &mut Tree<u32>| {
+            layout_tree(
+                tree,
+                Size::new(300.0, 100.0),
+                Scale::ONE,
+                Breakpoint::Desktop,
+                &text,
+                &theme,
+            )
+        };
+        layout(&mut tree);
+        let rect = |tree: &Tree<u32>, key: &str| {
+            let id = WidgetId::from_str(key);
+            tree.node(tree.index_of(id).unwrap()).unwrap().cached_rect
+        };
+        let mut input = InputState::new();
+        for _ in 0..6 {
+            input.key(&mut tree, Key::Tab, true);
+            layout(&mut tree);
+        }
+        let focused = rect(&tree, "item-5");
+        assert!(
+            focused.y >= 0.0 && focused.y + focused.height <= 100.0,
+            "{focused:?}"
+        );
+        // Shift+Tab back to the first brings the view back to the top.
+        input.set_modifiers(crate::event::Modifiers {
+            shift: true,
+            ..Default::default()
+        });
+        for _ in 0..5 {
+            input.key(&mut tree, Key::Tab, true);
+            layout(&mut tree);
+        }
+        assert!(rect(&tree, "item-0").y >= 0.0);
     }
 
     #[test]

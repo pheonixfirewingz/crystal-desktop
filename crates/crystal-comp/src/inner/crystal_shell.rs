@@ -166,7 +166,7 @@ pub(super) fn dispatch(
             if message.opcode == protocol::SHELL_REQ_SET_ACTIVE_PANEL {
                 let panel = reader.uint()?;
                 let surface = reader.uint()?;
-                if panel > protocol::PANEL_MODAL {
+                if panel > protocol::PANEL_TASKBAR {
                     return Err(protocol_error("invalid crystal_shell_v1 panel"));
                 }
                 if surface != 0

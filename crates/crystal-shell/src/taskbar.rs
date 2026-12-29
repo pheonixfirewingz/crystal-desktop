@@ -662,6 +662,11 @@ fn block_sleep_button(shell: &Shell) -> Node<Msg> {
     };
     taskbar_button(small_icon(IconName::Eye, color, !blocked), 10.0, blocked)
         .on_click(Msg::Toggle(Toggle::BlockSleep))
+        .semantics(
+            crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Toggle)
+                .with_label("Block sleep")
+                .with_checked(blocked),
+        )
 }
 
 /// One third-party StatusNotifierItem icon in the system tray.
@@ -683,6 +688,10 @@ fn tray_item_button(item: &crate::tray::TrayItem) -> Node<Msg> {
         .on_click(Msg::TrayActivate(item.key.clone()))
         .on_middle(Msg::TraySecondary(item.key.clone()))
         .on_secondary(Msg::TrayMenu(item.key.clone()))
+        .semantics(
+            crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button)
+                .with_label(item.display_title()),
+        )
 }
 
 fn status_button(shell: &Shell) -> Node<Msg> {
@@ -717,6 +726,10 @@ fn status_button(shell: &Shell) -> Node<Msg> {
         shell.panel() == Some(Panel::Quick),
     )
     .on_click(Msg::StatusButton)
+    .semantics(
+        crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button)
+            .with_label("Quick Settings"),
+    )
 }
 
 /// The usage applet: CPU over memory in use (stacked like the clock and date),
@@ -777,25 +790,20 @@ fn clock_button(shell: &Shell) -> Node<Msg> {
     if shell.unread() > 0 {
         children.push(Node::badge(Badge::new(shell.unread())));
     }
-    children.push(
-        Column::new(vec![
-            Node::label(
-                Label::new(&shell.status.clock).with_style(
-                    TextStyle::small()
-                        .with_weight(FontWeight::Medium)
-                        .with_tabular(true)
-                        .with_line_height(1.2),
-                ),
-            ),
-            Node::label(
-                Label::new(&shell.status.date)
-                    .with_style(TextStyle::caption().with_line_height(1.2))
-                    .secondary(),
-            ),
-        ])
-        .with_align(Align::End)
-        .node(),
-    );
+    let mut lines = vec![Node::label(
+        Label::new(&shell.status.clock).with_style(
+            TextStyle::small()
+                .with_weight(FontWeight::Medium)
+                .with_tabular(true)
+                .with_line_height(1.2),
+        ),
+    )];
+    lines.push(Node::label(
+        Label::new(&shell.status.date)
+            .with_style(TextStyle::caption().with_line_height(1.2))
+            .secondary(),
+    ));
+    children.push(Column::new(lines).with_align(Align::End).node());
     taskbar_button(
         Row::new(children)
             .with_gap(8.0)
@@ -945,13 +953,20 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         Layout::Tiling => DiagramKind::Tiling,
         Layout::Floating => DiagramKind::Floating,
     };
+    let layout_label = match shell.layout {
+        Layout::Tiling => "Window layout: Tiling",
+        Layout::Floating => "Window layout: Floating",
+    };
     let layout_button = taskbar_button(
         Node::diagram(Diagram::glyph(kind, 17, ColorToken::Text2)),
         0.0,
         false,
     )
     .width_px(BUTTON)
-    .on_click(Msg::ToggleLayout);
+    .on_click(Msg::ToggleLayout)
+    .semantics(
+        crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button).with_label(layout_label),
+    );
     let overview_button = taskbar_button(
         small_icon(IconName::TableCellsLarge, ColorToken::Text2, false),
         0.0,
@@ -1011,7 +1026,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         0.0,
         false,
     )
-    .width_px(12.0)
+    .width_px(24.0)
     .on_click(Msg::ShowDesktop)
     .semantics(
         crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button)

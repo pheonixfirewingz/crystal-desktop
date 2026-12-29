@@ -64,6 +64,7 @@ define_icons!(
     (Check, "check"),
     (ChevronLeft, "chevron-left"),
     (ChevronRight, "chevron-right"),
+    (ChevronUp, "chevron-up"),
     (CircleHalfStroke, "circle-half-stroke"),
     (CircleInfo, "circle-info"),
     (Clock, "clock"),

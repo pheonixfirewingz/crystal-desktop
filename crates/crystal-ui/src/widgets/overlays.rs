@@ -61,7 +61,7 @@ impl Tooltip {
         placed(
             glass(label, 8.0, Insets::xy(8.0, 0.0))
                 .width_px(width)
-                .height_px(26.0),
+                .height_px(26.0 * crate::text::control_scale()),
             x,
             y,
         )
@@ -123,7 +123,7 @@ impl Dialog {
                 .with_gap(12.0)
                 .with_padding(Insets::xy(12.0, 0.0))
                 .node()
-                .height_px(40.0),
+                .height_px(40.0 * crate::text::control_scale()),
             );
         }
         for (label, on, toggle) in toggles {
@@ -139,7 +139,7 @@ impl Dialog {
                 .with_gap(12.0)
                 .with_padding(Insets::xy(12.0, 0.0))
                 .node()
-                .height_px(40.0),
+                .height_px(40.0 * crate::text::control_scale()),
             );
         }
         let fields = Node::panel_box(
@@ -157,7 +157,8 @@ impl Dialog {
         .fill_width();
         let card = glass(
             Column::new(vec![
-                header(&self.title, self.subtitle.as_deref(), self.icon).height_px(36.0),
+                header(&self.title, self.subtitle.as_deref(), self.icon)
+                    .height_px(36.0 * crate::text::control_scale()),
                 fields,
                 button,
             ])
@@ -226,7 +227,9 @@ impl<M: Clone> Prompt<M> {
         } else {
             (width.min(360.0), viewport.height * 0.2)
         };
-        let mut children = vec![header(&self.title, None, self.icon).height_px(36.0)];
+        let mut children = vec![
+            header(&self.title, None, self.icon).height_px(36.0 * crate::text::control_scale()),
+        ];
         if let Some(message) = &self.message {
             children.push(Node::label(
                 Label::new(message.as_str())
@@ -375,7 +378,7 @@ impl<'a, M: Clone> FieldBox<'a, M> {
                 })
                 .with_radii(Radii::uniform(8.0)),
         )
-        .height_px(self.height)
+        .height_px(self.height * crate::text::control_scale())
         .fill_width()
     }
 }

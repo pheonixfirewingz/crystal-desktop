@@ -3972,6 +3972,13 @@ impl InnerServer {
                                 let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
                                 hub.request_panel(panel);
                             }
+                            ShortcutAction::FocusTaskbar => {
+                                hub.active_panel = (hub.active_panel
+                                    != Some(protocol::PANEL_TASKBAR))
+                                .then_some(protocol::PANEL_TASKBAR);
+                                let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
+                                hub.request_panel(panel);
+                            }
                             ShortcutAction::Overview => {
                                 if hub.wm.is_phone() {
                                     open_switcher(&mut hub, &surfaces, output);

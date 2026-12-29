@@ -28,6 +28,8 @@ pub struct IconButton<Msg> {
     pub variant: IconButtonVariant,
     pub active: bool,
     pub disabled: bool,
+    /// A circle rather than a rounded square.
+    pub round: bool,
     pub on_click: Option<Msg>,
     pub on_long_press: Option<Msg>,
 }
@@ -42,6 +44,7 @@ impl<Msg> IconButton<Msg> {
             variant: IconButtonVariant::Ghost,
             active: false,
             disabled: false,
+            round: false,
             on_click: None,
             on_long_press: None,
         }
@@ -72,6 +75,12 @@ impl<Msg> IconButton<Msg> {
         self
     }
 
+    /// Draws the button as a circle.
+    pub fn round(mut self) -> Self {
+        self.round = true;
+        self
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -88,7 +97,15 @@ impl<Msg> IconButton<Msg> {
     }
 
     fn metrics(&self, breakpoint: Breakpoint) -> (f32, f32, f32) {
-        if breakpoint.is_compact() {
+        let (size, icon, radius) = self.square_metrics(breakpoint);
+        (size, icon, if self.round { size / 2.0 } else { radius })
+    }
+
+    /// Sizes at the default text size, grown with larger text so an icon
+    /// button stays in proportion to the labels beside it.
+    fn square_metrics(&self, breakpoint: Breakpoint) -> (f32, f32, f32) {
+        let s = crate::text::control_scale();
+        let (size, icon, radius) = if breakpoint.is_compact() {
             (
                 self.size.unwrap_or(44.0),
                 self.icon_size.unwrap_or(18.0),
@@ -100,7 +117,8 @@ impl<Msg> IconButton<Msg> {
                 self.icon_size.unwrap_or(15.0),
                 10.0,
             )
-        }
+        };
+        (size * s, icon * s, radius * s)
     }
 
     pub(crate) fn interaction(&self) -> Interaction<Msg>
@@ -117,6 +135,7 @@ impl<Msg> IconButton<Msg> {
             || self.variant != other.variant
             || self.active != other.active
             || self.disabled != other.disabled
+            || self.round != other.round
         {
             LeafDiff::PaintOnly
         } else {

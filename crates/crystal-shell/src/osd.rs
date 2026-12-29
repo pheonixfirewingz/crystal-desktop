@@ -147,7 +147,7 @@ pub fn view(osd: Option<&Osd>) -> Node<Msg> {
         Row::new(vec![
             icon,
             bar,
-            Node::label(text(osd.text())).width_px(52.0),
+            Node::label(text(osd.text())).width_px(52.0 * crystal_ui::text::control_scale()),
         ])
     } else {
         Row::new(vec![icon, Node::label(text(osd.text())).grow(1.0)])

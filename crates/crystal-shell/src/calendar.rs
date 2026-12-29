@@ -730,7 +730,7 @@ pub fn parse_alarm(text: &str) -> Option<(u32, u32)> {
 use crate::{Msg, Shell};
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Justify, Row};
+use crystal_ui::layout::{Align, Column, Grid, Justify, Row};
 use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
@@ -896,14 +896,19 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
             })
             .collect(),
     };
-    rows.push(
-        Row::new(timer_row)
-            .with_gap(6.0)
-            .with_align(Align::Center)
-            .with_justify(Justify::Start)
-            .node()
-            .fill_width(),
-    );
+    let large = crystal_ui::text::view_text_scale() > crystal_ui::widgets::LARGE_TEXT_SCALE;
+    if timer.is_none() && large {
+        rows.push(Node::grid(Grid::fixed(2, timer_row).with_gap(6.0)).fill_width());
+    } else {
+        rows.push(
+            Row::new(timer_row)
+                .with_gap(6.0)
+                .with_align(Align::Center)
+                .with_justify(Justify::Start)
+                .node()
+                .fill_width(),
+        );
+    }
 
     rows.push(section("Alarm"));
     let alarm_on = config.preference("alarm", "off") == "on";

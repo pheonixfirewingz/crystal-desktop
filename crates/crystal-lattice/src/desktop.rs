@@ -47,12 +47,13 @@ pub(super) enum IconSize {
 }
 
 impl IconSize {
-    pub(super) const fn cell(self) -> f32 {
-        match self {
+    pub(super) fn cell(self) -> f32 {
+        let base = match self {
             Self::Small => 76.0,
             Self::Medium => 96.0,
             Self::Large => 120.0,
-        }
+        };
+        base * (1.0 + (crystal_ui::text::control_scale() - 1.0) * 0.5)
     }
 }
 
@@ -950,16 +951,33 @@ impl Lattice {
                     .is_some_and(|clip| clip.op == ClipOp::Cut && clip.path == path);
                 let opacity = if cut { 0.5 } else { 1.0 };
                 let label = self.rename.as_ref().filter(|r| r.path == path).map_or_else(
-                    || Node::label(Label::new(name).with_halo(true).ellipsis(true).dimmed(cut)),
+                    || {
+                        let large = crystal_ui::text::view_text_scale()
+                            > crystal_ui::widgets::LARGE_TEXT_SCALE;
+                        let mut label = Label::new(name).with_halo(true).ellipsis(true).dimmed(cut);
+                        if large {
+                            label = label
+                                .with_style(
+                                    crystal_ui::text::TextStyle::body()
+                                        .with_align(crystal_ui::text::TextAlign::Center)
+                                        .with_ellipsis(true),
+                                )
+                                .wrap(Some(2));
+                        }
+                        Node::label(label)
+                    },
                     |r| r.edit.view().on_click(Msg::Inside),
                 );
                 let icon_size = (size * 0.42).round();
+                // `Icon` and `folder_icon_with_halo` multiply by `control_scale()`,
+                // whereas `size` already includes desktop cell scaling.
+                let unscaled_icon = icon_size / crystal_ui::text::control_scale();
                 let visual = if let Some(logo) = logo {
                     Node::app_logo(AppLogoView::new(logo, icon_size).with_opacity(opacity))
                 } else if glyph == I::Folder {
                     folder_icon_with_halo(
                         self.emblem(&path),
-                        icon_size,
+                        unscaled_icon,
                         ColorToken::Text,
                         ColorToken::Window,
                         opacity,
@@ -968,7 +986,7 @@ impl Lattice {
                 } else {
                     Node::icon(
                         Icon::new(glyph)
-                            .with_size(size * 0.42)
+                            .with_size(unscaled_icon)
                             .with_opacity(opacity)
                             .with_halo(true),
                     )

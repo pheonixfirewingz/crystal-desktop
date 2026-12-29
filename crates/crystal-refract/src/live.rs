@@ -1498,7 +1498,7 @@ impl Refract {
                                     scope,
                                 },
                             ))
-                            .height_px(28.0),
+                            .height_px(28.0 * crystal_ui::text::control_scale()),
                         );
                     }
                     detail_row(
@@ -1599,7 +1599,7 @@ impl Refract {
                 )
                 .focused(self.installed_searching),
             )
-            .height_px(30.0)
+            .height_px(30.0 * crystal_ui::text::control_scale())
             .fill_width()
             .on_click(Msg::SearchInstalled);
             let mut controls = vec![search];
@@ -1647,7 +1647,7 @@ impl Refract {
                                 scope: pkg.scope,
                             },
                         ))
-                        .height_px(28.0),
+                        .height_px(28.0 * crystal_ui::text::control_scale()),
                     ]
                 };
                 rows.push(detail_row(
@@ -1732,7 +1732,7 @@ impl Refract {
                                 .disabled(busy)
                                 .on_click(Msg::UpdateFirmware(update.device_id.clone())),
                         )
-                        .height_px(28.0),
+                        .height_px(28.0 * crystal_ui::text::control_scale()),
                     ],
                     None,
                 )

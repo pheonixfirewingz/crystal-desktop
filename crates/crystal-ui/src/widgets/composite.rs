@@ -45,7 +45,7 @@ pub fn dialog_card<Msg>(rows: Vec<Node<Msg>>, gap: f32, width: f32, viewport: Si
             .with_radii(Radii::uniform(16.0))
             .with_padding(Insets::all(20.0)),
     )
-    .width_px(width.min((viewport.width - 32.0).max(260.0)));
+    .width_px(super::settings::content_width(width).min((viewport.width - 32.0).max(260.0)));
     Column::new(vec![card])
         .with_align(Align::Center)
         .with_justify(Justify::Center)
@@ -104,15 +104,19 @@ pub fn toggle_tile<Msg>(icon: IconName, label: &str, state: &str, on: bool, msg:
         .with_background(chip_fill)
         .with_radii(Radii::uniform(15.0)),
     )
-    .width_px(30.0)
-    .height_px(30.0);
+    .width_px(30.0 * crate::text::control_scale())
+    .height_px(30.0 * crate::text::control_scale());
+    // Both lines wrap rather than clip, so large text keeps every word.
     let text = Node::column(vec![
         Node::label(
-            Label::new(label).with_style(TextStyle::small().with_weight(FontWeight::Semibold)),
+            Label::new(label)
+                .with_style(TextStyle::small().with_weight(FontWeight::Semibold))
+                .wrap(None),
         ),
         Node::label(
             Label::new(state)
                 .with_style(TextStyle::caption().with_ellipsis(true))
+                .wrap(Some(2))
                 .secondary(),
         ),
     ])
@@ -159,8 +163,8 @@ pub fn media_card<Msg>(controls: MediaControls<Msg>) -> Node<Msg> {
         .with_background(ColorToken::Accent)
         .with_radii(Radii::uniform(15.0)),
     )
-    .width_px(30.0)
-    .height_px(30.0);
+    .width_px(30.0 * crate::text::control_scale())
+    .height_px(30.0 * crate::text::control_scale());
     let text = Node::column(vec![
         Node::label(
             Label::new(controls.line).with_style(
@@ -257,7 +261,7 @@ pub fn month_grid<Msg: Clone>(
             .with_align(Align::Center)
             .with_justify(crate::layout::Justify::Center)
             .node()
-            .height_px(28.0)
+            .height_px(28.0 * crate::text::control_scale())
             .fill_width()
     };
     let caption = TextStyle::caption().with_tabular(true);
@@ -292,8 +296,8 @@ pub fn month_grid<Msg: Clone>(
                             .with_align(Align::Center)
                             .with_justify(crate::layout::Justify::Center)
                             .node()
-                            .width_px(26.0)
-                            .height_px(26.0),
+                            .width_px(26.0 * crate::text::control_scale())
+                            .height_px(26.0 * crate::text::control_scale()),
                     )
                     .with_background(ColorToken::Accent)
                     .with_radii(Radii::uniform(13.0)),
@@ -378,13 +382,10 @@ pub fn tile_grid<Msg>(columns: usize, tiles: Vec<Node<Msg>>) -> Node<Msg> {
 pub fn app_tile<Msg>(icon: &AppIcon, label: &str, selected: bool, msg: Msg) -> Node<Msg> {
     Node::panel_box(
         PanelBox::new(
-            Column::new(vec![
-                icon.view(30.0, 36.0, 44.0),
-                Node::label(Label::new(label).with_style(TextStyle::small().with_ellipsis(true))),
-            ])
-            .with_gap(6.0)
-            .with_align(Align::Center)
-            .node(),
+            Column::new(vec![icon.view(30.0, 36.0, 44.0), app_tile_label(label)])
+                .with_gap(6.0)
+                .with_align(Align::Center)
+                .node(),
         )
         .pressable(PressStyle::Hover)
         .selected(selected)
@@ -393,6 +394,24 @@ pub fn app_tile<Msg>(icon: &AppIcon, label: &str, selected: bool, msg: Msg) -> N
     )
     .on_click(msg)
 }
+
+/// An app tile's name: one line with an ellipsis, or up to two centred
+/// lines above Larger text, where one line would cut most names short.
+fn app_tile_label<Msg>(label: &str) -> Node<Msg> {
+    let style = TextStyle::small().with_ellipsis(true);
+    let label = if crate::text::view_text_scale() > LARGE_TEXT_SCALE {
+        Label::new(label)
+            .with_style(style.with_align(crate::text::TextAlign::Center))
+            .wrap(Some(2))
+    } else {
+        Label::new(label).with_style(style)
+    };
+    Node::label(label)
+}
+
+/// The text scale above which grids of named tiles take fewer columns
+/// and wrap their names (Refract › Accessibility › Text size).
+pub const LARGE_TEXT_SCALE: f32 = 1.3;
 
 /// A 32px file-type chip (`.ficon`): a `text 2` icon on a 9px-radius
 /// `hover` square.
@@ -448,18 +467,19 @@ pub fn folder_icon_with_halo<Msg>(
     );
     // The folder's body sits 1/16 of the glyph below its centre (the tab
     // takes the top): pad the emblem down by twice that.
+    let scaled = size * crate::text::control_scale();
     Node::stack(
         Stack::new(vec![
             folder,
             Column::new(vec![emblem])
                 .with_align(Align::Center)
-                .with_padding(Insets::new((size / 8.0).round(), 0.0, 0.0, 0.0))
+                .with_padding(Insets::new((scaled / 8.0).round(), 0.0, 0.0, 0.0))
                 .node(),
         ])
         .with_align(Align::Center, Align::Center),
     )
-    .width_px(size)
-    .height_px(size)
+    .width_px(scaled)
+    .height_px(scaled)
 }
 
 /// The `.ficon` chip around any 32px content (an icon or a layout diagram).
@@ -469,8 +489,8 @@ pub fn icon_chip<Msg>(content: Node<Msg>) -> Node<Msg> {
             .with_background(ColorToken::Hover)
             .with_radii(Radii::uniform(9.0)),
     )
-    .width_px(32.0)
-    .height_px(32.0)
+    .width_px(32.0 * crate::text::control_scale())
+    .height_px(32.0 * crate::text::control_scale())
 }
 
 /// A list row (`.row-btn`): a leading icon or chip, a medium title, and a
@@ -556,12 +576,18 @@ impl AppIcon {
                     .with_box_size(size)
                     .with_color(*color),
             ),
-            Self::Logo(image) => Node::stack(
-                Stack::new(vec![Node::app_logo(AppLogoView::new(image.clone(), logo))])
+            Self::Logo(image) => {
+                let s = crate::text::control_scale();
+                Node::stack(
+                    Stack::new(vec![Node::app_logo(AppLogoView::new(
+                        image.clone(),
+                        logo * s,
+                    ))])
                     .with_align(Align::Center, Align::Center),
-            )
-            .width_px(size)
-            .height_px(size),
+                )
+                .width_px(size * s)
+                .height_px(size * s)
+            }
         }
     }
 }
@@ -656,7 +682,7 @@ pub fn workspace_pill<Msg>(number: u32, active: bool, occupied: bool, msg: Msg) 
         .with_radii(Radii::uniform(12.0))
         .with_padding(Insets::xy(7.0, 0.0)),
     )
-    .height_px(24.0)
+    .height_px(24.0 * crate::text::control_scale())
     .on_click(msg);
     pill.layout.min_width = if active { 36.0 } else { 24.0 };
     pill

@@ -6,7 +6,7 @@
 use crate::a11y::{Role, Semantics};
 use crate::geom::{Insets, Radii};
 use crate::icon::IconName;
-use crate::layout::{Align, Column, PanelBox, PressStyle, Row, Stack};
+use crate::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Stack};
 use crate::text::{FontWeight, TextAlign, TextStyle, TextWrap};
 use crate::theme::{ColorToken, WidgetGlass};
 use crate::tree::Node;
@@ -283,8 +283,8 @@ fn close_button<Msg>(msg: Msg) -> Node<Msg> {
         .with_border(ColorToken::Edge)
         .with_radii(Radii::uniform(11.0)),
     )
-    .width_px(22.0)
-    .height_px(22.0)
+    .width_px(22.0 * crate::text::control_scale())
+    .height_px(22.0 * crate::text::control_scale())
     .on_click(msg)
     .semantics(Semantics::role(Role::Button).with_label("Dismiss"))
 }
@@ -344,21 +344,28 @@ pub fn pill_button<Msg>(icon: Option<IconName>, label: &str, on: bool, msg: Msg)
     children.push(Node::label(
         Label::new(label).with_style(TextStyle::small().with_weight(FontWeight::Medium)),
     ));
-    Node::panel_box(
+    let mut pill = Node::panel_box(
         PanelBox::new(
             Row::new(children)
-                .with_gap(6.0)
+                .with_gap(PILL_GAP)
                 .with_align(Align::Center)
+                .with_justify(Justify::Center)
                 .node(),
         )
         .pressable(PressStyle::Field)
         .selected(on)
         .with_radii(Radii::uniform(14.0))
-        .with_padding(Insets::xy(12.0, 0.0)),
+        .with_padding(Insets::xy(PILL_PAD, 4.0)),
     )
-    .height_px(28.0)
-    .on_click(msg)
+    .on_click(msg);
+    // At least 28px, taller when large text needs it.
+    pill.layout.min_height = PILL_HEIGHT;
+    pill
 }
+
+const PILL_HEIGHT: f32 = 28.0;
+const PILL_PAD: f32 = 10.0;
+const PILL_GAP: f32 = 6.0;
 
 /// A small text button (`.group-head button`): 12px `text 2` text that
 /// takes `hover` on hover.

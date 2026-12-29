@@ -78,13 +78,15 @@ pub struct Tabs<Msg> {
 }
 
 impl<Msg: Clone> Tabs<Msg> {
-    /// Height of the floating pill tab bar when visible for `breakpoint`.
-    pub const fn bar_height(breakpoint: Breakpoint) -> f32 {
-        if breakpoint.is_compact() {
-            PILL_BAR_HEIGHT_COMPACT
-        } else {
-            PILL_BAR_HEIGHT_DESKTOP
-        }
+    /// Height of the floating pill tab bar when visible for `breakpoint`,
+    /// growing with the text size.
+    pub fn bar_height(breakpoint: Breakpoint) -> f32 {
+        crate::text::control_scale()
+            * if breakpoint.is_compact() {
+                PILL_BAR_HEIGHT_COMPACT
+            } else {
+                PILL_BAR_HEIGHT_DESKTOP
+            }
     }
 
     /// Creates a floating glass pill tab strip (`hide_single` defaults to `true`).
@@ -141,14 +143,17 @@ impl<Msg: Clone> Tabs<Msg> {
         let compact = breakpoint.is_compact();
         let attached = self.style == TabStyle::Attached;
         let bar_h = Self::bar_height(breakpoint);
-        let pill_h = if compact {
-            34.0
-        } else if attached {
-            30.0
-        } else {
-            28.0
-        };
-        let close_sz = if compact { 24.0 } else { 18.0 };
+        // Pills and close buttons grow with the text (icons do on their own).
+        let grow = crate::text::control_scale();
+        let pill_h = grow
+            * if compact {
+                34.0
+            } else if attached {
+                30.0
+            } else {
+                28.0
+            };
+        let close_sz = if compact { 24.0 } else { 18.0 } * grow;
         let pad = if attached {
             Insets::new(4.0, 8.0, 0.0, 8.0)
         } else if compact {
@@ -195,7 +200,7 @@ impl<Msg: Clone> Tabs<Msg> {
                         ColorToken::Text2
                     }),
             );
-            label_node.layout.max_width = Some(180.0);
+            label_node.layout.max_width = Some(super::settings::content_width(180.0));
             row_children.push(label_node);
 
             if let Some(close_msg) = item.on_close.clone() {
@@ -204,7 +209,7 @@ impl<Msg: Clone> Tabs<Msg> {
                         PanelBox::new(Node::icon(
                             Icon::new(IconName::Xmark)
                                 .with_size(10.0)
-                                .with_box_size(close_sz)
+                                .with_box_size(close_sz / grow)
                                 .with_color(if is_active {
                                     ColorToken::Text
                                 } else {

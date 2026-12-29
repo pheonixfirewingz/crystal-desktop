@@ -440,7 +440,12 @@ impl Refract {
     pub(crate) fn accessibility_page(&self, c: &Config) -> Vec<Item> {
         vec![
             group(vec![
-                self.pref_choice(c, "Text size", "text_size", &["Default", "Large", "Larger"]),
+                self.pref_choice(
+                    c,
+                    "Text size",
+                    "text_size",
+                    &crystal_config::TEXT_SIZE_CHOICES,
+                ),
                 self.flag(c, "Bold text", "bold_text", false),
                 self.flag(c, "Increase contrast", "contrast", false),
             ]),

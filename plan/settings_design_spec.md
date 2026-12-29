@@ -217,8 +217,13 @@ and where it matters, how the setting saves energy.
   **Memory ceiling**.
 
 ### Accessibility
-- **Text size** (Default, Large, Larger), **Bold text**, **Increase
-  contrast**.
+- **Text size** (Default, Large, Larger, Largest, Double: 100, 115, 130,
+  160, and 200%; the taskbar and phone status strip, fixed-height bars,
+  stop at 130% as Windows' taskbar does, and the magnifier enlarges them
+  further; above 130% Start's grid and Quick Settings' tiles take fewer
+  columns), **Bold text**, **Increase contrast** (solid surfaces,
+  Onyx included, stronger secondary text and edges; also sent to other apps
+  through the Settings portal).
 - **Magnifier** (Off, Full screen, Lens), **Magnification** (1.5×, 2×, 3×,
   4×, 6×, 8×), and **Colour filter** (Off, Greyscale, Inverted, Greyscale
   inverted, and corrections for red-, green-, and blue-weak sight). Super+=

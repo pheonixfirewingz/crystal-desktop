@@ -1015,6 +1015,7 @@ impl InputState {
                     }
                 };
                 self.set_focused(tree, Some(next), true);
+                tree.reveal(next);
             }
             Key::Enter | Key::Space => {
                 if let Some(target) = self.focused
@@ -1026,10 +1027,48 @@ impl InputState {
                     messages.push(msg);
                 }
             }
+            Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Home
+            | Key::End => {
+                if let Some(target) = self.focused
+                    && let Some(slider) = tree.slider(target)
+                    && let Some(change) = slider.on_change
+                    && let Some(value) = slider_step(slider.value, key)
+                {
+                    self.focus_visible = true;
+                    messages.push(change(value));
+                    messages.extend(slider.on_release.clone());
+                }
+            }
             _ => {}
         }
         messages
     }
+}
+
+/// Where a key moves a slider at `value` (0–1): arrows by 5%, Page Up and
+/// Page Down by 20%, Home and End to the ends (WCAG 2.1.1 and 2.5.7: no
+/// slider needs dragging). `None` when the value would not change.
+fn slider_step(value: f32, key: Key) -> Option<f32> {
+    const STEP: f32 = 0.05;
+    const PAGE: f32 = 0.20;
+    let next = match key {
+        Key::Left | Key::Down => value - STEP,
+        Key::Right | Key::Up => value + STEP,
+        Key::PageDown => value - PAGE,
+        Key::PageUp => value + PAGE,
+        Key::Home => 0.0,
+        Key::End => 1.0,
+        _ => return None,
+    };
+    // Snap to the step grid so repeated presses land on round values.
+    let next = ((next / STEP).round() * STEP).clamp(0.0, 1.0);
+    ((next - value).abs() > f32::EPSILON).then_some(next)
 }
 
 /// Draws the 2px accent focus ring (`FOCUS_RING_WIDTH` at `FOCUS_RING_OFFSET`
@@ -1433,6 +1472,49 @@ mod tests {
         assert!(input.key(&mut tree, Key::Tab, true).is_empty());
         assert_eq!(input.focused(), Some(WidgetId::from_str("btn_a")));
         assert_eq!(input.key(&mut tree, Key::Space, true), vec![Msg::ClickA]);
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum SliderMsg {
+        Set(f32),
+        Done,
+    }
+
+    #[test]
+    fn a_focused_slider_steps_by_keyboard_without_dragging() {
+        let slider = |value: f32| {
+            let mut tree = Tree::new();
+            tree.reconcile(
+                Column::new(vec![
+                    Node::slider(
+                        crate::widgets::Slider::new(value)
+                            .on_change(SliderMsg::Set)
+                            .on_release(SliderMsg::Done),
+                    )
+                    .key("volume"),
+                ])
+                .node(),
+            );
+            tree
+        };
+        let mut tree = slider(0.5);
+        let mut input = InputState::new();
+        assert!(input.key(&mut tree, Key::Tab, true).is_empty());
+        assert_eq!(input.focused(), Some(WidgetId::from_str("volume")));
+        let set = |msgs: Vec<SliderMsg>| match msgs.as_slice() {
+            [SliderMsg::Set(v), SliderMsg::Done] => Some((v * 100.0).round()),
+            _ => None,
+        };
+        assert_eq!(set(input.key(&mut tree, Key::Right, true)), Some(55.0));
+        assert_eq!(set(input.key(&mut tree, Key::Down, true)), Some(45.0));
+        assert_eq!(set(input.key(&mut tree, Key::PageUp, true)), Some(70.0));
+        assert_eq!(set(input.key(&mut tree, Key::Home, true)), Some(0.0));
+        assert_eq!(set(input.key(&mut tree, Key::End, true)), Some(100.0));
+        // At an end, a step past it sends nothing.
+        let mut full = slider(1.0);
+        input.key(&mut full, Key::Tab, true);
+        assert!(input.key(&mut full, Key::Right, true).is_empty());
+        assert!(input.key(&mut full, Key::End, true).is_empty());
     }
 
     fn minimal_ttf() -> Vec<u8> {

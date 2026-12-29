@@ -26,12 +26,19 @@ use crystal_ui::widgets::{
     Button, Chip, Divider, FieldBox, Icon, IconButton, Label, LineGraph, Logo, TextField,
 };
 
+/// How much fixed sizes grow with the text (1 to 2).
+fn k() -> f32 {
+    crystal_ui::text::control_scale()
+}
+
 pub(crate) fn render(app: &Quartz, viewport_width: f32, compact: bool) -> Node<Msg> {
-    let narrow_shell = compact || viewport_width < 760.0;
+    // Breakpoints compare widths in default-text units, so larger text
+    // drops columns and labels instead of crowding them.
+    let narrow_shell = compact || viewport_width / k() < 760.0;
     let content_width = if narrow_shell {
-        viewport_width
+        viewport_width / k()
     } else {
-        (viewport_width - sidebar_width(viewport_width)).max(320.0)
+        ((viewport_width - sidebar_width(viewport_width)) / k()).max(320.0)
     };
 
     if let Some(run_field) = &app.run_dialog {
@@ -67,7 +74,12 @@ pub(crate) fn render(app: &Quartz, viewport_width: f32, compact: bool) -> Node<M
 }
 
 fn sidebar_width(viewport_width: f32) -> f32 {
-    if viewport_width < 920.0 { 176.0 } else { 210.0 }
+    let base = if viewport_width / k() < 920.0 {
+        176.0
+    } else {
+        210.0
+    };
+    crystal_ui::widgets::settings::sidebar_width(base)
 }
 
 fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
@@ -176,7 +188,7 @@ fn compact_tabs(app: &Quartz) -> Node<Msg> {
             .node()
             .padding(Insets::xy(10.0, 6.0)),
     ))
-    .height_px(44.0)
+    .height_px(44.0 * k())
     .fill_width()
 }
 
@@ -257,7 +269,7 @@ fn top_bar(app: &Quartz, content_width: f32) -> Node<Msg> {
         .with_align(Align::Center)
         .node()
         .padding(Insets::xy(12.0, 8.0))
-        .height_px(48.0)
+        .height_px(48.0 * k())
         .fill_width()
 }
 
@@ -336,7 +348,7 @@ fn status_footer(app: &Quartz, content_width: f32) -> Node<Msg> {
             .with_align(Align::Center)
             .node()
             .padding(Insets::xy(14.0, 5.0))
-            .height_px(28.0)
+            .height_px(28.0 * k())
             .fill_width(),
     ])
     .fill_width()
@@ -418,7 +430,7 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         cards.push(summary_metric("Power", headline, detail, frac));
     }
 
-    let summary_strip = Node::grid(Grid::auto_fill(138.0, cards).with_gap(8.0))
+    let summary_strip = Node::grid(Grid::auto_fill(138.0 * k(), cards).with_gap(8.0))
         .padding(Insets::new(10.0, 14.0, 8.0, 14.0))
         .fill_width();
 
@@ -525,12 +537,17 @@ fn summary_metric(label: &str, headline: String, detail: String, fraction: f32) 
         PanelBox::new(
             Column::new(vec![
                 Row::new(vec![
-                    Node::label(Label::new(label).secondary().with_style(TextStyle::note()))
-                        .grow(1.0),
+                    Node::label(
+                        Label::new(label)
+                            .secondary()
+                            .with_style(TextStyle::note().with_ellipsis(true)),
+                    )
+                    .grow(1.0),
                     Node::label(
                         Label::new(headline).with_style(TextStyle::label().with_tabular(true)),
                     ),
                 ])
+                .with_gap(6.0)
                 .with_align(Align::Center)
                 .node()
                 .fill_width(),
@@ -621,7 +638,7 @@ fn table_header(
         )
         .on_click(Msg::SortBy(key));
         match width {
-            Some(w) => node.width_px(w),
+            Some(w) => node.width_px(w * k()),
             None => node.grow(1.0),
         }
     };
@@ -707,15 +724,15 @@ fn process_group_row(
             .pressable(PressStyle::Hover)
             .with_radii(Radii::uniform(6.0)),
         )
-        .width_px(24.0)
-        .height_px(26.0)
+        .width_px(24.0 * k())
+        .height_px(26.0 * k())
         .on_click(Msg::ToggleGroup(g.name.clone()))
     } else {
-        Node::row(vec![]).width_px(24.0)
+        Node::row(vec![]).width_px(24.0 * k())
     };
 
     let leading = if g.app_key == "crystal" {
-        Node::logo(Logo::new(15.0)).width_px(20.0)
+        Node::logo(Logo::new(15.0 * k())).width_px(20.0 * k())
     } else {
         let (glyph, color) = app_glyph(&g.app_key);
         Node::icon(
@@ -799,13 +816,13 @@ fn subprocess_row(
 
     let title = subprocess_label(p, group_name);
     let mut cells = vec![
-        Node::row(vec![]).width_px(26.0),
+        Node::row(vec![]).width_px(26.0 * k()),
         Node::label(
             Label::new("└")
                 .with_color(fg2)
                 .with_style(TextStyle::note()),
         )
-        .width_px(12.0),
+        .width_px(12.0 * k()),
         Node::label(
             Label::new(title)
                 .with_color(fg)
@@ -873,7 +890,7 @@ fn push_metric_cells(
                     .with_color(status_color(m.state, style.selected))
                     .with_style(style.label),
             )
-            .width_px(86.0),
+            .width_px(86.0 * k()),
         );
     }
     cells.push(tabular_cell(
@@ -900,7 +917,7 @@ fn push_metric_cells(
                     .with_color(power_impact_color(impact, style.selected))
                     .with_style(style.label),
             )
-            .width_px(78.0),
+            .width_px(78.0 * k()),
         );
     }
     if content_width >= 620.0 {
@@ -931,7 +948,7 @@ fn process_row_box(
         .with_padding(Insets::xy(8.0, padding_y))
         .with_radii(Radii::uniform(radius)),
     )
-    .height_px(height)
+    .height_px(height * k())
     .fill_width()
 }
 
@@ -1124,7 +1141,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
     if content_width < 660.0 {
         Node::scroll(Scroll::vertical(
             Column::new(vec![
-                Node::grid(Grid::auto_fill(190.0, rail_items).with_gap(6.0)).fill_width(),
+                Node::grid(Grid::auto_fill(190.0 * k(), rail_items).with_gap(6.0)).fill_width(),
                 Node::divider(Divider::horizontal()),
                 detail,
             ])
@@ -1171,7 +1188,7 @@ fn perf_tile(
     Node::panel_box(
         PanelBox::new(
             Row::new(vec![
-                graph.node().width_px(54.0).height_px(36.0),
+                graph.node().width_px(54.0 * k()).height_px(36.0 * k()),
                 Column::new(vec![
                     Row::new(vec![
                         Node::label(
@@ -1895,7 +1912,7 @@ fn stat_grid(items: Vec<(&str, String)>) -> Node<Msg> {
             )
         })
         .collect();
-    Node::grid(Grid::auto_fill(160.0, cards).with_gap(8.0)).fill_width()
+    Node::grid(Grid::auto_fill(160.0 * k(), cards).with_gap(8.0)).fill_width()
 }
 
 // ---------------------------------------------------------------------------
@@ -2059,7 +2076,7 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                             .secondary()
                             .with_style(TextStyle::small()),
                     )
-                    .width_px(68.0),
+                    .width_px(68.0 * k()),
                 );
             }
             cells.push(
@@ -2077,7 +2094,7 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                         )
                     }
                 }])
-                .width_px(72.0),
+                .width_px(72.0 * k()),
             );
             cells.push(
                 Node::label(
@@ -2085,7 +2102,7 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                         .with_color(impact_color)
                         .with_style(TextStyle::small()),
                 )
-                .width_px(64.0),
+                .width_px(64.0 * k()),
             );
             Row::new(cells)
                 .with_gap(8.0)
@@ -2193,7 +2210,7 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                                 .with_color(status_color(p.state, selected))
                                 .with_style(TextStyle::small()),
                         )
-                        .width_px(86.0),
+                        .width_px(86.0 * k()),
                     );
                 }
                 cells.push(tabular_cell(format!("{:.1}%", p.cpu_percent), fg, 68.0));
@@ -2220,7 +2237,7 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                     .with_padding(Insets::xy(8.0, 4.0))
                     .with_radii(Radii::uniform(6.0)),
                 )
-                .height_px(28.0)
+                .height_px(28.0 * k())
                 .fill_width()
                 .on_click(Msg::SelectPid(p.pid))
             })
@@ -2312,7 +2329,7 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 );
                 let mut cells = vec![
                     if show_desc {
-                        name_node.width_px(200.0)
+                        name_node.width_px(200.0 * k())
                     } else {
                         name_node.grow(1.0)
                     },
@@ -2321,13 +2338,13 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                             .secondary()
                             .with_style(TextStyle::note()),
                     )
-                    .width_px(64.0),
+                    .width_px(64.0 * k()),
                     Node::label(
                         Label::new(status_text)
                             .with_color(color)
                             .with_style(TextStyle::note()),
                     )
-                    .width_px(96.0),
+                    .width_px(96.0 * k()),
                 ];
                 if show_desc {
                     cells.push(
@@ -2459,7 +2476,7 @@ fn tabular_cell(text: String, color: ColorToken, width: f32) -> Node<Msg> {
                 .with_align(TextAlign::End),
         ),
     )
-    .width_px(width)
+    .width_px(width * k())
 }
 
 fn memory_percent_u32(mem: crystal_sys::system::DetailedMemory) -> u32 {
@@ -2504,7 +2521,7 @@ fn header_label(text: &str, width: Option<f32>, align: TextAlign) -> Node<Msg> {
         ),
     );
     match width {
-        Some(w) => node.width_px(w),
+        Some(w) => node.width_px(w * k()),
         None => node.grow(1.0),
     }
 }

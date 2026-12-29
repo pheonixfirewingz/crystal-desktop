@@ -51,7 +51,8 @@ impl<A: App> Runner<A> {
         let config_watch = settings
             .as_ref()
             .and_then(|settings| crystal_config::ConfigWatcher::new(&settings.path()).ok());
-        let look = Look::of(settings.as_ref().map(config::Settings::current));
+        let look = Look::of(settings.as_ref().map(config::Settings::current))
+            .with_text_limits(options.text_scale_limits);
         look.apply_globals();
         let runtime = match (options.stream.take(), &options.wayland_socket) {
             (Some(stream), _) => WaylandRuntime::connect_stream(stream.try_clone()?)?,
@@ -875,7 +876,7 @@ impl<A: App> Runner<A> {
         if !settings.take_change() {
             return;
         }
-        let next = Look::of(Some(settings.current()));
+        let next = Look::of(Some(settings.current())).with_text_limits(self.look.text_limits);
         if next != self.look {
             self.look = next;
             self.look.apply_globals();
@@ -969,8 +970,10 @@ impl<A: App> Runner<A> {
     // --- 4. Views and layout ---------------------------------------------
 
     fn rebuild_views(&mut self) {
+        let _scale = SurfaceTextScale::save();
         for (&sid, st) in &mut self.surfaces {
             if st.configured && st.view_dirty {
+                SurfaceTextScale::enter(&st.theme);
                 let mut cx = ViewCx {
                     surface: sid,
                     theme: &st.theme,
@@ -991,6 +994,7 @@ impl<A: App> Runner<A> {
 
     /// Sizes content-fitted shell surfaces to their view and places them.
     fn fit_shell_surfaces(&mut self) -> io::Result<()> {
+        let _scale = SurfaceTextScale::save();
         for (&sid, st) in &mut self.surfaces {
             let Some(fit) = st.fit else {
                 continue;
@@ -998,6 +1002,7 @@ impl<A: App> Runner<A> {
             if !st.configured || !(st.fit_dirty || st.tree.has_layout_dirty()) {
                 continue;
             }
+            SurfaceTextScale::enter(&st.theme);
             st.fit_dirty = false;
             let bp = st.breakpoint();
             let width = st.viewport_logical().width;
@@ -1031,10 +1036,12 @@ impl<A: App> Runner<A> {
 
     fn render_surfaces(&mut self) -> io::Result<()> {
         let now = Instant::now();
+        let _scale = SurfaceTextScale::save();
         for (&sid, st) in &mut self.surfaces {
             if !st.configured || st.frame_pending || !st.has_pending_work() {
                 continue;
             }
+            SurfaceTextScale::enter(&st.theme);
             // Runner surfaces always paint into their shared memory.
             let (text, icons) = (&mut self.text, &mut self.icons);
             let Some((slot, frame)) =
@@ -1375,6 +1382,8 @@ fn apply_update_cx(cx: UpdateCx, pending_actions: &mut Vec<SurfaceAction>, runni
 struct Look {
     motion: MotionPolicy,
     text: Option<TextLook>,
+    /// [`crate::RunOptions::text_scale_limits`].
+    text_limits: &'static [(SurfaceId, f32)],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1382,6 +1391,7 @@ struct TextLook {
     scale: f32,
     bold: bool,
     reduce_transparency: bool,
+    high_contrast: bool,
     double_click: Duration,
 }
 
@@ -1393,9 +1403,16 @@ impl Look {
                 scale: crystal_config::text_scale(config.preference("text_size", "Default")),
                 bold: config.preference("bold_text", "off") == "on",
                 reduce_transparency: config.blur == 0 || config.quick.power_saver,
+                high_contrast: config.high_contrast(),
                 double_click: crystal_config::double_click(config),
             }),
+            text_limits: &[],
         }
+    }
+
+    fn with_text_limits(mut self, limits: &'static [(SurfaceId, f32)]) -> Self {
+        self.text_limits = limits;
+        self
     }
 
     /// The parts that are not per surface: caret blinking and the
@@ -1404,6 +1421,9 @@ impl Look {
         widgets::set_steady_caret(!self.motion.enabled());
         if let Some(text) = self.text {
             event::set_double_click_duration(text.double_click);
+            // Views measure menus and tooltips before layout at the
+            // configured scale; only capped surfaces draw smaller.
+            crate::text::set_view_text_scale(text.scale.clamp(0.75, 2.0));
         }
     }
 
@@ -1412,13 +1432,43 @@ impl Look {
         let Some(text) = self.text else {
             return;
         };
-        let relayout = st.theme.set_text_scale(text.scale) | st.theme.set_bold_text(text.bold);
+        let limit = self
+            .text_limits
+            .iter()
+            .find(|(id, _)| *id == st.id)
+            .map_or(f32::INFINITY, |&(_, limit)| limit);
+        let relayout =
+            st.theme.set_text_scale(text.scale.min(limit)) | st.theme.set_bold_text(text.bold);
         if relayout {
             st.tree.mark_all_layout_dirty();
         }
-        if st.theme.set_reduce_transparency(text.reduce_transparency) {
+        if st.theme.set_reduce_transparency(text.reduce_transparency)
+            | st.theme.set_high_contrast(text.high_contrast)
+        {
             st.tree.mark_all_paint_dirty();
         }
+    }
+}
+
+/// Sets the view text scale to one surface's own (capped) scale while its
+/// view is built, laid out, and painted, so controls sized by
+/// [`crate::text::control_scale`] match that surface's text; dropping it
+/// restores the configured scale for everything else.
+struct SurfaceTextScale(f32);
+
+impl SurfaceTextScale {
+    fn save() -> Self {
+        Self(crate::text::view_text_scale())
+    }
+
+    fn enter(theme: &crate::theme::Theme) {
+        crate::text::set_view_text_scale(theme.text_scale().clamp(0.75, 2.0));
+    }
+}
+
+impl Drop for SurfaceTextScale {
+    fn drop(&mut self) {
+        crate::text::set_view_text_scale(self.0);
     }
 }
 
@@ -1697,12 +1747,19 @@ mod runner_hook_tests {
             .preferences
             .insert("text_size".into(), "Larger".into());
         config.preferences.insert("bold_text".into(), "on".into());
+        config.preferences.insert("contrast".into(), "on".into());
         let look = Look::of(Some(&config));
         let mut st: SurfaceState<()> =
             SurfaceState::new(SurfaceId::PRIMARY, 64, 64, Scale::ONE, true);
         look.apply(&mut st);
         assert!(!st.motion_policy.enabled());
         assert!(st.theme.text_scale() > 1.0);
+        assert!(st.theme.high_contrast());
+        assert!(!st.theme.glass_enabled());
+        // A capped surface takes the text scale only up to its limit.
+        let capped = look.with_text_limits(&[(SurfaceId::PRIMARY, 1.1)]);
+        capped.apply(&mut st);
+        assert!((st.theme.text_scale() - 1.1).abs() < 1e-6);
         // Without a configuration only the session decides, and the
         // theme is left alone.
         let bare = Look::of(None);

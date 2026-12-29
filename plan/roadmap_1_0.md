@@ -65,10 +65,13 @@ items are removed; history lives in git.
 
 ## Accessibility
 
-- [ ] **AT-SPI2**
-  - `crystal-session` forces `NO_AT_BRIDGE=1`. Bridge to or run beside
-    AT-SPI2 so Orca and other screen readers work with GTK, Qt, Firefox,
-    Chromium, and Electron apps alongside `crystal_a11y_v1`.
+- [ ] **AT-SPI2 bridge for third-party apps**
+  - `crystal-reader` is the only screen reader; Orca and other AT clients
+    stay out. `crystal-session` forces `NO_AT_BRIDGE=1`, so GTK, Qt,
+    Firefox, Chromium, and Electron apps export nothing and cannot be read.
+    Let them export to a private accessibility bus that only Crystal's
+    bridge can reach, and translate their AT-SPI2 trees into
+    `crystal_a11y_v1` nodes.
 
 ---
 
@@ -103,7 +106,7 @@ Before tagging **1.0.0**, all of these must pass:
    150%), suspend and resume, VT switching, Bluetooth audio profiles, Wi-Fi
    join, touchscreen, and Vulkan plus software fallback on Intel, AMD, and
    NVIDIA (proprietary and NVK).
-4. **Accessibility:** Orca reads Crystal apps and a GTK and a Qt app;
+4. **Accessibility:** `crystal-reader` reads Crystal apps and a GTK and a Qt app;
    every shell surface works by keyboard alone.
 5. **Workspace checks:** `cargo fmt`, `cargo test --workspace --all-targets`,
    `cargo clippy --workspace --all-targets -- -D warnings`,

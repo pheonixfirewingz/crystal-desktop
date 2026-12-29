@@ -248,6 +248,7 @@ pub struct Theme {
     text_scale: f32,
     bold_text: bool,
     reduce_transparency: bool,
+    high_contrast: bool,
 }
 
 impl Default for Theme {
@@ -264,6 +265,7 @@ impl Theme {
             text_scale: 1.0,
             bold_text: false,
             reduce_transparency: false,
+            high_contrast: false,
         }
     }
 
@@ -298,7 +300,6 @@ impl Theme {
             return false;
         }
         self.text_scale = clamped;
-        crate::text::set_view_text_scale(clamped);
         true
     }
 
@@ -310,21 +311,39 @@ impl Theme {
         true
     }
 
+    /// Increase contrast (Refract › Accessibility): solid surfaces with
+    /// stronger secondary text and edges ([`Tokens::high_contrast`]).
+    pub fn set_high_contrast(&mut self, high: bool) -> bool {
+        if self.high_contrast == high {
+            return false;
+        }
+        self.high_contrast = high;
+        self.recompute_effective()
+    }
+
+    pub fn high_contrast(&self) -> bool {
+        self.high_contrast
+    }
+
     fn recompute_effective(&mut self) -> bool {
-        let next = if self.reduce_transparency && self.base_tokens.glass_enabled {
-            Tokens::from_side(
-                self.base_tokens.side,
-                self.base_tokens.k,
-                self.base_tokens.luma,
-                self.base_tokens.custom_accent,
-                false,
-            )
-        } else {
-            self.base_tokens
-        };
+        let next = Self::effective(
+            self.base_tokens,
+            self.reduce_transparency,
+            self.high_contrast,
+        );
         let changed = !self.effective_tokens.visual_eq(&next);
         self.effective_tokens = next;
         changed
+    }
+
+    fn effective(base: Tokens, reduce_transparency: bool, high_contrast: bool) -> Tokens {
+        if high_contrast {
+            base.high_contrast()
+        } else if reduce_transparency && base.glass_enabled {
+            Tokens::from_side(base.side, base.k, base.luma, base.custom_accent, false)
+        } else {
+            base
+        }
     }
 
     pub fn tokens(&self) -> &Tokens {
@@ -376,10 +395,11 @@ impl Theme {
         );
         Self {
             base_tokens: tokens,
-            effective_tokens: tokens,
+            effective_tokens: Self::effective(tokens, false, self.high_contrast),
             text_scale: self.text_scale,
             bold_text: self.bold_text,
             reduce_transparency: self.reduce_transparency,
+            high_contrast: self.high_contrast,
         }
     }
 }
@@ -450,6 +470,23 @@ mod tests {
         assert!(!theme.glass_enabled());
         assert_eq!(theme.side(), Side::Dim);
         assert_eq!(theme.color(ColorToken::WindowGlass), dim.window);
+
+        // Increase contrast keeps surfaces solid, the terminal included,
+        // and makes secondary text as strong as body text.
+        assert!(theme.set_high_contrast(true));
+        assert!(!theme.glass_enabled());
+        assert_eq!(theme.color(ColorToken::Text2), dim.text);
+        assert_eq!(theme.tokens().window_onyx, dim.window);
+        // Reduce transparency no longer changes how it looks.
+        assert!(!theme.set_reduce_transparency(false));
+        assert!(!theme.glass_enabled());
+        assert_eq!(
+            theme.with_side(Side::Bright).tokens().text_2,
+            theme.with_side(Side::Bright).tokens().text
+        );
+        assert!(theme.set_high_contrast(false));
+        assert!(theme.glass_enabled());
+        assert!(theme.set_reduce_transparency(true));
 
         // Local side override flips text/halo tokens without mutating the base theme.
         let bright_override = theme.with_side(Side::Bright);

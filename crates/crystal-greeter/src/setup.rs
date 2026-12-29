@@ -1009,12 +1009,13 @@ impl Setup {
 
     fn list(&self, rows: Vec<(String, bool)>) -> Node<Msg> {
         // The selected row stays in view as the keyboard moves it.
+        let row_height = ROW_HEIGHT * crystal_ui::text::control_scale();
         let reveal = rows
             .iter()
             .position(|(_, selected)| *selected)
             .map(|index| {
-                let top = index as f32 * (ROW_HEIGHT + ROW_GAP);
-                (top, top + ROW_HEIGHT)
+                let top = index as f32 * (row_height + ROW_GAP);
+                (top, top + row_height)
             });
         let items = rows
             .into_iter()
@@ -1030,7 +1031,7 @@ impl Setup {
                     .with_padding(Insets::xy(10.0, 7.0)),
                 )
                 .fill_width()
-                .height_px(ROW_HEIGHT)
+                .height_px(row_height)
                 .key(format!("row-{index}"))
                 .on_click(Msg::SetupPick(index))
             })
@@ -1270,7 +1271,7 @@ impl Setup {
             .with_radii(Radii::uniform(20.0))
             .with_padding(Insets::all(24.0)),
         )
-        .width_px(CARD_WIDTH)
+        .width_px(crystal_ui::widgets::settings::content_width(CARD_WIDTH))
     }
 }
 

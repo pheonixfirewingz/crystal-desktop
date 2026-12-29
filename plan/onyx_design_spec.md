@@ -4,7 +4,7 @@ Onyx is the official terminal emulator for the Crystal Desktop environment.
 
 ## Overall Layout
 - **Style**: Chromeless, edge-to-edge text. The terminal grid sits entirely flush against the window frame without chunky internal borders or padding.
-- **Background**: Terminal glass, the one exception to the reading layer. The whole window, title bar included, is one even layer: the `window` colour at 72% over the blur, with no line under the title bar. More of the desktop shows through than in other apps. That trades a little legibility for the classic see-through terminal look, which is acceptable for a terminal. Users who want something else can install another terminal. With blur off or in power saver, it is the solid window colour.
+- **Background**: Terminal glass, the one exception to the reading layer. The whole window, title bar included, is one even layer: the `window` colour at 72% over the blur, with no line under the title bar. More of the desktop shows through than in other apps. That trades a little legibility for the classic see-through terminal look, which is acceptable for a terminal. Users who want something else can install another terminal. With blur off, in power saver, or with Increase contrast or Reduce transparency on, it is the solid window colour, so its text meets WCAG AA contrast.
 
 ## Tab Management
 - **Style**: Multi-tab support. Tabs are rendered inside the client area at the very top as "floating glass pills".

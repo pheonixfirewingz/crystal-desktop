@@ -142,9 +142,124 @@ pub fn relative_time(elapsed_secs: u64) -> String {
     }
 }
 
+/// The languages whose short dates Crystal writes in their own words: the
+/// ones first-run setup offers. Any other language uses British English.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateLanguage {
+    BritishEnglish,
+    AmericanEnglish,
+    German,
+    French,
+    Spanish,
+    Italian,
+    BrazilianPortuguese,
+    Japanese,
+}
+
+impl DateLanguage {
+    /// The language of a POSIX locale (`de_DE.UTF-8`, `fr_CA`, `en_US`).
+    pub fn from_locale(locale: &str) -> Self {
+        let name = locale.split(['.', '@']).next().unwrap_or("");
+        let (language, region) = name.split_once('_').unwrap_or((name, ""));
+        match language {
+            "en" if region == "US" => Self::AmericanEnglish,
+            "de" => Self::German,
+            "fr" => Self::French,
+            "es" => Self::Spanish,
+            "it" => Self::Italian,
+            "pt" => Self::BrazilianPortuguese,
+            "ja" => Self::Japanese,
+            _ => Self::BritishEnglish,
+        }
+    }
+
+    /// The session's date language: `LC_ALL`, then `LC_TIME`, then `LANG`.
+    pub fn current() -> Self {
+        ["LC_ALL", "LC_TIME", "LANG"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|value| !value.is_empty())
+            .map_or(Self::BritishEnglish, |locale| Self::from_locale(&locale))
+    }
+
+    /// Short weekday names, Monday first.
+    const fn weekdays(self) -> [&'static str; 7] {
+        match self {
+            Self::BritishEnglish | Self::AmericanEnglish => WEEKDAYS_SHORT,
+            Self::German => ["Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.", "So."],
+            Self::French => ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."],
+            Self::Spanish => ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
+            Self::Italian => ["lun", "mar", "mer", "gio", "ven", "sab", "dom"],
+            Self::BrazilianPortuguese => ["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."],
+            Self::Japanese => ["月", "火", "水", "木", "金", "土", "日"],
+        }
+    }
+
+    /// Short month names, January first.
+    const fn months(self) -> [&'static str; 12] {
+        match self {
+            Self::BritishEnglish | Self::AmericanEnglish | Self::Japanese => MONTHS_SHORT,
+            Self::German => [
+                "Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.",
+                "Nov.", "Dez.",
+            ],
+            Self::French => [
+                "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
+                "nov.", "déc.",
+            ],
+            Self::Spanish => [
+                "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic",
+            ],
+            Self::Italian => [
+                "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic",
+            ],
+            Self::BrazilianPortuguese => [
+                "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.",
+                "nov.", "dez.",
+            ],
+        }
+    }
+}
+
+/// A short date with weekday, day, and month in `language`'s words and
+/// order: `Mon 28 Dec`, `Mon, Dec 28`, `Mo., 28. Dez.`, `lun. 28 déc.`,
+/// `12月28日(月)`.
+pub fn short_date(year: i32, month: u32, day: u32, language: DateLanguage) -> String {
+    let weekday = language.weekdays()[weekday_of(year, month, day) as usize % 7];
+    let name = language.months()[month_index(month)];
+    match language {
+        DateLanguage::BritishEnglish | DateLanguage::Italian => format!("{weekday} {day} {name}"),
+        DateLanguage::AmericanEnglish => format!("{weekday}, {name} {day}"),
+        DateLanguage::German => format!("{weekday}, {day}. {name}"),
+        DateLanguage::French => format!("{weekday} {day} {name}"),
+        DateLanguage::Spanish => format!("{weekday}, {day} {name}"),
+        DateLanguage::BrazilianPortuguese => format!("{weekday}, {day} de {name}"),
+        DateLanguage::Japanese => format!("{}月{day}日({weekday})", month_index(month) + 1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_dates_follow_the_session_language() {
+        use DateLanguage::*;
+        let monday = |language| short_date(2026, 12, 28, language);
+        assert_eq!(monday(BritishEnglish), "Mon 28 Dec");
+        assert_eq!(monday(AmericanEnglish), "Mon, Dec 28");
+        assert_eq!(monday(German), "Mo., 28. Dez.");
+        assert_eq!(monday(French), "lun. 28 déc.");
+        assert_eq!(monday(Spanish), "lun, 28 dic");
+        assert_eq!(monday(Italian), "lun 28 dic");
+        assert_eq!(monday(BrazilianPortuguese), "seg., 28 de dez.");
+        assert_eq!(monday(Japanese), "12月28日(月)");
+        assert_eq!(DateLanguage::from_locale("de_AT.UTF-8"), German);
+        assert_eq!(DateLanguage::from_locale("en_US.UTF-8"), AmericanEnglish);
+        assert_eq!(DateLanguage::from_locale("en_GB.UTF-8"), BritishEnglish);
+        assert_eq!(DateLanguage::from_locale("pt_BR"), BrazilianPortuguese);
+        assert_eq!(DateLanguage::from_locale("C"), BritishEnglish);
+    }
 
     #[test]
     fn civil_from_days_inverts_days_from_civil() {

@@ -29,7 +29,8 @@ impl SubGroup {
     pub fn build<M>(name: &str, count: usize, content: Option<Node<M>>, toggle: M) -> Node<M> {
         let arrow = if content.is_some() { "⌄" } else { "›" };
         let header = Row::new(vec![
-            Node::label(Label::new(arrow).secondary()).width_px(12.0),
+            Node::label(Label::new(arrow).secondary())
+                .width_px(12.0 * crate::text::control_scale()),
             Node::label(
                 Label::new(name).with_style(TextStyle::caption().with_weight(FontWeight::Semibold)),
             ),
@@ -43,7 +44,7 @@ impl SubGroup {
         .with_padding(Insets::all(4.0))
         .node()
         .fill_width()
-        .height_px(30.0)
+        .height_px(30.0 * crate::text::control_scale())
         .on_click(toggle);
         let mut rows = vec![header];
         rows.extend(content);
@@ -79,7 +80,7 @@ impl Breadcrumb {
             .with_glass(WidgetGlass::Panel)
             .with_radii(Radii::uniform(12.0)),
         )
-        .height_px(32.0)
+        .height_px(32.0 * crate::text::control_scale())
     }
 }
 

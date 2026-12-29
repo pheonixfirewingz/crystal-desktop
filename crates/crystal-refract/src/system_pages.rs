@@ -146,7 +146,7 @@ impl Refract {
                                 .disabled(busy)
                                 .on_click(Msg::AllowThunderbolt(device.uid.clone())),
                         )
-                        .height_px(28.0),
+                        .height_px(28.0 * crystal_ui::text::control_scale()),
                     );
                 } else if device.stored {
                     trailing.push(small("Forget", Msg::ForgetThunderbolt(device.uid.clone())));

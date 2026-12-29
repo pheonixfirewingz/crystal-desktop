@@ -14,7 +14,7 @@ use crate::theme::{Side, WidgetGlass};
 use crate::widgets::scrollbar::{SCROLLBAR_HIT_WIDTH, thumb_rect};
 use crate::widgets::{
     Button, Chip, Custom, CustomDiff, CustomWidget, Divider, Icon, IconButton, Interaction, Label,
-    LeafDiff, LeafWidget, Scrollbar,
+    LeafDiff, LeafWidget, Scrollbar, Slider,
 };
 use crystal_renderer::{GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET};
 use std::collections::{HashMap, HashSet};
@@ -580,6 +580,7 @@ pub struct WidgetState {
     pub focused: bool,
     pub focus_visible: bool,
     pub scroll_offset: f32,
+    pub(crate) scroll_arranged_offset: f32,
     pub(crate) scroll_reveal: Option<(f32, f32)>,
     pub scroll_content_extent: f32,
     pub scroll_viewport_extent: f32,
@@ -598,6 +599,7 @@ impl Default for WidgetState {
             focused: false,
             focus_visible: false,
             scroll_offset: 0.0,
+            scroll_arranged_offset: 0.0,
             scroll_reveal: None,
             scroll_content_extent: 0.0,
             scroll_viewport_extent: 0.0,
@@ -1409,6 +1411,84 @@ impl<Msg> Tree<Msg> {
         changed
     }
 
+    /// Scrolls every scroll view holding `id` just far enough that the
+    /// node and its focus ring show (WCAG 2.4.11), inner views first.
+    /// Returns whether any view moved.
+    pub fn reveal(&mut self, id: WidgetId) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        let Some(node) = self.node(idx) else {
+            return false;
+        };
+        let mut target = node
+            .cached_rect
+            .outset(FOCUS_RING_OFFSET + FOCUS_RING_WIDTH);
+        let mut cursor = node.parent;
+        let mut moved = false;
+        while let Some(parent) = cursor {
+            let Some(node) = self.node_mut(parent) else {
+                break;
+            };
+            cursor = node.parent;
+            let NodeKind::Container(ContainerKind::Scroll(props)) = &mut node.kind else {
+                continue;
+            };
+            let view = node.cached_rect.inset(props.padding);
+            let vertical = props.axis == Axis::Vertical;
+            // `target` comes from `cached_rect`, which reflects `scroll_arranged_offset`
+            // from the last arrange pass; shift by any pending scroll updates so rapid
+            // keyboard repeats before the next frame never double-scroll.
+            let pending = node.state.scroll_offset - node.state.scroll_arranged_offset;
+            if vertical {
+                target.y -= pending;
+            } else {
+                target.x -= pending;
+            }
+            let (start, end, view_start, view_end) = if vertical {
+                (
+                    target.y,
+                    target.y + target.height,
+                    view.y,
+                    view.y + view.height,
+                )
+            } else {
+                (
+                    target.x,
+                    target.x + target.width,
+                    view.x,
+                    view.x + view.width,
+                )
+            };
+            let delta = if start < view_start {
+                start - view_start
+            } else if end > view_end {
+                (end - view_end).min(start - view_start)
+            } else {
+                continue;
+            };
+            let max_scroll =
+                (node.state.scroll_content_extent - node.state.scroll_viewport_extent).max(0.0);
+            let next = (node.state.scroll_offset + delta).clamp(0.0, max_scroll);
+            let applied = next - node.state.scroll_offset;
+            if applied.abs() <= 0.01 {
+                continue;
+            }
+            node.state.scroll_offset = next;
+            if props.offset.is_some() {
+                props.offset = Some(next);
+            }
+            if vertical {
+                target.y -= applied;
+            } else {
+                target.x -= applied;
+            }
+            self.mark_arrange_dirty(parent);
+            moved = true;
+        }
+        moved
+    }
+
     /// Marks `idx` for re-arranging and repaint, keeping every cached
     /// measurement (its size and its ancestors' do not change).
     pub fn mark_arrange_dirty(&mut self, idx: usize) {
@@ -1748,6 +1828,14 @@ impl<Msg> Tree<Msg> {
         Msg: Clone,
     {
         self.node(self.index_of(id)?)?.with_interaction(f)
+    }
+
+    /// The enabled slider `id`, for keyboard stepping.
+    pub(crate) fn slider(&self, id: WidgetId) -> Option<&Slider<Msg>> {
+        match &self.node(self.index_of(id)?)?.kind {
+            NodeKind::Leaf(LeafWidget::Slider(slider)) if !slider.disabled => Some(slider),
+            _ => None,
+        }
     }
 
     pub fn click_msg(&self, id: WidgetId) -> Option<Msg>

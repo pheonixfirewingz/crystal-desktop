@@ -5125,6 +5125,28 @@ fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
     });
     assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
 
+    // Super+Shift+T (42, 20) gives the taskbar the keyboard, and again
+    // takes it back.
+    server.forward_input(InputEvent::Key {
+        key: 42,
+        pressed: true,
+    });
+    for expected in [protocol::PANEL_TASKBAR, protocol::PANEL_CLOSE] {
+        server.forward_input(InputEvent::Key {
+            key: 20,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 20,
+            pressed: false,
+        });
+        assert_eq!(server.take_panel_request(), Some(expected));
+    }
+    server.forward_input(InputEvent::Key {
+        key: 42,
+        pressed: false,
+    });
+
     // Super+A (30), Super+N (49) queue panel requests; Super+Tab (15) opens and closes the overview on desktop; Esc (1) closes open panel.
     server.forward_input(InputEvent::Key {
         key: 30,

@@ -36,7 +36,7 @@ pub struct Slider<Msg> {
 
 /// Thumb radius; the thumb's centre travels between the track ends inset by it.
 pub const SLIDER_THUMB_RADIUS: f32 = 8.0;
-const SLIDER_HEIGHT: f32 = 20.0;
+const SLIDER_HEIGHT: f32 = 24.0;
 const SLIDER_TRACK: f32 = 4.0;
 
 impl<Msg> Slider<Msg> {
@@ -87,7 +87,10 @@ impl<Msg> Slider<Msg> {
     }
 
     pub(crate) fn measure(&self, constraints: Constraints) -> Size {
-        constraints.constrain(Size::new(fill_or(constraints, 160.0), SLIDER_HEIGHT))
+        constraints.constrain(Size::new(
+            fill_or(constraints, 160.0),
+            SLIDER_HEIGHT * crate::text::control_scale(),
+        ))
     }
 
     pub(crate) fn paint(&self, canvas: &mut Canvas<'_>, rect: Rect, scale: Scale, theme: &Theme) {
@@ -96,12 +99,15 @@ impl<Msg> Slider<Msg> {
         }
         let tokens = theme.tokens();
         let opacity = if self.disabled { 0.4 } else { 1.0 };
-        let r = SLIDER_THUMB_RADIUS;
+        // The thumb and track grow with the text, like the label above.
+        let k = crate::text::control_scale();
+        let r = SLIDER_THUMB_RADIUS * k;
+        let track_h = SLIDER_TRACK * k;
         let travel = (rect.width - r * 2.0).max(0.0);
         let thumb_x = rect.x + r + travel * self.value;
         let cy = rect.y + rect.height * 0.5;
-        let track = Rect::new(rect.x, cy - SLIDER_TRACK * 0.5, rect.width, SLIDER_TRACK);
-        let radii = Radii::uniform(SLIDER_TRACK * 0.5).to_physical(scale);
+        let track = Rect::new(rect.x, cy - track_h * 0.5, rect.width, track_h);
+        let radii = Radii::uniform(track_h * 0.5).to_physical(scale);
         canvas.rounded_fill_corners(
             scale.to_physical_rect(track),
             radii,
@@ -235,7 +241,10 @@ impl SearchField {
     }
 
     pub(crate) fn measure(&self, constraints: Constraints) -> Size {
-        constraints.constrain(Size::new(fill_or(constraints, 280.0), SEARCH_HEIGHT))
+        constraints.constrain(Size::new(
+            fill_or(constraints, 280.0),
+            SEARCH_HEIGHT * crate::text::control_scale(),
+        ))
     }
 
     #[expect(
@@ -261,8 +270,11 @@ impl SearchField {
         canvas.rounded_fill_corners(rect_px, radii, tokens.hover);
         canvas.inner_stroke(rect_px, radii, InnerStroke::Full, tokens.edge);
 
-        let icon_px = scale.to_physical_u32(SEARCH_ICON).clamp(1, 256) as u16;
-        let ix = scale.to_physical_i32(rect.x + SEARCH_PAD);
+        // The icon and padding grow with the text, like the field.
+        let k = crate::text::control_scale();
+        let (pad, icon, gap) = (SEARCH_PAD * k, SEARCH_ICON * k, SEARCH_GAP * k);
+        let icon_px = scale.to_physical_u32(icon).clamp(1, 256) as u16;
+        let ix = scale.to_physical_i32(rect.x + pad);
         let iy = rect_px.y + (rect_px.height as i32 - i32::from(icon_px)) / 2;
         icons.draw(
             canvas,
@@ -273,14 +285,17 @@ impl SearchField {
             tokens.text_2,
         );
 
-        let text_x = rect.x + SEARCH_PAD + SEARCH_ICON + SEARCH_GAP;
-        let text_w = (rect.right() - SEARCH_PAD - text_x).max(0.0);
+        let text_x = rect.x + pad + icon + gap;
+        let text_w = (rect.right() - pad - text_x).max(0.0);
         let (content, color) = if self.value.is_empty() {
             (self.placeholder.as_str(), tokens.text_3)
         } else {
             (self.value.as_str(), tokens.text)
         };
-        let style = TextStyle::body().with_ellipsis(self.value.is_empty());
+        let body = TextStyle::body();
+        let style = body
+            .with_size(crate::text::scaled_text_size(body.size, theme.text_scale()))
+            .with_ellipsis(self.value.is_empty());
         let layout = get_or_layout_text(cached, content, style, None, scale, engine);
         let text_rect = Rect::new(text_x, rect.y, text_w, rect.height);
         let text_px = scale.to_physical_rect(text_rect);
@@ -304,7 +319,13 @@ impl SearchField {
                 } else {
                     layout.logical_size().width - overflow
                 };
-                let caret = Rect::new(text_x + typed + 1.0, rect.y + 12.0, 1.5, 16.0);
+                let caret_h = 16.0 * k;
+                let caret = Rect::new(
+                    text_x + typed + 1.0,
+                    rect.y + (rect.height - caret_h) * 0.5,
+                    1.5,
+                    caret_h,
+                );
                 canvas.blend(scale.to_physical_rect(caret), tokens.text);
             }
             canvas.set_clip(saved);

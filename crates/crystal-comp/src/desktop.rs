@@ -765,6 +765,8 @@ pub struct DesktopState {
     transition_veil: u8,
     /// The visual bell is showing: the screen is tinted with the accent.
     bell_flash: bool,
+    /// Accessibility text scale (`1.0` at Default, up to `2.0` at Double).
+    text_scale: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -902,6 +904,7 @@ impl DesktopState {
             kiosk_mode: false,
             transition_veil: 0,
             bell_flash: false,
+            text_scale: 1.0,
             osd_pill: None,
             labels: Labels::default(),
             osd_text_width: 0,
@@ -1437,6 +1440,14 @@ impl DesktopState {
             self.pending_damage.push(self.home_bar_strip());
         }
     }
+    pub fn set_text_scale(&mut self, scale: f32) {
+        let clamped = scale.clamp(0.75, 2.0);
+        if (self.text_scale - clamped).abs() > 1e-4 {
+            self.text_scale = clamped;
+            self.invalidate_full();
+        }
+    }
+
     /// Shows, changes, or hides the phone app switcher. Its scene changes
     /// only on input and while a card flies away.
     pub fn set_switcher(&mut self, scene: Option<SwitcherScene>) {
@@ -2229,11 +2240,13 @@ impl DesktopState {
         let Some(scene) = self.switcher.as_ref() else {
             return;
         };
-        let size = |size: u16| self.scale_u32(u32::from(size)).max(1) as u16;
+        let ts = self.text_scale;
+        let size = |size: u16| self.scale_u32((f32::from(size) * ts).round() as u32).max(1) as u16;
+        let extra = |base: f32| (base * (ts - 1.0).max(0.0)).round() as i32;
         labels.extend(scene.cards.iter().map(|card| {
             (
                 Some(self.scale_i32(card.rect.x + 4 + 16 + 8)),
-                self.scale_i32(card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT),
+                self.scale_i32(card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT - extra(13.0)),
                 card.name.clone(),
                 self.tokens.text,
                 size(13),
@@ -2241,9 +2254,14 @@ impl DesktopState {
             )
         }));
         labels.extend(scene.texts.iter().map(|text| {
+            let y_shift = if text.x.is_some() {
+                extra(f32::from(text.size))
+            } else {
+                extra(f32::from(text.size)) / 2
+            };
             (
                 text.x.map(|x| self.scale_i32(x)),
-                self.scale_i32(text.y),
+                self.scale_i32(text.y - y_shift),
                 text.text.clone(),
                 if text.strong {
                     self.tokens.text

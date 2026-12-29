@@ -190,11 +190,17 @@ pub fn magnification(choice: &str) -> f64 {
         .unwrap_or(2.0)
 }
 
+/// Refract › Accessibility choices for the text size. "Double" is the 200%
+/// that WCAG 1.4.4 asks text to reach without assistive technology.
+pub const TEXT_SIZE_CHOICES: [&str; 5] = ["Default", "Large", "Larger", "Largest", "Double"];
+
 /// How much larger text is (Refract › Accessibility › Text size).
 pub fn text_scale(choice: &str) -> f32 {
     match choice {
         "Large" => 1.15,
         "Larger" => 1.30,
+        "Largest" => 1.60,
+        "Double" => 2.0,
         _ => 1.0,
     }
 }

@@ -29,11 +29,11 @@ pub mod tabs;
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
 pub use composite::{
-    AppIcon, MediaControls, MonthDay, app_tile, dialog_card, file_icon, folder_icon,
-    folder_icon_with_halo, icon_chip, list_row, media_card, menu_separator, month_grid, popover,
-    popover_shimmer, progress_bar, radio_cards, section_header, slider_row, status_strip,
-    status_strip_button, taskbar_app, taskbar_app_scaled, taskbar_button, tile_grid, toggle_tile,
-    workspace_pill,
+    AppIcon, LARGE_TEXT_SCALE, MediaControls, MonthDay, app_tile, dialog_card, file_icon,
+    folder_icon, folder_icon_with_halo, icon_chip, list_row, media_card, menu_separator,
+    month_grid, popover, popover_shimmer, progress_bar, radio_cards, section_header, slider_row,
+    status_strip, status_strip_button, taskbar_app, taskbar_app_scaled, taskbar_button, tile_grid,
+    toggle_tile, workspace_pill,
 };
 pub use controls::{
     AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,
@@ -304,7 +304,7 @@ impl<Msg> LeafWidget<Msg> {
     /// Inset along the drag axis inside the widget's rect.
     pub(crate) fn drag_inset(&self) -> f32 {
         match self {
-            Self::Slider(_) => controls::SLIDER_THUMB_RADIUS,
+            Self::Slider(_) => controls::SLIDER_THUMB_RADIUS * crate::text::control_scale(),
             Self::Scrollbar(_) => 2.0,
             _ => 0.0,
         }

@@ -104,7 +104,7 @@ impl Label {
 
     fn effective_style(&self, theme: &Theme) -> TextStyle {
         let mut style = self.style;
-        style.size = (style.size * theme.text_scale()).max(8.0);
+        style.size = crate::text::scaled_text_size(style.size, theme.text_scale()).max(8.0);
         if theme.bold_text() && style.weight == crate::text::FontWeight::Regular {
             style.weight = crate::text::FontWeight::Semibold;
         }

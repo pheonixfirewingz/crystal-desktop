@@ -67,7 +67,11 @@ impl Beryl {
         } else {
             let mut panes = Vec::new();
             if self.sidebar_open {
-                panes.push(self.sidebar(false).width_px(SIDEBAR_WIDTH).fill_height());
+                panes.push(
+                    self.sidebar(false)
+                        .width_px(crystal_ui::widgets::settings::sidebar_width(SIDEBAR_WIDTH))
+                        .fill_height(),
+                );
                 panes.push(Node::divider(Divider::vertical()).fill_height());
             }
             panes.push(self.editor_pane(compact).grow(1.0).fill_height());
@@ -223,7 +227,8 @@ impl Beryl {
 
     fn toolbar(&self, compact: bool) -> Node<Message> {
         let btn_size = if compact { 36.0 } else { 28.0 };
-        let bar_height = if compact { 44.0 } else { 38.0 };
+        // Buttons grow with the text on their own; the bar grows with them.
+        let bar_height = if compact { 44.0 } else { 38.0 } * crystal_ui::text::control_scale();
         let tab = self.current_tab();
         let has_file = tab.path.is_some();
         let pinned = self.is_current_pinned();
@@ -680,7 +685,7 @@ impl Beryl {
             .with_glass(WidgetGlass::Panel),
         )
         .fill_width()
-        .height_px(26.0)
+        .height_px(26.0 * crystal_ui::text::control_scale())
     }
 
     fn info_dialog(&self) -> Dialog {

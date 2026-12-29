@@ -13,7 +13,8 @@ use crystal_ui::{Breakpoint, ViewCx};
 
 /// The toolbar's height; the picture gets the rest of the window.
 pub fn toolbar_height(breakpoint: Breakpoint) -> f32 {
-    if breakpoint.is_compact() { 44.0 } else { 40.0 }
+    // Grows with the text, like the buttons in it.
+    crystal_ui::text::control_scale() * if breakpoint.is_compact() { 44.0 } else { 40.0 }
 }
 
 fn tool(icon: IconName, label: &str, size: f32, enabled: bool, msg: Message) -> Node<Message> {
@@ -150,7 +151,7 @@ impl Opal {
                         .disabled(!has_picture)
                         .on_click(Message::ToggleActualSize),
                 )
-                .width_px(64.0),
+                .width_px(64.0 * crystal_ui::text::control_scale()),
             );
             items.push(tool(
                 IconName::Plus,

@@ -377,7 +377,9 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
 ## Accessibility and input
 
 - Every interactive widget is focusable, with a 2px accent focus ring.
-  Arrow keys move within lists, menus, and grids.
+  Arrow keys move within lists, menus, and grids. A focused slider steps
+  5% with the arrows, 20% with Page Up and Page Down, and goes to its ends
+  with Home and End, so no slider needs dragging (WCAG 2.5.7).
 - Keyboard shortcuts are declared per window and shown in menus. Global
   shortcuts (Super) belong to the compositor, never to apps.
 - Letter and digit shortcuts match `KeyEvent::shortcut`, the base-level
@@ -389,7 +391,16 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
   the same rule, so terminals send the layout's control characters.
   Function and navigation keys still match by position.
 - Text size and bold text from Refract › Accessibility scale the type
-  tokens.
+  tokens, up to 200% (WCAG 1.4.4). Fixed-size controls built around text
+  grow with it by `text::control_scale()` (1 to 2): sidebar rows and
+  their icons (`category`, Lattice's places), sidebar search fields, and
+  the notification centre's ✕ buttons. Sidebars widen by
+  `settings::sidebar_width` (1.6× at double) so their labels fit.
+- Increase contrast (`contrast`) makes every surface solid, Onyx's
+  included, gives secondary text the body text colour and hints the old
+  secondary colour, and strengthens edges to 3:1 (`Tokens::high_contrast`).
+  Without it, every text token still meets 4.5:1 on the solid `window` and
+  `window 2` colours.
 - **Composed input and the emoji picker** (`zwp_text_input_v3`): the
   focused `TextArea` or `TextField` (the one last given `set_focus(true)`
   or typed into) is enabled with its caret, its text around the caret, and

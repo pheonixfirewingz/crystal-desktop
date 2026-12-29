@@ -5,10 +5,11 @@
 //! toggles and sliders share state with Refract through crystal-config.
 
 use crate::{Layout, Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell, Toggle};
+use crystal_renderer::Theme;
 use crystal_ui::dbus::nm::LinkState;
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Grid, Justify, Row};
+use crystal_ui::layout::{Align, Column, Grid, Justify, Row, Scroll};
 use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
@@ -70,6 +71,21 @@ fn connection_tiles(shell: &Shell) -> Vec<Node<Msg>> {
         ));
     }
     tiles
+}
+
+/// The tallest the panel's content may be: the screen above the taskbar
+/// (or under the phone's status strip), less the panel's padding, its top
+/// shadow margin (the bottom one overlaps the taskbar's reserve), and a gap
+/// at the far edge.
+fn max_content_height(shell: &Shell, padding: f32) -> f32 {
+    const EDGE_GAP: f32 = 8.0;
+    let reserve = if shell.compact() {
+        crate::notify::COMPACT_CENTRE_TOP as u32 + Theme::PHONE_TASKBAR_RESERVE
+    } else {
+        Theme::TASKBAR_RESERVE
+    };
+    let available = shell.output.1.saturating_sub(reserve) as f32;
+    (available - padding * 2.0 - EDGE_GAP - SHADOW_TOP as f32).max(160.0)
 }
 
 pub fn view(shell: &Shell) -> Node<Msg> {
@@ -238,15 +254,17 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                 ),
                 Node::label(
                     Label::new(line)
-                        .with_style(TextStyle::small().with_tabular(true))
+                        .with_style(TextStyle::small().with_tabular(true).with_ellipsis(true))
                         .secondary(),
-                ),
+                )
+                .grow(1.0),
             ])
             .with_gap(6.0)
             .with_align(Align::Center)
             .node()
+            .grow(1.0)
         }
-        _ => Node::row(Vec::new()),
+        _ => Node::row(Vec::new()).grow(1.0),
     };
     children.push(
         Row::new(vec![
@@ -269,9 +287,18 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         .node()
         .fill_width(),
     );
-    let content = Column::new(children).with_gap(14.0).node();
+    // Large text can make the panel taller than the screen; tighten spacing
+    // slightly so everything fits on 720p, and scroll if it still overflows.
+    let large = crystal_ui::text::view_text_scale() > crystal_ui::widgets::LARGE_TEXT_SCALE;
+    let gap = if large { 10.0 } else { 14.0 };
+    let padding = if large { 12.0 } else { 16.0 };
+    let mut content = Node::scroll(Scroll::vertical(
+        Column::new(children).with_gap(gap).node().fill_width(),
+    ))
+    .fill_width();
+    content.layout.max_height = Some(max_content_height(shell, padding));
     Column::new(vec![
-        popover_shimmer(content, 16.0, shell.popover_shimmer(crate::Panel::Quick)).fill_width(),
+        popover_shimmer(content, padding, shell.popover_shimmer(crate::Panel::Quick)).fill_width(),
     ])
     .with_padding(Insets::new(
         SHADOW_TOP as f32,

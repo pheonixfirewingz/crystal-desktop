@@ -72,6 +72,9 @@ pub const PANEL_CLIPBOARD: u32 = 8;
 /// Modal shell dialog (Polkit authentication, portal FileChooser/ScreenCast)
 /// drawn above the compositor scrim.
 pub const PANEL_MODAL: u32 = 9;
+/// The taskbar holds the keyboard (`Super+Shift+T`) so Tab reaches its
+/// buttons, tray icons, and clock.
+pub const PANEL_TASKBAR: u32 = 10;
 
 pub const SHELL_REQUESTS: &[(u16, &str)] = &[
     (SHELL_REQ_ACTIVATE, "activate"),

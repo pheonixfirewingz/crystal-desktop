@@ -83,7 +83,8 @@ impl Icon {
     }
 
     pub(crate) fn measure(&self, constraints: Constraints) -> Size {
-        let dim = self.box_size.unwrap_or(self.size);
+        // Icons sit beside text, so they grow with it (`control_scale`).
+        let dim = self.box_size.unwrap_or(self.size) * crate::text::control_scale();
         constraints.constrain(Size::new(dim, dim))
     }
 
@@ -98,7 +99,9 @@ impl Icon {
         if rect.is_empty() {
             return;
         }
-        let px_size = scale.to_physical_u32(self.size).clamp(1, 512) as u16;
+        let px_size = scale
+            .to_physical_u32(self.size * crate::text::control_scale())
+            .clamp(1, 512) as u16;
         let rect_px = scale.to_physical_rect(rect);
         let draw_x = rect_px.x + ((rect_px.width as i32 - i32::from(px_size)) / 2);
         let draw_y = rect_px.y + ((rect_px.height as i32 - i32::from(px_size)) / 2);

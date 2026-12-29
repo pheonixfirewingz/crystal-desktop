@@ -86,11 +86,28 @@ impl<Msg> Button<Msg> {
     }
 
     fn metrics(breakpoint: Breakpoint) -> (f32, Insets, f32, f32, f32, f32) {
+        // The font grows with the text size through the theme; the box,
+        // padding, and icon grow with it so the button keeps its shape.
+        let s = crate::text::control_scale();
         if breakpoint.is_compact() {
             // min_height, padding, radius, font_size, icon_size, gap
-            (44.0, Insets::xy(18.0, 10.0), 12.0, 14.0, 16.0, 8.0)
+            (
+                44.0 * s,
+                Insets::xy(18.0 * s, 10.0 * s),
+                12.0 * s,
+                14.0,
+                16.0 * s,
+                8.0 * s,
+            )
         } else {
-            (32.0, Insets::xy(14.0, 6.0), 10.0, 13.0, 14.0, 8.0)
+            (
+                32.0 * s,
+                Insets::xy(14.0 * s, 6.0 * s),
+                10.0 * s,
+                13.0,
+                14.0 * s,
+                8.0 * s,
+            )
         }
     }
 

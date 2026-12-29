@@ -130,6 +130,9 @@ fn apply_config(
 ) {
     desktop.set_blur_radius(config.effective_blur_radius());
     desktop.set_accent(config.accent_rgb());
+    desktop.set_text_scale(crystal_config::text_scale(
+        config.preference("text_size", "Default"),
+    ));
     let now = (!options.deterministic)
         .then(crystal_sys::time::local_time)
         .flatten();

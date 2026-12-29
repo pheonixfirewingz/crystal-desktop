@@ -320,9 +320,9 @@ impl Tokens {
                 0xffec_eef3,
                 0xff15_171c,
                 0xff4f_5462,
-                0xff74_7982,
+                0xff67_6c75,
                 rgba_f([255, 255, 255], 0.70),
-                0xff0a_66e8,
+                0xff0a_62e0,
                 0xffff_ffff,
                 0xff12_7a3e,
                 0xffa8_5500,
@@ -350,7 +350,7 @@ impl Tokens {
                 0xff25_272f,
                 0xfff2_f3f6,
                 0xffb4_b8c3,
-                0xff80_848f,
+                0xff8d_919c,
                 rgba_f([0, 0, 0], 0.60),
                 0xff4c_96ff,
                 0xff06_142b,
@@ -395,7 +395,10 @@ impl Tokens {
             };
 
         let (accent, on_accent) = match custom_accent {
-            Some(rgb) => (0xff00_0000 | rgb, 0xffff_ffff),
+            Some(rgb) => {
+                let color = 0xff00_0000 | rgb;
+                (color, on_accent_for(color))
+            }
             None => (sys_accent, sys_on_accent),
         };
 
@@ -434,6 +437,22 @@ impl Tokens {
             warn,
             error,
         }
+    }
+
+    /// The Increase contrast palette (Refract › Accessibility): every
+    /// surface solid, secondary text as strong as body text, hints as strong
+    /// as secondary text was, and edges that reach 3:1 against the window
+    /// (WCAG 1.4.11).
+    #[must_use]
+    pub fn high_contrast(&self) -> Self {
+        let mut tokens = Self::from_side(self.side, self.k, self.luma, self.custom_accent, false);
+        tokens.text_3 = tokens.text_2;
+        tokens.text_2 = tokens.text;
+        tokens.edge = match self.side {
+            Side::Bright => rgba_f([20, 30, 60], 0.55),
+            Side::Dim => rgba_f([255, 255, 255], 0.45),
+        };
+        tokens
     }
 
     /// Color parameters for [`crate::Canvas::glass_tint`].
@@ -598,6 +617,19 @@ fn unpack_rgb(argb: u32) -> [u8; 3] {
     ]
 }
 
+/// Chooses `#000000` or `#ffffff` for text over `rgb`, whichever gives higher
+/// WCAG relative-luminance contrast (guarantees `>= 4.58:1` for every RGB color).
+fn on_accent_for(argb: u32) -> u32 {
+    let [r, g, b] = unpack_rgb(argb);
+    let lum = 0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b);
+    // White vs black crossover: sqrt(1.05 * 0.05) - 0.05 ≈ 0.1791.
+    if lum > 0.1791 {
+        0xff00_0000
+    } else {
+        0xffff_ffff
+    }
+}
+
 fn shift_toward_text(base: u32, text: u32, amount: f32) -> u32 {
     0xff00_0000 | pack_rgb(mix_rgb(unpack_rgb(base), unpack_rgb(text), amount))
 }
@@ -745,8 +777,8 @@ mod tests {
         assert_eq!(bright.window_2, 0xffec_eef3);
         assert_eq!(bright.text, 0xff15_171c);
         assert_eq!(bright.text_2, 0xff4f_5462);
-        assert_eq!(bright.text_3, 0xff74_7982);
-        assert_eq!(bright.accent, 0xff0a_66e8);
+        assert_eq!(bright.text_3, 0xff67_6c75);
+        assert_eq!(bright.accent, 0xff0a_62e0);
         assert_eq!(bright.on_accent, 0xffff_ffff);
         assert_eq!(bright.close_hover, 0xffc4_2b1c);
         assert_eq!(bright.ok, 0xff12_7a3e);
@@ -772,7 +804,7 @@ mod tests {
         assert_eq!(dim.window_2, 0xff25_272f);
         assert_eq!(dim.text, 0xfff2_f3f6);
         assert_eq!(dim.text_2, 0xffb4_b8c3);
-        assert_eq!(dim.text_3, 0xff80_848f);
+        assert_eq!(dim.text_3, 0xff8d_919c);
         assert_eq!(dim.accent, 0xff4c_96ff);
         assert_eq!(dim.on_accent, 0xff06_142b);
         assert_eq!(dim.close_hover, 0xffc4_2b1c);
@@ -819,7 +851,7 @@ mod tests {
         assert_eq!(solid_dim.glass, solid_dim.glass_strong);
         assert_eq!(solid_dim.window_panel, solid_dim.window_2);
         assert_eq!(solid_dim.accent, 0xff7b_5cff);
-        assert_eq!(solid_dim.on_accent, 0xffff_ffff);
+        assert_eq!(solid_dim.on_accent, 0xff00_0000);
 
         let black_accent = Tokens::derive(0.12, None, Some(0x00_0000), true);
         assert_eq!(black_accent.accent, 0xff00_0000);
@@ -925,6 +957,39 @@ mod tests {
         let (l1, l2) = (lum(fg), lum(bg));
         let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn text_and_accent_meet_wcag_aa_on_solid_surfaces() {
+        for luma in [0.84, 0.12] {
+            let tokens = Tokens::derive(luma, None, None, true);
+            for surface in [tokens.window, tokens.window_2] {
+                for (label, color) in [
+                    ("text", tokens.text),
+                    ("text_2", tokens.text_2),
+                    ("text_3", tokens.text_3),
+                    ("accent", tokens.accent),
+                ] {
+                    let c = wcag_contrast(color, surface);
+                    assert!(c >= 4.5, "{label} at luma {luma}: {c:.2} on #{surface:08x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_is_solid_with_strong_text_and_edges() {
+        for luma in [0.84, 0.12] {
+            let tokens = Tokens::derive(luma, None, None, true).high_contrast();
+            assert!(!tokens.glass_enabled);
+            assert_eq!(tokens.window_onyx, tokens.window);
+            assert_eq!(tokens.text_2, tokens.text);
+            for surface in [tokens.window, tokens.window_2] {
+                assert!(wcag_contrast(tokens.text_3, surface) >= 6.0);
+                let edge = crate::over(tokens.edge, surface);
+                assert!(wcag_contrast(edge, surface) >= 3.0, "edge at luma {luma}");
+            }
+        }
     }
 
     #[test]

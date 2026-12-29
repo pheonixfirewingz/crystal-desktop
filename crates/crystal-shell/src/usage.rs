@@ -354,6 +354,7 @@ fn meter(icon: IconName, title: &str, value: String, fraction: f32) -> Node<Msg>
 }
 
 fn apps_header() -> Node<Msg> {
+    let s = crystal_ui::text::control_scale();
     let col_icon = |icon: IconName, width: f32| {
         Row::new(vec![Node::icon(
             Icon::new(icon)
@@ -373,8 +374,8 @@ fn apps_header() -> Node<Msg> {
                 .secondary(),
         )
         .grow(1.0),
-        col_icon(IconName::Microchip, 46.0),
-        col_icon(IconName::Memory, 64.0),
+        col_icon(IconName::Microchip, 46.0 * s),
+        col_icon(IconName::Memory, 64.0 * s),
     ])
     .with_gap(10.0)
     .with_align(Align::Center)
@@ -383,9 +384,10 @@ fn apps_header() -> Node<Msg> {
 }
 
 fn app_row(app: &AppUsage) -> Node<Msg> {
+    let s = crystal_ui::text::control_scale();
     // The desktop itself shows the Crystal logo.
     let leading = if app.key == "crystal" {
-        Node::logo(Logo::new(16.0)).width_px(18.0)
+        Node::logo(Logo::new(16.0 * s)).width_px(18.0 * s)
     } else {
         let (glyph, color) = app_glyph(&app.key);
         Node::icon(
@@ -406,8 +408,8 @@ fn app_row(app: &AppUsage) -> Node<Msg> {
         leading,
         Node::label(Label::new(&app.name).with_style(TextStyle::body().with_ellipsis(true)))
             .grow(1.0),
-        col_value(format_tenths_percent(app.cpu_tenths), 46.0),
-        col_value(size_text(app.memory_kib), 64.0),
+        col_value(format_tenths_percent(app.cpu_tenths), 46.0 * s),
+        col_value(size_text(app.memory_kib), 64.0 * s),
     ])
     .with_gap(10.0)
     .with_align(Align::Center)

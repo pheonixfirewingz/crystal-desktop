@@ -635,8 +635,8 @@ impl Greeter {
                             ColorToken::Transparent
                         }),
                     )
-                    .width_px(76.0)
-                    .height_px(CHIP_HEIGHT)
+                    .width_px(76.0 * crystal_ui::text::control_scale())
+                    .height_px(CHIP_HEIGHT * crystal_ui::text::control_scale())
                     .on_click(Msg::Person(index))
                 })
                 .collect();
@@ -846,7 +846,7 @@ impl Greeter {
                 .with_radii(Radii::uniform(20.0))
                 .with_padding(Insets::all(20.0)),
         )
-        .width_px(CARD_WIDTH)
+        .width_px(crystal_ui::widgets::settings::content_width(CARD_WIDTH))
         .on_click(Msg::Noop)
     }
 

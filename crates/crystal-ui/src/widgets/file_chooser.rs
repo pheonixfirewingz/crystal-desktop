@@ -722,7 +722,7 @@ impl FileChooser {
                         PressStyle::Hover
                     }),
                 )
-                .height_px(32.0)
+                .height_px(32.0 * crate::text::control_scale())
                 .on_click(M::from(FileChooserMsg::Go(path.clone())))
             })
             .map(|row| if compact { row } else { row.fill_width() })
@@ -735,10 +735,10 @@ impl FileChooser {
                     .node(),
             ))
             .fill_width()
-            .height_px(36.0)
+            .height_px(36.0 * crate::text::control_scale())
         } else {
             Node::scroll(Scroll::vertical(Column::new(rows).with_gap(2.0).node()))
-                .width_px(150.0)
+                .width_px(150.0 * crate::text::control_scale())
                 .fill_height()
         }
     }
@@ -935,7 +935,7 @@ impl FileChooser {
         .with_align(Align::Center)
         .node()
         .fill_width()
-        .height_px(36.0)
+        .height_px(36.0 * crate::text::control_scale())
     }
 
     /// The chooser over a `viewport`-sized window: a centred card on the
@@ -968,7 +968,7 @@ impl FileChooser {
         .with_align(Align::Center)
         .node()
         .fill_width()
-        .height_px(36.0);
+        .height_px(36.0 * crate::text::control_scale());
         let up = Node::icon_button(
             IconButton::new(IconName::ChevronLeft, "Parent folder")
                 .with_size(28.0)
@@ -982,7 +982,7 @@ impl FileChooser {
             .with_align(Align::Center)
             .node()
             .fill_width()
-            .height_px(32.0);
+            .height_px(32.0 * crate::text::control_scale());
         let (width, height, padding, gap) = if compact {
             (viewport.width, viewport.height, 12.0, 10.0)
         } else {
@@ -1029,7 +1029,7 @@ impl FileChooser {
                 .with_align(Align::Center)
                 .node()
                 .fill_width()
-                .height_px(36.0),
+                .height_px(36.0 * crate::text::control_scale()),
             );
         }
         children.push(self.footer(compact));

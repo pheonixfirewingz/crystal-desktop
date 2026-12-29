@@ -824,7 +824,9 @@ crystal-comp `a11y::tests::reader_commands_reach_only_listening_screen_readers`,
 
 ## Later stages
 
-1. An AT-SPI bridge for third-party apps.
+1. An AT-SPI bridge for third-party apps: they export to a private bus only
+   Crystal's bridge can reach, and `crystal-reader` reads them as
+   `crystal_a11y_v1` nodes. No other screen reader or AT client is allowed.
 2. App intents: declared high-level verbs.
 3. The agent consumer: model over loopback by default, an action journal with
    undo, and confirmations drawn by the shell.

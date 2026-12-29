@@ -507,7 +507,15 @@ fn idle_body(shell: &Shell, compact: bool) -> Node<Msg> {
             )
         })
         .collect::<Vec<_>>();
-    let mut children = vec![header, tile_grid(if compact { 4 } else { 6 }, tiles)];
+    // Large text gets fewer, wider tiles so names fit on two lines.
+    let large = crystal_ui::text::view_text_scale() > crystal_ui::widgets::LARGE_TEXT_SCALE;
+    let columns = match (compact, large) {
+        (true, false) => 4,
+        (true, true) => 3,
+        (false, false) => 6,
+        (false, true) => 4,
+    };
+    let mut children = vec![header, tile_grid(columns, tiles)];
     if !recent.is_empty() {
         children.push(section_header("Recent", None).padding(Insets::new(4.0, 0.0, 0.0, 0.0)));
         children.push(Node::grid(
@@ -589,6 +597,20 @@ fn search_body(shell: &Shell, _compact: bool) -> Node<Msg> {
     Node::scroll(Scroll::vertical(Column::new(rows).with_gap(2.0).node()))
 }
 
+fn body_height(shell: &Shell) -> f32 {
+    let s = crystal_ui::text::control_scale();
+    let desired = BODY_HEIGHT * s;
+    let reserve = if shell.compact() {
+        crate::notify::COMPACT_CENTRE_TOP as u32 + crystal_renderer::Theme::PHONE_TASKBAR_RESERVE
+    } else {
+        crystal_renderer::Theme::TASKBAR_RESERVE
+    };
+    // Search field + gaps + padding + footer + top shadow + screen edge margin.
+    let chrome = (38.0 + 52.0) * s + 74.0 + SHADOW_TOP as f32;
+    let max_body = (shell.output.1.saturating_sub(reserve) as f32 - chrome).max(160.0);
+    desired.min(max_body)
+}
+
 pub fn view(shell: &Shell) -> Node<Msg> {
     let compact = shell.compact();
     let search = Node::search_field(
@@ -605,14 +627,17 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     } else {
         idle_body(shell, compact)
     }
-    .height_px(BODY_HEIGHT)
+    .height_px(body_height(shell))
     .fill_width();
     let name = user_name();
     let footer = Node::column(vec![
         Node::divider(Divider::horizontal()),
         Row::new(vec![
             Row::new(vec![
-                Node::avatar(Avatar::new(name, 30.0).with_image(shell.start.avatar.image())),
+                Node::avatar(
+                    Avatar::new(name, 30.0 * crystal_ui::text::control_scale())
+                        .with_image(shell.start.avatar.image()),
+                ),
                 Node::label(
                     Label::new(name).with_style(TextStyle::body().with_weight(FontWeight::Medium)),
                 ),
