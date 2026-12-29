@@ -43,6 +43,7 @@ pub mod sound;
 pub mod task;
 pub mod text;
 pub mod theme;
+pub mod thumbs;
 pub mod tree;
 pub mod userdirs;
 pub mod wallpaper;

@@ -5,7 +5,6 @@ mod flate;
 mod listing;
 mod menus;
 mod ops;
-mod thumbs;
 mod view;
 mod volumes;
 
@@ -22,6 +21,7 @@ use crystal_ui::{
     event::{Key, KeyEvent},
     geom::{Point, Size},
     runner::{self, Launch},
+    thumbs,
     tree::Node,
     userdirs::{self, UserDir},
     widgets::{
@@ -520,7 +520,7 @@ impl Lattice {
             thumbs.show(
                 &self.tabs.current().path,
                 &self.entries[folders..],
-                |entry| entry.path.as_path(),
+                |entry| std::borrow::Cow::Borrowed(entry.path.as_path()),
                 shown,
                 changed,
             );
