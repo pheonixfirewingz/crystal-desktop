@@ -1491,11 +1491,13 @@ pub mod drm {
 
     /// A completed page flip: when the new frame began to scan out
     /// (`CLOCK_MONOTONIC`, stamped by the kernel at vblank) and the
-    /// display's vblank count then.
+    /// display's vblank count then, on which CRTC (0: a kernel too old
+    /// to say).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Flip {
         pub time: std::time::Duration,
         pub sequence: u32,
+        pub crtc: u32,
     }
 
     /// HDR static metadata sent to the display with an HDR signal
@@ -4033,7 +4035,7 @@ mod parity {
                 b::drm::Card::set_refresh;
             let _: fn(&b::drm::Output) -> u32 = b::drm::Output::refresh_mhz;
             let _: fn(&b::drm::Output) -> Vec<u32> = b::drm::Output::refresh_rates;
-            let _: fn(&b::drm::Card) -> io::Result<Option<crate::drm::Flip>> =
+            let _: fn(&b::drm::Card) -> io::Result<Vec<crate::drm::Flip>> =
                 b::drm::Card::read_flip_events;
             let _: fn(&b::drm::Card, bool) -> io::Result<()> = b::drm::Card::set_master;
             let _: fn(&b::drm::Card, &b::drm::Output) -> io::Result<b::drm::CrtcState> =

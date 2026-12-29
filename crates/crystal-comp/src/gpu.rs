@@ -606,6 +606,16 @@ impl GpuPainter {
         self.device.read_pixels_into(&image, pixels)
     }
 
+    /// Reads back the texture uploaded for surface `key` (blocking).
+    pub fn read_surface(&self, key: (u64, u32)) -> Option<Vec<u32>> {
+        let texture = self.surfaces.get(&key)?;
+        let mut pixels = Vec::new();
+        self.device
+            .read_pixels_into(&texture.image, &mut pixels)
+            .ok()?;
+        Some(pixels)
+    }
+
     /// Reads a target, what the screen shows, back (blocking): for tests
     /// and diagnostics. An HDR target is converted back to sRGB.
     pub fn read_target(&self, index: usize) -> io::Result<Vec<u32>> {
@@ -1978,7 +1988,12 @@ fn buffer_size(layer: &SurfaceLayer) -> (u32, u32) {
 /// A backend that renders through the GPU into an offscreen target, for
 /// tests and benchmarks. `present` waits until the GPU has finished.
 pub struct OffscreenBackend {
+    /// The primary head's renderer.
     pub gpu: GpuPainter,
+    /// Every other head's (`--extra-head`).
+    extra: Vec<GpuPainter>,
+    /// The head the per-display methods address.
+    current: usize,
     /// The target read back by [`Backend::framebuffer`] (captures only).
     readback: Vec<u32>,
     /// Time spent waiting for the GPU (not CPU work).
@@ -1994,37 +2009,79 @@ impl OffscreenBackend {
     pub fn new(gpu: GpuPainter) -> Self {
         Self {
             gpu,
+            extra: Vec::new(),
+            current: 0,
             readback: Vec::new(),
             waited: std::time::Duration::ZERO,
             last_wait: std::time::Duration::ZERO,
             keymap: crate::drm::builtin_keymap().ok(),
         }
     }
+
+    /// Adds a display beyond the primary, drawn by `gpu`.
+    pub fn add_head(&mut self, gpu: GpuPainter) {
+        self.extra.push(gpu);
+    }
+
+    fn painter_ref(&self) -> &GpuPainter {
+        match self.current {
+            0 => &self.gpu,
+            head => &self.extra[head - 1],
+        }
+    }
+
+    fn painter_mut(&mut self) -> &mut GpuPainter {
+        match self.current {
+            0 => &mut self.gpu,
+            head => &mut self.extra[head - 1],
+        }
+    }
 }
 
 impl crate::desktop::Backend for OffscreenBackend {
+    fn heads(&self) -> Vec<crate::outputs::HeadInfo> {
+        std::iter::once(self.gpu.size())
+            .chain(self.extra.iter().map(GpuPainter::size))
+            .enumerate()
+            .map(|(index, size)| {
+                crate::outputs::HeadInfo::sized(&format!("Offscreen-{index}"), size)
+            })
+            .collect()
+    }
+    fn select_head(&mut self, head: usize) {
+        self.current = head.min(self.extra.len());
+    }
     fn size(&self) -> (u32, u32) {
-        self.gpu.size()
+        self.painter_ref().size()
     }
     fn resize(&mut self, _: u32, _: u32) -> io::Result<()> {
         Ok(())
     }
     /// Reads the target back, blocking: for captures, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
-        if self.gpu.read_scene_into(0, &mut self.readback).is_err() {
-            self.readback.clear();
+        let mut readback = std::mem::take(&mut self.readback);
+        if self
+            .painter_ref()
+            .read_scene_into(0, &mut readback)
+            .is_err()
+        {
+            readback.clear();
         }
+        self.readback = readback;
         &mut self.readback
     }
     fn painter(&mut self) -> crate::paint::Painter<'_> {
-        crate::paint::Painter::Gpu(&mut self.gpu)
+        crate::paint::Painter::Gpu(self.painter_mut())
     }
     fn has_uploaded_surface(&self, client: u64, surface: u32, history: &DamageHistory) -> bool {
-        self.gpu.has_uploaded((client, surface), history)
+        self.painter_ref().has_uploaded((client, surface), history)
+    }
+    fn read_uploaded_surface(&mut self, client: u64, surface: u32) -> Option<Vec<u32>> {
+        self.gpu.read_surface((client, surface))
     }
     fn present(&mut self, _: &[Rect], _: std::time::Duration) -> io::Result<()> {
         self.last_wait = std::time::Duration::ZERO;
-        if let Some(fence) = self.gpu.finish()? {
+        if let Some(fence) = self.painter_mut().finish()? {
             let started = std::time::Instant::now();
             let mut fds = [crystal_sys::poll::PollFd::readable(
                 crystal_sys::fd::AsFd::as_fd(&fence),
@@ -2032,7 +2089,7 @@ impl crate::desktop::Backend for OffscreenBackend {
             crystal_sys::poll::wait(&mut fds, None)?;
             self.last_wait = started.elapsed();
             self.waited += self.last_wait;
-            self.gpu.device().release_completed();
+            self.painter_ref().device().release_completed();
         }
         Ok(())
     }

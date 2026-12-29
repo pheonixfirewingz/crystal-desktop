@@ -1,4 +1,5 @@
 mod apps;
+mod heads;
 mod options;
 mod scenario;
 mod session;
@@ -176,9 +177,15 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         "offscreen" => {
             let device = crystal_sys::gpu::Device::open_hardware(None)?;
             let mut gpu =
-                crystal_comp::gpu::GpuPainter::new(device, options.size.0, options.size.1)?;
+                crystal_comp::gpu::GpuPainter::new(device.clone(), options.size.0, options.size.1)?;
             gpu.add_offscreen_target()?;
-            run(crystal_comp::gpu::OffscreenBackend::new(gpu), &options)
+            let mut backend = crystal_comp::gpu::OffscreenBackend::new(gpu);
+            for &(width, height) in &options.extra_heads {
+                let mut gpu = crystal_comp::gpu::GpuPainter::new(device.clone(), width, height)?;
+                gpu.add_offscreen_target()?;
+                backend.add_head(gpu);
+            }
+            run(backend, &options)
         }
         other => Err(format!("unsupported backend: {other}").into()),
     }

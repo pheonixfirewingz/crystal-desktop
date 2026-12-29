@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen] [--size WIDTHxHEIGHT] \
-[--fixed-size WIDTHxHEIGHT] [--scale PERCENT|FACTOR] [--drm-device PATH] [--idle-blank SECONDS] \
+[--fixed-size WIDTHxHEIGHT] [--extra-head WIDTHxHEIGHT (offscreen, repeatable)] [--scale PERCENT|FACTOR] [--drm-device PATH] [--idle-blank SECONDS] \
 [--renderer auto|vulkan|software] [--capture FILE.ppm] \
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
 [--kiosk EXECUTABLE] [--kiosk-arg ARG] [--seamless-exit] \
@@ -21,6 +21,8 @@ pub(crate) struct Options {
     pub(crate) size: (u32, u32),
     pub(crate) size_explicit: bool,
     pub(crate) fixed_size: bool,
+    /// `--extra-head`: displays beyond the first, offscreen only.
+    pub(crate) extra_heads: Vec<(u32, u32)>,
     /// Explicit `--scale` in 1/120ths (`120` = 1.0×, `150` = 1.25×, `180` = 1.5×, `240` = 2.0×).
     pub(crate) scale_120: Option<u32>,
     pub(crate) drm: DrmOptions,
@@ -139,6 +141,9 @@ pub(crate) fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Err
                 options.size_explicit = true;
                 options.fixed_size = true;
             }
+            "--extra-head" => options
+                .extra_heads
+                .push(parse_size(&value("--extra-head")?)?),
             "--scale" => options.scale_120 = Some(parse_scale_120(&value("--scale")?)?),
             "--drm-device" => options.drm.device = Some(value("--drm-device")?.into()),
             "--renderer" => {

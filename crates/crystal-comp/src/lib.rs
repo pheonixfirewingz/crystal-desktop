@@ -13,6 +13,7 @@ pub mod inner;
 pub mod jelly;
 pub mod lock;
 pub mod nested;
+pub mod outputs;
 pub mod overview;
 pub mod paint;
 pub mod phone;

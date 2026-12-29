@@ -27,7 +27,6 @@ use crate::sync::Locked;
 use crystal_wayland::{Arguments, Connection, Message, Reader};
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::Ordering;
 
 pub(super) fn dispatch(
     connection: &mut Connection,
@@ -74,6 +73,12 @@ pub(super) fn dispatch(
                         sandboxed,
                     },
                 )?;
+                // Displays beyond the primary: older registries first catch
+                // up, so the new one is the only one told of them here.
+                super::events::send_pending_heads(connection, objects, context)?;
+                for head in context.announced_heads.clone() {
+                    super::events::announce_head(connection, id, head)?;
+                }
             }
             _ => return Err(protocol_error("invalid wl_display opcode")),
         },
@@ -100,7 +105,17 @@ pub(super) fn dispatch(
                 }
                 (GLOBAL_SEAT, "wl_seat") if (1..=11).contains(&version) => Object::Seat { version },
                 (GLOBAL_OUTPUT, "wl_output") if (1..=4).contains(&version) => {
-                    Object::Output { version }
+                    Object::Output { version, head: 0 }
+                }
+                // A display that went since it was announced still binds;
+                // its output then describes nothing.
+                (name, "wl_output")
+                    if name > super::GLOBAL_EXTRA_OUTPUT && (1..=4).contains(&version) =>
+                {
+                    Object::Output {
+                        version,
+                        head: name - super::GLOBAL_EXTRA_OUTPUT,
+                    }
                 }
                 (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor") if version == 1 => Object::Subcompositor,
                 (GLOBAL_DECORATION_MANAGER, "zxdg_decoration_manager_v1")
@@ -361,19 +376,10 @@ pub(super) fn dispatch(
                         connection.send(id, 1, Arguments::new().string("seat0"))?;
                     }
                 }
-                Some(&Object::Output { version }) => {
-                    send_output(
-                        connection,
-                        objects,
-                        id,
-                        OutputState {
-                            logical_size: context.output_size.load(Ordering::Acquire),
-                            physical_size: context.physical_output_size.load(Ordering::Acquire),
-                            scale_120: context.output_scale_120.load(Ordering::Acquire),
-                            refresh_mhz: context.gpu.refresh.load(Ordering::Acquire),
-                        },
-                        version,
-                    )?;
+                Some(&Object::Output { version, head }) => {
+                    if let Some(state) = OutputState::of_head(context, head) {
+                        send_output(connection, objects, id, &state, version)?;
+                    }
                     // Surfaces already shown are on this output too.
                     let mut shown: Vec<u32> = context.on_output.iter().copied().collect();
                     shown.sort_unstable();

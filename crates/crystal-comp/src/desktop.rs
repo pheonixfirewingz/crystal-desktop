@@ -1553,6 +1553,11 @@ impl DesktopState {
             height: self.output_size.1,
         });
     }
+    /// Where the pointer is, in this output's pixels.
+    pub fn pointer_position(&self) -> (f64, f64) {
+        (self.pointer_x, self.pointer_y)
+    }
+
     pub fn handle_input(&mut self, event: InputEvent) -> bool {
         match event {
             InputEvent::PointerMotion { x, y } if self.hardware_cursor == Some(true) => {
@@ -4521,7 +4526,35 @@ pub struct Keymap {
 /// The compositor loop is event driven: it asks for [`Backend::wait_fds`],
 /// sleeps in one `poll` together with its own descriptors, then drains
 /// [`Backend::poll_event`]. No backend may busy-poll.
+/// A compositor backend: the displays it drives and the input it reads.
+///
+/// A backend may drive several displays (heads). The per-display methods
+/// (`size`, `framebuffer`, `painter`, `present`, `frame_pending`,
+/// `take_shown_frame`, `output_active`, the cursor plane, scan-out,
+/// presentation, and colour info) address the head chosen last with
+/// [`Self::select_head`], the primary (`0`) until then. Input, idle, and
+/// configuration are seat-wide.
 pub trait Backend {
+    /// Every display, the primary first. One display by default.
+    fn heads(&self) -> Vec<crate::outputs::HeadInfo> {
+        vec![crate::outputs::HeadInfo {
+            refresh_mhz: self.refresh_mhz(),
+            ..crate::outputs::HeadInfo::sized("Crystal-0", self.size())
+        }]
+    }
+    /// Points the per-display methods at head `head` (an index into
+    /// [`Self::heads`]). Single-display backends ignore it.
+    fn select_head(&mut self, _head: usize) {}
+    /// Displays were connected, disconnected, or changed mode since the
+    /// last call: [`Self::heads`] lists them anew.
+    fn take_heads_changed(&mut self) -> bool {
+        false
+    }
+    /// Where every head shows the desktop, in desktop units (logical
+    /// coordinates times the primary's scale), in [`Self::heads`] order:
+    /// pointer motion keeps to their union, and each head's cursor plane
+    /// shows only while the pointer is on it.
+    fn set_head_rects(&mut self, _rects: &[Rect]) {}
     fn size(&self) -> (u32, u32);
     fn resize(&mut self, width: u32, height: u32) -> io::Result<()>;
     fn framebuffer(&mut self) -> &mut [u32];
@@ -4535,6 +4568,12 @@ pub trait Backend {
     /// `(client, surface)` at `history`, so its CPU pixels may be released.
     fn has_uploaded_surface(&self, _client: u64, _surface: u32, _history: &DamageHistory) -> bool {
         false
+    }
+    /// Reads back the pixels the primary's GPU renderer holds for
+    /// `(client, surface)` (blocking): for a head connected after the CPU
+    /// copy was released. `None` without a GPU renderer or such a texture.
+    fn read_uploaded_surface(&mut self, _client: u64, _surface: u32) -> Option<Vec<u32>> {
+        None
     }
     /// The painter could not start a frame. A GPU backend falls back to
     /// software rendering and returns `Ok`; the frame is then redrawn.

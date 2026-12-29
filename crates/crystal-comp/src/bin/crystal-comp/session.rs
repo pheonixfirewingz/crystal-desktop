@@ -8,6 +8,7 @@ use super::{
     report_shown, serve_captures, sync_client_buffers, to_phys_rect, touch,
 };
 use crate::apps::{browser_command, terminal_command};
+use crate::heads::Heads;
 use crate::options::{Options, resolve_scale_120};
 use crate::scenario::{CAPTURE_SETTLE, Capture, InputScript, Scenario};
 #[cfg(target_os = "linux")]
@@ -52,7 +53,10 @@ pub(super) struct Session<'a, B: Backend> {
     config: crystal_config::ConfigStore,
     config_watcher: crystal_config::ConfigWatcher,
     active_scale_120: u32,
+    /// The primary display's desktop.
     desktop: DesktopState,
+    /// Every other display.
+    heads: Heads,
     /// The provisional wallpaper luma, decoded once per wallpaper value,
     /// not on every config change until the shell's wallpaper is measured.
     provisional: Option<(String, Option<f32>)>,
@@ -366,6 +370,15 @@ impl<'a, B: Backend> Session<'a, B> {
         );
         let power_saver = config.current().quick.power_saver && !options.deterministic;
         desktop.set_power_saver(power_saver);
+        let mut heads = Heads::new();
+        heads.relayout(
+            &mut backend,
+            &inner,
+            options,
+            config.current(),
+            active_scale_120,
+        );
+        heads.set_color_filter(color_filter);
         #[cfg(target_os = "linux")]
         let xwayland = start_xwayland(options, config.current());
         #[cfg(target_os = "linux")]
@@ -440,6 +453,7 @@ impl<'a, B: Backend> Session<'a, B> {
             config_watcher,
             active_scale_120,
             desktop,
+            heads,
             provisional,
             last_idle_inhibited,
             color,
@@ -518,7 +532,7 @@ impl<'a, B: Backend> Session<'a, B> {
             return Ok(Flow::Break(()));
         }
         self.refresh_scene(logical_output_height)?;
-        if !self.backend.frame_pending() {
+        if !self.heads.any_pending(&mut self.backend) {
             // The last presented frame reached the display: client dma-bufs
             // it replaced are no longer being read or scanned out.
             self.inner.release_buffers(self.presented_generation);
@@ -550,11 +564,49 @@ impl<'a, B: Backend> Session<'a, B> {
         // Rebuilt only when something it shows changed, not every wakeup.
         let lock_key = self.lock_screen.view_key();
         if lock_key.is_some() && lock_key != self.last_lock_key {
-            self.desktop.set_lock_screen(self.lock_screen.view());
+            self.set_lock_view();
         }
         self.last_lock_key = lock_key;
         self.wait(&deadlines)?;
         Ok(Flow::Continue(()))
+    }
+
+    /// Shows the lock screen's current view on every head.
+    fn set_lock_view(&mut self) {
+        let view = self.lock_screen.view();
+        for desktop in self.heads.desktops() {
+            desktop.set_lock_screen(view.clone());
+        }
+        self.desktop.set_lock_screen(view);
+    }
+
+    /// The startup and exit fade, on every head.
+    fn set_veil(&mut self, alpha: u8) {
+        self.desktop.set_transition_veil(alpha);
+        for desktop in self.heads.desktops() {
+            desktop.set_transition_veil(alpha);
+        }
+    }
+
+    /// Tells clients each surface's theme, from whichever head shows it.
+    fn publish_surface_themes(&self) {
+        match self.heads.surface_themes(&self.desktop) {
+            Some(themes) => self.inner.set_surface_themes(&themes),
+            None => self
+                .inner
+                .set_surface_themes(self.desktop.surface_theme_wires()),
+        }
+    }
+
+    /// Presentation feedback for the last drawn frame, once its head shows
+    /// it.
+    fn report_shown(&mut self) {
+        if self.heads.is_single() {
+            report_shown(&mut self.backend, &self.inner, &mut self.awaiting_shown);
+        } else {
+            self.heads
+                .report_shown(&mut self.backend, &self.inner, &mut self.awaiting_shown);
+        }
     }
 
     fn animations_enabled(&self) -> bool {
@@ -636,6 +688,10 @@ impl<'a, B: Backend> Session<'a, B> {
                 .set_engine(&self.inner, ime_engine(config, options));
             self.power_saver = config.quick.power_saver && !options.deterministic;
             self.desktop.set_power_saver(self.power_saver);
+            for desktop in self.heads.desktops() {
+                crate::heads::configure_head(desktop, config, options);
+            }
+            self.heads.dirty = true;
         }
         // Night Light's schedule: before rendering, so an HDR re-encode it
         // asks for is drawn in this iteration.
@@ -715,13 +771,13 @@ impl<'a, B: Backend> Session<'a, B> {
             self.inner.set_a11y_gate(true, self.backend.output_active());
             self.inner
                 .set_a11y_lock_screen(self.lock_screen.a11y_tree());
-            self.desktop.set_lock_screen(self.lock_screen.view());
+            self.set_lock_view();
             self.surfaces_changed = true;
         }
         if let Some((media, lines)) = self.inner.take_lock_info() {
             self.lock_screen.set_info(&media, &lines);
             if self.lock_screen.is_active() {
-                self.desktop.set_lock_screen(self.lock_screen.view());
+                self.set_lock_view();
                 self.surfaces_changed = true;
             }
         }
@@ -729,7 +785,7 @@ impl<'a, B: Backend> Session<'a, B> {
             if !self.lock_screen.is_active() {
                 self.inner.set_session_locked(false);
             }
-            self.desktop.set_lock_screen(self.lock_screen.view());
+            self.set_lock_view();
             self.surfaces_changed = true;
         }
     }
@@ -862,6 +918,10 @@ impl<'a, B: Backend> Session<'a, B> {
             }
             running &= self.route_unlocked_input(event)?;
         }
+        if !self.heads.is_single() {
+            self.heads
+                .move_pointer(self.desktop.pointer_position(), self.active_scale_120);
+        }
         Ok(running)
     }
 
@@ -897,7 +957,7 @@ impl<'a, B: Backend> Session<'a, B> {
                     &self.config.current().shortcuts,
                 ) => {}
             InputEvent::Key { key, pressed } if self.lock_screen.handle_key(key, pressed) => {
-                self.desktop.set_lock_screen(self.lock_screen.view());
+                self.set_lock_view();
             }
             InputEvent::PointerMotion { x, y } => {
                 self.lock_pointer = (x, y);
@@ -1018,11 +1078,17 @@ impl<'a, B: Backend> Session<'a, B> {
                 .is_none_or(|at| now - at >= BELL_FLASH_INTERVAL)
         {
             self.desktop.set_bell_flash(true);
+            for desktop in self.heads.desktops() {
+                desktop.set_bell_flash(true);
+            }
             self.bell_flash_started = Some(now);
             self.bell_flash_until = Some(now + BELL_FLASH_TIME);
         }
         if self.bell_flash_until.is_some_and(|until| now >= until) {
             self.desktop.set_bell_flash(false);
+            for desktop in self.heads.desktops() {
+                desktop.set_bell_flash(false);
+            }
             self.bell_flash_until = None;
         }
         let zoom_steps = self.inner.take_zoom_steps();
@@ -1032,12 +1098,13 @@ impl<'a, B: Backend> Session<'a, B> {
         }
         // A display that filters by itself leaves the frames alone; HDR
         // and driver errors change which it is.
-        self.desktop
-            .set_color_filter(if self.backend.filters_color() {
-                ColorFilter::Off
-            } else {
-                self.color_filter
-            });
+        let filter = if self.backend.filters_color() {
+            ColorFilter::Off
+        } else {
+            self.color_filter
+        };
+        self.desktop.set_color_filter(filter);
+        self.heads.set_color_filter(filter);
         let idle_inhibited = self.inner.idle_inhibited();
         if idle_inhibited != self.last_idle_inhibited {
             self.last_idle_inhibited = idle_inhibited;
@@ -1063,11 +1130,21 @@ impl<'a, B: Backend> Session<'a, B> {
         if next_scale_120 != self.active_scale_120 {
             self.active_scale_120 = next_scale_120;
             self.surfaces_changed = true;
+            self.heads.dirty = true;
         }
         self.inner
             .set_output_geometry(output_width, output_height, self.active_scale_120);
         self.desktop
             .set_output_geometry_120(output_width, output_height, self.active_scale_120);
+        if self.heads.relayout(
+            &mut self.backend,
+            &self.inner,
+            self.options,
+            self.config.current(),
+            self.active_scale_120,
+        ) {
+            self.surfaces_changed = true;
+        }
         let (_, logical_output_height) =
             InnerServer::logical_output_size(output_width, output_height, self.active_scale_120);
         logical_output_height
@@ -1137,8 +1214,7 @@ impl<'a, B: Backend> Session<'a, B> {
             options.capture.is_some() && self.scenario.capture == Capture::Waiting;
         if !(self.inner.take_wakeup() || self.surfaces_changed || capture_waiting) {
             self.inner.set_theme(self.desktop.theme_wire());
-            self.inner
-                .set_surface_themes(self.desktop.surface_theme_wires());
+            self.publish_surface_themes();
             return Ok(());
         }
         let inner = &self.inner;
@@ -1208,17 +1284,34 @@ impl<'a, B: Backend> Session<'a, B> {
             self.scenario.capture = Capture::Ready;
         }
         let debug = inner.debug_state();
+        self.heads.set_layers(&mut self.backend, &surfaces);
+        self.heads.set_snap_preview(inner.snap_preview());
+        let primary = (!self.heads.is_single())
+            .then(|| self.heads.layout.primary().cloned())
+            .flatten();
         let desktop = &mut self.desktop;
         desktop.set_layers(
             surfaces
                 .into_iter()
+                .filter(|surface| {
+                    primary
+                        .as_ref()
+                        .is_none_or(|primary| crate::heads::primary_shows(surface, primary))
+                })
                 .map(|surface| layer(surface, active_scale_120))
                 .collect(),
         );
         desktop.set_snap_preview(
-            inner.snap_preview().map(|rect| {
-                to_phys_rect(rect.x, rect.y, rect.width, rect.height, active_scale_120)
-            }),
+            inner
+                .snap_preview()
+                .filter(|rect| {
+                    primary.as_ref().is_none_or(|primary| {
+                        rect.x < primary.logical.x + primary.logical.width as i32
+                    })
+                })
+                .map(|rect| {
+                    to_phys_rect(rect.x, rect.y, rect.width, rect.height, active_scale_120)
+                }),
         );
         desktop.set_snap_popup(inner.snap_popup().map(|mut popup| {
             popup.rect = to_phys_rect(
@@ -1242,7 +1335,6 @@ impl<'a, B: Backend> Session<'a, B> {
         desktop.set_home_bar(inner.home_bar_visible());
         desktop.set_switcher(inner.switcher_scene());
         inner.set_theme(desktop.theme_wire());
-        inner.set_surface_themes(desktop.surface_theme_wires());
         inner.set_wallpaper_luma(desktop.wallpaper_luma());
         if launch_debug_apps {
             self.debug_children = spawn_debug_apps(inner, options)?;
@@ -1254,6 +1346,7 @@ impl<'a, B: Backend> Session<'a, B> {
             workspace: debug.workspace,
             protocol_errors: debug.protocol_errors,
         });
+        self.publish_surface_themes();
         Ok(())
     }
 
@@ -1266,22 +1359,21 @@ impl<'a, B: Backend> Session<'a, B> {
                 if self.startup_surfaces_ready || now >= deadline {
                     if animations_enabled {
                         self.transition = ScreenTransition::FadeIn { started: now };
-                        self.desktop
-                            .set_transition_veil(ScreenTransition::fade_in_alpha(Duration::ZERO));
+                        self.set_veil(ScreenTransition::fade_in_alpha(Duration::ZERO));
                     } else {
                         self.transition = ScreenTransition::Idle;
-                        self.desktop.set_transition_veil(0);
+                        self.set_veil(0);
                     }
                 }
             }
             ScreenTransition::FadeIn { started } => {
                 if !animations_enabled {
-                    self.desktop.set_transition_veil(0);
+                    self.set_veil(0);
                     self.transition = ScreenTransition::Idle;
                 } else {
                     let elapsed = now.saturating_duration_since(started);
                     let alpha = ScreenTransition::fade_in_alpha(elapsed);
-                    self.desktop.set_transition_veil(alpha);
+                    self.set_veil(alpha);
                     if elapsed >= FADE_IN_DURATION {
                         self.transition = ScreenTransition::Idle;
                     }
@@ -1301,7 +1393,7 @@ impl<'a, B: Backend> Session<'a, B> {
                 }
                 let alpha =
                     ScreenTransition::fade_out_alpha(elapsed).max(self.desktop.transition_veil());
-                self.desktop.set_transition_veil(alpha);
+                self.set_veil(alpha);
             }
         }
         Flow::Continue(())
@@ -1319,6 +1411,7 @@ impl<'a, B: Backend> Session<'a, B> {
         // Keep the hardware cursor instantaneous even when Power saver caps
         // full frame composition to 30 Hz.
         self.desktop.sync_cursor_plane(&mut self.backend);
+        self.heads.sync_cursor_planes(&mut self.backend);
         let render_paced = if self.power_saver
             && !self.transition.is_fading()
             && !self.backend.frame_pending()
@@ -1335,13 +1428,22 @@ impl<'a, B: Backend> Session<'a, B> {
         } else {
             false
         };
-        report_shown(&mut self.backend, &self.inner, &mut self.awaiting_shown);
-        if !render_paced && self.desktop.render(&mut self.backend)? {
+        self.report_shown();
+        let drew = if render_paced {
+            None
+        } else if self.desktop.render(&mut self.backend)? {
+            self.heads.render(&mut self.backend)?;
+            Some(0)
+        } else {
+            self.heads.render(&mut self.backend)?
+        };
+        if let Some(head) = drew {
+            self.heads.shown_head = head;
             if self.frame_presented().is_break() {
                 return Ok(Flow::Break(()));
             }
         } else if !render_paced
-            && !self.backend.frame_pending()
+            && !self.heads.any_pending(&mut self.backend)
             && !self.desktop.has_pending_damage()
         {
             // A hidden or unchanged surface replaced its buffer without
@@ -1376,18 +1478,20 @@ impl<'a, B: Backend> Session<'a, B> {
     /// Bookkeeping after a frame was drawn: buffers it replaced, its
     /// presentation feedback, the lock and fade it shows.
     fn frame_presented(&mut self) -> Flow {
-        if let Some((client, surface, commit)) =
-            self.desktop.release_uploaded_wallpaper(&self.backend)
+        // Other heads draw the wallpaper from the CPU copy too.
+        if self.heads.is_single()
+            && let Some((client, surface, commit)) =
+                self.desktop.release_uploaded_wallpaper(&self.backend)
         {
             self.inner.release_uploaded_pixels(client, surface, commit);
             crystal_sys::process::trim_heap();
         }
         self.presented_generation = self.layers_generation;
-        if !self.backend.frame_pending() {
+        if !self.heads.any_pending(&mut self.backend) {
             self.inner.release_buffers(self.presented_generation);
         }
         self.awaiting_shown = Some(self.inner.presented());
-        report_shown(&mut self.backend, &self.inner, &mut self.awaiting_shown);
+        self.report_shown();
         self.lock_shown.presented(self.lock_screen.is_active());
         self.last_presented = Instant::now();
         self.frame_tick_wanted = false;
@@ -1477,6 +1581,24 @@ impl<'a, B: Backend> Session<'a, B> {
         {
             let (width, height) = self.backend.size();
             crystal_comp::desktop::write_ppm(path, self.backend.framebuffer(), width, height)?;
+            // Other heads next to it: `shot.ppm` → `shot-1.ppm`.
+            for head in 1..=self.heads.extra.len() {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                let extension = path.extension().map_or(String::new(), |extension| {
+                    format!(".{}", extension.to_string_lossy())
+                });
+                let head_path = path.with_file_name(format!("{stem}-{head}{extension}"));
+                self.backend.select_head(head);
+                let (width, height) = self.backend.size();
+                let result = crystal_comp::desktop::write_ppm(
+                    &head_path,
+                    self.backend.framebuffer(),
+                    width,
+                    height,
+                );
+                self.backend.select_head(0);
+                result?;
+            }
             self.scenario.capture = Capture::Done;
             if self.options.exit_after_capture {
                 return Ok(Flow::Break(()));

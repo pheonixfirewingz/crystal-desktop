@@ -1667,7 +1667,7 @@ impl Backend for DrmBackend {
     fn poll_event(&mut self) -> io::Result<Option<InputEvent>> {
         if self.events.is_empty() {
             self.handle_signals()?;
-            if let Some(flip) = self.card.read_flip_events()? {
+            if let Some(flip) = self.card.read_flip_events()?.pop() {
                 self.shown = Some(crate::desktop::PresentedFrame {
                     time: flip.time,
                     sequence: u64::from(flip.sequence),

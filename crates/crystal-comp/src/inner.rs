@@ -176,6 +176,9 @@ const GLOBAL_COLOR_REPRESENTATION: u32 = 54;
 const GLOBAL_POINTER_GESTURES: u32 = 55;
 const GLOBAL_TABLET_MANAGER: u32 = 56;
 const GLOBAL_CAPTURE_LAUNCHER: u32 = 57;
+/// `wl_output` globals of displays beyond the primary are named this plus
+/// their [`HeadState::id`].
+const GLOBAL_EXTRA_OUTPUT: u32 = 1000;
 
 /// `crystal_capture_v1`: the only way pixels leave the compositor, offered
 /// only on connections the compositor made for the `crystal-capture` it
@@ -753,6 +756,9 @@ struct InputHub {
     suspended: HashSet<(u64, u32)>,
     reserved_bottom: u32,
     reserved_top: u32,
+    /// Where every display shows the desktop (logical), the primary first;
+    /// empty until the compositor lays them out.
+    head_areas: Vec<Rect>,
     shell_ready: bool,
     /// Super is down and nothing else was pressed since: releasing it
     /// toggles the start menu.
@@ -2288,6 +2294,52 @@ impl InnerServer {
         if self.gpu.refresh.swap(refresh_mhz, Ordering::AcqRel) != refresh_mhz {
             self.bell.ring_clients();
         }
+    }
+
+    /// Publishes where every display shows the desktop. The primary's size
+    /// and scale also come through [`Self::set_output_geometry`].
+    pub fn set_heads(&self, layout: &crate::outputs::Layout) {
+        let mut shared = self.gpu.heads.locked();
+        let mut heads = Vec::with_capacity(layout.heads.len());
+        for (index, head) in layout.heads.iter().enumerate() {
+            let id = if index == 0 {
+                0
+            } else if let Some(&id) = shared.ids.get(&head.info.name) {
+                id
+            } else {
+                shared.next_id += 1;
+                let id = shared.next_id;
+                shared.ids.insert(head.info.name.clone(), id);
+                id
+            };
+            heads.push(HeadState {
+                id,
+                name: head.info.name.clone(),
+                description: head.info.description.clone(),
+                logical: head.logical,
+                physical: head.info.size,
+                mm: head.info.mm,
+                scale_120: head.scale_120,
+                refresh_mhz: head.info.refresh_mhz,
+            });
+        }
+        // A primary that was an extra head before keeps no stale id.
+        if let Some(primary) = layout.heads.first() {
+            shared.ids.remove(&primary.info.name);
+        }
+        if shared.heads != heads {
+            shared.heads = heads;
+            shared.generation += 1;
+            let areas: Vec<Rect> = shared.heads.iter().map(|head| head.logical).collect();
+            drop(shared);
+            self.input.locked().head_areas = areas;
+            self.bell.ring_clients();
+        }
+    }
+
+    /// Where every display shows the desktop (logical), the primary first.
+    pub fn head_areas(&self) -> Vec<Rect> {
+        self.input.locked().head_areas.clone()
     }
 
     pub fn set_output_geometry(&self, phys_w: u32, phys_h: u32, scale_120: u32) {
@@ -4334,6 +4386,8 @@ enum Object {
     },
     Output {
         version: u32,
+        /// Which display: [`HeadState::id`] (`0`, the primary).
+        head: u32,
     },
     Subcompositor,
     Subsurface {
@@ -4983,6 +5037,43 @@ struct GpuShared {
     color: Arc<Mutex<(u64, OutputDescription)>>,
     /// The output's refresh in mHz; 0 is [`DEFAULT_REFRESH_MHZ`].
     refresh: Arc<AtomicU32>,
+    /// Every display, for `wl_output` and `zxdg_output_v1`.
+    heads: Arc<Mutex<HeadsShared>>,
+}
+
+/// A display as clients see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HeadState {
+    /// `0` for the primary; others keep theirs while connected.
+    pub id: u32,
+    pub name: String,
+    pub description: String,
+    /// Where it shows the desktop, in logical coordinates.
+    pub logical: Rect,
+    /// The mode, in pixels.
+    pub physical: (u32, u32),
+    pub mm: (u32, u32),
+    pub scale_120: u32,
+    pub refresh_mhz: u32,
+}
+
+/// Every display, and a generation bumped when any changes.
+#[derive(Default)]
+pub(super) struct HeadsShared {
+    pub generation: u64,
+    /// The primary first.
+    pub heads: Vec<HeadState>,
+    /// Ids handed out per connector name, so a display keeps its global
+    /// across relayouts.
+    ids: HashMap<String, u32>,
+    next_id: u32,
+}
+
+impl HeadsShared {
+    /// The head with id `id`.
+    pub fn head(&self, id: u32) -> Option<&HeadState> {
+        self.heads.iter().find(|head| head.id == id)
+    }
 }
 
 const DEFAULT_REFRESH_MHZ: u32 = 60_000;
@@ -5062,6 +5153,10 @@ struct ClientContext<'a> {
     last_output_size: u64,
     last_physical_output_size: u64,
     last_output_scale_120: u32,
+    /// The [`HeadsShared::generation`] last sent, and the extra displays'
+    /// ids announced to this client's registries.
+    last_heads_generation: u64,
+    announced_heads: Vec<u32>,
     pending_callbacks: Vec<(u32, u64)>,
     presentation: &'a AtomicU64,
     /// The highest `wp_presentation` version bound: feedback flags it
@@ -5267,6 +5362,8 @@ fn serve_client_with_security(
         last_output_size: output_size.load(Ordering::Acquire),
         last_physical_output_size: physical_output_size.load(Ordering::Acquire),
         last_output_scale_120: output_scale_120.load(Ordering::Acquire),
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,

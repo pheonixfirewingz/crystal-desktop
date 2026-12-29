@@ -16,6 +16,7 @@
 
 use super::ffi::{self, IOC_READ, IOC_WRITE, ioc, ioctl_ptr};
 use crate::shm::Mapping;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -101,6 +102,40 @@ const PLANE_TYPE_PRIMARY: u64 = 1;
 const MAX_FORMATS_BYTES: u32 = 64 << 10;
 const EVENT_FLIP_COMPLETE: u32 = 2;
 const CONNECTOR_LVDS: u32 = 7;
+/// `drm_connector_enum_list`'s names, indexed by `DRM_MODE_CONNECTOR_*`.
+const CONNECTOR_NAMES: [&str; 22] = [
+    "Unknown",
+    "VGA",
+    "DVI-I",
+    "DVI-D",
+    "DVI-A",
+    "Composite",
+    "SVIDEO",
+    "LVDS",
+    "Component",
+    "DIN",
+    "DP",
+    "HDMI-A",
+    "HDMI-B",
+    "TV",
+    "eDP",
+    "Virtual",
+    "DSI",
+    "DPI",
+    "Writeback",
+    "SPI",
+    "USB",
+    "Unknown",
+];
+
+/// The kernel's name for a connector (`HDMI-A-1`).
+fn connector_name(connector_type: u32, type_id: u32) -> String {
+    let kind = CONNECTOR_NAMES
+        .get(connector_type as usize)
+        .copied()
+        .unwrap_or("Unknown");
+    format!("{kind}-{type_id}")
+}
 const CONNECTOR_EDP: u32 = 14;
 const CONNECTOR_DSI: u32 = 16;
 
@@ -410,6 +445,12 @@ pub struct Output {
     pub refresh_hz: u32,
     /// Built-in laptop panel (eDP, LVDS, or DSI).
     pub internal: bool,
+    /// The connector's kernel name, as in `/sys/class/drm` (`eDP-1`,
+    /// `HDMI-A-1`, `DP-2`).
+    pub name: String,
+    /// The picture's physical size in millimetres (0: unknown).
+    pub mm_width: u32,
+    pub mm_height: u32,
     mode: ModeInfo,
     /// Modes of the same size: the preferred one, then every progressive one.
     modes: Vec<ModeInfo>,
@@ -439,6 +480,82 @@ impl Output {
         rates.dedup();
         rates
     }
+}
+
+/// The page flips completed in one read of DRM events.
+fn parse_flip_events(events: &[u8]) -> Vec<crate::drm::Flip> {
+    let mut flips = Vec::new();
+    let mut offset = 0;
+    while let (Some(kind), Some(length)) = (
+        super::bytes::u32_at(events, offset),
+        super::bytes::u32_at(events, offset + 4),
+    ) {
+        let length = length as usize;
+        if length < 8 {
+            break;
+        }
+        if kind == EVENT_FLIP_COMPLETE {
+            // `drm_event_vblank`: user data, then the vblank's `tv_sec`,
+            // `tv_usec` (CLOCK_MONOTONIC), sequence, and CRTC (Linux 4.12+;
+            // 0 before).
+            let field = |at: usize| super::bytes::u32_at(events, offset + at);
+            let crtc = field(28).unwrap_or(0);
+            flips.push(match (field(16), field(20), field(24)) {
+                (Some(seconds), Some(micros), Some(sequence)) => crate::drm::Flip {
+                    time: std::time::Duration::new(u64::from(seconds), micros.min(999_999) * 1000),
+                    sequence,
+                    crtc,
+                },
+                _ => crate::drm::Flip {
+                    time: crate::time::monotonic(),
+                    sequence: 0,
+                    crtc,
+                },
+            });
+        }
+        offset += length;
+    }
+    flips
+}
+
+/// One CRTC for each output, in order, from its candidates (preferred
+/// first), never giving two outputs the same CRTC. An output whose
+/// candidates are all taken gets `None`; earlier outputs win, but an
+/// earlier output gives up its preferred CRTC when another candidate
+/// lets a later one be driven too (augmenting paths, as in bipartite
+/// matching).
+pub(crate) fn assign_crtcs(candidates: &[Vec<u32>]) -> Vec<Option<u32>> {
+    fn place(
+        output: usize,
+        candidates: &[Vec<u32>],
+        owner: &mut HashMap<u32, usize>,
+        seen: &mut Vec<u32>,
+    ) -> bool {
+        for &crtc in &candidates[output] {
+            if seen.contains(&crtc) {
+                continue;
+            }
+            seen.push(crtc);
+            let free = match owner.get(&crtc) {
+                None => true,
+                Some(&other) => place(other, candidates, owner, seen),
+            };
+            if free {
+                owner.insert(crtc, output);
+                return true;
+            }
+        }
+        false
+    }
+    let mut owner: HashMap<u32, usize> = HashMap::new();
+    for output in 0..candidates.len() {
+        place(output, candidates, &mut owner, &mut Vec::new());
+    }
+    let mut assigned = vec![None; candidates.len()];
+    for (crtc, output) in owner {
+        assigned[output] = Some(crtc);
+    }
+    assigned
 }
 
 /// The (fourcc, modifier) pairs of a `struct drm_format_modifier_blob`.
@@ -600,23 +717,41 @@ impl Card {
             connectors.truncate(listed.count_connectors.min(resources.count_connectors) as usize);
             break (crtcs, connectors);
         };
-        let mut outputs = Vec::new();
+        let mut found = Vec::new();
         // An ID the kernel left unfilled (a second hotplug) is skipped; the
         // next hotplug event lists again.
         for connector in connectors.into_iter().filter(|&id| id != 0) {
             match self.connected_output(connector, &crtcs) {
-                Ok(Some(output)) => outputs.push(output),
+                Ok(Some(output)) => found.push(output),
                 Ok(None) => {}
                 // Unplugged since it was listed.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
-        outputs.sort_by_key(|output| !output.internal);
-        Ok(outputs)
+        // Built-in panels first, then by connector: each output gets a
+        // CRTC no earlier one took.
+        found.sort_by_key(|(output, _)| (!output.internal, output.connector));
+        let wanted: Vec<Vec<u32>> = found.iter().map(|(_, crtcs)| crtcs.clone()).collect();
+        let assigned = assign_crtcs(&wanted);
+        Ok(found
+            .into_iter()
+            .zip(assigned)
+            .filter_map(|((mut output, _), crtc)| {
+                output.crtc = crtc?;
+                Some(output)
+            })
+            .collect())
     }
 
-    fn connected_output(&self, connector_id: u32, crtcs: &[u32]) -> io::Result<Option<Output>> {
+    /// A connected connector's output and the CRTCs that can drive it,
+    /// the one driving it now first. `crtc` is left 0 for
+    /// [`assign_crtcs`].
+    fn connected_output(
+        &self,
+        connector_id: u32,
+        crtcs: &[u32],
+    ) -> io::Result<Option<(Output, Vec<u32>)>> {
         let mut probe = GetConnector {
             connector_id,
             ..GetConnector::default()
@@ -653,35 +788,45 @@ impl Card {
         else {
             return Ok(None);
         };
-        let Some(crtc) = self.crtc_for(&connector, &encoders, crtcs)? else {
+        let candidates = self.crtcs_for(&connector, &encoders, crtcs)?;
+        if candidates.is_empty() {
             return Ok(None);
-        };
-        Ok(Some(Output {
-            connector: connector_id,
-            crtc,
-            width: u32::from(mode.hdisplay),
-            height: u32::from(mode.vdisplay),
-            refresh_hz: mode.vrefresh,
-            internal: matches!(
-                connector.connector_type,
-                CONNECTOR_LVDS | CONNECTOR_EDP | CONNECTOR_DSI
-            ),
-            mode,
-            modes: std::iter::once(mode)
-                .chain(modes.into_iter().filter(|other| {
-                    (other.hdisplay, other.vdisplay) == (mode.hdisplay, mode.vdisplay)
-                        && other.flags & (MODE_FLAG_INTERLACE | MODE_FLAG_DOUBLE_SCAN) == 0
-                }))
-                .collect(),
-        }))
+        }
+        Ok(Some((
+            Output {
+                connector: connector_id,
+                crtc: 0,
+                name: connector_name(connector.connector_type, connector.connector_type_id),
+                mm_width: connector.mm_width,
+                mm_height: connector.mm_height,
+                width: u32::from(mode.hdisplay),
+                height: u32::from(mode.vdisplay),
+                refresh_hz: mode.vrefresh,
+                internal: matches!(
+                    connector.connector_type,
+                    CONNECTOR_LVDS | CONNECTOR_EDP | CONNECTOR_DSI
+                ),
+                mode,
+                modes: std::iter::once(mode)
+                    .chain(modes.into_iter().filter(|other| {
+                        (other.hdisplay, other.vdisplay) == (mode.hdisplay, mode.vdisplay)
+                            && other.flags & (MODE_FLAG_INTERLACE | MODE_FLAG_DOUBLE_SCAN) == 0
+                    }))
+                    .collect(),
+            },
+            candidates,
+        )))
     }
 
-    fn crtc_for(
+    /// The CRTCs that can drive `connector`: the one its encoder drives
+    /// now, then every one its encoders can use.
+    fn crtcs_for(
         &self,
         connector: &GetConnector,
         encoders: &[u32],
         crtcs: &[u32],
-    ) -> io::Result<Option<u32>> {
+    ) -> io::Result<Vec<u32>> {
+        let mut candidates = Vec::new();
         if connector.encoder_id != 0 {
             let mut encoder = GetEncoder {
                 encoder_id: connector.encoder_id,
@@ -691,7 +836,7 @@ impl Card {
             // pointer.
             unsafe { ioctl_ptr(self.fd(), GET_ENCODER, &mut encoder) }?;
             if encoder.crtc_id != 0 {
-                return Ok(Some(encoder.crtc_id));
+                candidates.push(encoder.crtc_id);
             }
         }
         for &encoder_id in encoders {
@@ -702,16 +847,17 @@ impl Card {
             // SAFETY: `GET_ENCODER` reads and writes one `drm_mode_get_encoder`, which holds no
             // pointer.
             unsafe { ioctl_ptr(self.fd(), GET_ENCODER, &mut encoder) }?;
-            if let Some(&crtc) = crtcs
+            for (_, &crtc) in crtcs
                 .iter()
                 .enumerate()
-                .find(|(index, _)| *index < 32 && encoder.possible_crtcs & (1 << index) != 0)
-                .map(|(_, crtc)| crtc)
+                .filter(|(index, _)| *index < 32 && encoder.possible_crtcs & (1 << index) != 0)
             {
-                return Ok(Some(crtc));
+                if !candidates.contains(&crtc) {
+                    candidates.push(crtc);
+                }
             }
         }
-        Ok(None)
+        Ok(candidates)
     }
 
     pub fn create_framebuffer(&self, width: u32, height: u32) -> io::Result<Framebuffer> {
@@ -1537,9 +1683,9 @@ impl Card {
 
     /// Drains pending DRM events and returns the last flip that completed,
     /// if any did.
-    pub fn read_flip_events(&self) -> io::Result<Option<crate::drm::Flip>> {
+    pub fn read_flip_events(&self) -> io::Result<Vec<crate::drm::Flip>> {
         let mut buffer = [0u8; 1024];
-        let mut completed = None;
+        let mut completed: Vec<crate::drm::Flip> = Vec::new();
         loop {
             let count = match (&*self.file).read(&mut buffer) {
                 Ok(count) => count,
@@ -1550,35 +1696,10 @@ impl Card {
             if count == 0 {
                 return Ok(completed);
             }
-            let events = &buffer[..count];
-            let mut offset = 0;
-            while let (Some(kind), Some(length)) = (
-                super::bytes::u32_at(events, offset),
-                super::bytes::u32_at(events, offset + 4),
-            ) {
-                let length = length as usize;
-                if length < 8 {
-                    break;
-                }
-                if kind == EVENT_FLIP_COMPLETE {
-                    // `drm_event_vblank`: user data, then the vblank's
-                    // `tv_sec`, `tv_usec` (CLOCK_MONOTONIC), and sequence.
-                    let field = |at: usize| super::bytes::u32_at(events, offset + at);
-                    completed = Some(match (field(16), field(20), field(24)) {
-                        (Some(seconds), Some(micros), Some(sequence)) => crate::drm::Flip {
-                            time: std::time::Duration::new(
-                                u64::from(seconds),
-                                micros.min(999_999) * 1000,
-                            ),
-                            sequence,
-                        },
-                        _ => crate::drm::Flip {
-                            time: crate::time::monotonic(),
-                            sequence: 0,
-                        },
-                    });
-                }
-                offset += length;
+            for flip in parse_flip_events(&buffer[..count]) {
+                // Only the newest flip of each CRTC matters.
+                completed.retain(|other| other.crtc != flip.crtc);
+                completed.push(flip);
             }
         }
     }
@@ -1921,6 +2042,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crtcs_go_to_every_output_they_can() {
+        // Two outputs that both prefer CRTC 1; the second can only use 1,
+        // so the first moves to 2.
+        assert_eq!(assign_crtcs(&[vec![1, 2], vec![1]]), [Some(2), Some(1)]);
+        // Each keeps its preferred CRTC when nothing conflicts.
+        assert_eq!(
+            assign_crtcs(&[vec![1, 2, 3], vec![2, 1, 3], vec![3, 1, 2]]),
+            [Some(1), Some(2), Some(3)]
+        );
+        // More outputs than CRTCs: the later ones go dark.
+        assert_eq!(assign_crtcs(&[vec![1], vec![1]]), [Some(1), None]);
+        assert_eq!(assign_crtcs(&[]), Vec::<Option<u32>>::new());
+    }
+
+    #[test]
+    fn connectors_are_named_like_the_kernel() {
+        assert_eq!(connector_name(CONNECTOR_EDP, 1), "eDP-1");
+        assert_eq!(connector_name(11, 1), "HDMI-A-1");
+        assert_eq!(connector_name(10, 2), "DP-2");
+        assert_eq!(connector_name(99, 3), "Unknown-3");
+    }
+
+    #[test]
+    fn flip_events_name_their_crtc() {
+        let mut events = Vec::new();
+        for (crtc, seconds) in [(51u32, 7u32), (80, 8)] {
+            // type, length, user data, tv_sec, tv_usec, sequence, crtc_id.
+            for value in [EVENT_FLIP_COMPLETE, 32, 0, 0, seconds, 5, 42, crtc] {
+                events.extend(value.to_ne_bytes());
+            }
+        }
+        let flips = parse_flip_events(&events);
+        assert_eq!(flips.len(), 2);
+        assert_eq!((flips[0].crtc, flips[0].time.as_secs()), (51, 7));
+        assert_eq!((flips[1].crtc, flips[1].sequence), (80, 42));
+        assert!(parse_flip_events(&events[..4]).is_empty());
+    }
+
+    #[test]
     fn in_formats_blob_lists_every_pair_and_survives_truncation() {
         let mut blob = Vec::new();
         // version, flags, formats, their offset, modifiers, their offset.
@@ -1957,6 +2117,9 @@ mod tests {
             height: 1080,
             refresh_hz: 60,
             internal: true,
+            name: "eDP-1".into(),
+            mm_width: 344,
+            mm_height: 194,
             mode: mode(148_500),
             modes: [148_500, 148_500, 148_352, 118_800].map(mode).to_vec(),
         };

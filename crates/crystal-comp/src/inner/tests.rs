@@ -1730,7 +1730,13 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
     let mut server_connection = Connection::from_stream(server_stream).unwrap();
     let mut client_connection = Connection::from_stream(client_stream).unwrap();
     let mut objects = HashMap::from([
-        (3, Object::Output { version: 4 }),
+        (
+            3,
+            Object::Output {
+                version: 4,
+                head: 0,
+            },
+        ),
         (
             6,
             Object::Surface {
@@ -1803,6 +1809,8 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         last_output_size: (640u64 << 32) | 480,
         last_physical_output_size: (640u64 << 32) | 480,
         last_output_scale_120: 120,
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,
@@ -5760,6 +5768,8 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,
@@ -5878,6 +5888,8 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,
@@ -6904,6 +6916,8 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,
@@ -7154,6 +7168,8 @@ fn selections_accept_reasserting_same_source_with_added_targets() {
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,
@@ -7379,6 +7395,8 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,
@@ -7622,6 +7640,8 @@ fn destroying_a_surface_forgets_its_offset_and_shell_position() {
         last_output_size: (800u64 << 32) | 600,
         last_physical_output_size: (800u64 << 32) | 600,
         last_output_scale_120: 120,
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,

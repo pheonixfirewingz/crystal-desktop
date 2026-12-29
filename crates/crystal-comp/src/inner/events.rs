@@ -462,7 +462,7 @@ pub(super) fn integer_output_scale(scale_120: u32) -> i32 {
 }
 
 /// What a `wl_output` and its `zxdg_output_v1` objects describe.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct OutputState {
     /// Logical size, packed as `width << 32 | height`.
     pub logical_size: u64,
@@ -470,6 +470,59 @@ pub(super) struct OutputState {
     pub physical_size: u64,
     pub scale_120: u32,
     pub refresh_mhz: u32,
+    /// Logical top-left corner on the desktop.
+    pub position: (i32, i32),
+    /// `wl_output.name` (the connector) and `description`.
+    pub name: String,
+    pub description: String,
+    /// Physical size in millimetres.
+    pub mm: (u32, u32),
+}
+
+impl OutputState {
+    /// The primary display's state: its size and scale from the session's
+    /// atomics, the rest from `heads`.
+    pub fn primary(context: &ClientContext<'_>) -> Self {
+        let heads = context.gpu.heads.locked();
+        let primary = heads.head(0);
+        Self {
+            logical_size: context.output_size.load(Ordering::Acquire),
+            physical_size: context.physical_output_size.load(Ordering::Acquire),
+            scale_120: context.output_scale_120.load(Ordering::Acquire),
+            refresh_mhz: context.gpu.refresh.load(Ordering::Acquire),
+            position: (0, 0),
+            name: primary.map_or_else(|| "Crystal-0".to_owned(), |head| head.name.clone()),
+            description: primary
+                .map(|head| head.description.clone())
+                .filter(|description| !description.is_empty())
+                .unwrap_or_else(|| "Crystal Virtual Output".to_owned()),
+            mm: primary.map_or((300, 170), |head| head.mm),
+        }
+    }
+
+    /// Head `id`'s state; the primary's for `0`, `None` once it is gone.
+    pub fn of_head(context: &ClientContext<'_>, id: u32) -> Option<Self> {
+        if id == 0 {
+            return Some(Self::primary(context));
+        }
+        let heads = context.gpu.heads.locked();
+        let head = heads.head(id)?;
+        let pack = |(width, height): (u32, u32)| (u64::from(width) << 32) | u64::from(height);
+        Some(Self {
+            logical_size: pack((head.logical.width, head.logical.height)),
+            physical_size: pack(head.physical),
+            scale_120: head.scale_120,
+            refresh_mhz: head.refresh_mhz,
+            position: (head.logical.x, head.logical.y),
+            name: head.name.clone(),
+            description: if head.description.is_empty() {
+                head.name.clone()
+            } else {
+                head.description.clone()
+            },
+            mm: head.mm,
+        })
+    }
 }
 
 /// Sends `zxdg_output_v1`'s geometry; `first` adds the name and
@@ -478,15 +531,19 @@ pub(super) fn send_xdg_output(
     connection: &mut Connection,
     id: u32,
     version: u32,
-    logical_size: u64,
+    state: &OutputState,
     first: bool,
 ) -> io::Result<()> {
-    let (width, height) = unpack_size(logical_size);
-    connection.send(id, 0, Arguments::new().int(0).int(0))?;
+    let (width, height) = unpack_size(state.logical_size);
+    connection.send(
+        id,
+        0,
+        Arguments::new().int(state.position.0).int(state.position.1),
+    )?;
     connection.send(id, 1, Arguments::new().int(width as i32).int(height as i32))?;
     if first && version >= 2 {
-        connection.send(id, 3, Arguments::new().string("Crystal-0"))?;
-        connection.send(id, 4, Arguments::new().string("Crystal Virtual Output"))?;
+        connection.send(id, 3, Arguments::new().string(&state.name))?;
+        connection.send(id, 4, Arguments::new().string(&state.description))?;
     }
     if version < 3 {
         connection.send(id, 2, Arguments::new())?;
@@ -498,33 +555,27 @@ pub(super) fn send_output(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
     id: u32,
-    state: OutputState,
+    state: &OutputState,
     version: u32,
 ) -> io::Result<()> {
-    let OutputState {
-        logical_size,
-        physical_size,
-        scale_120,
-        refresh_mhz,
-    } = state;
-    let refresh_mhz = match refresh_mhz {
+    let refresh_mhz = match state.refresh_mhz {
         0 => DEFAULT_REFRESH_MHZ,
         refresh => refresh,
     };
-    let width = (physical_size >> 32) as i32;
-    let height = physical_size as u32 as i32;
-    let int_scale = integer_output_scale(scale_120);
+    let width = (state.physical_size >> 32) as i32;
+    let height = state.physical_size as u32 as i32;
+    let int_scale = integer_output_scale(state.scale_120);
     connection.send(
         id,
         0,
         Arguments::new()
-            .int(0)
-            .int(0)
-            .int(300)
-            .int(170)
+            .int(state.position.0)
+            .int(state.position.1)
+            .int(state.mm.0 as i32)
+            .int(state.mm.1 as i32)
             .int(0)
             .string("Crystal")
-            .string("Virtual Output")
+            .string(&state.description)
             .int(0),
     )?;
     connection.send(
@@ -540,8 +591,8 @@ pub(super) fn send_output(
         connection.send(id, 3, Arguments::new().int(int_scale))?;
     }
     if version >= 4 {
-        connection.send(id, 4, Arguments::new().string("Crystal-0"))?;
-        connection.send(id, 5, Arguments::new().string("Crystal Virtual Output"))?;
+        connection.send(id, 4, Arguments::new().string(&state.name))?;
+        connection.send(id, 5, Arguments::new().string(&state.description))?;
     }
     let mut xdg_outputs: Vec<(u32, u32)> = objects
         .iter()
@@ -552,12 +603,109 @@ pub(super) fn send_output(
         .collect();
     xdg_outputs.sort_unstable();
     for (xdg, xdg_version) in xdg_outputs {
-        send_xdg_output(connection, xdg, xdg_version, logical_size, false)?;
+        send_xdg_output(connection, xdg, xdg_version, state, false)?;
     }
     if version >= 2 {
         connection.send(id, 2, Arguments::new())?;
     }
     Ok(())
+}
+
+/// Announces displays that appeared to every registry of the client and
+/// withdraws those that went, then describes changed ones again.
+pub(super) fn send_pending_heads(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let (generation, extra) = {
+        let heads = context.gpu.heads.locked();
+        (
+            heads.generation,
+            heads
+                .heads
+                .iter()
+                .skip(1)
+                .map(|head| head.id)
+                .collect::<Vec<_>>(),
+        )
+    };
+    if generation == context.last_heads_generation {
+        return Ok(());
+    }
+    context.last_heads_generation = generation;
+    let mut registries: Vec<u32> = objects
+        .iter()
+        .filter_map(|(&id, object)| matches!(object, Object::Registry).then_some(id))
+        .collect();
+    registries.sort_unstable();
+    let gone: Vec<u32> = context
+        .announced_heads
+        .iter()
+        .copied()
+        .filter(|id| !extra.contains(id))
+        .collect();
+    let new: Vec<u32> = extra
+        .iter()
+        .copied()
+        .filter(|id| !context.announced_heads.contains(id))
+        .collect();
+    for &registry in &registries {
+        for &head in &gone {
+            connection.send(
+                registry,
+                1,
+                Arguments::new().uint(super::GLOBAL_EXTRA_OUTPUT + head),
+            )?;
+        }
+        for &head in &new {
+            announce_head(connection, registry, head)?;
+        }
+    }
+    context.announced_heads = extra;
+    let mut outputs: Vec<(u32, u32, u32)> = objects
+        .iter()
+        .filter_map(|(&id, object)| match *object {
+            Object::Output { version, head } if head != 0 => Some((id, version, head)),
+            _ => None,
+        })
+        .collect();
+    outputs.sort_unstable();
+    for (id, version, head) in outputs {
+        if let Some(state) = OutputState::of_head(context, head) {
+            send_output(connection, objects, id, &state, version)?;
+        }
+    }
+    // The primary's name and description may have changed with it.
+    let primary = OutputState::primary(context);
+    let mut primaries: Vec<(u32, u32)> = objects
+        .iter()
+        .filter_map(|(&id, object)| match *object {
+            Object::Output { version, head: 0 } => Some((id, version)),
+            _ => None,
+        })
+        .collect();
+    primaries.sort_unstable();
+    for (id, version) in primaries {
+        send_output(connection, objects, id, &primary, version)?;
+    }
+    Ok(())
+}
+
+/// `wl_registry.global` for extra display `head`.
+pub(super) fn announce_head(
+    connection: &mut Connection,
+    registry: u32,
+    head: u32,
+) -> io::Result<()> {
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(super::GLOBAL_EXTRA_OUTPUT + head)
+            .string("wl_output")
+            .uint(4),
+    )
 }
 
 /// Sends `wl_surface.enter` for surfaces that got content and `leave` for
@@ -596,6 +744,7 @@ pub(super) fn send_pending_output(
     objects: &mut HashMap<u32, Object>,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
+    send_pending_heads(connection, objects, context)?;
     let (color_generation, color) = *context.gpu.color.locked();
     if color_generation != context.last_color_generation {
         context.last_color_generation = color_generation;
@@ -615,18 +764,13 @@ pub(super) fn send_pending_output(
     let outputs = objects
         .iter()
         .filter_map(|(id, object)| match object {
-            Object::Output { version } => Some((*id, *version)),
+            Object::Output { version, head: 0 } => Some((*id, *version)),
             _ => None,
         })
         .collect::<Vec<_>>();
+    let state = OutputState::primary(context);
     for (id, version) in outputs {
-        let state = OutputState {
-            logical_size: size,
-            physical_size: phys_size,
-            scale_120,
-            refresh_mhz: refresh,
-        };
-        send_output(connection, objects, id, state, version)?;
+        send_output(connection, objects, id, &state, version)?;
     }
     if scale_changed {
         let fractional_ids: Vec<u32> = objects

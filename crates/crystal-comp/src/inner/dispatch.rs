@@ -421,14 +421,16 @@ pub(super) fn dispatch(
                 ensure_new_id(objects, id)?;
                 let Some(&Object::Output {
                     version: output_version,
+                    head,
                 }) = objects.get(&output)
                 else {
                     return Err(protocol_error("get_xdg_output of a non-output"));
                 };
                 objects.insert(id, Object::XdgOutput { output, version });
                 connection.register_interface(id, "zxdg_output_v1");
-                let logical_size = context.output_size.load(Ordering::Acquire);
-                send_xdg_output(connection, id, version, logical_size, true)?;
+                if let Some(state) = super::events::OutputState::of_head(context, head) {
+                    send_xdg_output(connection, id, version, &state, true)?;
+                }
                 // Version 3 ends the set with the output's own done.
                 if version >= 3 && output_version >= 2 {
                     connection.send(output, 2, Arguments::new())?;

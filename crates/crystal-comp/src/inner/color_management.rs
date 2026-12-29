@@ -678,7 +678,7 @@ pub(super) fn send_output_changed(
     // image_description_changed is followed by wl_output.done.
     if outputs {
         for (&id, object) in objects {
-            if let Object::Output { version } = object
+            if let Object::Output { version, .. } = object
                 && *version >= 2
             {
                 connection.send(id, 2, Arguments::new())?;

@@ -697,6 +697,9 @@ pub mod drm {
         pub height: u32,
         pub refresh_hz: u32,
         pub internal: bool,
+        pub name: String,
+        pub mm_width: u32,
+        pub mm_height: u32,
     }
 
     impl Output {
@@ -914,7 +917,7 @@ pub mod drm {
             luna_gap!("a seamless refresh-rate change")
         }
 
-        pub fn read_flip_events(&self) -> io::Result<Option<crate::drm::Flip>> {
+        pub fn read_flip_events(&self) -> io::Result<Vec<crate::drm::Flip>> {
             luna_gap!("page-flip completion as wait_events::READABLE")
         }
 
