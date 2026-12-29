@@ -3118,6 +3118,13 @@ mod shader_tests {
     #[test]
     fn committed_spirv_matches_the_glsl() {
         let directory = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders"));
+        let local_glslc =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tools/bin/glslc");
+        let glslc = if local_glslc.is_file() {
+            local_glslc
+        } else {
+            std::path::PathBuf::from("glslc")
+        };
         let output =
             std::env::temp_dir().join(format!("crystal-shader-check-{}", std::process::id()));
         for shader in [
@@ -3129,7 +3136,7 @@ mod shader_tests {
             "blur.frag",
             "encode.frag",
         ] {
-            let status = std::process::Command::new("glslc")
+            let status = std::process::Command::new(&glslc)
                 .args(["--target-env=vulkan1.3", "-O", "-o"])
                 .arg(&output)
                 .arg(directory.join(shader))

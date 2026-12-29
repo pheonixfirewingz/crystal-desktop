@@ -38,7 +38,13 @@ case "$level" in ""|baseline) level="" ;; x86-64-v3) ;; *) echo "build.sh: --cpu
     echo "build.sh: no image key; run: mkosi -C distro genkey" >&2
     exit 1
 }
-mkosi="${MKOSI:-mkosi}"
+if [ -n "${MKOSI:-}" ]; then
+    mkosi="$MKOSI"
+elif [ -x "$here/../.tools/bin/mkosi" ]; then
+    mkosi="$here/../.tools/bin/mkosi"
+else
+    mkosi="mkosi"
+fi
 
 # 1. Crystal, release build.
 root="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
