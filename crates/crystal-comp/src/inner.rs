@@ -1016,6 +1016,8 @@ pub struct SurfaceSnapshot {
     pub alpha_multiplier: u32,
     /// Committed `wp_content_type_v1` and `wp_tearing_control_v1` state.
     pub hints: crate::desktop::PresentationHints,
+    /// Instantaneous elastic deformation when desktop jelly windows are enabled.
+    pub jelly: crate::jelly::JellyWarp,
     /// For a subsurface: the window it belongs to. It moves, stacks, and
     /// hides with that window.
     pub anchor: Option<SubsurfaceAnchor>,
@@ -1529,6 +1531,15 @@ impl InnerServer {
                     snapshot.width = rect.width;
                     snapshot.height = rect.height;
                 }
+                snapshot.jelly = if snapshot.maximized
+                    || snapshot.fullscreen
+                    || snapshot.flat
+                    || snapshot.scaled
+                {
+                    crate::jelly::JellyWarp::NONE
+                } else {
+                    input.wm.jelly_warp(id)
+                };
             }
             snapshot.focused = focus == Some((snapshot.client_id, snapshot.surface_id));
             snapshot.decoration_hover = (snapshot.kind == SurfaceKind::Application
@@ -1654,6 +1665,9 @@ impl InnerServer {
     }
     pub fn set_animations_enabled(&self, enabled: bool) {
         self.input.locked().wm.set_animations_enabled(enabled);
+    }
+    pub fn set_jelly_windows(&self, enabled: bool) {
+        self.input.locked().wm.set_jelly_enabled(enabled);
     }
     pub fn workspace_occupancy(&self) -> u16 {
         let surfaces = self.surfaces.locked();
@@ -2943,8 +2957,24 @@ impl InnerServer {
                     // under the taskbar, it could not be grabbed again.
                     let frame = wm::reachable_frame(area, wanted);
                     if let Some(window) = window {
-                        window.x = new_x + (frame.x - wanted.x);
-                        window.y = new_y + (frame.y - wanted.y);
+                        let next_x = new_x + (frame.x - wanted.x);
+                        let next_y = new_y + (frame.y - wanted.y);
+                        let dx = (next_x - window.x) as f32;
+                        let dy = (next_y - window.y) as f32;
+                        window.x = next_x;
+                        window.y = next_y;
+                        if dx != 0.0 || dy != 0.0 {
+                            let total_h = f64::from(frame.height.max(1));
+                            let grab_v =
+                                ((y - f64::from(frame.y)).clamp(0.0, total_h) / total_h) as f32;
+                            hub.wm.jelly_impulse(
+                                (drag.client, drag.surface),
+                                dx,
+                                dy,
+                                grab_v,
+                                Instant::now(),
+                            );
+                        }
                     }
                     follow_anchors(&mut surfaces);
                     if let Some(w) = hub.wm.window_mut((drag.client, drag.surface)) {

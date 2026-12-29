@@ -439,7 +439,12 @@ impl SurfaceLayer {
     /// Every pixel of the content replaces what is under it: an XRGB
     /// buffer drawn at full opacity.
     pub fn opaque_content(&self) -> bool {
-        !self.argb && self.alpha_multiplier == u32::MAX
+        !self.argb
+            && self.alpha_multiplier == u32::MAX
+            && !self
+                .decoration
+                .as_ref()
+                .is_some_and(|d| d.jelly.is_active())
     }
 
     /// Identifies the shown buffer, to tell one frame from the next.
@@ -640,6 +645,9 @@ pub struct DecorationMetadata {
     /// The window's own icon (`xdg_toplevel_icon_v1`), 16×16 premultiplied
     /// ARGB; the app's glyph is drawn without one.
     pub icon: Option<Arc<[u32]>>,
+    /// Instantaneous elastic deformation in physical pixels when desktop jelly
+    /// windows are enabled.
+    pub jelly: crate::jelly::JellyWarp,
 }
 
 impl DecorationMetadata {
@@ -2057,7 +2065,7 @@ impl DesktopState {
             LayerKind::Wallpaper => offer(Some(bounds)),
             LayerKind::Application => {
                 let metadata = layer.decoration.as_ref()?;
-                if metadata.scaled {
+                if metadata.scaled || metadata.jelly.is_active() {
                     return None;
                 }
                 let radius = if metadata.maximized || !metadata.has_chrome() {
@@ -2429,6 +2437,202 @@ impl DesktopState {
                 // What this layer paints over completely: its shadow and
                 // chrome beneath that area would never show.
                 let cover = self.layer_cover(idx);
+                if metadata.jelly.is_active() && !metadata.scaled {
+                    let jelly = metadata.jelly;
+                    let total_rect = if metadata.has_chrome() {
+                        decoration.frame
+                    } else {
+                        rect
+                    };
+                    let frame_top = total_rect.y;
+                    let frame_h = total_rect.height.max(1);
+                    let t_for_y =
+                        |y: i32| ((y - frame_top) as f32 / frame_h as f32).clamp(0.0, 1.0);
+                    let (top_dx, top_dy) = jelly.strip_offset(
+                        if metadata.has_chrome() {
+                            t_for_y(decoration.titlebar.y + decoration.titlebar.height as i32 / 2)
+                        } else {
+                            0.0
+                        },
+                        frame_h,
+                    );
+                    if metadata.has_bare_shadow() {
+                        let (mid_dx, mid_dy) = jelly.strip_offset(0.5, frame_h);
+                        let shadow = if metadata.focused {
+                            tokens.shadow
+                        } else {
+                            crystal_renderer::rgba(
+                                tokens.shadow & 0xff_ffff,
+                                (tokens.shadow >> 24) / 2,
+                            )
+                        };
+                        shadow_around(
+                            painter,
+                            None,
+                            Rect {
+                                x: rect.x + mid_dx,
+                                y: rect.y + mid_dy,
+                                ..rect
+                            },
+                            self.scale_u32(Theme::WINDOW_RADIUS),
+                            self.scale_u32(SHADOW_BLUR),
+                            (0, self.scale_i32(SHADOW_OFFSET)),
+                            shadow,
+                        );
+                    }
+                    let shifted_decoration = DecorationLayout::for_window_scaled(
+                        Rect {
+                            x: rect.x + top_dx,
+                            y: rect.y + top_dy,
+                            ..rect
+                        },
+                        WindowState {
+                            maximized: metadata.maximized,
+                            tiled: metadata.tiled,
+                            ..WindowState::FLOATING
+                        },
+                        scale_120,
+                    );
+                    if metadata.has_chrome() {
+                        let titlebar_under = has_non_wallpaper_underneath(
+                            &self.layers,
+                            idx,
+                            shifted_decoration.titlebar,
+                            self.output_scale_120,
+                        );
+                        draw_window_chrome(
+                            painter,
+                            None,
+                            &tokens,
+                            &shifted_decoration,
+                            metadata,
+                            radius,
+                            blur.then_some(effective_blur),
+                            &mut self.blur_cache,
+                            &mut self.glass_cache,
+                            titlebar_under,
+                            has_onyx_glass,
+                            scale_120,
+                        );
+                    }
+                    let (bw, bh) = metadata.buffer_size.unwrap_or((layer.width, layer.height));
+                    let strip_count = (rect.height / 8).clamp(1, 48);
+                    let border_width = self.scale_u32(1).max(1);
+                    for strip in 0..strip_count {
+                        let y0 = rect.y + (strip * rect.height / strip_count) as i32;
+                        let y1 = rect.y + ((strip + 1) * rect.height / strip_count) as i32;
+                        let dst_y0 = y0 + jelly.strip_offset(t_for_y(y0), frame_h).1;
+                        let dst_y1 = y1 + jelly.strip_offset(t_for_y(y1), frame_h).1;
+                        let strip_h = (dst_y1 - dst_y0).max(0) as u32;
+                        if strip_h == 0 {
+                            continue;
+                        }
+                        let Some(strip_clip) = clip.intersect(Rect {
+                            x: clip.x,
+                            y: dst_y0,
+                            width: clip.width,
+                            height: strip_h,
+                        }) else {
+                            continue;
+                        };
+                        let (dx, dy) = jelly.strip_offset(t_for_y((y0 + y1) / 2), frame_h);
+                        painter.set_clip(strip_clip);
+                        if blur && !layer.glass_regions.is_empty() && self.glass_cache.is_valid() {
+                            for region in layer.glass_regions.iter() {
+                                let global = Rect {
+                                    x: layer.x + dx + region.rect.x,
+                                    y: layer.y + dy + region.rect.y,
+                                    width: region.rect.width,
+                                    height: region.rect.height,
+                                };
+                                let shifted_rect = Rect {
+                                    x: rect.x + dx,
+                                    y: rect.y + dy,
+                                    ..rect
+                                };
+                                if let Some(target) = global.intersect(shifted_rect) {
+                                    let mask = Mask::Corners(CornerRadii::uniform(
+                                        region.radius.max(radius) as f32,
+                                    ));
+                                    painter.glass_from_cache(target, mask, &mut self.glass_cache);
+                                }
+                            }
+                        }
+                        painter.window_at(layer, (dx, dy), (bw, bh), radius, tokens.window);
+                        if !metadata.maximized && metadata.has_chrome() {
+                            let strip_frame = Rect {
+                                x: decoration.frame.x + dx,
+                                y: decoration.frame.y + dy,
+                                ..decoration.frame
+                            };
+                            if metadata.focused && metadata.tiled {
+                                painter.rounded_border_corners(
+                                    strip_frame,
+                                    CornerRadii::uniform(radius as f32),
+                                    1.5 * scale_f,
+                                    tokens.accent,
+                                );
+                            } else {
+                                painter.rounded_border(
+                                    strip_frame,
+                                    radius,
+                                    border_width,
+                                    tokens.edge,
+                                );
+                            }
+                        } else if metadata.focused
+                            && metadata.tiled
+                            && metadata.client_decorated
+                            && !metadata.maximized
+                            && !metadata.fullscreen
+                            && !metadata.flat
+                        {
+                            painter.rounded_border_corners(
+                                Rect {
+                                    x: rect.x + dx,
+                                    y: rect.y + dy,
+                                    ..rect
+                                },
+                                CornerRadii::uniform(radius as f32),
+                                1.5 * scale_f,
+                                tokens.accent,
+                            );
+                        }
+                    }
+                    // Draw the titlebar's top border aligned with the titlebar.
+                    if !metadata.maximized && metadata.has_chrome() {
+                        let content_top = rect.y + jelly.strip_offset(t_for_y(rect.y), frame_h).1;
+                        let title_top = shifted_decoration.frame.y;
+                        let top_h = (content_top - title_top).max(0) as u32;
+                        if top_h > 0
+                            && let Some(top_clip) = clip.intersect(Rect {
+                                x: clip.x,
+                                y: title_top,
+                                width: clip.width,
+                                height: top_h,
+                            })
+                        {
+                            painter.set_clip(top_clip);
+                            if metadata.focused && metadata.tiled {
+                                painter.rounded_border_corners(
+                                    shifted_decoration.frame,
+                                    CornerRadii::uniform(radius as f32),
+                                    1.5 * scale_f,
+                                    tokens.accent,
+                                );
+                            } else {
+                                painter.rounded_border(
+                                    shifted_decoration.frame,
+                                    radius,
+                                    border_width,
+                                    tokens.edge,
+                                );
+                            }
+                        }
+                    }
+                    painter.set_clip(clip);
+                    continue;
+                }
                 if metadata.has_bare_shadow() {
                     let shadow = if metadata.focused {
                         tokens.shadow
@@ -4031,7 +4235,7 @@ pub fn layer_damage(layer: &SurfaceLayer) -> Rect {
 /// Like [`layer_damage`], scaled for `scale_120` (`120` = 1.0×).
 pub fn layer_damage_scaled(layer: &SurfaceLayer, scale_120: u32) -> Rect {
     if layer.kind == LayerKind::Application {
-        if let Some(decoration) = &layer.decoration {
+        let base = if let Some(decoration) = &layer.decoration {
             if decoration.scaled {
                 let blur = scale_u32_120(40, scale_120);
                 let offset_y = scale_i32_120(18, scale_120);
@@ -4045,26 +4249,48 @@ pub fn layer_damage_scaled(layer: &SurfaceLayer, scale_120: u32) -> Rect {
             if decoration.has_bare_shadow() {
                 let side = scale_u32_120(1 + SHADOW_BLUR + 1, scale_120);
                 let shadow_offset = scale_u32_120(SHADOW_OFFSET as u32, scale_120);
-                return Rect {
+                Rect {
                     x: layer.x - side as i32,
                     y: layer.y - side as i32,
                     width: layer.width.saturating_add(side * 2),
                     height: layer.height.saturating_add(side * 2 + shadow_offset),
-                };
+                }
+            } else if !decoration.has_chrome() {
+                layer_rect(layer)
+            } else {
+                let side = scale_u32_120(1 + SHADOW_BLUR + 1, scale_120);
+                let top = scale_u32_120(Theme::TITLEBAR_HEIGHT, scale_120) + side;
+                let bottom = side + scale_u32_120(SHADOW_OFFSET as u32, scale_120);
+                Rect {
+                    x: layer.x - side as i32,
+                    y: layer.y - top as i32,
+                    width: layer.width.saturating_add(side * 2),
+                    height: layer.height.saturating_add(top + bottom),
+                }
             }
-            if !decoration.has_chrome() {
-                return layer_rect(layer);
+        } else {
+            let side = scale_u32_120(1 + SHADOW_BLUR + 1, scale_120);
+            let top = scale_u32_120(Theme::TITLEBAR_HEIGHT, scale_120) + side;
+            let bottom = side + scale_u32_120(SHADOW_OFFSET as u32, scale_120);
+            Rect {
+                x: layer.x - side as i32,
+                y: layer.y - top as i32,
+                width: layer.width.saturating_add(side * 2),
+                height: layer.height.saturating_add(top + bottom),
             }
+        };
+        if let Some(decoration) = &layer.decoration
+            && decoration.jelly.is_active()
+        {
+            let (pad_l, pad_r, pad_t, pad_b) = decoration.jelly.damage_padding();
+            return Rect {
+                x: base.x - pad_l as i32,
+                y: base.y - pad_t as i32,
+                width: base.width.saturating_add(pad_l + pad_r),
+                height: base.height.saturating_add(pad_t + pad_b),
+            };
         }
-        let side = scale_u32_120(1 + SHADOW_BLUR + 1, scale_120);
-        let top = scale_u32_120(Theme::TITLEBAR_HEIGHT, scale_120) + side;
-        let bottom = side + scale_u32_120(SHADOW_OFFSET as u32, scale_120);
-        Rect {
-            x: layer.x - side as i32,
-            y: layer.y - top as i32,
-            width: layer.width.saturating_add(side * 2),
-            height: layer.height.saturating_add(top + bottom),
-        }
+        base
     } else {
         layer_rect(layer)
     }
@@ -6632,6 +6858,77 @@ mod tests {
                 .framebuffer()
                 .iter()
                 .all(|p| *p == 0xff80_a0c0)
+        );
+    }
+
+    #[test]
+    fn jelly_window_deforms_strips_and_clears_damage_on_settle() {
+        let bg = 0xff20_3040;
+        let win_color = 0xffe0_5030;
+        let (w, h) = (320u32, 240u32);
+        let win_layer = |jelly: crate::jelly::JellyWarp| SurfaceLayer {
+            client_id: 1,
+            surface_id: 1,
+            x: 100,
+            y: 60,
+            width: 120,
+            height: 120,
+            pixels: Arc::from(vec![win_color; 120 * 120]),
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: Some(DecorationMetadata {
+                focused: true,
+                jelly,
+                ..DecorationMetadata::default()
+            }),
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            buffer_transform: BufferTransform::default(),
+            buffer_size: Some((120, 120)),
+            scale_buffer: false,
+            color: None,
+            alpha_multiplier: u32::MAX,
+            hints: Default::default(),
+        };
+
+        let plain = win_layer(crate::jelly::JellyWarp::NONE);
+        let warp = crate::jelly::JellyWarp::new(-24.0, 0.0, 0.0);
+        let warped = win_layer(warp);
+        let plain_dmg = layer_damage(&plain);
+        let warped_dmg = layer_damage(&warped);
+        assert_eq!(warped_dmg.x, plain_dmg.x - 24);
+        assert_eq!(warped_dmg.width, plain_dmg.width + 24);
+
+        let mut backend = HeadlessBackend::new(w, h).unwrap();
+        let mut desktop = DesktopState::new(w, h);
+        desktop.set_blur_enabled(false);
+        desktop.set_layers(vec![solid_wallpaper(w, h, bg), warped]);
+        assert!(desktop.render(&mut backend).unwrap());
+
+        // Bottom strip shifted left into x=85..95 at y=165 (outside nominal x=100..220).
+        let shifted_pixel = backend.framebuffer()[(165 * w + 88) as usize];
+        assert_eq!(
+            shifted_pixel, win_color,
+            "bottom of jelly window should trail to the left"
+        );
+
+        // Settling back to NONE restores the wallpaper cleanly with zero trails.
+        desktop.set_layers(vec![solid_wallpaper(w, h, bg), plain]);
+        assert!(desktop.render(&mut backend).unwrap());
+        let mut ref_backend = HeadlessBackend::new(w, h).unwrap();
+        let mut ref_desktop = DesktopState::new(w, h);
+        ref_desktop.set_blur_enabled(false);
+        ref_desktop.set_layers(vec![
+            solid_wallpaper(w, h, bg),
+            win_layer(crate::jelly::JellyWarp::NONE),
+        ]);
+        assert!(ref_desktop.render(&mut ref_backend).unwrap());
+        assert_eq!(
+            backend.framebuffer(),
+            ref_backend.framebuffer(),
+            "settled jelly window must match an unwarped frame pixel for pixel"
         );
     }
 }

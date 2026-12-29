@@ -206,6 +206,7 @@ fn snapshot(client: u64, surface: u32, x: i32, y: i32) -> SurfaceSnapshot {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     }
 }

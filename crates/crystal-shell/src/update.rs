@@ -65,11 +65,13 @@ impl Shell {
                     let key = drag.key().to_owned();
                     self.slide_taskbar(&before, now, Some(&key));
                 }
-                return if self.taskbar_drag.as_ref().is_some_and(taskbar::Drag::moved) {
-                    Redraw::View
-                } else {
-                    Redraw::None
-                };
+                if self.taskbar_drag.as_ref().is_some_and(taskbar::Drag::moved) {
+                    if self.taskbar_hover.take().is_some() {
+                        self.update_taskbar_magnify(now);
+                    }
+                    return Redraw::View;
+                }
+                return Redraw::None;
             }
             Msg::TaskbarDragEnd(point) => {
                 let x = cx.pointer().unwrap_or(point).x;
@@ -89,6 +91,23 @@ impl Shell {
                 self.swallow_taskbar_click = true;
                 self.move_taskbar_pin(drag.key(), drag.slot());
                 self.slide_taskbar(&before, now, None);
+            }
+            Msg::TaskbarHover(key) => {
+                if self.compact() || self.taskbar_drag.as_ref().is_some_and(taskbar::Drag::moved) {
+                    return Redraw::None;
+                }
+                if self.taskbar_hover.as_deref() == Some(key.as_str()) {
+                    return Redraw::None;
+                }
+                self.taskbar_hover = Some(key);
+                self.update_taskbar_magnify(Instant::now());
+            }
+            Msg::TaskbarUnhover(key) => {
+                if self.taskbar_hover.as_deref() != Some(key.as_str()) {
+                    return Redraw::None;
+                }
+                self.taskbar_hover = None;
+                self.update_taskbar_magnify(Instant::now());
             }
             Msg::TaskbarNew(key) => {
                 self.close_menu(cx);

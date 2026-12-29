@@ -146,6 +146,7 @@ fn apply_config(
         desktop.set_provisional_luma(luma);
     }
     inner.set_animations_enabled(config.motion_enabled() && !options.no_animations);
+    inner.set_jelly_windows(config.jelly_windows_enabled() && !options.no_animations);
     let percent =
         |key: &str, default: &str| config.preference(key, default).parse::<u8>().unwrap_or(50);
     inner.set_repeat_info(

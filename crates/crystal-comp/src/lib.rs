@@ -10,6 +10,7 @@ pub mod gpu;
 pub mod idle;
 pub mod ime;
 pub mod inner;
+pub mod jelly;
 pub mod lock;
 pub mod nested;
 pub mod overview;

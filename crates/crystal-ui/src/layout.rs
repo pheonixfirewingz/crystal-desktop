@@ -402,6 +402,8 @@ pub struct PanelBoxProps {
     pub radii: Radii,
     pub padding: Insets,
     pub glass: WidgetGlass,
+    /// Optional opening glass refraction shimmer progress (`0.0..=1.0`).
+    pub shimmer: Option<f32>,
     /// Paints hover, press, and selection states (see [`PressStyle`]).
     pub press: Option<PressStyle>,
     pub selected: bool,
@@ -422,6 +424,7 @@ impl<Msg> PanelBox<Msg> {
                 radii: Radii::ZERO,
                 padding: Insets::ZERO,
                 glass: WidgetGlass::None,
+                shimmer: None,
                 press: None,
                 selected: false,
             },
@@ -463,6 +466,12 @@ impl<Msg> PanelBox<Msg> {
 
     pub fn with_glass(mut self, glass: WidgetGlass) -> Self {
         self.props.glass = glass;
+        self
+    }
+
+    /// Sweeps a subtle glass refraction shimmer across this box while opening.
+    pub fn with_shimmer(mut self, progress: Option<f32>) -> Self {
+        self.props.shimmer = progress;
         self
     }
 }
@@ -1500,6 +1509,17 @@ fn paint_node<Msg: Clone>(
                         tree, child, canvas, child_clip, theme, text, icons, scale, breakpoint, now,
                     );
                 }
+            }
+            if let Some(progress) = props.shimmer
+                && theme.tokens().glass_enabled
+            {
+                canvas.set_clip(clip_px);
+                canvas.glass_shimmer(
+                    rect_px,
+                    radii_px,
+                    progress,
+                    theme.tokens().side == crate::theme::Side::Bright,
+                );
             }
             if props.press.is_some() && tree.node(idx).is_some_and(|n| n.state.focus_visible) {
                 canvas.set_clip(clip_px);

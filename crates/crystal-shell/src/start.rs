@@ -13,7 +13,7 @@ use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
     Avatar, AvatarCache, Diagram, DiagramKind, Divider, Icon, IconButton, Label, SearchField,
-    app_tile, file_icon, icon_chip, list_row, popover, section_header, tile_grid,
+    app_tile, file_icon, icon_chip, list_row, popover_shimmer, section_header, tile_grid,
 };
 
 /// Longest query kept.
@@ -639,12 +639,14 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .node(),
         footer,
     ]);
-    Column::new(vec![popover(content, 0.0).fill_width()])
-        .with_padding(Insets::new(
-            SHADOW_TOP as f32,
-            SHADOW_SIDE as f32,
-            SHADOW_BOTTOM as f32,
-            SHADOW_SIDE as f32,
-        ))
-        .node()
+    Column::new(vec![
+        popover_shimmer(content, 0.0, shell.popover_shimmer(crate::Panel::Start)).fill_width(),
+    ])
+    .with_padding(Insets::new(
+        SHADOW_TOP as f32,
+        SHADOW_SIDE as f32,
+        SHADOW_BOTTOM as f32,
+        SHADOW_SIDE as f32,
+    ))
+    .node()
 }

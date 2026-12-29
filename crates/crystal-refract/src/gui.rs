@@ -272,7 +272,7 @@ impl Page {
             Self::Notifications => "banner do not disturb history apps",
             Self::Sound => "audio volume speakers microphone mute alert",
             Self::Appearance => "adaptive theme dark light accent glass blur motion",
-            Self::Windows => "tiling floating layout workspaces gaps snap",
+            Self::Windows => "tiling floating layout workspaces gaps snap jelly wobbly",
             Self::Wallpaper => {
                 "dark background aurora midnight dusk ember snow nebula schedule holiday season"
             }
@@ -1617,6 +1617,7 @@ fn apply(c: &mut Config, key: &str, value: String) {
         }
         "motion" => c.animations = on,
         "screen_reader" => c.accessibility.screen_reader = on,
+        "jelly_windows" => c.jelly_windows = on,
         "desktop_snap" => c.desktop_snap_to_grid = on,
         "session_restore" => c.session_restore = on,
         "hot_corner_tl" | "hot_corner_tr" | "hot_corner_bl" | "hot_corner_br" => {
@@ -2355,6 +2356,34 @@ mod tests {
         app.update(Msg::Go(Page::Appearance), &mut cx);
         assert!(app.hardware.about.is_none());
         assert!(!app.hardware.about_copied);
+
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn jelly_windows_toggle_persists_and_matches_search() {
+        assert!(contains_ignore_ascii_case(
+            Page::Windows.keywords(),
+            "jelly"
+        ));
+        let path =
+            std::env::temp_dir().join(format!("crystal-refract-jelly-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let store = crystal_config::ConfigStore::open(path.join("config.json")).unwrap();
+        let mut app = Refract::new(Settings::new(store), Page::Windows, false, None);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+
+        assert!(!app.store.current().jelly_windows);
+        assert_eq!(
+            app.update(Msg::Set("jelly_windows", "on".into()), &mut cx),
+            Redraw::View
+        );
+        assert!(app.store.current().jelly_windows);
+        assert_eq!(
+            app.update(Msg::Set("jelly_windows", "off".into()), &mut cx),
+            Redraw::View
+        );
+        assert!(!app.store.current().jelly_windows);
 
         std::fs::remove_dir_all(path).unwrap();
     }

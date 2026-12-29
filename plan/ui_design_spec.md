@@ -447,6 +447,17 @@ block it.
   - Middle-click opens a new window. Right-click opens a menu with "New
     window", "Pin to taskbar" or "Unpin from taskbar", "Move left" and
     "Move right" (pins only, where there is room), and "Close window".
+  - Hover magnification (desktop only): hovering an app icon subtly scales
+    it up to 1.20× and lifts it 3.5 px while raising immediate neighbours
+    (~1.08×, 1.4 px) over 140 ms (`ease_out`), keeping the running indicator
+    grounded and hit targets fixed. Start is exempt from the app wave and
+    only scales subtly in place (1.08×, no lift) when hovered. Paused during
+    pin reorder drags; zero wakeups once settled.
+  - Taskbar popover opening shimmer: while a taskbar popover (Start, Quick
+    Settings, Notification centre, Usage, Clipboard) rises and fades in with
+    motion and glass enabled, a subtle diagonal glass refraction sheen
+    sweeps upward across the card (`sin(π·t)` envelope), clearing completely
+    once settled.
   - Reorder: drag a pinned app along the taskbar (past 8px it is a drag,
     not a click). The app follows the pointer within the pins, and the apps
     it passes slide aside; on release it settles into its slot and is saved

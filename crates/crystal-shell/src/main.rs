@@ -123,6 +123,8 @@ pub const TASKBAR_SURFACE_HEIGHT: u32 = 72;
 pub const PHONE_TASKBAR_SURFACE_HEIGHT: u32 = 80;
 /// Phone dock slide animation duration.
 const DOCK_DURATION: Duration = Duration::from_millis(Theme::ANIMATION_DOCK_MS);
+/// Desktop taskbar hover magnification transition duration.
+const TASKBAR_HOVER_DURATION: Duration = Duration::from_millis(140);
 /// Popovers rise this far while they fade in.
 const POPOVER_RISE: f32 = 8.0;
 /// The usage panel's glass width (`plan/tray_widgets_design_spec.md`).
@@ -325,6 +327,10 @@ pub enum Msg {
     TaskbarDragMove(Point),
     /// Release of a pinned-app press.
     TaskbarDragEnd(Point),
+    /// Pointer entered a desktop taskbar item (drives subtle hover magnification).
+    TaskbarHover(String),
+    /// Pointer left a desktop taskbar item.
+    TaskbarUnhover(String),
     TrayActivate(String),
     TraySecondary(String),
     TrayMenu(String),
@@ -437,6 +443,8 @@ struct Popover {
     open: bool,
     mapped: bool,
     fade: Tween,
+    /// Opening glass refraction shimmer progress (`0.0..=1.0`), `None` once settled.
+    shimmer: Option<f32>,
 }
 
 impl Popover {
@@ -446,6 +454,7 @@ impl Popover {
             open: false,
             mapped: false,
             fade: Tween::settled(0.0),
+            shimmer: None,
         }
     }
 }
@@ -601,6 +610,12 @@ pub struct Shell {
     swallow_taskbar_click: bool,
     /// Taskbar apps sliding to new slots (centre-group x), by key.
     pub taskbar_slides: HashMap<String, crystal_ui::anim::Tween>,
+    /// Currently hovered desktop taskbar item key, for subtle hover magnification.
+    pub taskbar_hover: Option<String>,
+    /// Magnification factor tweens (`0.0..=1.0`) for desktop taskbar items, by key.
+    pub taskbar_magnify: HashMap<String, crystal_ui::anim::Tween>,
+    /// Whether any taskbar hover magnification tween still needs frames.
+    pub taskbar_magnify_animating: bool,
     /// Slider values while dragged (shown instead of the hardware value).
     pub dragging_brightness: Option<u8>,
     pub dragging_volume: Option<u8>,
@@ -1338,8 +1353,66 @@ impl Shell {
         let osd = self.animate_osd(now, cx);
         let dock = self.animate_dock(now, cx);
         let slides = self.animate_taskbar_slides(now, cx);
-        self.next_frame = (popovers || banner || osd || dock || slides)
+        let magnify = self.animate_taskbar_magnify(now, cx);
+        self.next_frame = (popovers || banner || osd || dock || slides || magnify)
             .then(|| now + self.motion_policy().frame_interval());
+    }
+
+    /// Redraws the taskbar while hover magnification tweens run. Stops waking
+    /// once every hovered item settles (zero idle wakeups).
+    fn animate_taskbar_magnify(&mut self, now: Instant, cx: &mut UpdateCx) -> bool {
+        if !self.taskbar_magnify_animating {
+            return false;
+        }
+        self.taskbar_magnify
+            .retain(|_, tween| tween.is_active(now) || tween.value(now) > 0.001);
+        cx.invalidate_surface(TASKBAR, Redraw::View);
+        self.taskbar_magnify_animating = self
+            .taskbar_magnify
+            .values()
+            .any(|tween| tween.is_active(now));
+        self.taskbar_magnify_animating
+    }
+
+    /// Starts or updates hover magnification tweens for the desktop taskbar.
+    pub(crate) fn update_taskbar_magnify(&mut self, now: Instant) {
+        let policy = self.motion_policy();
+        let targets = taskbar::hover_targets(self);
+        let valid_keys: std::collections::HashSet<&str> =
+            targets.iter().map(|(key, _)| key.as_str()).collect();
+        self.taskbar_magnify
+            .retain(|key, _| valid_keys.contains(key.as_str()));
+        for (key, target) in targets {
+            let current = self
+                .taskbar_magnify
+                .get(&key)
+                .map_or(0.0, |tween| tween.value(now));
+            if (current - target).abs() < 0.005 {
+                if target <= 0.001 {
+                    self.taskbar_magnify.remove(&key);
+                }
+                continue;
+            }
+            let tween = crystal_ui::anim::Tween::start(
+                current,
+                target,
+                now,
+                TASKBAR_HOVER_DURATION,
+                policy,
+            );
+            if tween.is_active(now) || tween.value(now) > 0.001 {
+                self.taskbar_magnify.insert(key, tween);
+            } else {
+                self.taskbar_magnify.remove(&key);
+            }
+        }
+        self.taskbar_magnify_animating = self
+            .taskbar_magnify
+            .values()
+            .any(|tween| tween.is_active(now));
+        if self.taskbar_magnify_animating {
+            self.next_frame = Some(self.next_frame.map_or(now, |frame| frame.min(now)));
+        }
     }
 
     /// Redraws the taskbar while apps slide. Returns whether one still moves.
@@ -1417,6 +1490,12 @@ impl Shell {
         running
     }
 
+    /// Opening glass refraction shimmer progress for `which`, or `None` when
+    /// settled, closing, or with motion disabled.
+    pub(crate) fn popover_shimmer(&self, which: Panel) -> Option<f32> {
+        self.popover(which).shimmer
+    }
+
     /// Applies the popovers' current fade and rise; unmaps finished ones.
     /// Returns whether one still moves.
     fn animate_popovers(&mut self, now: Instant, cx: &mut UpdateCx) -> bool {
@@ -1431,8 +1510,15 @@ impl Shell {
             running_any |= running;
             if !open && !running {
                 cx.close_surface(id);
-                self.popover_mut(which).mapped = false;
+                let popover = self.popover_mut(which);
+                popover.mapped = false;
+                popover.shimmer = None;
                 continue;
+            }
+            let next_shimmer = (open && running).then_some(value);
+            if self.popover(which).shimmer != next_shimmer {
+                self.popover_mut(which).shimmer = next_shimmer;
+                cx.invalidate_surface(id, Redraw::View);
             }
             cx.set_surface_opacity(id, value);
             cx.fit_surface(id, self.popover_fit(which, 1.0 - value));
@@ -2064,6 +2150,8 @@ impl App for Shell {
             | Msg::TaskbarPointerDown(..)
             | Msg::TaskbarDragMove(..)
             | Msg::TaskbarDragEnd(..)
+            | Msg::TaskbarHover(..)
+            | Msg::TaskbarUnhover(..)
             | Msg::TaskbarNew(..)
             | Msg::TaskbarMenu(..)
             | Msg::TrayActivate(..)
@@ -2961,6 +3049,9 @@ fn main() -> Result<()> {
         taskbar_drag: None,
         swallow_taskbar_click: false,
         taskbar_slides: HashMap::new(),
+        taskbar_hover: None,
+        taskbar_magnify: HashMap::new(),
+        taskbar_magnify_animating: false,
         dragging_brightness: None,
         dragging_volume: None,
         levels: levels::Levels::new(!deterministic),

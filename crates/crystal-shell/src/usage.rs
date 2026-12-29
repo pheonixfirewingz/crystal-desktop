@@ -17,7 +17,7 @@ use crystal_ui::text::TextStyle;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::usage_bar;
-use crystal_ui::widgets::{Divider, Icon, Label, Logo, popover};
+use crystal_ui::widgets::{Divider, Icon, Label, Logo, popover_shimmer};
 use std::collections::HashMap;
 
 /// Apps listed in the panel.
@@ -446,14 +446,16 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     ];
     children.extend(usage.apps.iter().map(app_row));
     let content = Column::new(children).with_gap(10.0).node();
-    Column::new(vec![popover(content, 16.0).fill_width()])
-        .with_padding(Insets::new(
-            SHADOW_TOP as f32,
-            SHADOW_SIDE as f32,
-            SHADOW_BOTTOM as f32,
-            SHADOW_SIDE as f32,
-        ))
-        .node()
+    Column::new(vec![
+        popover_shimmer(content, 16.0, shell.popover_shimmer(crate::Panel::Usage)).fill_width(),
+    ])
+    .with_padding(Insets::new(
+        SHADOW_TOP as f32,
+        SHADOW_SIDE as f32,
+        SHADOW_BOTTOM as f32,
+        SHADOW_SIDE as f32,
+    ))
+    .node()
 }
 
 #[cfg(test)]

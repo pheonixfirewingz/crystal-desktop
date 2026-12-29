@@ -31,8 +31,9 @@ pub use chip::Chip;
 pub use composite::{
     AppIcon, MediaControls, MonthDay, app_tile, dialog_card, file_icon, folder_icon,
     folder_icon_with_halo, icon_chip, list_row, media_card, menu_separator, month_grid, popover,
-    progress_bar, radio_cards, section_header, slider_row, status_strip, status_strip_button,
-    taskbar_app, taskbar_button, tile_grid, toggle_tile, workspace_pill,
+    popover_shimmer, progress_bar, radio_cards, section_header, slider_row, status_strip,
+    status_strip_button, taskbar_app, taskbar_app_scaled, taskbar_button, tile_grid, toggle_tile,
+    workspace_pill,
 };
 pub use controls::{
     AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,

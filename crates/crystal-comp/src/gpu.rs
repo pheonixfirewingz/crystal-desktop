@@ -1264,9 +1264,20 @@ impl GpuPainter {
         radius: u32,
         fallback: u32,
     ) {
+        self.window_at(layer, (0, 0), buffer_limit, radius, fallback);
+    }
+
+    pub fn window_at(
+        &mut self,
+        layer: &SurfaceLayer,
+        shift: (i32, i32),
+        buffer_limit: (u32, u32),
+        radius: u32,
+        fallback: u32,
+    ) {
         let rect = Rect {
-            x: layer.x,
-            y: layer.y,
+            x: layer.x + shift.0,
+            y: layer.y + shift.1,
             width: layer.width,
             height: layer.height,
         };

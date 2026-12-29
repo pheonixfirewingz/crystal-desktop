@@ -19,11 +19,18 @@ pub const POPOVER_RADIUS: f32 = 18.0;
 /// `padding` on every side. Opening motion (fade with an 8px rise) belongs
 /// to the surface that hosts it.
 pub fn popover<Msg>(child: Node<Msg>, padding: f32) -> Node<Msg> {
+    popover_shimmer(child, padding, None)
+}
+
+/// Like [`popover`], with an optional glass refraction shimmer progress
+/// (`0.0..=1.0`) while the popover is rising in.
+pub fn popover_shimmer<Msg>(child: Node<Msg>, padding: f32, shimmer: Option<f32>) -> Node<Msg> {
     Node::panel_box(
         PanelBox::new(child)
             .with_radii(Radii::uniform(POPOVER_RADIUS))
             .with_padding(Insets::all(padding))
-            .with_glass(WidgetGlass::Glass { floating: true }),
+            .with_glass(WidgetGlass::Glass { floating: true })
+            .with_shimmer(shimmer),
     )
 }
 
@@ -567,9 +574,31 @@ pub fn taskbar_app<Msg>(
     focused: bool,
     attention: bool,
 ) -> Node<Msg> {
+    taskbar_app_scaled(icon, running, focused, attention, 1.0, 0.0)
+}
+
+/// Like [`taskbar_app`], scaling the icon by `scale` (`1.0..=1.35`) and
+/// lifting it upward by `lift` logical pixels while keeping the running
+/// indicator grounded at the bottom of the 44×40 cell.
+pub fn taskbar_app_scaled<Msg>(
+    icon: &AppIcon,
+    running: bool,
+    focused: bool,
+    attention: bool,
+    scale: f32,
+    lift: f32,
+) -> Node<Msg> {
+    let scale = scale.clamp(1.0, 1.35);
+    let lift = lift.clamp(0.0, 6.0);
+    let mut glyph_node = icon.view(20.0 * scale, 24.0 * scale, (26.0 * scale).min(38.0));
+    if lift > 0.01 {
+        glyph_node = Column::new(vec![glyph_node])
+            .with_padding(Insets::new(0.0, 0.0, lift * 2.0, 0.0))
+            .node();
+    }
     let cell = Node::stack(
         Stack::new(vec![
-            icon.view(20.0, 24.0, 26.0),
+            glyph_node,
             Node::indicator(Indicator::new(running, focused).with_attention(attention))
                 .width_px(44.0)
                 .height_px(40.0),

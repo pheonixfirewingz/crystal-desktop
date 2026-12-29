@@ -14,7 +14,7 @@ use crystal_ui::text::{FontWeight, TextStyle, TextWrap};
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Button, Icon, IconButton, Label, Thumbnail, empty_state_with_hint, popover,
+    Button, Icon, IconButton, Label, Thumbnail, empty_state_with_hint, popover_shimmer,
 };
 use std::sync::Arc;
 
@@ -274,12 +274,19 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         .node()
         .fill_width();
 
-    Node::column(vec![popover(content, 14.0).fill_width()])
-        .padding(Insets::new(
-            SHADOW_TOP as f32,
-            SHADOW_SIDE as f32,
-            SHADOW_BOTTOM as f32,
-            SHADOW_SIDE as f32,
-        ))
-        .fill_width()
+    Node::column(vec![
+        popover_shimmer(
+            content,
+            14.0,
+            shell.popover_shimmer(crate::Panel::Clipboard),
+        )
+        .fill_width(),
+    ])
+    .padding(Insets::new(
+        SHADOW_TOP as f32,
+        SHADOW_SIDE as f32,
+        SHADOW_BOTTOM as f32,
+        SHADOW_SIDE as f32,
+    ))
+    .fill_width()
 }

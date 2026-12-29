@@ -834,7 +834,8 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
         PanelBox::new(Column::new(rows).with_gap(12.0).node())
             .with_radii(Radii::uniform(26.0))
             .with_padding(Insets::new(18.0, 14.0, 14.0, 14.0))
-            .with_glass(WidgetGlass::Glass { floating: true }),
+            .with_glass(WidgetGlass::Glass { floating: true })
+            .with_shimmer(shell.popover_shimmer(crate::Panel::Centre)),
     )
     .fill_width();
     outer(panel, 0.0)

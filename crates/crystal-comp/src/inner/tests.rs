@@ -675,6 +675,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     let server = InnerServer {
@@ -883,6 +884,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     });
     server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
@@ -943,6 +945,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     let server = InnerServer {
@@ -1082,6 +1085,7 @@ fn the_wm_sync_runs_only_after_a_change() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     let mut surfaces = SurfaceList::from(vec![surface(2, 100)]);
@@ -1140,6 +1144,7 @@ fn resize_border_is_covered_by_windows_above() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     // Window 3 is stacked above window 2 and covers its right border.
@@ -1380,6 +1385,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            jelly: Default::default(),
             anchor: None,
         },
         SurfaceSnapshot {
@@ -1417,6 +1423,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            jelly: Default::default(),
             anchor: None,
         },
     ])));
@@ -1927,6 +1934,7 @@ fn private_shell_global_streams_state_and_routes_actions() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     }])));
     let server_shared = Arc::clone(&shared);
@@ -2365,6 +2373,7 @@ fn drag_window(client_id: u64, surface_id: u32, x: i32) -> SurfaceSnapshot {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     }
 }
@@ -3009,6 +3018,7 @@ pub(super) fn shell_surface(
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     }
 }
@@ -4913,6 +4923,7 @@ fn alt_tab_and_the_overview_switch_windows() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     let server = test_server(vec![
@@ -5008,6 +5019,7 @@ fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     let win2 = SurfaceSnapshot {
@@ -5045,6 +5057,7 @@ fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     let server = test_server(vec![win1, win2]);
@@ -5276,6 +5289,7 @@ fn phone_layout_gestures_switcher_and_desktop_restore() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     let beta = SurfaceSnapshot {
@@ -5313,6 +5327,7 @@ fn phone_layout_gestures_switcher_and_desktop_restore() {
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     };
     let server = test_server(vec![alpha, beta]);

@@ -282,6 +282,7 @@ fn layer(surface: SurfaceSnapshot, scale_120: u32) -> SurfaceLayer {
             scaled: surface.scaled,
             client_decorated: surface.client_decorated,
             icon: surface.icon.as_ref().and_then(|icon| icon.titlebar.clone()),
+            jelly: surface.jelly.scaled(scale_120),
         },
     );
     // A trimmed surface is drawn as just the part its pixels hold (in buffer pixels).

@@ -157,6 +157,8 @@ pub struct Config {
     pub blur: u8,
     /// Whether desktop and app animations are enabled.
     pub animations: bool,
+    /// Whether desktop windows deform elastically while moving.
+    pub jelly_windows: bool,
     /// Whether desktop icons snap to a grid.
     pub desktop_snap_to_grid: bool,
     /// Comma-separated XKB layout names (1 to 4 layouts, e.g. `"us"`, `"de"`, `"us,ru"`).
@@ -418,6 +420,7 @@ impl Default for Config {
             wallpaper_schedule: WallpaperSchedule::default(),
             blur: DEFAULT_BLUR,
             animations: true,
+            jelly_windows: false,
             desktop_snap_to_grid: false,
             keyboard_layout: "gb".into(),
             keyboard_variant: String::new(),
@@ -500,6 +503,12 @@ impl Config {
             .get("animations")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let jelly_windows = strict_bool(
+            object,
+            "jelly_windows",
+            false,
+            "jelly_windows must be true or false",
+        )?;
         let desktop_snap_to_grid = strict_bool(
             object,
             "desktop_snap_to_grid",
@@ -581,6 +590,7 @@ impl Config {
             wallpaper_schedule,
             blur: blur as u8,
             animations,
+            jelly_windows,
             desktop_snap_to_grid,
             keyboard_layout,
             keyboard_variant,
@@ -614,6 +624,7 @@ impl Config {
             "wallpaper_schedule": schedule::serialize_wallpaper_schedule(&self.wallpaper_schedule),
             "blur": self.blur,
             "animations": self.animations,
+            "jelly_windows": self.jelly_windows,
             "desktop_snap_to_grid": self.desktop_snap_to_grid,
             "keyboard_layout": self.keyboard_layout,
             "keyboard_variant": self.keyboard_variant,
@@ -1059,6 +1070,12 @@ impl Config {
         self.animations && !self.quick.power_saver
     }
 
+    /// Whether desktop jelly-window deformation is active. Requires motion to
+    /// be enabled, so Power saver and `animations = false` turn it off.
+    pub fn jelly_windows_enabled(&self) -> bool {
+        self.jelly_windows && self.motion_enabled()
+    }
+
     /// Returns the matching built-in wallpaper preset, or `None` for a custom PNG path.
     pub fn wallpaper_preset(&self) -> Option<WallpaperPreset> {
         WallpaperPreset::parse(&self.wallpaper)
@@ -1133,6 +1150,23 @@ mod tests {
         let defaults = Config::parse(minimal).unwrap();
         assert_eq!(defaults.wallpaper, "aurora");
         assert_eq!(defaults.blur, 28);
+        assert!(!defaults.jelly_windows);
+        assert!(!defaults.jelly_windows_enabled());
+        let jelly_on = Config::parse(br#"{"schema_version": 1, "jelly_windows": true}"#).unwrap();
+        assert!(jelly_on.jelly_windows);
+        assert!(jelly_on.jelly_windows_enabled());
+        assert!(
+            Config::parse(&jelly_on.to_pretty_json().unwrap())
+                .unwrap()
+                .jelly_windows
+        );
+        let jelly_no_motion =
+            Config::parse(br#"{"schema_version": 1, "jelly_windows": true, "animations": false}"#)
+                .unwrap();
+        assert!(jelly_no_motion.jelly_windows);
+        assert!(!jelly_no_motion.jelly_windows_enabled());
+        assert!(Config::parse(br#"{"schema_version": 1, "jelly_windows": "yes"}"#).is_err());
+
         assert!(!defaults.desktop_snap_to_grid);
         let enabled =
             Config::parse(br#"{"schema_version": 1, "desktop_snap_to_grid": true}"#).unwrap();

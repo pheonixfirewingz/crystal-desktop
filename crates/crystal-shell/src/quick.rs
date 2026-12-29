@@ -13,7 +13,8 @@ use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    DiagramKind, Icon, IconButton, Label, Slider, popover, radio_cards, slider_row, toggle_tile,
+    DiagramKind, Icon, IconButton, Label, Slider, popover_shimmer, radio_cards, slider_row,
+    toggle_tile,
 };
 
 /// VPN and Hotspot tiles, shown once a profile exists (Refract ›
@@ -269,12 +270,14 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         .fill_width(),
     );
     let content = Column::new(children).with_gap(14.0).node();
-    Column::new(vec![popover(content, 16.0).fill_width()])
-        .with_padding(Insets::new(
-            SHADOW_TOP as f32,
-            SHADOW_SIDE as f32,
-            SHADOW_BOTTOM as f32,
-            SHADOW_SIDE as f32,
-        ))
-        .node()
+    Column::new(vec![
+        popover_shimmer(content, 16.0, shell.popover_shimmer(crate::Panel::Quick)).fill_width(),
+    ])
+    .with_padding(Insets::new(
+        SHADOW_TOP as f32,
+        SHADOW_SIDE as f32,
+        SHADOW_BOTTOM as f32,
+        SHADOW_SIDE as f32,
+    ))
+    .node()
 }

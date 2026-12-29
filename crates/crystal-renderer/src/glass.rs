@@ -398,6 +398,93 @@ impl Canvas<'_> {
         self.inner_stroke(rect, radii, InnerStroke::Top, colors.rim);
     }
 
+    /// Draws a subtle glass refraction shimmer sweeping upward and diagonally
+    /// across `rect` (clipped to `radii`) as a floating glass popover opens
+    /// (`progress` in `0.0..=1.0`).
+    ///
+    /// Uses a `sin(π * progress)` envelope so the shimmer begins and ends at
+    /// zero, leaving no trace on a settled surface. `bright` tunes peak opacity
+    /// for clear (`true`) vs smoked (`false`) glass.
+    pub fn glass_shimmer(&mut self, rect: Rect, radii: CornerRadii, progress: f32, bright: bool) {
+        if rect.width == 0 || rect.height == 0 || !(0.0..1.0).contains(&progress) {
+            return;
+        }
+        let env = (std::f32::consts::PI * progress).sin();
+        if env < 0.01 {
+            return;
+        }
+        let Some(target) = rect.intersect(self.clip) else {
+            return;
+        };
+        let (main_peak, cool_peak, warm_peak) = if bright {
+            (0.16 * env, 0.045 * env, 0.035 * env)
+        } else {
+            (0.10 * env, 0.035 * env, 0.025 * env)
+        };
+        let mask = crate::CornerMask::new(rect, radii);
+        let inv_w = 1.0 / rect.width as f32;
+        let inv_h = 1.0 / rect.height as f32;
+        let center = -0.22 + progress * 1.44;
+        let half_main = 0.22;
+        let half_prism = 0.14;
+        let prism_shift = 0.07;
+        let band_extent = half_main;
+        let bump = |t: f32| -> f32 {
+            if t.abs() >= 1.0 {
+                0.0
+            } else {
+                let c = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                c * c
+            }
+        };
+
+        let stride = self.width as usize;
+        for y in target.y..target.y + target.height as i32 {
+            let v = 1.0 - (y - rect.y) as f32 * inv_h;
+            let s_min = 0.72 * v;
+            let s_max = s_min + 0.28;
+            if s_max < center - band_extent || s_min > center + band_extent {
+                continue;
+            }
+            let row = &mut self.pixels[y as usize * stride..];
+            for x in target.x..target.x + target.width as i32 {
+                let u = (x - rect.x) as f32 * inv_w;
+                let d = s_min + 0.28 * u - center;
+                if d.abs() >= band_extent {
+                    continue;
+                }
+                let cov = mask.coverage(x, y);
+                if cov == 0 {
+                    continue;
+                }
+                let m = bump(d / half_main) * main_peak;
+                let c = bump((d + prism_shift) / half_prism) * cool_peak;
+                let w = bump((d - prism_shift) / half_prism) * warm_peak;
+                let cov_f = f32::from(cov) * (1.0 / 255.0);
+                let a = ((m + c + w) * cov_f).min(0.24);
+                if a <= 0.002 {
+                    continue;
+                }
+                let sr = (m * 255.0 + c * 124.0 + w * 255.0) * cov_f;
+                let sg = (m * 255.0 + c * 204.0 + w * 240.0) * cov_f;
+                let sb = (m * 255.0 + c * 255.0 + w * 212.0) * cov_f;
+                let sa = a * 255.0;
+
+                let dst = row[x as usize];
+                let inv_a = 1.0 - a;
+                let da = ((dst >> 24) & 0xff) as f32;
+                let dr = ((dst >> 16) & 0xff) as f32;
+                let dg = ((dst >> 8) & 0xff) as f32;
+                let db = (dst & 0xff) as f32;
+                let out_a = (sa + da * inv_a).round().clamp(0.0, 255.0) as u32;
+                let out_r = (sr + dr * inv_a).round().clamp(0.0, 255.0) as u32;
+                let out_g = (sg + dg * inv_a).round().clamp(0.0, 255.0) as u32;
+                let out_b = (sb + db * inv_a).round().clamp(0.0, 255.0) as u32;
+                row[x as usize] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+            }
+        }
+    }
+
     /// Replaces the pixels under `rect` with a blurred, saturated copy, but
     /// only inside `mask`. Like `blur`, it runs only when `rect` touches the
     /// clip and then processes the whole `rect`, so callers must make clip
@@ -2133,5 +2220,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn glass_shimmer_is_subtle_clipped_and_vanishes_at_endpoints() {
+        let base = 0xff40_5060;
+        let rect = Rect {
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 80,
+        };
+        let radii = CornerRadii::uniform(18.0);
+
+        // Endpoints 0.0 and 1.0 leave the buffer completely untouched.
+        for progress in [0.0, 1.0] {
+            let mut pixels = vec![base; 120 * 100];
+            let mut canvas = Canvas::new(&mut pixels, 120, 100);
+            canvas.glass_shimmer(rect, radii, progress, true);
+            assert!(
+                pixels.iter().all(|&p| p == base),
+                "progress={progress} should draw nothing"
+            );
+        }
+
+        // Mid-sweep (0.5) adds a subtle sheen inside the rounded card, never
+        // bleeding outside the corner radius or outside `rect`.
+        let mut pixels = vec![base; 120 * 100];
+        let mut canvas = Canvas::new(&mut pixels, 120, 100);
+        canvas.glass_shimmer(rect, radii, 0.5, true);
+        // Outside rect and in the clipped top-left corner: untouched.
+        assert_eq!(pixels[0], base);
+        assert_eq!(pixels[10 * 120 + 10], base);
+        // Centre of the card catches the sweep and brightens subtly (not blown out).
+        let centre = pixels[50 * 120 + 60];
+        let base_r = (base >> 16) & 0xff;
+        let centre_r = (centre >> 16) & 0xff;
+        assert!(
+            centre_r > base_r && centre_r < base_r + 50,
+            "shimmer should be subtle: base_r={base_r}, centre_r={centre_r}"
+        );
     }
 }

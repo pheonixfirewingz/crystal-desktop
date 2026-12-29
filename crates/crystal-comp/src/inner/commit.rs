@@ -1290,6 +1290,7 @@ pub(super) fn commit_buffer(
             .copied()
             .unwrap_or(u32::MAX),
         hints: context.hints.committed(surface_id),
+        jelly: crate::jelly::JellyWarp::NONE,
         anchor: None,
     };
     let inserted = if let Some(old) = surfaces

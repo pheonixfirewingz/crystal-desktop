@@ -127,6 +127,9 @@ fn test_shell(name: &str) -> Shell {
         taskbar_drag: None,
         swallow_taskbar_click: false,
         taskbar_slides: HashMap::new(),
+        taskbar_hover: None,
+        taskbar_magnify: HashMap::new(),
+        taskbar_magnify_animating: false,
         dragging_brightness: None,
         dragging_volume: None,
         levels: crate::levels::Levels::new(false),
@@ -2149,4 +2152,118 @@ fn history_round_trips_without_shell_notifications() {
     let age = now.saturating_duration_since(restored[0].at).as_secs();
     assert!((119..=122).contains(&age), "{age}");
     assert!(notify::parse_history("not json").is_empty());
+}
+
+#[test]
+fn taskbar_hover_magnification_raises_hovered_item_and_neighbors_then_idles() {
+    // Falloff is peaked at 0, subtle at 1, and zero beyond the radius.
+    assert!((taskbar::hover_falloff(0.0) - 1.0).abs() < 1e-6);
+    let n1 = taskbar::hover_falloff(1.0);
+    assert!(
+        n1 > 0.25 && n1 < 0.50,
+        "neighbor falloff should be subtle: {n1}"
+    );
+    assert_eq!(taskbar::hover_falloff(3.0), 0.0);
+
+    let mut shell = test_shell("taskbar-hover-magnify");
+    let mut cfg = shell.config.current().clone();
+    cfg.animations = true;
+    shell.config.save(cfg).unwrap();
+    let mut cx = UpdateCx::detached(TASKBAR);
+
+    // Test shell pins: start (slot 0), onyx (slot 1), lattice (slot 2), refract (slot 3).
+    shell.update(Msg::TaskbarHover("crystal.lattice".into()), &mut cx);
+    assert!(shell.taskbar_magnify_animating);
+    assert!(shell.next_frame.is_some());
+
+    // Advance past the 140 ms transition: hovered item reaches 1.20x + lift,
+    // immediate neighbors get a gentler boost, and animation stops waking.
+    let settled = Instant::now() + TASKBAR_HOVER_DURATION + Duration::from_millis(20);
+    shell.on_deadline(settled, &mut cx);
+    assert!(!shell.taskbar_magnify_animating);
+    assert_eq!(
+        shell.next_frame, None,
+        "resting on an icon must make zero wakeups"
+    );
+
+    let (lattice_scale, lattice_lift) = taskbar::item_magnify(&shell, "crystal.lattice", settled);
+    let (onyx_scale, onyx_lift) = taskbar::item_magnify(&shell, "crystal.onyx", settled);
+    let (refract_scale, refract_lift) = taskbar::item_magnify(&shell, "crystal.refract", settled);
+    let (start_scale, start_lift) =
+        taskbar::item_magnify(&shell, taskbar::START_HOVER_KEY, settled);
+
+    assert!((lattice_scale - (1.0 + taskbar::HOVER_SCALE_BOOST)).abs() < 0.01);
+    assert!((lattice_lift - taskbar::HOVER_LIFT_PX).abs() < 0.1);
+    assert!(onyx_scale > 1.04 && onyx_scale < lattice_scale);
+    assert!(onyx_lift > 0.5 && onyx_lift < lattice_lift);
+    assert!((onyx_scale - refract_scale).abs() < 0.01);
+    assert!((onyx_lift - refract_lift).abs() < 0.05);
+    // Start is exempt from the app neighbour wave: untouched when an app is hovered.
+    assert!((start_scale - 1.0).abs() < 1e-6);
+    assert_eq!(start_lift, 0.0);
+
+    // Hovering Start subtly scales it in place (no lift) without affecting apps.
+    shell.taskbar_hover = Some(taskbar::START_HOVER_KEY.into());
+    shell.update_taskbar_magnify(settled);
+    let start_settled = settled + TASKBAR_HOVER_DURATION + Duration::from_millis(20);
+    shell.on_deadline(start_settled, &mut cx);
+    let (start_hover_scale, start_hover_lift) =
+        taskbar::item_magnify(&shell, taskbar::START_HOVER_KEY, start_settled);
+    let (onyx_after_start, _) = taskbar::item_magnify(&shell, "crystal.onyx", start_settled);
+    assert!((start_hover_scale - (1.0 + taskbar::START_HOVER_SCALE_BOOST)).abs() < 0.01);
+    assert_eq!(start_hover_lift, 0.0);
+    assert!((onyx_after_start - 1.0).abs() < 0.01);
+
+    // Leaving eases everything back to 1.0x and clears the map cleanly.
+    shell.taskbar_hover = None;
+    shell.update_taskbar_magnify(start_settled);
+    assert!(shell.taskbar_magnify_animating);
+    let cleared = start_settled + TASKBAR_HOVER_DURATION + Duration::from_millis(20);
+    shell.on_deadline(cleared, &mut cx);
+    assert!(!shell.taskbar_magnify_animating);
+    assert_eq!(shell.next_frame, None);
+    assert!(shell.taskbar_magnify.is_empty());
+
+    // With animations disabled, hover magnification snaps without frame wakeups.
+    let mut cfg = shell.config.current().clone();
+    cfg.animations = false;
+    shell.config.save(cfg).unwrap();
+    shell.update(Msg::TaskbarHover("crystal.lattice".into()), &mut cx);
+    assert!(!shell.taskbar_magnify_animating);
+    assert_eq!(shell.next_frame, None);
+    let (instant_scale, _) = taskbar::item_magnify(&shell, "crystal.lattice", Instant::now());
+    assert!((instant_scale - (1.0 + taskbar::HOVER_SCALE_BOOST)).abs() < 0.01);
+    shell.update(Msg::TaskbarUnhover("crystal.lattice".into()), &mut cx);
+    assert!(shell.taskbar_magnify.is_empty());
+}
+
+#[test]
+fn popover_opening_shimmer_runs_while_rising_then_clears_to_idle() {
+    let mut shell = test_shell("popover-shimmer");
+    let mut cfg = shell.config.current().clone();
+    cfg.animations = true;
+    shell.config.save(cfg).unwrap();
+    let mut cx = UpdateCx::detached(TASKBAR);
+
+    // Opening Start starts the rise + glass refraction shimmer.
+    shell.update(Msg::StartButton, &mut cx);
+    assert!(shell.popover_shimmer(Panel::Start).is_some());
+    assert!(shell.next_frame.is_some());
+
+    // Once the rise finishes, shimmer clears to None and wakeups stop.
+    let done = Instant::now() + POPOVER_DURATION + Duration::from_millis(20);
+    shell.on_deadline(done, &mut cx);
+    assert_eq!(shell.popover_shimmer(Panel::Start), None);
+    assert_eq!(shell.next_frame, None);
+
+    // Closing Start does not re-trigger the opening shimmer.
+    shell.update(Msg::StartButton, &mut cx);
+    assert_eq!(shell.popover_shimmer(Panel::Start), None);
+
+    // With animations disabled, opening Start never shimmers.
+    let mut cfg = shell.config.current().clone();
+    cfg.animations = false;
+    shell.config.save(cfg).unwrap();
+    shell.update(Msg::StartButton, &mut cx);
+    assert_eq!(shell.popover_shimmer(Panel::Start), None);
 }

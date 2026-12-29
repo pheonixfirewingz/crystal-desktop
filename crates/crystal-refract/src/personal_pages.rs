@@ -218,6 +218,7 @@ impl Refract {
                 shown("Workspaces", "1–9"),
                 shown("Gaps between tiled windows", "10 px"),
                 shown("Snap to screen edges", "Halves, quarters, and snap layouts"),
+                self.toggle_row("Jelly windows", "jelly_windows", c.jelly_windows),
                 self.toggle_row(
                     "Restore windows after logout",
                     "session_restore",

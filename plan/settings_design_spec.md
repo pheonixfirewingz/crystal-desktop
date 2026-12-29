@@ -166,7 +166,9 @@ and where it matters, how the setting saves energy.
 ### Desktop & Windows
 - **Window layout:** Tiling / Floating cards, then **Workspaces**, **Gaps**,
   **Snap to screen edges** (halves, quarters, and snap layouts on maximize
-  hover), **Restore windows after logout** (`session_restore`), and
+  hover), **Jelly windows** (`jelly_windows`, off by default; elastic spring
+  deformation when moving windows, disabled by `animations = false` and Power
+  saver), **Restore windows after logout** (`session_restore`), and
   **Desktop icon snapping**. On phones: "Window layout: Full screen" and
   "Workspaces: Off on phones" only.
 - **Hot corners:** Top-left, Top-right, Bottom-left, Bottom-right action

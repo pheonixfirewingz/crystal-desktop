@@ -224,13 +224,28 @@ impl Painter<'_> {
     /// buffer size differs from the physical layer rectangle, the buffer is
     /// bilinearly scaled to fill the layer rectangle.
     pub fn window(&mut self, layer: &SurfaceLayer, buffer: (u32, u32), radius: u32, fallback: u32) {
+        self.window_at(layer, (0, 0), buffer, radius, fallback);
+    }
+
+    /// Like [`Self::window`], shifted by `offset` pixels (used for jelly-window
+    /// horizontal strip rendering).
+    pub fn window_at(
+        &mut self,
+        layer: &SurfaceLayer,
+        offset: (i32, i32),
+        buffer: (u32, u32),
+        radius: u32,
+        fallback: u32,
+    ) {
+        let x = layer.x + offset.0;
+        let y = layer.y + offset.1;
         match self {
             Self::Software(canvas) => {
                 canvas.set_opacity(layer.opacity_u8());
                 if layer.scale_buffer && buffer != (layer.width, layer.height) {
                     canvas.blit_scaled(
-                        layer.x,
-                        layer.y,
+                        x,
+                        y,
                         layer.width,
                         layer.height,
                         buffer.0,
@@ -243,8 +258,8 @@ impl Painter<'_> {
                     );
                 } else {
                     canvas.blit_window_buffer(
-                        layer.x,
-                        layer.y,
+                        x,
+                        y,
                         layer.width,
                         layer.height,
                         buffer.0,
@@ -257,7 +272,7 @@ impl Painter<'_> {
                 }
                 canvas.set_opacity(255);
             }
-            Self::Gpu(gpu) => gpu.window(layer, buffer, radius, fallback),
+            Self::Gpu(gpu) => gpu.window_at(layer, offset, buffer, radius, fallback),
         }
     }
 

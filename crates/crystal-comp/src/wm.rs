@@ -9,6 +9,7 @@
 //! and the home screen when nothing has focus. Workspaces, floating, and the
 //! desktop layout mode are kept untouched for when the screen grows.
 
+use crate::jelly::{JellyState, JellyWarp};
 use crystal_renderer::{DecorationLayout, Rect, Theme, WindowState};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -882,6 +883,8 @@ pub struct WindowManager {
     focused: Option<WindowId>,
     next_z: u64,
     animations_enabled: bool,
+    jelly_enabled: bool,
+    jelly: JellyState,
     workspace_slide: Option<WorkspaceSlide>,
     glides: HashMap<WindowId, RectGlide>,
     osd_pill: Option<OsdPill>,
@@ -912,6 +915,8 @@ impl WindowManager {
             focused: None,
             next_z: 10,
             animations_enabled: true,
+            jelly_enabled: false,
+            jelly: JellyState::default(),
             workspace_slide: None,
             glides: HashMap::new(),
             osd_pill: None,
@@ -940,6 +945,7 @@ impl WindowManager {
         }
         self.phone = phone;
         self.glides.clear();
+        self.jelly.clear();
         self.workspace_slide = None;
         self.snap_preview = None;
         self.osd_pill = None;
@@ -1183,7 +1189,47 @@ impl WindowManager {
         self.animations_enabled = enabled;
         if !enabled {
             self.glides.clear();
+            self.jelly.clear();
             self.workspace_slide = None;
+        }
+    }
+
+    pub const fn jelly_enabled(&self) -> bool {
+        self.jelly_enabled
+    }
+
+    pub fn set_jelly_enabled(&mut self, enabled: bool) {
+        self.jelly_enabled = enabled;
+        if !enabled {
+            self.jelly.clear();
+        }
+    }
+
+    /// Whether desktop jelly-window deformation is currently active.
+    pub const fn jelly_active(&self) -> bool {
+        self.jelly_enabled && self.animations_enabled && !self.phone
+    }
+
+    /// Injects a movement impulse into `id`'s jelly spring when jelly windows
+    /// are active in desktop mode.
+    pub fn jelly_impulse(&mut self, id: WindowId, dx: f32, dy: f32, grab_v: f32, now: Instant) {
+        if self.jelly_active() {
+            self.jelly.impulse(id, dx, dy, grab_v, now);
+        }
+    }
+
+    /// Clears any active jelly deformation on `id`.
+    pub fn clear_jelly(&mut self, id: WindowId) {
+        self.jelly.remove(id);
+    }
+
+    /// Current jelly deformation for `id`, or [`JellyWarp::NONE`] when disabled
+    /// or settled.
+    pub fn jelly_warp(&self, id: WindowId) -> JellyWarp {
+        if self.jelly_active() {
+            self.jelly.warp(id)
+        } else {
+            JellyWarp::NONE
         }
     }
 
@@ -1451,6 +1497,7 @@ impl WindowManager {
         let removed = self.windows.remove(pos);
         let ws = removed.workspace;
         self.glides.remove(&id);
+        self.jelly.remove(id);
         // Dialogs of a closed window move up to its parent.
         for win in &mut self.windows {
             if win.parent == Some(id) {
@@ -2110,6 +2157,15 @@ impl WindowManager {
                         duration: TILING_GLIDE_DURATION,
                     },
                 );
+                if self.jelly_active() {
+                    self.jelly.impulse(
+                        win_id,
+                        (next_target.x - from.x) as f32 * 0.25,
+                        (next_target.y - from.y) as f32 * 0.25,
+                        0.5,
+                        now,
+                    );
+                }
             } else {
                 self.glides.remove(&win_id);
             }
@@ -2251,6 +2307,9 @@ impl WindowManager {
         if !self.glides.is_empty() || self.glides.len() != before {
             changed = true;
         }
+        if self.jelly.tick(now) {
+            changed = true;
+        }
         if let Some(pill) = &self.osd_pill
             && now >= pill.expires_at
         {
@@ -2287,6 +2346,9 @@ impl WindowManager {
             } else {
                 consider((now + FRAME_INTERVAL).min(end));
             }
+        }
+        if !self.jelly.is_empty() {
+            consider(now + FRAME_INTERVAL);
         }
         if let Some(pill) = &self.osd_pill {
             consider(pill.expires_at);
@@ -3081,5 +3143,58 @@ mod tests {
         let floated = wm.window((8, 1)).unwrap();
         assert!(floated.float_frame.width >= 282);
         assert!(floated.float_frame.height >= 120 + Theme::TITLEBAR_HEIGHT + 2);
+    }
+
+    #[test]
+    fn jelly_windows_follow_setting_motion_and_desktop_mode() {
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        let id = (1, 1);
+        let frame = Rect {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        wm.insert_window(id, frame, FHD, RESERVE, t0);
+
+        // Off by default: impulse is ignored and idle wake timeout stays None.
+        assert!(!wm.jelly_enabled());
+        wm.jelly_impulse(id, 40.0, 0.0, 0.0, t0);
+        assert!(!wm.jelly_warp(id).is_active());
+        assert_eq!(wm.wake_timeout(t0), None);
+
+        // Enabled in desktop mode: impulse activates wobble and wake timer,
+        // then settles back to zero wakeups.
+        wm.set_jelly_enabled(true);
+        wm.jelly_impulse(id, 40.0, 0.0, 0.0, t0);
+        assert!(wm.jelly_warp(id).is_active());
+        assert!(wm.wake_timeout(t0).is_some());
+
+        let mut t = t0;
+        for _ in 0..120 {
+            t += Duration::from_millis(16);
+            wm.tick(t);
+            if wm.wake_timeout(t).is_none() {
+                break;
+            }
+        }
+        assert!(!wm.jelly_warp(id).is_active());
+        assert_eq!(wm.wake_timeout(t), None);
+
+        // Phone mode disables jelly immediately and clears active springs.
+        wm.jelly_impulse(id, 40.0, 0.0, 0.0, t);
+        assert!(wm.jelly_warp(id).is_active());
+        wm.set_phone(true, (390, 844), (0, 0), t);
+        assert!(!wm.jelly_warp(id).is_active());
+        assert_eq!(wm.wake_timeout(t), None);
+
+        // Animations off also disables jelly in desktop mode.
+        wm.set_phone(false, FHD, RESERVE, t);
+        wm.jelly_impulse(id, 40.0, 0.0, 0.0, t);
+        assert!(wm.jelly_warp(id).is_active());
+        wm.set_animations_enabled(false);
+        assert!(!wm.jelly_warp(id).is_active());
+        assert_eq!(wm.wake_timeout(t), None);
     }
 }

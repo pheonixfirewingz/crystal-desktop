@@ -178,6 +178,7 @@ fn snapshot_of(
         color: None,
         alpha_multiplier: u32::MAX,
         hints: Default::default(),
+        jelly: Default::default(),
         anchor: None,
     }
 }

@@ -15,7 +15,7 @@ use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
     AppIcon, Badge, Diagram, DiagramKind, Divider, Icon, Label, Logo, status_strip,
-    status_strip_button, taskbar_app, taskbar_button, workspace_pill,
+    status_strip_button, taskbar_app, taskbar_app_scaled, taskbar_button, workspace_pill,
 };
 
 /// Workspaces always shown; higher ones appear while occupied or active.
@@ -30,6 +30,75 @@ const STEP: f32 = CELL + GAP;
 const DRAG_SLOP: f32 = 8.0;
 /// `crystal_shell_v1.window_flags` bit: the window wants attention.
 const WINDOW_ATTENTION: u32 = 1 << 2;
+/// Maximum icon scale boost on the hovered desktop taskbar app (1.20×).
+pub const HOVER_SCALE_BOOST: f32 = 0.20;
+/// Subtle centered scale boost on the hovered Start logo (1.08×, no lift).
+pub const START_HOVER_SCALE_BOOST: f32 = 0.08;
+/// Maximum upward icon lift in logical pixels on the hovered desktop taskbar app.
+pub const HOVER_LIFT_PX: f32 = 3.5;
+/// Slot radius over which neighbour magnification falls off to zero.
+const HOVER_RADIUS: f32 = 2.4;
+/// Synthetic hover key for the Start button (exempt from the app wave).
+pub const START_HOVER_KEY: &str = "\0start";
+
+/// Subtle raised-cosine-squared falloff in `0.0..=1.0` for an item `distance`
+/// slots away from the hovered taskbar app.
+#[must_use]
+pub fn hover_falloff(distance: f32) -> f32 {
+    let d = distance.abs();
+    if d >= HOVER_RADIUS {
+        return 0.0;
+    }
+    let c = 0.5 * (1.0 + (std::f32::consts::PI * d / HOVER_RADIUS).cos());
+    c * c
+}
+
+/// Target magnification factor (`0.0..=1.0`) for Start (in-place micro-scale
+/// only) and each taskbar app (neighbour wave).
+pub fn hover_targets(shell: &Shell) -> Vec<(String, f32)> {
+    let items = items(shell);
+    let dragging = shell.taskbar_drag.as_ref().is_some_and(Drag::moved);
+    let hovered = if shell.compact() || dragging {
+        None
+    } else {
+        shell.taskbar_hover.as_deref()
+    };
+
+    let mut targets = Vec::with_capacity(items.len() + 1);
+    // Start is exempt from the app neighbour wave: it only subtly expands in
+    // place when directly hovered.
+    let start_target = if hovered == Some(START_HOVER_KEY) {
+        1.0
+    } else {
+        0.0
+    };
+    targets.push((START_HOVER_KEY.to_owned(), start_target));
+
+    let hovered_app_slot = hovered.and_then(|key| items.iter().position(|item| item.key == key));
+    for (slot, item) in items.into_iter().enumerate() {
+        let factor =
+            hovered_app_slot.map_or(0.0, |hovered| hover_falloff(slot as f32 - hovered as f32));
+        targets.push((item.key, factor));
+    }
+    targets
+}
+
+/// Current `(scale, lift_px)` for taskbar item `key` at `now`.
+///
+/// Start never lifts (`lift_px == 0.0`) and only scales subtly in place.
+#[must_use]
+pub fn item_magnify(shell: &Shell, key: &str, now: std::time::Instant) -> (f32, f32) {
+    let factor = shell
+        .taskbar_magnify
+        .get(key)
+        .map_or(0.0, |tween| tween.value(now))
+        .clamp(0.0, 1.0);
+    if key == START_HOVER_KEY {
+        (1.0 + factor * START_HOVER_SCALE_BOOST, 0.0)
+    } else {
+        (1.0 + factor * HOVER_SCALE_BOOST, factor * HOVER_LIFT_PX)
+    }
+}
 
 /// One app in the centre group: the pins from `config.json`
 /// (`taskbar_pins`) first, then running apps that are not pinned.
@@ -756,6 +825,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     }
     let items = items(shell);
     let compact = shell.compact();
+    let now = std::time::Instant::now();
 
     // Centre: Start and the apps.
     let focused_key = shell
@@ -767,8 +837,13 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                 && (compact || window.workspace == shell.workspace)
         })
         .map(|window| window_key_for(shell, window));
-    let start = taskbar_button(
-        Node::logo(Logo::new(22.0)),
+    let start_scale = if compact {
+        1.0
+    } else {
+        item_magnify(shell, START_HOVER_KEY, now).0
+    };
+    let mut start = taskbar_button(
+        Node::logo(Logo::new(22.0 * start_scale)),
         0.0,
         shell.panel() == Some(Panel::Start),
     )
@@ -777,6 +852,12 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     .semantics(
         crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button).with_label("Start"),
     );
+    if !compact {
+        start = start.on_hover(
+            Msg::TaskbarHover(START_HOVER_KEY.into()),
+            Msg::TaskbarUnhover(START_HOVER_KEY.into()),
+        );
+    }
     let mut centre = Vec::with_capacity(items.len() + 1);
     let pinned = &shell.config.current().taskbar_pins;
     for item in &items {
@@ -786,22 +867,33 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         let attention = windows.iter().any(|window| {
             shell.window_flags.get(&window.id()).copied().unwrap_or(0) & WINDOW_ATTENTION != 0
         });
-        let mut button = taskbar_app(&item.icon, running, focused, attention)
-            .on_click(Msg::TaskbarApp(item.key.clone()))
-            .on_middle(Msg::TaskbarNew(item.key.clone()))
-            .on_secondary(Msg::TaskbarMenu(item.key.clone()))
-            .semantics(app_semantics(display_name(shell, &item.key), running));
+        let mut button = if compact {
+            taskbar_app(&item.icon, running, focused, attention)
+        } else {
+            let (scale, lift) = item_magnify(shell, &item.key, now);
+            taskbar_app_scaled(&item.icon, running, focused, attention, scale, lift)
+        }
+        .on_click(Msg::TaskbarApp(item.key.clone()))
+        .on_middle(Msg::TaskbarNew(item.key.clone()))
+        .on_secondary(Msg::TaskbarMenu(item.key.clone()))
+        .semantics(app_semantics(display_name(shell, &item.key), running));
         if compact {
             button = button.on_long_press(Msg::TaskbarMenu(item.key.clone()));
-        } else if pinned.contains(&item.key) {
-            // Dragging a pin along the taskbar reorders it. The key keeps the
-            // dragged node alive while it moves between slots.
-            button = button
-                .key(format!("taskbar-app:{}", item.key))
-                .on_press(Msg::TaskbarPress(item.key.clone()))
-                .on_pointer_down(Msg::TaskbarPointerDown)
-                .on_pointer_drag(Msg::TaskbarDragMove)
-                .on_pointer_up(Msg::TaskbarDragEnd);
+        } else {
+            button = button.on_hover(
+                Msg::TaskbarHover(item.key.clone()),
+                Msg::TaskbarUnhover(item.key.clone()),
+            );
+            if pinned.contains(&item.key) {
+                // Dragging a pin along the taskbar reorders it. The key keeps the
+                // dragged node alive while it moves between slots.
+                button = button
+                    .key(format!("taskbar-app:{}", item.key))
+                    .on_press(Msg::TaskbarPress(item.key.clone()))
+                    .on_pointer_down(Msg::TaskbarPointerDown)
+                    .on_pointer_drag(Msg::TaskbarDragMove)
+                    .on_pointer_up(Msg::TaskbarDragEnd);
+            }
         }
         centre.push(button);
     }
