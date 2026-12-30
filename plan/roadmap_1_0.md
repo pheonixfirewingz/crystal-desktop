@@ -48,45 +48,39 @@ Cannot be implemented or verified without the target hardware:
 ## Needs Live / Manual Testing Later
 
 Code is implemented and unit-tested, but requires a real VT/DRM session, VM, or
-live devices to verify:
+live devices to verify. Everything an isolated offscreen session can exercise
+has been run there and removed from this list:
 
 - [ ] **DRM / real VT:** input broker on a real VT, two `renderD128` descriptors
   instead of three, per-frame wakeups with a busy client (2 on main thread
   nested), suspend/resume, VT switching.
 - [ ] **Greeter & auth:** non-blocking session start, typed user names ("Someone
   else…"), Polkit multi-prompt flow, rfkill-driven Wi-Fi toggle & `nmcli --ask`
-  stdin password.
-- [ ] **Shell & apps:** capture launcher & pacing, `wifi-slash` icon,
-  Wi-Fi/Bluetooth devices connecting mid-scan, Start picking up apps in
-  subdirectories, Lattice thumbnail sandbox (with and without `bwrap`), Lattice
-  SFTP with custom `UserKnownHostsFile`, JPEG/BMP wallpapers in Refract and the
-  greeter.
+  stdin password, JPEG/BMP wallpapers on the login screen.
+- [ ] **Shell & apps:** recording and screen-share pacing, `wifi-slash` icon,
+  Wi-Fi/Bluetooth devices connecting mid-scan, Lattice SFTP with custom
+  `UserKnownHostsFile` (needs `sshfs`).
 - [ ] **Screen reader, VoiceOver-style:** on a touchscreen, every gesture in
   [accessibility.md](accessibility.md) "VoiceOver-Style Navigation" (explore,
   double-tap, swipes, two-finger rotor turn, three-finger curtain); the cursor
   ring at 125%/150% scale and following a moved window; the item chooser on a
   non-US layout; the curtain over the lock screen.
-- [ ] **AI connection & AT-SPI bridge:** from a root-owned install (`--greeter`),
-  add `crystal-agent` to an MCP client (Claude Code, Claude Desktop): the consent
-  prompt names the client; Don't Allow, Reading Only, and Control behave as
-  [accessibility.md](accessibility.md) I12 says; `list_apps` + `launch_app`,
-  `manage_window` (close/minimize/maximize/restore/move workspace),
-  `switch_workspace`, reading/acting on open popup menus, typing into Onyx/Beryl
-  fields, filling a website password field with `type_text` (never read back),
-  `press_keys`/`click`/`scroll` in a tree-less app and a click refused over a
-  polkit or power prompt, `drag` of a file from Lattice into a GTK or Qt app and
-  from a browser onto the desktop, the taskbar eye ending the session, and a new
-  session asking again. No wakeups while no AI client is connected. Also verify
-  Qt6 and Firefox apps through `crystal-atspi` alongside GTK4/Chromium (already
-  verified live).
-- [ ] **Lattice drag and drop with a real mouse:** at 125%/150% text scale,
-  drop files on tabs, Places rows (sidebar and the compact drawer), and
-  folders; drag between two Lattice windows, from Lattice into Firefox and a
-  GTK app, and from those into Lattice; a window move by its title bar right
-  after a drop.
+- [ ] **AI connection & AT-SPI bridge:** a session from a root-owned install
+  (`--greeter`) with a real MCP client (Claude Code, Claude Desktop); a click
+  refused over a polkit prompt; Firefox through `crystal-atspi`.
+- [ ] **Lattice drag and drop:** with a real mouse, to and from Firefox, and onto
+  Places in the compact drawer.
 - [ ] **Crystal Linux & Flatpak:** A/B rollback after 3 failed boots; Bazaar +
   Flathub smoke suite (GTK4, Qt6, Electron, X11 Flatpaks: file chooser, URLs,
   screen sharing, Polkit, keyring persistence, theme sync).
+
+## Found in Live Testing
+
+- [ ] **Images dragged out of a web page:** Lattice and the desktop take only
+  `file://` items, so a picture dropped from a browser is ignored without a word.
+  Take the image data the browser offers, or show the drop as refused.
+- [ ] **Two eyes on the taskbar:** Block sleep, when on, looks the same as the AI
+  connection's reading indicator (`accent` eye). Give Block sleep another icon.
 
 ---
 
