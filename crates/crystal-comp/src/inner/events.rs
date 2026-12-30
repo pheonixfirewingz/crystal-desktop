@@ -687,6 +687,18 @@ pub(super) fn send_pending_heads(
         .copied()
         .filter(|id| !context.announced_heads.contains(id))
         .collect();
+    // Leave unplugged outputs and enter remaining ones before withdrawing
+    // their globals, so clients never see a surface still attached to a
+    // removed `wl_output`.
+    if !gone.is_empty() {
+        send_surface_outputs(connection, objects, context)?;
+    }
+    if !registries.is_empty() {
+        for &head in &gone {
+            let name = super::GLOBAL_EXTRA_OUTPUT + head;
+            *context.removed_globals.entry(name).or_insert(0) += registries.len();
+        }
+    }
     for &registry in &registries {
         for &head in &gone {
             connection.send(
@@ -698,6 +710,9 @@ pub(super) fn send_pending_heads(
         for &head in &new {
             announce_head(connection, registry, head)?;
         }
+    }
+    if !new.is_empty() {
+        context.outputs_dirty = true;
     }
     context.announced_heads = extra;
     let mut outputs: Vec<(u32, u32, u32)> = objects
@@ -775,14 +790,6 @@ pub(super) fn send_surface_outputs(
             }
         }
     }
-    let mut outputs: Vec<(u32, u32)> = objects
-        .iter()
-        .filter_map(|(&id, object)| match *object {
-            Object::Output { head, .. } => Some((id, head)),
-            _ => None,
-        })
-        .collect();
-    outputs.sort_unstable();
     let heads: Vec<(u32, u32, Rect)> = context
         .gpu
         .heads
@@ -791,6 +798,21 @@ pub(super) fn send_surface_outputs(
         .iter()
         .map(|head| (head.id, head.scale_120, head.logical))
         .collect();
+    let live_head = |head: u32| {
+        if heads.is_empty() {
+            head == 0
+        } else {
+            heads.iter().any(|(id, _, _)| *id == head)
+        }
+    };
+    let mut outputs: Vec<(u32, u32)> = objects
+        .iter()
+        .filter_map(|(&id, object)| match *object {
+            Object::Output { head, .. } if live_head(head) => Some((id, head)),
+            _ => None,
+        })
+        .collect();
+    outputs.sort_unstable();
     // Where every shown surface is, when the compositor placed it.
     let mut shown: Vec<(u32, Option<Rect>)> = {
         let surfaces = context.shared.locked();
@@ -826,13 +848,16 @@ pub(super) fn send_surface_outputs(
                 .collect(),
             _ => Vec::new(),
         };
-        // Off every display (a hidden workspace): it stays where it was.
+        // Off every display (a hidden workspace): it stays where it was,
+        // unless one of the outputs it was on has since been unplugged.
         if on.is_empty()
             && heads.len() > 1
-            && context
-                .surface_outputs
-                .get(&surface)
-                .is_some_and(|sent| !sent.is_empty())
+            && context.surface_outputs.get(&surface).is_some_and(|sent| {
+                !sent.is_empty()
+                    && sent
+                        .iter()
+                        .all(|id| outputs.iter().any(|(live, _)| live == id))
+            })
         {
             continue;
         }

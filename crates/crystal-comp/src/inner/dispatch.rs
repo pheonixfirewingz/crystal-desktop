@@ -460,13 +460,22 @@ pub(super) fn dispatch(
                 connection.unregister_interface(registry);
                 connection.send(1, 1, Arguments::new().uint(registry))?;
             }
-            // `ack_global_remove` (version 2): Crystal never removes a
-            // global, so any acknowledgement names one that was not.
+            // `ack_global_remove` (version 2): accepts any global name
+            // withdrawn via `wl_registry.global_remove` on this connection.
             2 => {
-                return Err(protocol_error_code(
-                    error::FIXES_INVALID_ACK_REMOVE,
-                    "invalid_ack_remove: no global was removed",
-                ));
+                let name = Reader::new(&message.body).uint()?;
+                match context.removed_globals.get_mut(&name) {
+                    Some(count) if *count > 1 => *count -= 1,
+                    Some(_) => {
+                        context.removed_globals.remove(&name);
+                    }
+                    None => {
+                        return Err(protocol_error_code(
+                            error::FIXES_INVALID_ACK_REMOVE,
+                            "invalid_ack_remove: global was not removed",
+                        ));
+                    }
+                }
             }
             _ => return Err(protocol_error("invalid wl_fixes opcode")),
         },

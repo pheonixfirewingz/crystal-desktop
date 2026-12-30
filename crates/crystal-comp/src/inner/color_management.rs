@@ -1112,11 +1112,20 @@ pub(super) fn send_output_changed(
     objects: &HashMap<u32, Object>,
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
+    let live_heads: Vec<u32> = context
+        .gpu
+        .heads
+        .locked()
+        .heads
+        .iter()
+        .map(|head| head.id)
+        .collect();
+    let is_live = |head: u32| head == 0 || live_heads.contains(&head);
     let mut outputs = false;
     let mut surfaces = Vec::new();
     for (&id, object) in objects {
         match object {
-            Object::ColorOutput { .. } => {
+            Object::ColorOutput { head, .. } if is_live(*head) => {
                 connection.send(id, 0, Arguments::new())?;
                 outputs = true;
             }
@@ -1133,8 +1142,9 @@ pub(super) fn send_output_changed(
     // image_description_changed is followed by wl_output.done.
     if outputs {
         for (&id, object) in objects {
-            if let Object::Output { version, .. } = object
+            if let Object::Output { version, head } = object
                 && *version >= 2
+                && is_live(*head)
             {
                 connection.send(id, 2, Arguments::new())?;
             }

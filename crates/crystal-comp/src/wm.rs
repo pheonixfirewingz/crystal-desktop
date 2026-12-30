@@ -977,15 +977,21 @@ impl WindowManager {
         let old_count = self.head_count();
         let new_count = heads.len() + 1;
         let mut shown = self.shown_workspaces();
-        // Windows on displays that went join the primary's workspace.
-        for head in new_count..old_count {
-            let gone = shown[head];
+        // Windows on displays that went join the remaining active display's
+        // workspace (or the primary's when the focused display itself went).
+        let target_head = if self.focused_head < new_count {
+            self.focused_head
+        } else {
+            0
+        };
+        let target_ws = shown[target_head];
+        let target_area = self.head_area(target_head, output, reserved);
+        for (head, &gone) in shown.iter().enumerate().take(old_count).skip(new_count) {
             let from = self.head_area(head, output, reserved);
-            let primary = work_area(output, reserved);
             for w in self.windows.iter_mut().filter(|w| w.workspace == gone) {
-                w.workspace = shown[0];
-                w.float_frame = move_frame(w.float_frame, from, primary);
-                w.remembered_float_frame = move_frame(w.remembered_float_frame, from, primary);
+                w.workspace = target_ws;
+                w.float_frame = move_frame(w.float_frame, from, target_area);
+                w.remembered_float_frame = move_frame(w.remembered_float_frame, from, target_area);
             }
         }
         shown.truncate(new_count);

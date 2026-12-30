@@ -3051,3 +3051,218 @@ fn frog_color_management_tracks_surface_display_and_sets_hdr_color() {
     drop(client);
     let _ = thread.join().unwrap();
 }
+
+#[test]
+fn unplugging_a_display_moves_its_windows_without_crashing_wl_fixes_clients() {
+    use super::color_management::OutputDescription;
+    use crate::outputs::{HeadInfo, Layout, PlacedHead};
+    const OUTPUT: u32 = 70;
+    const SIDE_OUTPUT: u32 = 71;
+    const FIXES: u32 = 72;
+    const FRACTIONAL_MANAGER: u32 = 73;
+    const FRACTIONAL: u32 = 74;
+    const COLOR_MANAGER: u32 = 75;
+    const SIDE_COLOR: u32 = 76;
+    const FEEDBACK: u32 = 77;
+    let server = test_server(Vec::new());
+    server.set_output_geometry(800, 600, 120);
+    let head = |name: &str, size, scale_120, logical| PlacedHead {
+        info: HeadInfo::sized(name, size),
+        scale_120,
+        logical,
+    };
+    let primary = crystal_renderer::Rect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    let side = crystal_renderer::Rect {
+        x: 800,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    server.set_heads(&Layout {
+        heads: vec![
+            head("eDP-1", (800, 600), 120, primary),
+            head("HDMI-A-1", (3840, 2160), 240, side),
+        ],
+    });
+    server.set_head_colors(vec![(
+        "HDMI-A-1".into(),
+        OutputDescription {
+            hdr: true,
+            max_nits: Some(486),
+            ..OutputDescription::default()
+        },
+    )]);
+    let (mut client, thread) = app(&server, APP);
+    for (name, id) in [
+        (GLOBAL_OUTPUT, OUTPUT),
+        (GLOBAL_EXTRA_OUTPUT + 1, SIDE_OUTPUT),
+    ] {
+        let args = Arguments::new()
+            .uint(name)
+            .string("wl_output")
+            .uint(4)
+            .new_id(id);
+        client.send(2, 0, args).unwrap();
+    }
+    map_toplevel(&mut client, "wp_fractional_scale_manager_v1");
+    bind_through(
+        &mut client,
+        80,
+        &[
+            ("wl_fixes", 2, FIXES),
+            ("wp_fractional_scale_manager_v1", 1, FRACTIONAL_MANAGER),
+            ("wp_color_manager_v1", 3, COLOR_MANAGER),
+        ],
+    );
+    client
+        .send(
+            FRACTIONAL_MANAGER,
+            1,
+            Arguments::new().new_id(FRACTIONAL).object(SURFACE),
+        )
+        .unwrap();
+    client
+        .send(
+            COLOR_MANAGER,
+            1,
+            Arguments::new().new_id(SIDE_COLOR).object(SIDE_OUTPUT),
+        )
+        .unwrap();
+    client
+        .send(
+            COLOR_MANAGER,
+            3,
+            Arguments::new().new_id(FEEDBACK).object(SURFACE),
+        )
+        .unwrap();
+    sync(&mut client, 81);
+
+    // Move the window onto the external display's workspace (workspace 1).
+    {
+        let mut surfaces = server.surfaces.locked();
+        let mut hub = server.input.locked();
+        let reserved = (hub.reserved_top, hub.reserved_bottom);
+        let id = (APP, SURFACE);
+        hub.wm
+            .move_to_workspace(id, 1, (800, 600), reserved, Instant::now());
+        super::input::sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+    }
+    let moved_events = sync(&mut client, 82);
+    assert!(
+        moved_events
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (SURFACE, 0)
+                && Reader::new(&e.body).uint().unwrap() == SIDE_OUTPUT),
+        "window should enter the external display"
+    );
+
+    // Unplug the external display (HDMI-A-1).
+    server.set_heads(&Layout {
+        heads: vec![head("eDP-1", (800, 600), 120, primary)],
+    });
+    server.set_head_colors(Vec::new());
+
+    let unplug_events = sync(&mut client, 83);
+    let leave_pos = unplug_events
+        .iter()
+        .position(|e| {
+            (e.sender_id, e.opcode) == (SURFACE, 1)
+                && Reader::new(&e.body).uint().unwrap() == SIDE_OUTPUT
+        })
+        .expect("surface must leave the unplugged output");
+    let enter_primary_pos = unplug_events
+        .iter()
+        .position(|e| {
+            (e.sender_id, e.opcode) == (SURFACE, 0)
+                && Reader::new(&e.body).uint().unwrap() == OUTPUT
+        })
+        .expect("surface must enter the remaining primary output");
+    let global_remove_pos = unplug_events
+        .iter()
+        .position(|e| {
+            (e.sender_id, e.opcode) == (2, 1)
+                && Reader::new(&e.body).uint().unwrap() == GLOBAL_EXTRA_OUTPUT + 1
+        })
+        .expect("registry must remove the unplugged wl_output global");
+    assert!(
+        leave_pos < global_remove_pos && enter_primary_pos < global_remove_pos,
+        "surface must leave dead output and enter primary before global_remove"
+    );
+    assert!(
+        !unplug_events.iter().any(|e| {
+            (e.sender_id, e.opcode) == (SURFACE, 0)
+                && Reader::new(&e.body).uint().unwrap() == SIDE_OUTPUT
+        }),
+        "surface must never enter a dead unplugged output"
+    );
+    assert!(
+        !unplug_events
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (SIDE_COLOR, 0)),
+        "dead ColorOutput must not emit image_description_changed after unplug"
+    );
+    assert!(
+        unplug_events
+            .iter()
+            .any(|e| (e.sender_id, e.opcode) == (FRACTIONAL, 0)
+                && Reader::new(&e.body).uint().unwrap() == 120),
+        "surface must receive the remaining display's preferred scale"
+    );
+    assert!(
+        unplug_events
+            .iter()
+            .any(|e| e.sender_id == FEEDBACK && (e.opcode == 0 || e.opcode == 1)),
+        "surface feedback must update from HDR to the remaining SDR display"
+    );
+
+    // The window is now on the remaining display's active workspace and inside its bounds.
+    {
+        let surfaces = server.surfaces.locked();
+        let shown = surfaces
+            .iter()
+            .find(|s| (s.client_id, s.surface_id) == (APP, SURFACE))
+            .unwrap();
+        assert_eq!(shown.workspace, 0);
+        assert!(
+            shown.x >= 0 && shown.x < 800,
+            "window moved onto primary bounds, got x={}",
+            shown.x
+        );
+    }
+
+    // Modern libwayland / Chromium / GTK clients acknowledge global_remove via
+    // wl_fixes v2 (once per registry that received it) and release the output:
+    // the client must stay alive.
+    let removals = unplug_events
+        .iter()
+        .filter(|e| e.opcode == 1 && e.body.len() == 4)
+        .filter(|e| {
+            [2, 60, 80].contains(&e.sender_id)
+                && Reader::new(&e.body).uint().unwrap() == GLOBAL_EXTRA_OUTPUT + 1
+        })
+        .count();
+    assert!(removals >= 1);
+    for _ in 0..removals {
+        client
+            .send(FIXES, 2, Arguments::new().uint(GLOBAL_EXTRA_OUTPUT + 1))
+            .unwrap();
+    }
+    client.send(SIDE_OUTPUT, 0, Arguments::new()).unwrap();
+    let ack_events = sync(&mut client, 84);
+    assert!(
+        ack_events.iter().any(|e| (e.sender_id, e.opcode) == (1, 1)
+            && Reader::new(&e.body).uint().unwrap() == SIDE_OUTPUT),
+        "releasing the unplugged wl_output must succeed and emit delete_id"
+    );
+
+    // An extra ack_global_remove beyond what was withdrawn is still a protocol error.
+    client
+        .send(FIXES, 2, Arguments::new().uint(GLOBAL_EXTRA_OUTPUT + 1))
+        .unwrap();
+    assert!(thread.join().unwrap().is_err());
+}

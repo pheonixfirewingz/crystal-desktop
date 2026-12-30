@@ -5255,6 +5255,9 @@ struct ClientContext<'a> {
     /// ids announced to this client's registries.
     last_heads_generation: u64,
     announced_heads: Vec<u32>,
+    /// Global names withdrawn with `wl_registry.global_remove` and how many
+    /// registries received each removal, for `wl_fixes.ack_global_remove`.
+    removed_globals: HashMap<u32, usize>,
     pending_callbacks: Vec<(u32, u64)>,
     presentation: &'a AtomicU64,
     /// The highest `wp_presentation` version bound: feedback flags it
@@ -5472,6 +5475,7 @@ fn serve_client_with_security(
         last_output_scale_120: output_scale_120.load(Ordering::Acquire),
         last_heads_generation: 0,
         announced_heads: Vec::new(),
+        removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presentation_version: 0,
