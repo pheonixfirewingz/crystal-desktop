@@ -101,6 +101,7 @@ impl FrogSurface {
             transfer,
             primaries,
             max_nits,
+            reference_nits: 0,
         };
         (!color.is_srgb()).then_some(color)
     }
@@ -152,11 +153,13 @@ impl Description {
                 transfer: Transfer::Pq,
                 primaries: ColorPrimaries::Bt2020,
                 max_nits: output.max_nits.unwrap_or(DEFAULT_PQ_PEAK_NITS),
+                reference_nits: output.sdr_white_nits,
             },
             Self::Output(_) => SurfaceColor {
                 transfer: Transfer::Srgb,
                 primaries: ColorPrimaries::Srgb,
                 max_nits: 0,
+                reference_nits: 0,
             },
         }
     }
@@ -229,11 +232,14 @@ impl Params {
             }
             _ => stated.unwrap_or(0).min(10_000),
         };
-        Ok(Some(SurfaceColor {
+        let reference_nits = self.luminances.map_or(0, |(_, _, reference)| reference);
+        let color = SurfaceColor {
             transfer,
             primaries,
             max_nits,
-        }))
+            reference_nits,
+        };
+        Ok(Some(color))
     }
 }
 
@@ -665,6 +671,7 @@ pub(super) fn dispatch(
                 transfer: Transfer::WindowsScrgb,
                 primaries: ColorPrimaries::Srgb,
                 max_nits: DEFAULT_PQ_PEAK_NITS,
+                reference_nits: 80,
             };
             new_description(
                 connection,
@@ -695,6 +702,7 @@ pub(super) fn dispatch(
                 transfer: Transfer::Pq,
                 primaries: ColorPrimaries::Bt2020,
                 max_nits: DEFAULT_PQ_PEAK_NITS,
+                reference_nits: 203,
             };
             new_description(
                 connection,

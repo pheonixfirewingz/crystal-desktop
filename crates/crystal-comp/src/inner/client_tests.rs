@@ -3044,6 +3044,7 @@ fn frog_color_management_tracks_surface_display_and_sets_hdr_color() {
                 transfer: crate::desktop::Transfer::WindowsScrgb,
                 primaries: crate::desktop::ColorPrimaries::Srgb,
                 max_nits: 750,
+                reference_nits: 0,
             })
         );
     }

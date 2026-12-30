@@ -2668,10 +2668,10 @@ impl Frame {
         let (fence, done, waits, wait_stages) = {
             let mut slots = inner.slots.borrow_mut();
             let slot = &mut slots[self.slot];
-            // Client buffers are only read by fragment shaders.
+            // Wait before any command (including foreign queue-family acquire
+            // barriers) touches client dma-bufs.
             slot.wait_stages.clear();
-            slot.wait_stages
-                .resize(wait_count, vk::STAGE_FRAGMENT_SHADER);
+            slot.wait_stages.resize(wait_count, vk::STAGE_ALL_COMMANDS);
             // Neither vector changes until this frame is submitted: `wait`
             // took `self`, and the failure path below only replaces the
             // fence.

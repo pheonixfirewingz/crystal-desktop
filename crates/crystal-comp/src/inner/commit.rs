@@ -760,6 +760,12 @@ pub(super) fn commit_surface(
             snapshot.input_region = shown;
         }
     }
+    if let Some(region) = context.surface_index.pending_opaque.remove(&surface_id) {
+        match region {
+            Some(region) => context.surface_index.opaque.insert(surface_id, region),
+            None => context.surface_index.opaque.remove(&surface_id),
+        };
+    }
     super::constraints::commit(objects, context, surface_id);
     if let Some(transform) = context.pending_transforms.remove(&surface_id) {
         let previous = if transform == 0 {
@@ -1252,6 +1258,22 @@ pub(super) fn commit_buffer(
         || placement.map_or(workspace, |value| value.2),
         |w| w.workspace,
     );
+    let opaque_surface = glass_regions.is_empty()
+        && context
+            .surface_index
+            .opaque
+            .get(&surface_id)
+            .is_some_and(|rects| {
+                rects.iter().any(|&(rx, ry, rw, rh)| {
+                    rx <= layout.crop.x
+                        && ry <= layout.crop.y
+                        && i64::from(rx) + i64::from(rw)
+                            >= i64::from(layout.crop.x) + i64::from(layout.crop.width)
+                        && i64::from(ry) + i64::from(rh)
+                            >= i64::from(layout.crop.y) + i64::from(layout.crop.height)
+                })
+            });
+    let argb = argb && !opaque_surface;
     let snapshot = SurfaceSnapshot {
         client_id: context.client_id,
         surface_id,
@@ -1339,6 +1361,7 @@ pub(super) fn commit_buffer(
     }
     // Other windows this commit re-tiled carry their subsurfaces along.
     follow_anchors(&mut surfaces);
+    super::input::update_surface_heads(&mut input, &surfaces);
     if inserted && kind == SurfaceKind::Application && surface_workspace == input.active_workspace {
         input.switcher = None;
         input.wm.set_focused(Some(id));
@@ -1502,29 +1525,57 @@ fn buffer_layout(
         .insert(surface_id, origin)
         .is_none_or(|previous| previous == origin);
     // Map logical window-geometry crop into native buffer pixels so HiDPI and
-    // fractional-scale buffers keep their full physical resolution.
-    let (buf_x, buf_y, buf_w, buf_h) = if vp_source.is_some() || single_pixel.is_some() {
+    // fractional-scale buffers keep their full physical resolution. SHM and
+    // single-pixel buffers with `wp_viewport.set_source` are resampled on the
+    // CPU into `(width, height)`, whereas dma-bufs keep their native source
+    // rectangle and are sampled directly on the GPU.
+    let (buf_x, buf_y, buf_w, buf_h) = if single_pixel.is_some()
+        || (vp_source.is_some() && dmabuf.is_none())
+    {
         (0u32, 0u32, width, height)
-    } else if crop.x == 0 && crop.y == 0 && crop.width == logical_w && crop.height == logical_h {
-        (0u32, 0u32, raw_width, raw_height)
     } else {
-        let lw = u64::from(logical_w.max(1));
-        let lh = u64::from(logical_h.max(1));
-        let bx0 = ((u64::from(crop.x.max(0) as u32) * u64::from(raw_width) + lw / 2) / lw)
-            .min(u64::from(raw_width.saturating_sub(1))) as u32;
-        let by0 = ((u64::from(crop.y.max(0) as u32) * u64::from(raw_height) + lh / 2) / lh)
-            .min(u64::from(raw_height.saturating_sub(1))) as u32;
-        let bx1 = ((u64::from((crop.x + crop.width as i32).max(0) as u32) * u64::from(raw_width)
-            + lw / 2)
-            / lw)
-            .min(u64::from(raw_width)) as u32;
-        let by1 = ((u64::from((crop.y + crop.height as i32).max(0) as u32) * u64::from(raw_height)
-            + lh / 2)
-            / lh)
-            .min(u64::from(raw_height)) as u32;
-        let buf_w = bx1.saturating_sub(bx0).max(1).min(raw_width - bx0);
-        let buf_h = by1.saturating_sub(by0).max(1).min(raw_height - by0);
-        (bx0, by0, buf_w, buf_h)
+        let (src_x, src_y, src_w, src_h) = match vp_source {
+            Some((sx, sy, sw, sh)) => {
+                let scale = i64::from(buffer_scale);
+                let sx_px = ((i64::from(sx) * scale + 128) / 256)
+                    .clamp(0, i64::from(raw_width.saturating_sub(1)))
+                    as u32;
+                let sy_px = ((i64::from(sy) * scale + 128) / 256)
+                    .clamp(0, i64::from(raw_height.saturating_sub(1)))
+                    as u32;
+                let sw_px = ((i64::from(sw) * scale + 128) / 256)
+                    .clamp(1, i64::from(raw_width - sx_px)) as u32;
+                let sh_px = ((i64::from(sh) * scale + 128) / 256)
+                    .clamp(1, i64::from(raw_height - sy_px)) as u32;
+                (sx_px, sy_px, sw_px, sh_px)
+            }
+            None => (0u32, 0u32, raw_width, raw_height),
+        };
+        if crop.x == 0 && crop.y == 0 && crop.width == logical_w && crop.height == logical_h {
+            (src_x, src_y, src_w, src_h)
+        } else {
+            let lw = u64::from(logical_w.max(1));
+            let lh = u64::from(logical_h.max(1));
+            let bx0 = src_x
+                + ((u64::from(crop.x.max(0) as u32) * u64::from(src_w) + lw / 2) / lw)
+                    .min(u64::from(src_w.saturating_sub(1))) as u32;
+            let by0 = src_y
+                + ((u64::from(crop.y.max(0) as u32) * u64::from(src_h) + lh / 2) / lh)
+                    .min(u64::from(src_h.saturating_sub(1))) as u32;
+            let bx1 = src_x
+                + ((u64::from((crop.x + crop.width as i32).max(0) as u32) * u64::from(src_w)
+                    + lw / 2)
+                    / lw)
+                    .min(u64::from(src_w)) as u32;
+            let by1 = src_y
+                + ((u64::from((crop.y + crop.height as i32).max(0) as u32) * u64::from(src_h)
+                    + lh / 2)
+                    / lh)
+                    .min(u64::from(src_h)) as u32;
+            let buf_w = bx1.saturating_sub(bx0).max(1).min(raw_width - bx0);
+            let buf_h = by1.saturating_sub(by0).max(1).min(raw_height - by0);
+            (bx0, by0, buf_w, buf_h)
+        }
     };
     let scaled_surface_damage = surface_damage.map(|rect| {
         if raw_width == logical_w && raw_height == logical_h {
@@ -1554,13 +1605,7 @@ fn buffer_layout(
         y: rect.y - buf_y as i32,
         ..rect
     });
-    let vp_src_origin = vp_source.map_or((0u32, 0u32), |(sx, sy, _, _)| {
-        ((sx / 256) as u32, (sy / 256) as u32)
-    });
-    let source_offset = (
-        vp_src_origin.0.saturating_add(buf_x),
-        vp_src_origin.1.saturating_add(buf_y),
-    );
+    let source_offset = (buf_x, buf_y);
     Ok(BufferLayout {
         transform,
         raw: (raw_width, raw_height),

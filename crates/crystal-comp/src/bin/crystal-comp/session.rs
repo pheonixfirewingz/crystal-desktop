@@ -1448,6 +1448,7 @@ impl<'a, B: Backend> Session<'a, B> {
         } else if !render_paced
             && !self.heads.any_pending(&mut self.backend)
             && !self.desktop.has_pending_damage()
+            && !self.heads.has_pending_damage()
         {
             // A hidden or unchanged surface replaced its buffer without
             // producing a frame: release it once no flip is in flight.
@@ -1489,9 +1490,11 @@ impl<'a, B: Backend> Session<'a, B> {
             self.inner.release_uploaded_pixels(client, surface, commit);
             crystal_sys::process::trim_heap();
         }
-        self.presented_generation = self.layers_generation;
-        if !self.heads.any_pending(&mut self.backend) {
-            self.inner.release_buffers(self.presented_generation);
+        if !self.desktop.has_pending_damage() && !self.heads.has_pending_damage() {
+            self.presented_generation = self.layers_generation;
+            if !self.heads.any_pending(&mut self.backend) {
+                self.inner.release_buffers(self.presented_generation);
+            }
         }
         self.awaiting_shown = Some(self.inner.presented());
         self.report_shown();
@@ -1529,14 +1532,15 @@ impl<'a, B: Backend> Session<'a, B> {
     fn release_frame_callbacks(&mut self, frame_interval: Duration) -> Option<Instant> {
         if self.inner.frame_wanted() {
             let desktop = &self.desktop;
+            let heads = &self.heads;
             self.frame_tick_wanted |= self
                 .inner
                 .take_frame_surfaces()
                 .into_iter()
-                .any(|surface| desktop.shows_surface(surface));
+                .any(|surface| desktop.shows_surface(surface) || heads.shows_surface(surface));
         }
         if !(self.frame_tick_wanted
-            && !self.backend.frame_pending()
+            && !self.heads.any_pending(&mut self.backend)
             && self.backend.output_active())
         {
             return None;

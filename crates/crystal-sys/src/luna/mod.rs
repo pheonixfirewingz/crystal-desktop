@@ -833,6 +833,10 @@ pub mod drm {
             luna_gap!("programming a display pipe's gamma table")
         }
 
+        pub fn clear_gamma(&self, output: &Output) -> io::Result<()> {
+            luna_gap!("bypassing a display pipe's gamma table")
+        }
+
         pub fn has_color_matrix(&self, output: &Output) -> bool {
             luna_gap!("colour-matrix support on a display pipe")
         }

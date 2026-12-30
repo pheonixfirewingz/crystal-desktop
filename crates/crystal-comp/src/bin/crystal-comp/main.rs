@@ -305,7 +305,8 @@ fn layer(surface: SurfaceSnapshot, scale_120: u32) -> SurfaceLayer {
             )
         } else {
             let needs_scale = if surface.kind == SurfaceKind::Application {
-                scale_120 != 120 && surface.buffer_size != (phys.width, phys.height)
+                (scale_120 != 120 || surface.dmabuf.is_some())
+                    && surface.buffer_size != (phys.width, phys.height)
             } else {
                 surface.buffer_size != (phys.width, phys.height)
             };

@@ -13,8 +13,8 @@
 // extra2.w, 3 gamma 2.2, 4 BT.1886, 5 HLG, 6 power curve with exponent
 // extra2.w), extra2.y primaries (0 sRGB, 1 BT.2020, 2 Display P3, 3 DCI-P3,
 // 4 Adobe RGB), extra2.z SDR white in cd/m², extra2.w transfer parameter,
-// params.y the content's peak in cd/m², params.z the target's headroom above
-// SDR white (1 on an SDR target).
+// params.y the content's peak in SDR-white units, params.z the target's
+// headroom above SDR white (1 on an SDR target).
 // Outside the buffer the fallback `color` shows.
 #include "common.glsl"
 #include "sdf.glsl"
@@ -24,9 +24,9 @@ layout(location = 0) out vec4 result;
 
 vec4 to_composition(vec4 texel) {
     if (texel.a <= 0.0) {
-        return texel;
+        return vec4(0.0);
     }
-    vec3 c = texel.rgb / texel.a;
+    vec3 c = clamp(texel.rgb / texel.a, vec3(-65000.0), vec3(65000.0));
     int tf = int(pc.extra2.x);
     float white = pc.extra2.z;
     vec3 linear;
@@ -35,33 +35,50 @@ vec4 to_composition(vec4 texel) {
     } else if (tf == 2) {
         linear = c * pc.extra2.w;
     } else if (tf == 3) {
-        linear = pow(max(c, 0.0), vec3(2.2));
+        linear = mix(vec3(0.0), pow(max(c, 1e-7), vec3(2.2)), greaterThan(c, vec3(0.0)));
     } else if (tf == 4) {
-        linear = pow(max(c, 0.0), vec3(2.4));
+        linear = mix(vec3(0.0), pow(max(c, 1e-7), vec3(2.4)), greaterThan(c, vec3(0.0)));
     } else if (tf == 5) {
         linear = hlg_decode(c) / white;
     } else if (tf == 6) {
-        linear = sign(c) * pow(abs(c), vec3(pc.extra2.w));
+        vec3 a = abs(c);
+        linear = sign(c) * mix(vec3(0.0), pow(max(a, 1e-7), vec3(pc.extra2.w)), greaterThan(a, vec3(0.0)));
     } else {
         linear = srgb_decode(c);
     }
-    int primaries = int(pc.extra2.y);
-    if (primaries == 1) {
-        linear = linear * BT2020_TO_BT709;
-    } else if (primaries == 2) {
-        linear = linear * P3_TO_BT709;
-    } else if (primaries == 3) {
-        linear = linear * DCI_P3_TO_BT709;
-    } else if (primaries == 4) {
-        linear = linear * ADOBE_RGB_TO_BT709;
-    }
     float headroom = pc.params.z;
-    float peak = max(pc.params.y / white, 1.0);
-    linear = tone_map(linear, peak, headroom);
-    if (headroom <= 1.0) {
-        linear = clamp(linear, 0.0, 1.0);
+    float peak = max(pc.params.y, 1.0);
+    int primaries = int(pc.extra2.y);
+    if (headroom > 1.0) {
+        // Tone-map in BT.2020 (the display's signal gamut) so saturated
+        // BT.2020 and P3 colours below peak are not crushed by out-of-BT.709
+        // channel overshoot before conversion into extended sRGB.
+        vec3 bt2020 = linear;
+        if (primaries == 0) {
+            bt2020 = linear * BT709_TO_BT2020;
+        } else if (primaries == 2) {
+            bt2020 = linear * P3_TO_BT2020;
+        } else if (primaries == 3) {
+            bt2020 = linear * DCI_P3_TO_BT2020;
+        } else if (primaries == 4) {
+            bt2020 = linear * ADOBE_RGB_TO_BT2020;
+        }
+        bt2020 = tone_map(max(bt2020, 0.0), peak, headroom);
+        linear = bt2020 * BT2020_TO_BT709;
+    } else {
+        if (primaries == 1) {
+            linear = linear * BT2020_TO_BT709;
+        } else if (primaries == 2) {
+            linear = linear * P3_TO_BT709;
+        } else if (primaries == 3) {
+            linear = linear * DCI_P3_TO_BT709;
+        } else if (primaries == 4) {
+            linear = linear * ADOBE_RGB_TO_BT709;
+        }
+        linear = clamp(tone_map(linear, peak, 1.0), 0.0, 1.0);
     }
-    return vec4(srgb_encode(linear) * texel.a, texel.a);
+    vec3 encoded = clamp(srgb_encode(linear), vec3(-65000.0), vec3(65000.0));
+    return vec4(encoded * texel.a, texel.a);
 }
 
 void main() {
@@ -70,7 +87,16 @@ void main() {
     vec2 local = pixel - pc.rect.xy;
     vec4 texel;
     if ((flags & 4) != 0) {
-        vec2 uv = local / pc.rect.zw;
+        vec2 tex_size = vec2(textureSize(source, 0));
+        vec2 turned_size = (flags & 256) != 0 ? tex_size.yx : tex_size;
+        vec2 shown = pc.extra.xy;
+        vec2 origin = pc.extra.zw;
+        vec2 pos = origin + (local / pc.rect.zw) * shown;
+        // Clamp bilinear taps to the cropped source rectangle so padding
+        // pixels outside wp_viewport.set_source never bleed in.
+        vec2 lo = origin + min(vec2(0.5), shown * 0.5);
+        vec2 hi = origin + max(shown - 0.5, shown * 0.5);
+        vec2 uv = clamp(pos, lo, hi) / turned_size;
         if ((flags & 256) != 0) {
             uv = uv.yx;
         }
@@ -98,6 +124,11 @@ void main() {
         texel = pc.color;
         flags &= ~3;
     }
+    // Guard half-float client buffers against NaN/Inf poisoning the FP16
+    // composition target.
+    texel = mix(texel, vec4(0.0), bvec4(isnan(texel)));
+    texel.rgb = clamp(texel.rgb, vec3(-65000.0), vec3(65000.0));
+    texel.a = clamp(texel.a, 0.0, 1.0);
     if ((flags & 2) != 0) {
         texel = texel.bgra;
     }

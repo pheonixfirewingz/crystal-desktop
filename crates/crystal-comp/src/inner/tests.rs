@@ -6847,6 +6847,7 @@ fn color_management_describes_the_output_and_hdr_surfaces() {
             transfer: crate::desktop::Transfer::Pq,
             primaries: crate::desktop::ColorPrimaries::Bt2020,
             max_nits: 4000,
+            reference_nits: 0,
         })
     );
 
@@ -7687,6 +7688,7 @@ fn gamescope_wp_color_management_scrgb_hlg_power_and_custom_primaries() {
             transfer: crate::desktop::Transfer::WindowsScrgb,
             primaries: crate::desktop::ColorPrimaries::Srgb,
             max_nits: 1000,
+            reference_nits: 80,
         })
     );
 
@@ -7720,6 +7722,7 @@ fn gamescope_wp_color_management_scrgb_hlg_power_and_custom_primaries() {
             transfer: crate::desktop::Transfer::Hlg,
             primaries: crate::desktop::ColorPrimaries::Bt2020,
             max_nits: 1000,
+            reference_nits: 0,
         })
     );
 
@@ -7739,6 +7742,7 @@ fn gamescope_wp_color_management_scrgb_hlg_power_and_custom_primaries() {
             transfer: crate::desktop::Transfer::Power(22_000),
             primaries: crate::desktop::ColorPrimaries::DisplayP3,
             max_nits: 0,
+            reference_nits: 0,
         })
     );
 
@@ -8010,4 +8014,173 @@ fn window_menu_activate_restores_a_minimized_window() {
     let hub = server.input.locked();
     assert!(!hub.wm.window((5, 1)).unwrap().minimized);
     assert_eq!(hub.keyboard_focus, Some((5, 1)));
+}
+
+#[test]
+fn ext_srgb_hdr_luminance_and_opaque_region_and_dmabuf_viewport() {
+    use crate::desktop::{ColorPrimaries, SurfaceColor, Transfer};
+    // Standard SDR sRGB (reference == max == 80) stays identity.
+    let sdr = SurfaceColor {
+        transfer: Transfer::Srgb,
+        primaries: ColorPrimaries::Srgb,
+        max_nits: 80,
+        reference_nits: 80,
+    };
+    assert!(sdr.is_srgb());
+    // Extended sRGB with HDR headroom (max > reference) must not be dropped.
+    let hdr_srgb = SurfaceColor {
+        transfer: Transfer::Srgb,
+        primaries: ColorPrimaries::Srgb,
+        max_nits: 486,
+        reference_nits: 203,
+    };
+    assert!(!hdr_srgb.is_srgb());
+
+    // A padded dma-buf cropped with `wp_viewport.set_source` and declared
+    // opaque with `wl_surface.set_opaque_region` keeps its native source
+    // pixel dimensions and clears `argb`.
+    let dmabuf_format = crystal_sys::gpu::Format::Abgr16161616f;
+    let dmabuf = crystal_sys::gpu::Dmabuf {
+        width: 3840,
+        height: 2180,
+        format: dmabuf_format,
+        modifier: 0,
+        planes: Vec::new(),
+    };
+    let mut objects = HashMap::new();
+    objects.insert(
+        7,
+        Object::Surface {
+            attached: Some(Some(15)),
+            role: None,
+            frame_callbacks: Vec::new(),
+            glass_regions: Vec::new(),
+            glass_dirty: false,
+            buffer_scale: 1,
+            pending_buffer_scale: 1,
+            damage: None,
+            surface_damage: None,
+            version: 6,
+        },
+    );
+    objects.insert(
+        15,
+        Object::DmabufBuffer(Arc::new(crate::desktop::ClientBuffer::new(dmabuf))),
+    );
+    objects.insert(
+        16,
+        Object::Viewport {
+            surface: 7,
+            source: Some((0, 0, 3840 * 256, 2160 * 256)),
+            destination: Some((1920, 1080)),
+        },
+    );
+    objects.insert(
+        17,
+        Object::Region {
+            rectangles: vec![(0, 0, 1920, 1080)],
+        },
+    );
+    let (server_stream, _client_stream) = UnixStream::pair().unwrap();
+    let mut connection = Connection::from_stream(server_stream).unwrap();
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
+    let presentation = AtomicU64::new(0);
+    let output_size = AtomicU64::new((1920u64 << 32) | 1080);
+    let input = Mutex::new(InputHub::default());
+    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+    let bell = Arc::new(Bell::default());
+    let theme = Mutex::new(ThemeHub::default());
+    let gpu = GpuShared::default();
+    let scale = AtomicU32::new(240);
+    let mut context = ClientContext {
+        client_id: 10,
+        shared: &surfaces,
+        serial: 1,
+        last_pointer_button_serial: None,
+        last_key_serial: None,
+        last_contact_serial: None,
+        touch_ids: Vec::new(),
+        last_pointer_enter_serial: None,
+        fifo: Default::default(),
+        tablet: Default::default(),
+        imports: 0,
+        foreign_generation: 0,
+        timestamp_objects: 0,
+        last_output_size: (1920u64 << 32) | 1080,
+        last_physical_output_size: (3840u64 << 32) | 2160,
+        last_output_scale_120: 240,
+        last_heads_generation: 0,
+        announced_heads: Vec::new(),
+        pending_callbacks: Vec::new(),
+        presentation: &presentation,
+        presentation_version: 0,
+        feedback_requests: HashMap::new(),
+        feedback_queue: Vec::new(),
+        toplevel_icons: HashMap::new(),
+        surface_colors: HashMap::new(),
+        pending_surface_colors: HashMap::new(),
+        alpha_modifiers: HashMap::new(),
+        surface_alpha: HashMap::new(),
+        pending_alpha: HashMap::new(),
+        hints: Default::default(),
+        last_refresh: 0,
+        last_color_generation: 0,
+        output_size: &output_size,
+        physical_output_size: &output_size,
+        output_scale_120: &scale,
+        input: &input,
+        clipboard: &clipboard,
+        bell: &bell,
+        theme: &theme,
+        next_server_id: 0xff00_0000,
+        trusted_shell: false,
+        capture_client: false,
+        shell_positions: HashMap::new(),
+        gpu: &gpu,
+        a11y: A11yConn::new(Arc::default()),
+        security_context: None,
+        shared_state: None,
+        surface_index: Default::default(),
+        wake_peers: false,
+        current_dmabufs: HashMap::new(),
+        pending_releases: Vec::new(),
+        held_release: None,
+        initial_configures: HashMap::new(),
+        window_geometry: HashMap::new(),
+        surface_offsets: HashMap::new(),
+        spare_pixels: HashMap::new(),
+        held_input: Default::default(),
+        pointer_surface: None,
+        cursor_images: HashMap::new(),
+        pending_offsets: HashMap::new(),
+        pending_transforms: HashMap::new(),
+        buffer_transforms: HashMap::new(),
+        pending_release_callbacks: HashMap::new(),
+        shown_release_callbacks: HashMap::new(),
+        release_callback_queue: Vec::new(),
+        cached_commits: HashMap::new(),
+        subsurface_stacks: HashMap::new(),
+        pending_stacks: HashMap::new(),
+        on_output: HashSet::new(),
+        output_changes: Vec::new(),
+        surface_outputs: HashMap::new(),
+        surface_scales: HashMap::new(),
+        surface_heads: HashMap::new(),
+        outputs_dirty: false,
+        pending_input_regions: HashMap::new(),
+        input_regions: HashMap::new(),
+        server_decorated: HashSet::new(),
+    };
+    context.surface_index.viewports.insert(7, 16);
+    context
+        .surface_index
+        .pending_opaque
+        .insert(7, Some(Arc::from([(0, 0, 1920, 1080)])));
+    super::commit::commit_surface(&mut connection, &mut objects, 7, &mut context).unwrap();
+    let surfaces = context.shared.locked();
+    let committed = surfaces.iter().find(|s| s.surface_id == 7).unwrap();
+    assert_eq!((committed.width, committed.height), (1920, 1080));
+    assert_eq!(committed.buffer_size, (3840, 2160));
+    assert_eq!(committed.source_offset, (0, 0));
+    assert!(!committed.argb, "full-surface opaque_region clears argb");
 }

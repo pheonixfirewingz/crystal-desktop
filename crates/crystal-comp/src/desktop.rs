@@ -456,12 +456,17 @@ pub struct SurfaceColor {
     /// The brightest the content gets (its mastering or target maximum),
     /// cd/m²; HDR content above the display's peak is compressed into it.
     pub max_nits: u32,
+    /// Reference white luminance from `set_luminances`, cd/m² (0 when
+    /// unspecified, in which case the output's SDR white applies).
+    pub reference_nits: u32,
 }
 
 impl SurfaceColor {
     /// The description matches what an undescribed surface means.
     pub fn is_srgb(&self) -> bool {
-        self.transfer == Transfer::Srgb && self.primaries == ColorPrimaries::Srgb
+        let extended =
+            self.max_nits > 0 && (self.reference_nits == 0 || self.max_nits > self.reference_nits);
+        self.transfer == Transfer::Srgb && self.primaries == ColorPrimaries::Srgb && !extended
     }
 }
 
@@ -6576,6 +6581,7 @@ mod tests {
             transfer: Transfer::Pq,
             primaries: ColorPrimaries::Bt2020,
             max_nits: 1000,
+            reference_nits: 0,
         });
         desktop.set_layers(vec![solid_wallpaper(w, h, 0xff11_2233), wide]);
         assert!(desktop.render(&mut backend).unwrap());

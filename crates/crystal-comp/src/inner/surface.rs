@@ -27,6 +27,8 @@ pub(super) const NO_SURFACE: u32 = 0;
 pub(super) struct SurfaceIndex {
     pub(super) viewports: HashMap<u32, u32>,
     pub(super) syncobjs: HashMap<u32, u32>,
+    pub(super) pending_opaque: HashMap<u32, Option<InputRegion>>,
+    pub(super) opaque: HashMap<u32, InputRegion>,
 }
 
 impl SurfaceIndex {
@@ -43,6 +45,8 @@ impl SurfaceIndex {
     fn forget_surface(&mut self, surface: u32) {
         self.viewports.remove(&surface);
         self.syncobjs.remove(&surface);
+        self.pending_opaque.remove(&surface);
+        self.opaque.remove(&surface);
     }
 }
 
@@ -345,6 +349,11 @@ pub(super) fn dispatch(
                 if message.opcode == 5 {
                     context
                         .pending_input_regions
+                        .insert(message.sender_id, rectangles);
+                } else {
+                    context
+                        .surface_index
+                        .pending_opaque
                         .insert(message.sender_id, rectangles);
                 }
             }

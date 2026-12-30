@@ -712,9 +712,11 @@ impl GpuPainter {
         // A composition buffer is always current (there is only one), so
         // only this frame's damage is drawn; the scan-out image catches up
         // in the encode pass.
+        let mut clear_compose = false;
         if let Some(post) = self.post.as_mut() {
             post.encode = composed;
             composed = if std::mem::take(&mut post.compose.fresh) {
+                clear_compose = true;
                 post.encode.clear();
                 post.encode.push(full);
                 vec![full]
@@ -759,7 +761,11 @@ impl GpuPainter {
                 frame.prepare_sample(image);
             }
         }
-        frame.render(self.compose_image(), (0, 0, self.size.0, self.size.1), None);
+        frame.render(
+            self.compose_image(),
+            (0, 0, self.size.0, self.size.1),
+            clear_compose.then_some([0.0, 0.0, 0.0, 1.0]),
+        );
         self.frame = Some(frame);
         self.clip = full;
         Ok(composed)
@@ -1144,7 +1150,22 @@ impl GpuPainter {
             white,
             tf_param,
         ];
-        push.params = [0.0, color.max_nits as f32, headroom, 0.0];
+        let peak_ratio = match color.transfer {
+            // Absolute luminance transfers: 1.0 in composition is `white` cd/m².
+            Transfer::Pq | Transfer::Hlg | Transfer::WindowsScrgb => color.max_nits as f32 / white,
+            // Relative transfers: 1.0 is the surface's reference white (or
+            // output SDR white when unspecified).
+            _ => {
+                let reference = if color.reference_nits > 0 {
+                    color.reference_nits as f32
+                } else {
+                    white
+                };
+                color.max_nits as f32 / reference
+            }
+        }
+        .max(1.0);
+        push.params = [0.0, peak_ratio, headroom, 0.0];
     }
 
     fn base(&self, rect: Rect) -> Push {
@@ -1415,9 +1436,11 @@ impl GpuPainter {
             offset.0 as f32,
             offset.1 as f32,
         ];
-        // Opaque, square, and no fallback colour inside the quad: every
-        // pixel is replaced, so blending would only read the target.
-        if (flags == 1 && shown.0 >= rect.width && shown.1 >= rect.height) || flags == 5 {
+        // Opaque, square, full opacity, and no fallback colour inside the
+        // quad: every pixel is replaced, so blending would only read the
+        // target.
+        let fills_quad = (flags & 4) != 0 || (shown.0 >= rect.width && shown.1 >= rect.height);
+        if (flags & 1) != 0 && (flags & (8 | 32)) == 0 && fills_quad {
             self.draw(Pipe::Opaque, &[image], &push, content);
         } else {
             self.draw(Pipe::Texture, &[image], &push, content);
@@ -2897,6 +2920,7 @@ mod tests {
             transfer: Transfer::Pq,
             primaries: ColorPrimaries::Srgb,
             max_nits: 4000,
+            reference_nits: 0,
         });
         let glass = GlassCache::default();
         gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
@@ -2961,6 +2985,7 @@ mod tests {
             transfer: Transfer::Hlg,
             primaries: ColorPrimaries::Srgb,
             max_nits: 1000,
+            reference_nits: 0,
         });
         gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
             .unwrap();
@@ -2989,6 +3014,7 @@ mod tests {
             transfer: Transfer::WindowsScrgb,
             primaries: ColorPrimaries::Srgb,
             max_nits: 1000,
+            reference_nits: 80,
         });
         gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
             .unwrap();
@@ -3017,6 +3043,7 @@ mod tests {
             transfer: Transfer::Power(22_000),
             primaries: ColorPrimaries::Srgb,
             max_nits: 0,
+            reference_nits: 0,
         });
         gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
             .unwrap();
@@ -3030,6 +3057,140 @@ mod tests {
             (got_mid - expected_mid).abs() <= 6,
             "power 2.2 midtone became {got_mid}, expected ~{expected_mid}"
         );
+    }
+
+    /// Pure BT.2020 primaries up to the display's HDR peak must not be crushed
+    /// by BT.709 out-of-gamut overshoot during tone mapping, and Night Light
+    /// must not desaturate pure BT.2020 primaries into non-zero other channels.
+    #[test]
+    fn hdr_bt2020_primaries_and_night_light_are_not_crushed() {
+        use crate::desktop::{ColorPrimaries, SurfaceColor, Transfer};
+        use crystal_renderer::color::pq_to_nits;
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (2, 1);
+        let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+        gpu.add_offscreen_target_in(Format::Xrgb2101010).unwrap();
+        gpu.set_hdr(
+            Some(HdrEncoding {
+                sdr_white_nits: 203.0,
+                peak_nits: Some(486.0),
+                gains: [1.0, 1.0, 1.0],
+            }),
+            Format::Xrgb2101010,
+        )
+        .unwrap();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        // Pixel 0: pure black; Pixel 1: pure BT.2020 red at ~486 nits
+        // (8-bit PQ code 172 -> ~491 nits; clamped cleanly to 486-nit peak).
+        let pq_486: u32 = 172;
+        let pixels = vec![0xff00_0000, 0xff00_0000 | (pq_486 << 16)];
+        let mut window = layer(1, LayerKind::Application, full, pixels, false, vec![]);
+        window.color = Some(SurfaceColor {
+            transfer: Transfer::Pq,
+            primaries: ColorPrimaries::Bt2020,
+            max_nits: 486,
+            reference_nits: 203,
+        });
+        let glass = GlassCache::default();
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.window(&window, (w, h), 0, 0);
+        gpu.finish().unwrap();
+        // Read raw 10-bit XRGB2101010 PQ words directly.
+        let raw = device.read_pixels(&gpu.targets[0].image).unwrap();
+        let unpack = |word: u32| ((word >> 20) & 1023, (word >> 10) & 1023, word & 1023);
+        let (r0, g0, b0) = unpack(raw[0]);
+        assert_eq!((r0, g0, b0), (0, 0, 0), "PQ black must stay exact 0");
+        let (r1, g1, b1) = unpack(raw[1]);
+        let r1_nits = pq_to_nits(f64::from(r1) / 1023.0);
+        assert!(
+            (r1_nits - 486.0).abs() <= 25.0,
+            "pure BT.2020 red at 486 nits was crushed to {r1_nits:.1} nits (raw=({r1},{g1},{b1}))"
+        );
+        assert!(
+            g1 <= 4 && b1 <= 4,
+            "pure BT.2020 red leaked into G/B: raw=({r1},{g1},{b1})"
+        );
+
+        // Now turn Night Light on (strong warmth): pure BT.2020 red must still
+        // have zero green/blue leak.
+        gpu.set_hdr(
+            Some(HdrEncoding {
+                sdr_white_nits: 203.0,
+                peak_nits: Some(486.0),
+                gains: [1.0, 0.48, 0.05],
+            }),
+            Format::Xrgb2101010,
+        )
+        .unwrap();
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.window(&window, (w, h), 0, 0);
+        gpu.finish().unwrap();
+        let raw = device.read_pixels(&gpu.targets[0].image).unwrap();
+        let (r1, g1, b1) = unpack(raw[1]);
+        assert!(
+            g1 <= 4 && b1 <= 4,
+            "Night Light desaturated pure BT.2020 red: raw=({r1},{g1},{b1})"
+        );
+    }
+
+    /// A scaled surface with a cropped source window (`wp_viewport.set_source`)
+    /// must sample only inside `[offset, offset + shown]` and never bleed
+    /// padding pixels from outside the crop.
+    #[test]
+    fn scaled_surface_respects_source_crop_window() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (8, 8);
+        let mut gpu = GpuPainter::new(device, w, h).unwrap();
+        gpu.add_offscreen_target().unwrap();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        // Top-left 4×4 is pure green; the rest of the 8×8 buffer is magenta padding.
+        let mut pixels = vec![0xffff_00ff; (w * h) as usize];
+        for y in 0..4 {
+            for x in 0..4 {
+                pixels[(y * w + x) as usize] = 0xff00_ff00;
+            }
+        }
+        let mut window = layer(1, LayerKind::Application, full, pixels, false, vec![]);
+        window.scale_buffer = true;
+        let glass = GlassCache::default();
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.window(&window, (4, 4), 0, 0);
+        gpu.finish().unwrap();
+        let out = gpu.read_target(0).unwrap();
+        for (idx, &px) in out.iter().enumerate() {
+            assert_eq!(
+                px, 0xff00_ff00,
+                "pixel {idx} bled padding outside source crop: {px:#010x}"
+            );
+        }
     }
 
     /// A draw whose texture changed this frame closes and reopens the

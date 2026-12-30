@@ -39,6 +39,7 @@ pub(super) struct SurfaceState {
     color: Option<Option<SurfaceColor>>,
     alpha: Option<u32>,
     input_region: Option<Option<InputRegion>>,
+    opaque_region: Option<Option<InputRegion>>,
     feedback: Option<Vec<u32>>,
     offset: Option<(i32, i32)>,
     transform: Option<u32>,
@@ -229,6 +230,7 @@ pub(super) fn take_pending(
     state.color = context.pending_surface_colors.remove(&surface);
     state.alpha = context.pending_alpha.remove(&surface);
     state.input_region = context.pending_input_regions.remove(&surface);
+    state.opaque_region = context.surface_index.pending_opaque.remove(&surface);
     state.feedback = context.feedback_requests.remove(&surface);
     state.offset = context.pending_offsets.remove(&surface);
     state.transform = context.pending_transforms.remove(&surface);
@@ -277,6 +279,9 @@ pub(super) fn put_pending(
     }
     if let Some(region) = state.input_region {
         context.pending_input_regions.insert(surface, region);
+    }
+    if let Some(region) = state.opaque_region {
+        context.surface_index.pending_opaque.insert(surface, region);
     }
     if let Some(feedback) = state.feedback {
         context.feedback_requests.insert(surface, feedback);
@@ -327,6 +332,7 @@ fn merge(
     cached.color = newer.color.or(cached.color.take());
     cached.alpha = newer.alpha.or(cached.alpha);
     cached.input_region = newer.input_region.or(cached.input_region.take());
+    cached.opaque_region = newer.opaque_region.or(cached.opaque_region.take());
     if let Some(feedback) = newer.feedback {
         // The update the older feedback asked about is never shown.
         for old in cached.feedback.replace(feedback).unwrap_or_default() {

@@ -355,6 +355,8 @@ struct ColorState {
     saved_gamma: Option<[Vec<u16>; 3]>,
     /// The ramp last programmed, to skip identical ioctls.
     applied_gamma: Option<GammaRamp>,
+    /// The CRTC's gamma LUT is cleared (hardware bypass for HDR).
+    gamma_bypassed: bool,
     /// The CRTC has a colour matrix, and programming it has not failed.
     color_matrix: bool,
     /// The filter whose matrix is programmed (the gamma ioctl removes it).
@@ -391,6 +393,7 @@ impl ColorState {
             gamma_size,
             saved_gamma,
             applied_gamma: None,
+            gamma_bypassed: false,
             color_matrix: card.has_color_matrix(output),
             applied_matrix: None,
             edid,
@@ -750,6 +753,7 @@ impl DrmBackend {
         self.head.full_redraw |= std::mem::take(&mut self.head.composed_stale);
         // A mode set (or another VT) may have reset the gamma table.
         self.head.color.applied_gamma = None;
+        self.head.color.gamma_bypassed = false;
         self.apply_gamma();
         self.head.direct_front = None;
         self.head.direct_pending = None;
@@ -936,6 +940,17 @@ impl DrmBackend {
 
     /// Programs the gamma table. `false`: the driver refused.
     fn program_gamma(&mut self, filter: ColorFilter) -> bool {
+        if self.head.color.hdr_active {
+            if self.head.color.gamma_bypassed {
+                return true;
+            }
+            if self.card.clear_gamma(&self.head.output).is_ok() {
+                self.head.color.gamma_bypassed = true;
+                self.head.color.applied_gamma = None;
+                self.head.color.applied_matrix = None;
+                return true;
+            }
+        }
         let size = self.head.color.gamma_size as usize;
         let ramp = if self.head.color.hdr_active {
             GammaRamp::new(size, None, [1.0; 3])
@@ -955,6 +970,7 @@ impl DrmBackend {
             .set_gamma(&self.head.output, &ramp.red, &ramp.green, &ramp.blue)
         {
             Ok(()) => {
+                self.head.color.gamma_bypassed = false;
                 self.head.color.applied_gamma = Some(ramp);
                 self.head.color.applied_matrix = None;
                 true
@@ -989,7 +1005,7 @@ impl DrmBackend {
 
     fn restore_gamma(&mut self) {
         if let Some([red, green, blue]) = &self.head.color.saved_gamma
-            && self.head.color.applied_gamma.is_some()
+            && (self.head.color.applied_gamma.is_some() || self.head.color.gamma_bypassed)
         {
             let restored = self.card.set_gamma(&self.head.output, red, green, blue);
             if restored.is_ok() {
@@ -997,6 +1013,7 @@ impl DrmBackend {
             }
         }
         self.head.color.applied_gamma = None;
+        self.head.color.gamma_bypassed = false;
         self.program_matrix(ColorFilter::Off);
     }
 
@@ -1544,6 +1561,7 @@ impl DrmBackend {
         if std::mem::take(&mut self.head.color.hdr_active) {
             let _ = self.card.set_hdr(&self.head.output, None);
             self.head.color.applied_gamma = None;
+            self.head.color.gamma_bypassed = false;
         }
         self.head.render_fence = None;
         self.head.flip_pending = false;
@@ -1611,6 +1629,7 @@ impl Head {
                 gamma_size: 0,
                 saved_gamma: None,
                 applied_gamma: None,
+                gamma_bypassed: false,
                 color_matrix: false,
                 applied_matrix: None,
                 edid: None,

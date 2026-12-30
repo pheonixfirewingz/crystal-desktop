@@ -37,9 +37,9 @@ void main() {
         c = filtered == 2 ? 1.0 - clamp(c, 0.0, 1.0) : max(c, 0.0);
     }
     if (pc.params.x > 0.0) {
-        vec3 linear = srgb_decode(c) * pc.extra.rgb;
-        vec3 nits = max(linear * BT709_TO_BT2020, 0.0) * pc.params.x;
-        c = pq_encode(nits);
+        vec3 linear = srgb_decode(c);
+        vec3 bt2020 = max(linear * BT709_TO_BT2020, 0.0) * pc.extra.rgb;
+        c = pq_encode(bt2020 * pc.params.x);
     }
     result = vec4(c, 1.0);
 }

@@ -305,6 +305,20 @@ impl Heads {
         backend.select_head(0);
     }
 
+    /// Whether any extra head still has damage waiting for its next frame.
+    pub fn has_pending_damage(&self) -> bool {
+        self.extra
+            .iter()
+            .any(|extra| extra.desktop.has_pending_damage())
+    }
+
+    /// Whether any extra head currently shows `surface`.
+    pub fn shows_surface(&self, surface: (u64, u32)) -> bool {
+        self.extra
+            .iter()
+            .any(|extra| extra.desktop.shows_surface(surface))
+    }
+
     /// Whether any head's last frame is still on its way to the screen.
     pub fn any_pending<B: Backend>(&self, backend: &mut B) -> bool {
         if backend.frame_pending() {

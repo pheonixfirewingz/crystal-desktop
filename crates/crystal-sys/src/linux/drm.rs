@@ -648,6 +648,8 @@ pub struct Card {
     file: Arc<File>,
     /// Each connector's `max bpc` before HDR raised it, keyed by connector id.
     saved_max_bpc: std::sync::Mutex<std::collections::HashMap<u32, u64>>,
+    /// Each connector's `Broadcast RGB` before HDR forced Full range.
+    saved_broadcast_rgb: std::sync::Mutex<std::collections::HashMap<u32, u64>>,
 }
 
 impl Card {
@@ -660,6 +662,7 @@ impl Card {
         Ok(Self {
             file: Arc::new(file),
             saved_max_bpc: std::sync::Mutex::new(std::collections::HashMap::new()),
+            saved_broadcast_rgb: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -1053,6 +1056,33 @@ impl Card {
         unsafe { ioctl_ptr(self.fd(), SET_GAMMA, &mut lut) }
     }
 
+    /// Bypasses the CRTC's gamma and degamma LUTs by clearing `GAMMA_LUT`
+    /// (and `DEGAMMA_LUT` when present) to blob 0, so a 10-bit PQ HDR signal
+    /// is not quantized through a legacy 8-bit 256-entry LUT.
+    pub fn clear_gamma(&self, output: &Output) -> io::Result<()> {
+        let gamma = self
+            .object_property(output.crtc, OBJECT_CRTC, "GAMMA_LUT")?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "the CRTC has no GAMMA_LUT")
+            })?;
+        let set_crtc_prop = |prop_id: u32, value: u64| {
+            let mut request = ObjSetProperty {
+                value,
+                prop_id,
+                obj_id: output.crtc,
+                obj_type: OBJECT_CRTC,
+            };
+            // SAFETY: `OBJ_SET_PROPERTY` reads one `drm_mode_obj_set_property`, which holds no
+            // pointer.
+            unsafe { ioctl_ptr(self.fd(), OBJ_SET_PROPERTY, &mut request) }
+        };
+        set_crtc_prop(gamma.id, 0)?;
+        if let Some(degamma) = self.object_property(output.crtc, OBJECT_CRTC, "DEGAMMA_LUT")? {
+            let _ = set_crtc_prop(degamma.id, 0);
+        }
+        Ok(())
+    }
+
     fn object_properties(&self, obj_id: u32, obj_type: u32) -> io::Result<Vec<(u32, u64)>> {
         let mut probe = ObjGetProperties {
             obj_id,
@@ -1306,6 +1336,7 @@ impl Card {
                 .map(|(_, value)| *value)
         };
         let max_bpc = self.connector_property(output, "max bpc")?;
+        let broadcast_rgb = self.connector_property(output, "Broadcast RGB")?;
         let Some(metadata) = metadata else {
             if hdr.value != 0 {
                 self.set_connector_property(output, hdr.id, 0)?;
@@ -1322,6 +1353,14 @@ impl Card {
                 .expect("saved_max_bpc lock poisoned")
                 .remove(&output.connector);
             if let (Some(property), Some(saved)) = (max_bpc, saved) {
+                self.set_connector_property(output, property.id, saved)?;
+            }
+            let saved_rgb = self
+                .saved_broadcast_rgb
+                .lock()
+                .expect("saved_broadcast_rgb lock poisoned")
+                .remove(&output.connector);
+            if let (Some(property), Some(saved)) = (broadcast_rgb, saved_rgb) {
                 self.set_connector_property(output, property.id, saved)?;
             }
             return Ok(());
@@ -1367,6 +1406,20 @@ impl Card {
                         .or_insert(property.value);
                     self.set_connector_property(output, property.id, 10)?;
                 }
+            }
+            // Intel `i915` defaults `Broadcast RGB` to `Automatic`, which
+            // compresses CEA HDMI modes (such as 4K60) to limited 16-235
+            // range and washes out HDR blacks and highlights.
+            if let Some(property) = broadcast_rgb
+                && let Some((_, full)) = property.enums.iter().find(|(name, _)| name == "Full")
+                && property.value != *full
+            {
+                self.saved_broadcast_rgb
+                    .lock()
+                    .expect("saved_broadcast_rgb lock poisoned")
+                    .entry(output.connector)
+                    .or_insert(property.value);
+                let _ = self.set_connector_property(output, property.id, *full);
             }
             Ok(())
         })();
