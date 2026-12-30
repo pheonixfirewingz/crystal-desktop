@@ -1484,6 +1484,13 @@ impl InnerServer {
         client_id
     }
 
+    /// `--dev-allow-agent`: AI connection sessions get what they ask for
+    /// without the prompt. Not compiled into release builds.
+    #[cfg(debug_assertions)]
+    pub fn allow_agents_unasked(&self) {
+        self.a11y.locked().unasked = true;
+    }
+
     /// Disconnects one consumer now (its session ended).
     pub fn close_a11y_consumer(&self, client: u64) {
         let wake = {

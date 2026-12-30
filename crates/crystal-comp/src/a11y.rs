@@ -835,6 +835,9 @@ pub(crate) struct A11yHub {
     /// The listening socket of the session's private AT-SPI bus, handed to
     /// each bridge connection (`bus_socket`).
     bus_socket: Option<OwnedFd>,
+    /// `--dev-allow-agent`: grant without a prompt.
+    #[cfg(debug_assertions)]
+    pub(crate) unasked: bool,
 }
 
 impl Default for A11yHub {
@@ -864,6 +867,8 @@ impl Default for A11yHub {
             last_launch: 0,
             bridge: None,
             bus_socket: None,
+            #[cfg(debug_assertions)]
+            unasked: false,
         }
     }
 }
@@ -1034,6 +1039,14 @@ impl A11yHub {
             return Ok(());
         }
         let control = control && allow_control;
+        #[cfg(debug_assertions)]
+        if self.unasked {
+            let grant = if control { Grant::Control } else { Grant::Read };
+            consumer.grant = grant;
+            self.queue(client, ConsumerEvent::Access(grant.wire()));
+            self.refresh_reading();
+            return Ok(());
+        }
         self.consents.push(Consent {
             session: consumer.session,
             client,
@@ -3332,6 +3345,26 @@ mod tests {
             hub.consumer_request_access(reader, false),
             Err(CONSUMER_ERROR_NOT_AGENT)
         );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn dev_allow_agent_grants_without_a_prompt_only_what_was_asked() {
+        for (asked, granted) in [(true, GRANT_CONTROL), (false, GRANT_READ)] {
+            let (mut hub, _) = hub_with_window(agent_policy(true));
+            hub.unasked = true;
+            let agent = session(&mut hub);
+            hub.consumer_request_access(agent, asked).unwrap();
+            assert!(hub.take_consent_events().0.is_empty(), "no prompt");
+            assert!(matches!(
+                hub.take_consumer_events(agent)[..],
+                [ConsumerEvent::Access(grant)] if grant == granted
+            ));
+            assert_eq!(
+                hub.reading_kinds_at(Instant::now()),
+                ConsumerKind::Agent.reading_bit()
+            );
+        }
     }
 
     #[test]

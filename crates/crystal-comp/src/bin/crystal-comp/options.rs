@@ -13,7 +13,8 @@ const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen]
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--frame-stats] [--debug-overlay] \
 [--open start|quick-settings|centre|usage|switcher|home|overview] [--open-desktop-menu] \
 [--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--no-xwayland (Linux)] [--deterministic] \
-[--log-host-pings] [--input-script FILE] [--insecure-dev-consumers]";
+[--log-host-pings] [--input-script FILE] [--insecure-dev-consumers] \
+[--dev-allow-agent (debug builds)]";
 
 #[derive(Default)]
 pub(crate) struct Options {
@@ -63,6 +64,9 @@ pub(crate) struct Options {
     /// Development only; a command-line flag so neither configuration nor
     /// the environment can turn it on.
     pub(crate) insecure_dev_consumers: bool,
+    /// The AI connection is on with full control and never asks. Debug
+    /// builds only: a release build has no such argument.
+    pub(crate) dev_allow_agent: bool,
     pub(crate) exit_delay: Option<Duration>,
     pub(crate) maximize_debug_app: bool,
     pub(crate) unfocus_debug_app: bool,
@@ -217,6 +221,15 @@ pub(crate) fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Err
             }
             "--log-host-pings" => options.log_host_pings = true,
             "--insecure-dev-consumers" => options.insecure_dev_consumers = true,
+            #[cfg(debug_assertions)]
+            "--dev-allow-agent" => {
+                options.dev_allow_agent = true;
+                options.insecure_dev_consumers = true;
+            }
+            #[cfg(not(debug_assertions))]
+            "--dev-allow-agent" => {
+                return Err("--dev-allow-agent exists only in debug builds".into());
+            }
             "--floating" => options.floating = true,
             "--exit-delay-ms" => {
                 options.exit_delay =

@@ -201,7 +201,10 @@ fn apply_config(
         config.shortcuts.clone(),
         config.session_restore,
     );
-    inner.set_a11y_policy(config.accessibility.screen_reader, config.assistant.clone());
+    inner.set_a11y_policy(
+        config.accessibility.screen_reader,
+        assistant_settings(config, options),
+    );
     if !options.deterministic {
         desktop.update_magnifier(|magnifier| magnifier.configure(config));
         let size = |choice: &str| crystal_config::pointer_size(choice) as f32;
@@ -307,6 +310,20 @@ fn set_x11_environment(
                 .map(str::to_owned),
         ),
     ]);
+}
+
+/// The AI connection settings in force: `config`'s, or everything on with
+/// `--dev-allow-agent` (the person's excluded apps stay excluded).
+fn assistant_settings(
+    config: &crystal_config::Config,
+    options: &Options,
+) -> crystal_config::AssistantSettings {
+    let mut assistant = config.assistant.clone();
+    if options.dev_allow_agent {
+        assistant.enabled = true;
+        assistant.act = true;
+    }
+    assistant
 }
 
 fn warn_insecure_consumers() {
@@ -455,6 +472,14 @@ impl<'a, B: Backend> Session<'a, B> {
         set_keyboard_config(&mut lock_screen, &inner, config.current());
         if options.insecure_dev_consumers {
             warn_insecure_consumers();
+        }
+        #[cfg(debug_assertions)]
+        if options.dev_allow_agent {
+            eprintln!(
+                "WARNING: --dev-allow-agent: any program of this user can read and control \
+                 this session through crystal-agent, unasked."
+            );
+            inner.allow_agents_unasked();
         }
         let mut consumers = [ConsumerSupervisor::new(
             ConsumerKind::ScreenReader,
@@ -724,7 +749,7 @@ impl<'a, B: Backend> Session<'a, B> {
                 let wanted = consumer_wanted(config, consumer.kind, options);
                 consumer.set_wanted(&self.inner, wanted);
             }
-            if !config.assistant.enabled {
+            if !assistant_settings(config, options).enabled {
                 self.agents
                     .end_all(&self.inner, crystal_comp::a11y::wire::ENDED_DISABLED);
             }
@@ -868,7 +893,7 @@ impl<'a, B: Backend> Session<'a, B> {
         self.agents.supervise(&self.inner);
         self.agents.launch_requested(
             &self.inner,
-            config.assistant.enabled && !self.options.deterministic,
+            assistant_settings(config, self.options).enabled && !self.options.deterministic,
         );
         if self.inner.take_files_request() {
             let mut command = Command::new(sibling_executable("crystal-lattice"));
