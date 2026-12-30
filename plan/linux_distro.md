@@ -13,16 +13,23 @@ A minimal Arch base (`base`, `linux`, `linux-firmware`) supplies `systemd`
 (logind, timedated, localed, coredump), `dbus`, `pam`, `cryptsetup`, `tzdata`,
 `hwdata`, and `shared-mime-info`.
 
-The compositor, shell, and apps run without systemd: DRM opens via seat ACL or
-`video`; input comes from `crystal-greeter`'s root worker (or `71-crystal-input.rules`
-under another DM); VT switching uses ioctls; suspend tries `/sys/power/state`,
-`zzz`, then `systemctl suspend`; reboot/poweroff try `reboot`/`poweroff` first.
+The compositor, shell, greeter, and apps run without systemd: DRM opens via
+seat ACL or `video`; input comes from `crystal-greeter`'s root worker (or
+`71-crystal-input.rules` under another DM); VT switching uses ioctls;
+`crystal-greeter` calls `org.freedesktop.login1` over D-Bus (works with both
+`systemd-logind` and `elogind`) and falls back to `crystal_sys::power`
+(`/sys/power/state`, `zzz`, `loginctl`, `reboot`/`poweroff`, `systemctl`);
+greeter PAM includes optional `pam_elogind.so` alongside `pam_systemd.so` with
+an `XDG_RUNTIME_DIR` fallback; first-run setup falls back to `locale -a` and
+direct `/etc/locale.conf`, `/etc/vconsole.conf`, `/etc/localtime` writes when
+`localed`/`timedated` are absent; and `crystal-admin` + `crystal-refract`
+support `/etc/elogind/{logind,sleep}.conf.d` drop-ins and SIGHUP reloads.
 
 | systemd part | Used for | Non-systemd replacement |
 |---|---|---|
-| `logind` / `pam_systemd` | Session registration, Polkit subject (`GetSessionByPID`), backlight fallback, shutdown inhibitor warnings, lid/hibernate queries | `elogind` + `pam_elogind` |
-| `logind.conf.d` / `sleep.conf.d` | `crystal-admin lid` and `hibernate-delay` drop-ins + reload | `elogind` paths (needs code changes; see [roadmap_1_0.md](roadmap_1_0.md)) |
-| `timedated` / `localed` | Timezone, NTP, locale, keyboard layout (`SetLocale`, `SetX11Keyboard`) | `openrc-settingsd` (login screen reads `/etc/X11/xorg.conf.d/00-keyboard.conf` or `/etc/vconsole.conf` directly) |
+| `logind` / `pam_systemd` | Session registration, Polkit subject (`GetSessionByPID`), backlight fallback, shutdown inhibitor warnings, lid/hibernate queries, greeter power | `elogind` + `pam_elogind` (supported natively) |
+| `logind.conf.d` / `sleep.conf.d` | `crystal-admin lid` and `hibernate-delay` drop-ins + reload | `/etc/elogind/{logind,sleep}.conf.d` + SIGHUP (supported natively) |
+| `timedated` / `localed` | Timezone, NTP, locale, keyboard layout (`SetLocale`, `SetX11Keyboard`) | `openrc-settingsd` or direct `/etc/locale.conf`, `/etc/vconsole.conf`, `/etc/localtime` fallbacks in greeter/setup |
 | `systemd-coredump` / `coredumpctl` | Crash notifications & saved reports (`/var/lib/systemd/coredump`) | None (silent without it; new `crystal_sys::crash` backend needed) |
 | `systemd-udevd` | Device nodes, `90-crystal-power.rules`, `/run/udev/data` phone names | `eudev` |
 | PID 1 / user units | `crystal-greeter.service`, sysusers/tmpfiles, PipeWire/WirePlumber, Quartz service list | OpenRC/runit/s6 supervising greeter + `/run/crystal-greeter` + PipeWire |

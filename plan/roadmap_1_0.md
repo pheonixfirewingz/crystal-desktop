@@ -13,34 +13,8 @@ history lives in git.
 
 ## Actionable Now (Can Build & Test Here)
 
-- [ ] **Compositor: one poll set for inner Wayland clients** (`crates/crystal-comp/src/inner/`)
-  - Serve all inner Wayland clients (including sandboxed ones) from the
-    compositor's single poll set instead of one thread per client (`CLAUDE.md`).
-- [ ] **Crystal Linux: image updates & recovery key in UI**
-  - Refract › Updates: on image-based systems
-    (`/usr/lib/crystal-linux/crystal-update-run`), show installed/pending image
-    versions (`systemd-sysupdate list`), last `crystal-update` run, and restart;
-    hide package removal.
-  - First-run setup: offer `crystal-secure-setup` (recovery key, optional TPM2 + PIN).
-- [ ] **Touchpad gestures & on-screen keyboard**
-  - 3- and 4-finger touchpad gestures for workspace swipe and overview.
-  - Phone home-bar touch gestures (currently treated as pointer).
-  - On-screen keyboard (`zwp_virtual_keyboard_v1` / input-method) for touch,
-    2-in-1, and phone sessions.
-- [ ] **Non-systemd portability (optional)**
-  - Call logind/elogind D-Bus `Suspend`/`Reboot`/`PowerOff` from greeter instead
-    of `systemctl`, support `/etc/elogind/*.conf.d` in `crystal-admin`, and
-    handle `pam_elogind.so`.
-- [ ] **Later memory/perf optimizations & minor hardening**
-  - Drop software renderer's shadow framebuffer (only when scan-out readback
-    cost allows), render software-path procedural wallpapers on demand into
-    damage (Vulkan already evaluates them directly on the GPU), and release
-    shadow/glass buffers while blanked or lid-closed.
-  - Minor audit follow-ups (low risk): explicit per-consumer cap on
-    `A11yHub` `Consumer::events` before flush (`crates/crystal-comp/src/a11y.rs`),
-    saturating/zero-alpha masking for faded untrusted ARGB in
-    `Canvas::blit_window_buffer` (`crates/crystal-renderer/src/canvas.rs`), and
-    clamping `crystal-ime` `Repeat::due` rate (`crates/crystal-ime/src/keys.rs`).
+All buildable/testable 1.0 items are implemented and verified. Remaining work
+is blocked on target hardware or requires live manual testing below.
 
 ---
 
