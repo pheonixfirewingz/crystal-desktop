@@ -665,8 +665,8 @@ pub const READING_AGENT: u32 = 2;
 
 /// I8: which consumers read windows right now, from the compositor's
 /// `a11y_reading` event only (no app can draw or hide it). The screen
-/// reader shows the accessibility figure, the agent an eye, both in
-/// `accent`. The screen reader's figure only informs; the eye is a button
+/// reader shows the accessibility figure, the agent a robot, both in
+/// `accent`. The screen reader's figure only informs; the robot is a button
 /// that ends every AI connection session.
 pub fn reading_indicator(shell: &Shell) -> Option<Node<Msg>> {
     let kinds = shell.a11y_reading;
@@ -677,7 +677,7 @@ pub fn reading_indicator(shell: &Shell) -> Option<Node<Msg>> {
     if kinds & READING_AGENT != 0 {
         items.push(
             taskbar_button(
-                small_icon(IconName::Eye, ColorToken::Accent, false),
+                small_icon(IconName::Robot, ColorToken::Accent, false),
                 10.0,
                 true,
             )

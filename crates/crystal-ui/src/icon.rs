@@ -120,6 +120,7 @@ define_icons!(
     (Print, "print"),
     (Quartz, "quartz"),
     (RightFromBracket, "right-from-bracket"),
+    (Robot, "robot"),
     (RotateLeft, "rotate-left"),
     (RotateRight, "rotate-right"),
     (Scissors, "scissors"),

@@ -79,10 +79,6 @@ has been run there and removed from this list:
 - [ ] **Images dragged out of a web page:** Lattice and the desktop take only
   `file://` items, so a picture dropped from a browser is ignored without a word.
   Take the image data the browser offers, or show the drop as refused.
-- [ ] **Two eyes on the taskbar:** Block sleep, when on, looks the same as the AI
-  connection's reading indicator (`accent` eye). Give Block sleep another icon.
-
----
 
 ## 1.0 Release Gates
 

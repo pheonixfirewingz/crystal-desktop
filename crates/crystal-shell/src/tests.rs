@@ -2679,7 +2679,7 @@ fn agent_consent_event(shell: &mut Shell, session: u32, requester: &str, control
 
 /// I12: each AI connection session gets its own prompt; Escape answers
 /// "Don't Allow", a button answers with its grant, a cancelled session's
-/// prompt goes away unanswered, and the taskbar eye ends every session.
+/// prompt goes away unanswered, and the taskbar robot ends every session.
 #[test]
 fn agent_consent_prompts_answer_once_per_session() {
     let mut shell = test_shell("agent-consent");

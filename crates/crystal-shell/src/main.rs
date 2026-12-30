@@ -406,7 +406,7 @@ pub enum Msg {
     EndSession(session_end::EndMsg),
     /// The AI connection prompt's buttons.
     AgentConsent(agent_consent::ConsentMsg),
-    /// The reading indicator's eye: end every AI connection session.
+    /// The reading indicator's robot: end every AI connection session.
     EndAgentSessions,
     /// A playback command for the current media player.
     Media(media::Command),

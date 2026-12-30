@@ -122,7 +122,7 @@ No top bar (saves 32px and a surface); clock and status live in the taskbar, not
   - **Hover wave (desktop):** Hovered app scales 1.20× and lifts 3.5px; neighbors ~1.08× / 1.4px over 140ms (`ease_out`); indicator grounded, hit targets fixed. Start scales 1.08× in place. Paused during drag; 0 idle wakeups.
   - **Popover shimmer:** Opening a taskbar popover with motion+glass sweeps a subtle diagonal refraction sheen (`sin(π·t)`).
   - **Reorder:** Dragging a pin >8px slides neighbors aside and saves `taskbar_pins` (hidden pins keep slots; unpinned apps cannot drag; phones use long-press menu).
-- **Reading indicator (right, first):** Shown only via compositor `crystal_shell_v1.a11y_reading` (stays 5s after last read/action; apps cannot draw/hide it, `accessibility.md` I8): 14px `accent` universal-access figure (screen reader) and/or eye (AI connection). The eye is a button that ends every AI connection session.
+- **Reading indicator (right, first):** Shown only via compositor `crystal_shell_v1.a11y_reading` (stays 5s after last read/action; apps cannot draw/hide it, `accessibility.md` I8): 14px `accent` universal-access figure (screen reader) and/or robot (AI connection). The robot is a button that ends every AI connection session.
 - **Right:** Usage applet (desktop only) → Block sleep eye toggle → Status button (DND moon when on, Wi-Fi, VPN shield when up, volume, battery+%) → Clock button (time over short date + left unread badge).
 
 ## Start Menu

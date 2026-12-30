@@ -73,7 +73,7 @@ impl AgentConsent {
         let mut rows = vec![
             Row::new(vec![
                 Node::icon(
-                    Icon::new(IconName::Eye)
+                    Icon::new(IconName::Robot)
                         .with_size(20.0)
                         .with_color(ColorToken::Accent),
                 ),
@@ -95,7 +95,7 @@ impl AgentConsent {
             Node::label(
                 Label::new(
                     "It never sees passwords, the lock screen, sign-in or permission prompts, \
-                     power prompts, or apps you excluded in Settings. The eye in the taskbar \
+                     power prompts, or apps you excluded in Settings. The robot in the taskbar \
                      shows while it reads; select it to end the session. The next session asks \
                      again.",
                 )
