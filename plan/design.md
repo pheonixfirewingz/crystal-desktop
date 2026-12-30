@@ -123,7 +123,7 @@ No top bar (saves 32px and a surface); clock and status live in the taskbar, not
   - **Popover shimmer:** Opening a taskbar popover with motion+glass sweeps a subtle diagonal refraction sheen (`sin(π·t)`).
   - **Reorder:** Dragging a pin >8px slides neighbors aside and saves `taskbar_pins` (hidden pins keep slots; unpinned apps cannot drag; phones use long-press menu).
 - **Reading indicator (right, first):** Shown only via compositor `crystal_shell_v1.a11y_reading` (stays 5s after last read/action; apps cannot draw/hide it, `accessibility.md` I8): 14px `accent` universal-access figure (screen reader) and/or robot (AI connection). The robot is a button that ends every AI connection session.
-- **Right:** Usage applet (desktop only) → Block sleep eye toggle → Status button (DND moon when on, Wi-Fi, VPN shield when up, volume, battery+%) → Clock button (time over short date + left unread badge).
+- **Right:** Block sleep eye toggle → Usage applet (desktop only) → Status button (DND moon when on, Wi-Fi, VPN shield when up, volume, battery+%) → Clock button (time over short date + left unread badge).
 
 ## Start Menu
 
@@ -148,7 +148,7 @@ No top bar (saves 32px and a surface); clock and status live in the taskbar, not
 - **Energy:** Closed tray samples `/proc/stat` and `/proc/meminfo` on the minute boundary (mains and battery) and redraws only on text change. Open panel refreshes every 2s with `/proc` scans. Timer off on phones.
 
 ### Block Sleep
-- Eye toggle between usage applet and status button (`accent` when active; shows OSD pill "Sleep blocked" / "Sleep allowed"). Holds a `systemd-logind` `idle:sleep` block inhibitor fd (0 wakeups, auto-released on exit) and disables compositor idle blanking. Persisted as `block_sleep` in `config.json`; searchable in Start.
+- Eye toggle between the reading indicator and the usage applet (`accent` when active; shows OSD pill "Sleep blocked" / "Sleep allowed"). Holds a `systemd-logind` `idle:sleep` block inhibitor fd (0 wakeups, auto-released on exit) and disables compositor idle blanking. Persisted as `block_sleep` in `config.json`; searchable in Start.
 
 ## Notifications, Level OSD & Crash Reports
 

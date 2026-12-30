@@ -1098,7 +1098,7 @@ pub fn view_on(shell: &Shell, bar: Bar) -> Node<Msg> {
         .width_px(centre_width(items.len()))
         .height_px(BUTTON);
 
-    // Right: tray apps, usage, block sleep, status, and clock.
+    // Right: tray apps, reading indicator, block sleep, usage, status, and clock.
     let mut right_items = Vec::new();
     if let Some(tray) = &shell.tray {
         for item in tray.visible_items() {
@@ -1118,8 +1118,8 @@ pub fn view_on(shell: &Shell, bar: Bar) -> Node<Msg> {
             .with_label("Show desktop"),
     );
     right_items.extend([
-        usage_button(shell),
         block_sleep_button(shell),
+        usage_button(shell),
         status_button(shell),
         clock_button(shell),
         show_desktop_strip,
