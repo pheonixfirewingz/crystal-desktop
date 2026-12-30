@@ -963,7 +963,8 @@ impl Agent {
         match outcome {
             OUTCOME_REFUSED => {
                 "The app refused: the node is unavailable, or the window changed since \
-                 you read it. Read it again."
+                 you read it. Read it again. Some apps (GTK) never take focus this \
+                 way: click the field's middle instead."
             }
             OUTCOME_DENIED => "Not allowed: the person's settings block this here.",
             OUTCOME_UNKNOWN => "Not found: the window or app is gone, or nothing matched.",

@@ -254,6 +254,19 @@ impl ImeHub {
             .is_some_and(|active| active.client == client)
     }
 
+    /// Gives `client` an active text field.
+    #[cfg(test)]
+    pub(super) fn activate_for_test(&mut self, client: u64) {
+        self.active = Some(Active {
+            client,
+            text_input: 1,
+            surface: 1,
+            state: TextState::default(),
+            serial: 1,
+            cursor: None,
+        });
+    }
+
     /// Commits `text` to `client`'s active text field as the input method
     /// would (the AI connection's `type_text`). False when it has none.
     pub(super) fn commit_for(&mut self, client: u64, text: &str) -> bool {

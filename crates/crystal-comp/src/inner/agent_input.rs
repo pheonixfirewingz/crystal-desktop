@@ -400,13 +400,23 @@ enum Typed {
     Keys(Vec<(u32, u32)>),
 }
 
-/// Plans `text` for `client`: a commit when it has an active text field,
-/// else the keys of the person's layout. `None` when a character is on no
-/// key.
+/// Plans `text` for `client`: the keys of the person's layout, or a commit
+/// to its active text field when a character is on no key. `None` when it
+/// has no such field either.
 fn plan_text(hub: &InputHub, client: u64, text: &str) -> Option<Typed> {
-    if hub.ime.has_active(client) {
-        return Some(Typed::Commit(text.to_owned()));
-    }
+    // Keys first: they stay in order behind keys already on their way. Toolkits
+    // (Qt) apply a commit at once but queue keys, so a commit right after Tab
+    // would land in the field being left: a password in a readable one.
+    plan_keys(hub, text).map(Typed::Keys).or_else(|| {
+        hub.ime
+            .has_active(client)
+            .then(|| Typed::Commit(text.to_owned()))
+    })
+}
+
+/// The keys typing `text` on the person's layout, `None` when a character
+/// is on no key.
+fn plan_keys(hub: &InputHub, text: &str) -> Option<Vec<(u32, u32)>> {
     // Compiled for this request and dropped after it: typing is rare, and
     // a resident keymap is not needed (memory over speed).
     let [layout, variant, options, model] = &hub.xkb_names;
@@ -431,8 +441,7 @@ fn plan_text(hub: &InputHub, client: u64, text: &str) -> Option<Typed> {
             '\t' => Some((KEY_TAB, 0)),
             _ => key_for(&state, group, c, &level_masks),
         })
-        .collect::<Option<Vec<_>>>()
-        .map(Typed::Keys)
+        .collect()
 }
 
 /// The key and mask typing `c` in layout `group`, lowest level first.
@@ -473,5 +482,15 @@ mod tests {
         };
         assert_eq!(keys, [(30, 0), (30, 1), (2, 1), (KEY_ENTER, 0)]);
         assert_eq!(plan_text(&hub, 1, "a\u{4e2d}"), None);
+
+        // An active text field takes only what no key types: a commit is not
+        // ordered behind a Tab sent just before it.
+        let mut hub = hub;
+        hub.ime.activate_for_test(1);
+        assert_eq!(plan_text(&hub, 1, "a"), Some(Typed::Keys(vec![(30, 0)])));
+        assert_eq!(
+            plan_text(&hub, 1, "a\u{4e2d}"),
+            Some(Typed::Commit("a\u{4e2d}".into()))
+        );
     }
 }
