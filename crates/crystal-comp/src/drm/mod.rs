@@ -278,7 +278,13 @@ struct Head {
     flip_pending: bool,
     /// The flip that completed last, until the main loop takes it.
     shown: Option<crate::desktop::PresentedFrame>,
+    /// Software shadow framebuffer (empty when Vulkan renders, when direct
+    /// software rendering into cached scan-out buffers is active, or while
+    /// blanked/inactive).
     pixels: Vec<u32>,
+    /// Software rendering composes straight into the dumb scan-out buffers
+    /// without a shadow copy (enabled when readback cost allows).
+    direct_software: bool,
     /// The cursor plane image, when the device has one.
     cursor: Option<Cursor>,
     /// The plane's top-left corner (pointer minus hotspot) and hotspot.
@@ -336,6 +342,7 @@ pub struct DrmBackend {
     last_media_repeat: Option<Instant>,
     session_active: bool,
     blanked: bool,
+    lid_closed: bool,
     seamless_exit: bool,
     /// Idle blank and idle lock, counted from the last input.
     idle: crate::idle::IdleTimer,
@@ -551,6 +558,7 @@ impl DrmBackend {
             last_media_repeat: None,
             session_active: true,
             blanked: false,
+            lid_closed: false,
             seamless_exit: options.seamless_exit,
             idle: crate::idle::IdleTimer::new(options.idle_blank, Instant::now()),
             idle_lock_due: false,
@@ -862,12 +870,17 @@ impl DrmBackend {
                 // That frame is never shown; redraw everything on return.
                 backend.head.full_redraw = true;
             }
+            // Drop any shadow or capture readback buffer while inactive.
+            backend.head.pixels = Vec::new();
+            backend.head.previous_damage.clear();
+            backend.head.full_redraw = true;
             // The next VT gets an SDR signal and the console's own gamma.
             if backend.head.color.hdr_active {
                 let _ = backend.card.set_hdr(&backend.head.output, None);
             }
             backend.restore_gamma();
         });
+        crystal_sys::process::trim_heap();
         self.session_active = false;
         // Devices are closed, not just left unread: what the next session
         // types never reaches this process.
@@ -1255,6 +1268,10 @@ impl DrmBackend {
                             frame.events.push(InputEvent::Tablet(tablet));
                         }
                         SeatEvent::TouchCancel => frame.events.push(InputEvent::TouchCancel),
+                        SeatEvent::LidClosed(closed) => {
+                            self.handle_lid_switch(closed, now);
+                        }
+                        SeatEvent::TabletMode(_) => {}
                     }
                 }
             }
@@ -1278,7 +1295,7 @@ impl DrmBackend {
             return;
         }
         let active = !keys.is_empty() || !frame.events.is_empty() || frame.motion != (0.0, 0.0);
-        if active {
+        if active && !self.lid_closed {
             self.idle.activity(now);
             if self.blanked {
                 self.blanked = false;
@@ -1437,6 +1454,61 @@ impl DrmBackend {
         }
     }
 
+    fn has_external_head(&self) -> bool {
+        !self.head.output.internal
+            || self
+                .parked
+                .iter()
+                .flatten()
+                .any(|head| !head.output.internal)
+    }
+
+    fn blank_all_heads(&mut self) {
+        let blanked = self.each_head(|backend| {
+            let off = backend.card.set_crtc(&backend.head.output, None).is_ok();
+            if off {
+                backend.head.flip_pending = false;
+                backend.head.direct_front = None;
+                backend.head.direct_pending = None;
+                backend.prune_direct_fbs();
+                backend.head.pixels = Vec::new();
+                backend.head.previous_damage.clear();
+                backend.head.full_redraw = true;
+            }
+            off
+        });
+        // The primary decides: the session counts the screen as off.
+        self.blanked = blanked.first().copied().unwrap_or(false);
+        if self.blanked {
+            crystal_sys::process::trim_heap();
+        }
+    }
+
+    fn handle_lid_switch(&mut self, closed: bool, now: Instant) {
+        if self.lid_closed == closed {
+            return;
+        }
+        self.lid_closed = closed;
+        if !self.session_active {
+            return;
+        }
+        if closed {
+            if !self.has_external_head() && !self.blanked {
+                self.blank_all_heads();
+            }
+        } else {
+            self.idle.activity(now);
+            if self.blanked {
+                self.blanked = false;
+                self.each_head(|backend| {
+                    if backend.head.crtc_set {
+                        let _ = backend.show_front();
+                    }
+                });
+            }
+        }
+    }
+
     fn check_idle(&mut self) {
         if !self.session_active {
             return;
@@ -1444,18 +1516,7 @@ impl DrmBackend {
         let due = self.idle.due(Instant::now(), self.blanked);
         self.idle_lock_due |= due.lock;
         if due.blank {
-            let blanked = self.each_head(|backend| {
-                let off = backend.card.set_crtc(&backend.head.output, None).is_ok();
-                if off {
-                    backend.head.flip_pending = false;
-                    backend.head.direct_front = None;
-                    backend.head.direct_pending = None;
-                    backend.prune_direct_fbs();
-                }
-                off
-            });
-            // The primary decides: the session counts the screen as off.
-            self.blanked = blanked.first().copied().unwrap_or(false);
+            self.blank_all_heads();
         }
     }
 
@@ -1574,8 +1635,16 @@ impl DrmBackend {
         self.head.scanout.clear();
         self.clear_direct_fbs();
         self.head.framebuffers = dumb_framebuffers(&self.card, &self.head.output)?;
-        self.head.pixels =
-            vec![0; self.head.output.width as usize * self.head.output.height as usize];
+        self.head.direct_software = can_use_direct_software(
+            &mut self.head.framebuffers,
+            self.head.output.width,
+            self.head.output.height,
+        );
+        self.head.pixels = if self.head.direct_software {
+            Vec::new()
+        } else {
+            vec![0; self.head.output.width as usize * self.head.output.height as usize]
+        };
         self.head.previous_damage.clear();
         self.head.front = 0;
         self.head.full_redraw = true;
@@ -1619,6 +1688,7 @@ impl Head {
             flip_pending: false,
             shown: None,
             pixels: Vec::new(),
+            direct_software: false,
             cursor: None,
             cursor_position: (0, 0),
             cursor_hotspot: (0, 0),
@@ -1702,9 +1772,24 @@ fn open_head(card: &Card, output: Output, gpu_device: &mut Option<GpuDevice>) ->
         },
         None => None,
     };
-    let (gpu, framebuffers, scanout) = match gpu {
+    let (gpu, mut framebuffers, scanout) = match gpu {
         Some((gpu, framebuffers, scanout)) => (Some(gpu), framebuffers, scanout),
         None => (None, dumb_framebuffers(card, &output)?, Vec::new()),
+    };
+    let direct_software = if gpu.is_none() {
+        let direct = can_use_direct_software(&mut framebuffers, output.width, output.height);
+        eprintln!(
+            "crystal-drm: software rendering {} {}",
+            output.name,
+            if direct {
+                "directly into scan-out buffers (no shadow copy)"
+            } else {
+                "via shadow framebuffer (slow scan-out readback)"
+            }
+        );
+        direct
+    } else {
+        false
     };
     let cursor = card
         .create_cursor()
@@ -1713,11 +1798,12 @@ fn open_head(card: &Card, output: Output, gpu_device: &mut Option<GpuDevice>) ->
         })
         .ok();
     Ok(Head {
-        pixels: if gpu.is_some() {
+        pixels: if gpu.is_some() || direct_software {
             Vec::new()
         } else {
             vec![0; output.width as usize * output.height as usize]
         },
+        direct_software,
         gpu,
         render_fence: None,
         submitted_at: Instant::now(),
@@ -1787,6 +1873,64 @@ fn dumb_framebuffers(card: &Card, output: &Output) -> io::Result<[Option<Framebu
         Some(card.create_framebuffer(output.width, output.height)?),
         Some(card.create_framebuffer(output.width, output.height)?),
     ])
+}
+
+/// Probes whether software compositing can draw straight into the dumb
+/// scan-out buffers without a shadow framebuffer. Requires tightly packed
+/// rows (`pitch == width * 4`) and fast CPU readback (cached system RAM such
+/// as `vkms`/`virtio-gpu`/`simpledrm`, not write-combined VRAM).
+fn can_use_direct_software(
+    framebuffers: &mut [Option<Framebuffer>; 2],
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(expected_pitch) = width.checked_mul(4) else {
+        return false;
+    };
+    let expected_pixels = width as usize * height as usize;
+    for fb in framebuffers.iter_mut() {
+        let Some(fb) = fb.as_mut() else {
+            return false;
+        };
+        if fb.pitch() != expected_pitch || fb.pixels_mut().len() < expected_pixels {
+            return false;
+        }
+    }
+    let Some(fb) = framebuffers[0].as_mut() else {
+        return false;
+    };
+    let probe_len = expected_pixels.min(4096);
+    if probe_len == 0 {
+        return false;
+    }
+    // Compare reading 16 KiB from the dumb buffer against cached heap memory.
+    let cached = vec![0x1234_5678u32; probe_len];
+    let read_sum = |slice: &[u32]| {
+        let mut acc = 0u32;
+        for &word in slice {
+            acc = acc.wrapping_add(std::hint::black_box(word));
+        }
+        std::hint::black_box(acc)
+    };
+    // Warm up page tables once before timing.
+    let fb_slice = &fb.pixels_mut()[..probe_len];
+    read_sum(&cached);
+    read_sum(fb_slice);
+
+    let t0 = Instant::now();
+    for _ in 0..4 {
+        read_sum(&cached);
+    }
+    let cached_ns = t0.elapsed().as_nanos().max(1);
+
+    let t1 = Instant::now();
+    for _ in 0..4 {
+        read_sum(fb_slice);
+    }
+    let fb_ns = t1.elapsed().as_nanos();
+    // Write-combined scan-out readback is typically 30×–500× slower than cached
+    // RAM (>1 ms for 64 KiB); cached scan-out buffers stay under ~4× and <200 µs.
+    fb_ns <= 200_000 && fb_ns <= cached_ns.saturating_mul(6)
 }
 
 /// The GPU renderer, its two scan-out framebuffers, and their dma-bufs.
@@ -1919,6 +2063,7 @@ impl Backend for DrmBackend {
     /// With the GPU this reads the shown framebuffer back (blocking): for
     /// captures only, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
+        let len = self.head.output.width as usize * self.head.output.height as usize;
         if let Some(gpu) = self.head.gpu.as_ref() {
             // Into the one buffer every capture reuses.
             let pixels = &mut self.head.pixels;
@@ -1932,22 +2077,49 @@ impl Backend for DrmBackend {
             if let Err(error) = result {
                 eprintln!("crystal-drm: framebuffer read-back failed: {error}");
             }
+            return &mut self.head.pixels;
+        }
+        if self.head.direct_software
+            && let Some(fb) = self.head.framebuffers[self.head.front].as_mut()
+            && fb.pixels_mut().len() >= len
+        {
+            return &mut fb.pixels_mut()[..len];
+        }
+        if self.head.pixels.len() != len {
+            self.head.pixels.resize(len, 0);
         }
         &mut self.head.pixels
     }
 
     fn painter(&mut self) -> Painter<'_> {
         let back = 1 - self.head.front;
+        let (w, h) = (self.head.output.width, self.head.output.height);
+        let len = w as usize * h as usize;
         match self.head.gpu.as_mut() {
             Some(gpu) => {
                 gpu.select_target(back);
                 Painter::Gpu(gpu)
             }
-            None => Painter::Software(Canvas::new(
-                &mut self.head.pixels,
-                self.head.output.width,
-                self.head.output.height,
-            )),
+            None if self.head.direct_software => {
+                let fb = self.head.framebuffers[back]
+                    .as_mut()
+                    .expect("direct software head owns two dumb buffers");
+                Painter::Software(Canvas::new(&mut fb.pixels_mut()[..len], w, h))
+            }
+            None => {
+                if self.head.pixels.len() != len {
+                    self.head.pixels.resize(len, 0);
+                }
+                Painter::Software(Canvas::new(&mut self.head.pixels, w, h))
+            }
+        }
+    }
+
+    fn back_buffer_damage(&self) -> &[Rect] {
+        if self.head.gpu.is_none() && self.head.direct_software {
+            &self.head.previous_damage
+        } else {
+            &[]
         }
     }
 
@@ -2136,6 +2308,11 @@ impl Backend for DrmBackend {
         }
         if !self.session_active || self.blanked {
             return Ok(());
+        }
+        if self.head.direct_software {
+            let back = 1 - self.head.front;
+            self.head.previous_damage = damage.to_vec();
+            return self.flip_to(back);
         }
         self.scan_out(damage)
     }

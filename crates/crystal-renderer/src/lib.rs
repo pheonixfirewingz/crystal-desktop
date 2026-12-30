@@ -26,6 +26,7 @@ mod shaper;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_font;
 mod theme;
+mod wallpaper;
 pub use bidi::BaseDirection;
 pub(crate) use blend::{
     Divider, LANES, bilinear_mix, bilinear_sample, interpolate_argb, lerp_pixel, lerp_row, mix,
@@ -63,3 +64,4 @@ pub use theme::{
     ACCENT_PRESETS, AccentPreset, GlassElevation, Side, Theme, ThemeWire, Tokens, pick_side,
     rgb_luma,
 };
+pub use wallpaper::ProceduralWallpaper;

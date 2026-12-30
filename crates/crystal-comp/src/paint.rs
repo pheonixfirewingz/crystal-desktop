@@ -317,15 +317,32 @@ impl Painter<'_> {
         }
     }
 
-    /// Draws the wallpaper layer, using the GPU procedural/HDR path for
-    /// built-in presets when available and falling back to [`Self::surface`].
+    /// Draws the wallpaper layer, evaluating built-in procedural presets directly
+    /// into the damaged clip (on GPU with HDR precision, or on demand on the
+    /// software canvas) and falling back to [`Self::surface`].
     pub fn wallpaper(
         &mut self,
         layer: &SurfaceLayer,
         preset: Option<crystal_config::WallpaperPreset>,
     ) {
         match self {
-            Self::Software(_) => self.surface(layer),
+            Self::Software(canvas) => {
+                if layer.opacity_u8() == 255
+                    && let Some(procedural) = preset.and_then(procedural_preset)
+                {
+                    canvas.procedural_wallpaper(
+                        procedural,
+                        Rect {
+                            x: layer.x,
+                            y: layer.y,
+                            width: layer.width,
+                            height: layer.height,
+                        },
+                    );
+                } else {
+                    self.surface(layer);
+                }
+            }
             Self::Gpu(gpu) => gpu.wallpaper(layer, preset),
         }
     }
@@ -513,6 +530,24 @@ impl Painter<'_> {
                 gpu.set_clip(previous);
             }
         }
+    }
+}
+
+/// Maps a built-in [`crystal_config::WallpaperPreset`] to a
+/// [`crystal_renderer::ProceduralWallpaper`] when it can be evaluated directly
+/// without a pixel buffer.
+pub(crate) fn procedural_preset(
+    preset: crystal_config::WallpaperPreset,
+) -> Option<crystal_renderer::ProceduralWallpaper> {
+    use crystal_config::WallpaperPreset;
+    use crystal_renderer::ProceduralWallpaper;
+    match preset {
+        WallpaperPreset::Aurora => Some(ProceduralWallpaper::Aurora),
+        WallpaperPreset::Midnight => Some(ProceduralWallpaper::Midnight),
+        WallpaperPreset::Dusk => Some(ProceduralWallpaper::Dusk),
+        WallpaperPreset::Ember => Some(ProceduralWallpaper::Ember),
+        WallpaperPreset::Snow => Some(ProceduralWallpaper::Snow),
+        WallpaperPreset::Nebula => None,
     }
 }
 

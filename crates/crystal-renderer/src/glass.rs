@@ -163,6 +163,14 @@ impl GlassCache {
         self.small_height = 0;
     }
 
+    /// Clears the cached backdrop and releases all backing heap allocations
+    /// (used while the display is blanked, lid-closed, or on another VT).
+    pub fn release_memory(&mut self) {
+        self.clear();
+        self.small_pixels = Vec::new();
+        self.lines = RowLines::default();
+    }
+
     pub fn is_valid(&self) -> bool {
         self.width > 0
             && self.height > 0
@@ -213,10 +221,63 @@ impl GlassCache {
             self.clear();
             return;
         }
-        let scale = scale.max(1);
         let small_width = width.div_ceil(4);
         let small_height = height.div_ceil(4);
-        let mut small = downsample(wallpaper, width, height, 4, small_width, small_height);
+        let small = downsample(wallpaper, width, height, 4, small_width, small_height);
+        self.finish_rebuild(
+            small,
+            width,
+            height,
+            small_width,
+            small_height,
+            blur_radius,
+            scale,
+        );
+    }
+
+    /// Rebuilds the ¼-scale glass cache directly from a procedural wallpaper
+    /// preset without needing a full-screen wallpaper pixel buffer.
+    pub fn rebuild_procedural(
+        &mut self,
+        preset: crate::ProceduralWallpaper,
+        width: u32,
+        height: u32,
+        blur_radius: u32,
+        scale: u32,
+    ) {
+        if width == 0 || height == 0 {
+            self.clear();
+            return;
+        }
+        let small_width = width.div_ceil(4);
+        let small_height = height.div_ceil(4);
+        let small = preset.render(small_width, small_height);
+        self.finish_rebuild(
+            small,
+            width,
+            height,
+            small_width,
+            small_height,
+            blur_radius,
+            scale,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper factoring shared blur and luminance finalization"
+    )]
+    fn finish_rebuild(
+        &mut self,
+        mut small: Vec<u32>,
+        width: u32,
+        height: u32,
+        small_width: u32,
+        small_height: u32,
+        blur_radius: u32,
+        scale: u32,
+    ) {
+        let scale = scale.max(1);
         if blur_radius > 0 {
             let effective = blur_radius.saturating_mul(scale).min(64);
             let box_radius = (effective / 4 / 2).clamp(1, 128) as usize;

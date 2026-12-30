@@ -660,7 +660,35 @@ struct Consumer {
     capture_keys: bool,
 }
 
+/// Maximum queued events held for one consumer before flush; prevents a slow
+/// or stalled consumer from growing memory without bound.
+const MAX_CONSUMER_EVENTS: usize = 256;
+
 impl Consumer {
+    /// Queues `event` while keeping `self.events` within
+    /// [`MAX_CONSUMER_EVENTS`]. When full, evicts the oldest coalescible
+    /// `Changed` notification first; only if none exists does it drop an
+    /// older non-`Changed` event (or drop an incoming `Changed`).
+    fn push_event(&mut self, event: ConsumerEvent) {
+        if self.events.len() >= MAX_CONSUMER_EVENTS {
+            if let Some(pos) = self
+                .events
+                .iter()
+                .position(|queued| matches!(queued, ConsumerEvent::Changed(_)))
+            {
+                if let Some(ConsumerEvent::Changed(window)) = self.events.remove(pos) {
+                    self.queued_changes.remove(&window);
+                }
+            } else if let ConsumerEvent::Changed(window) = event {
+                self.queued_changes.remove(&window);
+                return;
+            } else {
+                self.events.pop_front();
+            }
+        }
+        self.events.push_back(event);
+    }
+
     /// Drops queued snapshots and changes of windows `blocked` selects.
     /// Each dropped snapshot is answered `outcome` instead. Returns whether
     /// anything was dropped.
@@ -1252,7 +1280,7 @@ impl A11yHub {
                 .filter(|event| matches!(event, ConsumerEvent::Command(_)))
                 .count();
             if queued < MAX_QUEUED_COMMANDS {
-                consumer.events.push_back(ConsumerEvent::Command(command));
+                consumer.push_event(ConsumerEvent::Command(command));
                 self.wake.insert(id);
             }
         }
@@ -1371,7 +1399,7 @@ impl A11yHub {
                         .events
                         .retain(|event| !matches!(event, ConsumerEvent::Key { .. }));
                     if std::mem::take(&mut consumer.capture_keys) {
-                        consumer.events.push_back(ConsumerEvent::KeysEnded);
+                        consumer.push_event(ConsumerEvent::KeysEnded);
                     }
                 }
             }
@@ -1484,7 +1512,7 @@ impl A11yHub {
         };
         consumer.capture_keys = on && open;
         if on && !open {
-            consumer.events.push_back(ConsumerEvent::KeysEnded);
+            consumer.push_event(ConsumerEvent::KeysEnded);
             self.wake.insert(client);
         }
     }
@@ -2545,7 +2573,7 @@ impl A11yHub {
     fn forward_change(&mut self, window: WindowId) {
         for (&id, consumer) in &mut self.consumers {
             if consumer.subscriptions.contains(&window) && consumer.queued_changes.insert(window) {
-                consumer.events.push_back(ConsumerEvent::Changed(window));
+                consumer.push_event(ConsumerEvent::Changed(window));
                 self.wake.insert(id);
             }
         }
@@ -2613,7 +2641,7 @@ impl A11yHub {
 
     fn queue(&mut self, client: u64, event: ConsumerEvent) {
         if let Some(consumer) = self.consumers.get_mut(&client) {
-            consumer.events.push_back(event);
+            consumer.push_event(event);
             self.wake.insert(client);
         }
     }
@@ -4305,5 +4333,43 @@ mod tests {
             .map(|v| v.id)
             .collect();
         assert_eq!(ids, [1, 2]);
+    }
+
+    #[test]
+    fn consumer_event_queue_is_capped_and_sheds_changes_first() {
+        let (mut hub, _surfaces) = hub_with_window(A11yPolicy {
+            screen_reader: true,
+            ..A11yPolicy::default()
+        });
+        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
+        // Push a mix of Changed and Result events past MAX_CONSUMER_EVENTS.
+        for i in 0..MAX_CONSUMER_EVENTS as u64 {
+            let consumer_entry = hub.consumers.get_mut(&reader).expect("consumer exists");
+            consumer_entry.queued_changes.insert(i);
+            consumer_entry.push_event(ConsumerEvent::Changed(i));
+        }
+        assert_eq!(hub.consumers[&reader].events.len(), MAX_CONSUMER_EVENTS);
+
+        // Adding a Result evicts the oldest Changed and clears its queued_changes entry.
+        hub.consumer_result(reader, 99, OUTCOME_OK);
+        let entry = &hub.consumers[&reader];
+        assert_eq!(entry.events.len(), MAX_CONSUMER_EVENTS);
+        assert!(
+            !entry.queued_changes.contains(&0),
+            "evicted Changed window must be removed from queued_changes"
+        );
+        assert!(matches!(
+            entry.events.back(),
+            Some(ConsumerEvent::Result {
+                serial: 99,
+                outcome: OUTCOME_OK
+            })
+        ));
+
+        // Even flooding non-Changed events stays strictly within MAX_CONSUMER_EVENTS.
+        for serial in 100..(100 + MAX_CONSUMER_EVENTS as u32 + 50) {
+            hub.consumer_result(reader, serial, OUTCOME_OK);
+        }
+        assert_eq!(hub.consumers[&reader].events.len(), MAX_CONSUMER_EVENTS);
     }
 }

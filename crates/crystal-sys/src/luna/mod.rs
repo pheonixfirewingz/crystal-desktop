@@ -733,6 +733,10 @@ pub mod drm {
         pub fn bytes_mut(&mut self) -> &mut [u8] {
             luna_gap!("MEMORY_MAP of a scan-out buffer object")
         }
+
+        pub fn pixels_mut(&mut self) -> &mut [u32] {
+            luna_gap!("MEMORY_MAP of a scan-out buffer object")
+        }
     }
 
     pub struct Cursor {

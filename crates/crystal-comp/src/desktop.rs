@@ -1184,8 +1184,10 @@ impl DesktopState {
                 .any(|layer| layer.client_id == client && layer.surface_id == surface)
     }
 
-    /// Drops the CPU-side wallpaper pixel buffer once a GPU backend has
-    /// uploaded it and both the glass cache and luminance grid are built.
+    /// Drops the CPU-side wallpaper pixel buffer once it is no longer needed
+    /// for rendering — either because a GPU backend has uploaded it, or
+    /// because the active preset is procedural and evaluated on demand into
+    /// damage — and both the glass cache and luminance grid are built.
     /// Returns `(client_id, surface_id, commit)` so [`crate::inner::InnerServer`]
     /// can drop its reference to the same buffer.
     pub fn release_uploaded_wallpaper<B: Backend>(
@@ -1202,11 +1204,39 @@ impl DesktopState {
         if layer.pixels.is_empty() || layer.history.commit == 0 {
             return None;
         }
-        if !backend.has_uploaded_surface(layer.client_id, layer.surface_id, &layer.history) {
+        let procedural = self
+            .wallpaper_preset
+            .and_then(crate::paint::procedural_preset)
+            .is_some();
+        if !procedural
+            && !backend.has_uploaded_surface(layer.client_id, layer.surface_id, &layer.history)
+        {
             return None;
         }
         layer.pixels = Arc::from([]);
         Some((layer.client_id, layer.surface_id, layer.history.commit))
+    }
+
+    /// Releases transient blur, scene, and rebuildable glass buffers while the
+    /// output is inactive (blanked, lid-closed, or on another VT). They are
+    /// rebuilt cleanly on the first frame after waking.
+    pub fn release_dormant_buffers(&mut self) {
+        self.blur_cache.release_memory();
+        self.scene = Vec::new();
+        let can_rebuild_glass = self
+            .wallpaper_preset
+            .and_then(crate::paint::procedural_preset)
+            .is_some()
+            || self
+                .layers
+                .iter()
+                .find(|l| l.kind == LayerKind::Wallpaper)
+                .is_some_and(|wp| !wp.pixels.is_empty());
+        if can_rebuild_glass {
+            self.glass_cache.release_memory();
+            self.glass_cache_dirty = true;
+        }
+        self.invalidate_full();
     }
 
     pub fn set_layers(&mut self, layers: Vec<SurfaceLayer>) {
@@ -1327,6 +1357,18 @@ impl DesktopState {
                     && self.glass_cache.size() == (wallpaper.width, wallpaper.height)
                 {
                     // CPU pixels were released after GPU upload; keep the valid glass cache.
+                } else if wallpaper.pixels.is_empty()
+                    && let Some(procedural) = self
+                        .wallpaper_preset
+                        .and_then(crate::paint::procedural_preset)
+                {
+                    self.glass_cache.rebuild_procedural(
+                        procedural,
+                        wallpaper.width,
+                        wallpaper.height,
+                        effective_radius,
+                        self.output_scale_120,
+                    );
                 } else {
                     self.glass_cache.clear();
                 }
@@ -1666,6 +1708,9 @@ impl DesktopState {
         if backend.frame_pending() || !backend.output_active() {
             return Ok(false);
         }
+        if self.glass_cache_dirty {
+            self.ensure_glass_cache_and_theme();
+        }
         if backend.needs_full_redraw() {
             self.invalidate_full();
         }
@@ -1750,6 +1795,10 @@ impl DesktopState {
             })
             .unwrap_or_default();
         let compose_started = Instant::now();
+        // A double-buffered direct-scanout software backend may need the back
+        // buffer to catch up on the previous frame's damage without growing
+        // the current frame's logical damage.
+        let back_damage: Vec<Rect> = backend.back_buffer_damage().to_vec();
         // The software renderer draws the view from the scene itself.
         let mut scene = std::mem::take(&mut self.scene);
         let scene_length = w as usize * h as usize;
@@ -1763,7 +1812,8 @@ impl DesktopState {
             scene = vec![0; scene_length];
             damage = vec![full];
         }
-        let mut painter = if scene.is_empty() {
+        let direct_scene = scene.is_empty();
+        let mut painter = if direct_scene {
             backend.painter()
         } else {
             Painter::Software(Canvas::new(&mut scene, w, h))
@@ -1785,9 +1835,19 @@ impl DesktopState {
         let partial = painter.is_software();
         let blur_cache = &self.blur_cache;
         let radius = self.effective_blur_radius();
-        let damage = expand_for_blur(damage, &live_blur_regions, w, h, radius, |region| {
+        let frame_damage = expand_for_blur(damage, &live_blur_regions, w, h, radius, |region| {
             partial && blur_cache.holds_glass(region, radius)
         });
+        let damage = if direct_scene && partial && !back_damage.is_empty() {
+            let mut combined = frame_damage.clone();
+            combined.extend_from_slice(&back_damage);
+            let combined = coalesce_damage(combined, w, h);
+            expand_for_blur(combined, &live_blur_regions, w, h, radius, |region| {
+                blur_cache.holds_glass(region, radius)
+            })
+        } else {
+            frame_damage.clone()
+        };
         for rect in &damage {
             // Behind the screen curtain nothing is composed: it is all black.
             if self.reader_curtain {
@@ -1937,11 +1997,11 @@ impl DesktopState {
         let timestamp = backend.monotonic();
         let present_started = Instant::now();
         if scene.is_empty() {
-            backend.present(&damage, timestamp)?;
+            backend.present(&frame_damage, timestamp)?;
         } else {
             // The first frame through a view redraws the whole screen (the
             // scene was new, so it is all damage).
-            let mut shown = view.output_damage(&damage, (w, h));
+            let mut shown = view.output_damage(&frame_damage, (w, h));
             shown.extend(view.change_damage(&self.shown_view, (w, h)));
             let shown = coalesce_damage(shown, w, h);
             view.draw(&scene, backend.framebuffer(), (w, h), &shown);
@@ -4705,6 +4765,11 @@ pub trait Backend {
     fn needs_full_redraw(&mut self) -> bool {
         false
     }
+    /// Previous-frame damage rectangles that a double-buffered direct-scanout
+    /// software back buffer still needs to catch up on before flipping.
+    fn back_buffer_damage(&self) -> &[Rect] {
+        &[]
+    }
     /// How frames from now on are presented. Called before each frame.
     fn set_presentation(&mut self, _presentation: Presentation) {}
     /// The refresh rate in mHz.
@@ -7204,5 +7269,47 @@ mod tests {
             ref_backend.framebuffer(),
             "settled jelly window must match an unwarped frame pixel for pixel"
         );
+    }
+
+    #[test]
+    fn procedural_wallpaper_renders_on_demand_after_releasing_cpu_buffer_and_dormant_wake() {
+        let (w, h) = (96, 64);
+        let preset = crystal_config::WallpaperPreset::Aurora;
+        let full_pixels = crystal_renderer::ProceduralWallpaper::Aurora.render(w, h);
+        let mut wp = solid_wallpaper(w, h, 0);
+        wp.pixels = Arc::from(full_pixels.clone());
+        wp.history.commit = 1;
+
+        let mut backend = HeadlessBackend::new(w, h).unwrap();
+        let mut desktop = DesktopState::new(w, h);
+        desktop.set_wallpaper_preset(Some(preset));
+        desktop.set_layers(vec![wp]);
+        assert!(desktop.render(&mut backend).unwrap());
+        let first_frame = backend.framebuffer().to_vec();
+        // Pixels away from the default cursor position match the procedural preset.
+        assert_eq!(first_frame[0], full_pixels[0]);
+
+        // Software procedural wallpaper releases its full-screen CPU buffer
+        // once GlassCache and luma grid are built.
+        let released = desktop.release_uploaded_wallpaper(&backend);
+        assert!(
+            released.is_some(),
+            "procedural preset should release full-screen wallpaper pixels on software backend"
+        );
+        assert!(
+            desktop.layers[0].pixels.is_empty(),
+            "wallpaper layer pixels must be empty after release"
+        );
+
+        // Going dormant (blanked / lid-closed) frees glass and blur caches.
+        desktop.release_dormant_buffers();
+        assert!(!desktop.glass_cache.is_valid());
+
+        // Waking rebuilds GlassCache from the procedural preset and repaints
+        // identically without needing the shell to re-upload pixels.
+        backend.framebuffer().fill(0);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert!(desktop.glass_cache.is_valid());
+        assert_eq!(backend.framebuffer(), first_frame.as_slice());
     }
 }

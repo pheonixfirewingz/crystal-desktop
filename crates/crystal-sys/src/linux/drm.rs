@@ -616,6 +616,11 @@ impl Framebuffer {
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         self.mapping.as_mut().map_or(&mut [], Mapping::bytes_mut)
     }
+
+    /// The pixels of a dumb buffer as 32-bit words; empty for an imported dma-buf.
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        self.mapping.as_mut().map_or(&mut [], Mapping::pixels_mut)
+    }
 }
 
 /// A mapped ARGB8888 (premultiplied) dumb buffer for the cursor plane.

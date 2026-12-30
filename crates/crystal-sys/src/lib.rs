@@ -2076,6 +2076,10 @@ pub mod input {
         TouchFrame,
         /// A drawing tablet or one of its tools.
         Tablet(TabletEvent),
+        /// Laptop lid switch changed (`true` = closed, `false` = opened).
+        LidClosed(bool),
+        /// 2-in-1 tablet-mode switch changed (`true` = tablet mode).
+        TabletMode(bool),
     }
 
     /// A drawing tablet (`device` numbers it for the session) or a tool
@@ -4059,6 +4063,7 @@ mod parity {
                 b::drm::Card::restore_crtc;
             let _: fn(&b::drm::Framebuffer) -> u32 = b::drm::Framebuffer::pitch;
             let _: fn(&mut b::drm::Framebuffer) -> &mut [u8] = b::drm::Framebuffer::bytes_mut;
+            let _: fn(&mut b::drm::Framebuffer) -> &mut [u32] = b::drm::Framebuffer::pixels_mut;
             let _: fn(&b::drm::Card) -> io::Result<b::drm::Cursor> = b::drm::Card::create_cursor;
             let _: fn(&b::drm::Card) -> io::Result<b::drm::SyncobjDevice> =
                 b::drm::Card::syncobj_device;

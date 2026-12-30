@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 /// How long a key waits for the engine before it goes to the app.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_millis(300);
+/// Fastest key repeat rate honoured (keys per second); guards against a
+/// zero-duration repeat timer if a compositor sends an extreme `repeat_info`.
+pub const MAX_REPEAT_RATE: i32 = 250;
 
 /// The grab's keymap and modifier state.
 #[derive(Default)]
@@ -241,7 +244,7 @@ impl Repeat {
         if now < at {
             return None;
         }
-        let rate = keyboard.repeat.0.max(1) as u64;
+        let rate = keyboard.repeat.0.clamp(1, MAX_REPEAT_RATE) as u64;
         self.held = Some((key, now + Duration::from_micros(1_000_000 / rate)));
         Some(key)
     }
@@ -333,5 +336,22 @@ mod tests {
         };
         repeat.start(14, &off, now);
         assert_eq!(repeat.deadline(), None);
+    }
+
+    #[test]
+    fn repeat_clamps_extreme_rates_to_positive_interval() {
+        let extreme = Keyboard {
+            repeat: (i32::MAX, 0),
+            ..Keyboard::default()
+        };
+        let now = Instant::now();
+        let mut repeat = Repeat::default();
+        repeat.start(14, &extreme, now);
+        assert_eq!(repeat.due(&extreme, now), Some(14));
+        assert_eq!(
+            repeat.deadline(),
+            Some(now + Duration::from_micros(1_000_000 / MAX_REPEAT_RATE as u64)),
+            "extreme repeat_info rate must clamp to MAX_REPEAT_RATE"
+        );
     }
 }

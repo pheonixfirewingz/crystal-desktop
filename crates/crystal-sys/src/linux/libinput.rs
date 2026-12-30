@@ -43,6 +43,12 @@ const LIBINPUT_EVENT_GESTURE_PINCH_UPDATE: u32 = 804;
 const LIBINPUT_EVENT_GESTURE_PINCH_END: u32 = 805;
 const LIBINPUT_EVENT_GESTURE_HOLD_BEGIN: u32 = 806;
 const LIBINPUT_EVENT_GESTURE_HOLD_END: u32 = 807;
+const LIBINPUT_EVENT_SWITCH_TOGGLE: u32 = 900;
+
+// `enum libinput_switch` / `enum libinput_switch_state`
+const LIBINPUT_SWITCH_LID: u32 = 1;
+const LIBINPUT_SWITCH_TABLET_MODE: u32 = 2;
+const LIBINPUT_SWITCH_STATE_ON: u32 = 1;
 
 /// Touch and tablet positions are asked for on this grid, then made
 /// fractions.
@@ -181,6 +187,9 @@ struct Api {
     event_gesture_get_dy: unsafe extern "C" fn(*mut c_void) -> f64,
     event_gesture_get_scale: unsafe extern "C" fn(*mut c_void) -> f64,
     event_gesture_get_angle_delta: unsafe extern "C" fn(*mut c_void) -> f64,
+    event_get_switch_event: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    event_switch_get_switch: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+    event_switch_get_switch_state: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
     event_get_touch_event: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     event_touch_get_seat_slot: unsafe extern "C" fn(*mut c_void) -> i32,
     event_touch_get_x_transformed: unsafe extern "C" fn(*mut c_void, u32) -> f64,
@@ -321,6 +330,14 @@ fn load_api() -> io::Result<&'static Api> {
                     libinput,
                     c"libinput_event_gesture_get_angle_delta",
                 )?,
+                event_get_switch_event: load_sym(libinput, c"libinput_event_get_switch_event").ok(),
+                event_switch_get_switch: load_sym(libinput, c"libinput_event_switch_get_switch")
+                    .ok(),
+                event_switch_get_switch_state: load_sym(
+                    libinput,
+                    c"libinput_event_switch_get_switch_state",
+                )
+                .ok(),
                 event_get_touch_event: load_sym(libinput, c"libinput_event_get_touch_event")?,
                 event_touch_get_seat_slot: load_sym(
                     libinput,
@@ -782,8 +799,28 @@ impl InputSession {
                     out.push(SeatEvent::Tablet(tablet));
                 }
             }
-            // The deprecated legacy POINTER_AXIS, tablet pads, and switches
-            // are ignored.
+            LIBINPUT_EVENT_SWITCH_TOGGLE => {
+                if let (Some(get_sw), Some(sw_kind), Some(sw_state)) = (
+                    self.api.event_get_switch_event,
+                    self.api.event_switch_get_switch,
+                    self.api.event_switch_get_switch_state,
+                ) {
+                    // SAFETY: `event` is a switch toggle event.
+                    let sw = unsafe { get_sw(event) };
+                    if !sw.is_null() {
+                        // SAFETY: `sw` is the switch view of the live `event`.
+                        let which = unsafe { sw_kind(sw) };
+                        // SAFETY: as above.
+                        let on = unsafe { sw_state(sw) } == LIBINPUT_SWITCH_STATE_ON;
+                        match which {
+                            LIBINPUT_SWITCH_LID => out.push(SeatEvent::LidClosed(on)),
+                            LIBINPUT_SWITCH_TABLET_MODE => out.push(SeatEvent::TabletMode(on)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // The deprecated legacy POINTER_AXIS and tablet pads are ignored.
             _ => {}
         }
     }

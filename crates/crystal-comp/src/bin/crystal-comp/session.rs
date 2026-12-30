@@ -134,6 +134,9 @@ pub(super) struct Session<'a, B: Backend> {
     captures: crystal_comp::capture::Captures,
     transition: ScreenTransition,
     startup_surfaces_ready: bool,
+    /// Tracks transitions into blanked/lid-closed/inactive state so dormant
+    /// shadow and glass buffers are released once per transition.
+    was_output_active: bool,
 }
 
 /// Applies the compositor's share of `config`.
@@ -527,6 +530,7 @@ impl<'a, B: Backend> Session<'a, B> {
             captures,
             transition,
             startup_surfaces_ready,
+            was_output_active: true,
         })
     }
 
@@ -1778,11 +1782,20 @@ impl<'a, B: Backend> Session<'a, B> {
     /// Accessibility follows the lock and the output; the shell hears
     /// when a requested lock is on screen.
     fn gate_a11y(&mut self) {
+        let output_active = self.backend.output_active();
+        if self.was_output_active && !output_active {
+            self.desktop.release_dormant_buffers();
+            for desktop in self.heads.desktops() {
+                desktop.release_dormant_buffers();
+            }
+            crystal_sys::process::trim_heap();
+        }
+        self.was_output_active = output_active;
         // I6: nothing is served while locked, blanked, or on another VT.
         // Before the `continue` below, so sustained input cannot keep the
         // gate open after the output went inactive (L8).
         self.inner
-            .set_a11y_gate(self.lock_screen.is_active(), self.backend.output_active());
+            .set_a11y_gate(self.lock_screen.is_active(), output_active);
         // The lock screen's tree for the screen reader; unchanged trees
         // (typing a password) cost a comparison and send nothing.
         self.inner

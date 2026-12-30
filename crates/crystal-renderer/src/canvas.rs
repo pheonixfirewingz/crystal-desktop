@@ -1,6 +1,6 @@
 //! The software canvas: clipped, damage-tracked drawing into a pixel buffer.
 
-use crate::blend::{bilinear_mix, bilinear_sample, gamma_lut, window_span};
+use crate::blend::{bilinear_mix, bilinear_sample, gamma_lut, over_saturating, window_span};
 use crate::coverage::{
     CornerMask, RoundedAxes, erfc_approx, rounded_coverage, rounded_distance,
     rounded_distance_corners,
@@ -186,6 +186,16 @@ impl<'a> Canvas<'a> {
             self.pixels[row + r.x as usize..row + r.x as usize + r.width as usize].fill(argb);
         }
         self.push_damage(r);
+    }
+    /// Evaluates a built-in procedural wallpaper mapped over `bounds` directly
+    /// into the clipped damage area without requiring a full-screen pixel
+    /// buffer.
+    pub fn procedural_wallpaper(&mut self, preset: crate::ProceduralWallpaper, bounds: Rect) {
+        let Some(target) = self.clipped(bounds.x, bounds.y, bounds.width, bounds.height) else {
+            return;
+        };
+        preset.fill_rect(self.pixels, self.width, bounds, target);
+        self.push_damage(target);
     }
     pub fn blend(&mut self, rect: Rect, src: u32) {
         let Some(r) = rect.intersect(self.clip) else {
@@ -839,8 +849,18 @@ impl<'a> Canvas<'a> {
                     let destination = &mut self.pixels[start..start + count];
                     let source = &source[source_start..source_start + count];
                     if opacity < 255 {
-                        for (pixel, source) in destination.iter_mut().zip(source) {
-                            *pixel = over(scale_argb(*source | opaque, opacity), *pixel);
+                        if argb {
+                            for (pixel, &source) in destination.iter_mut().zip(source) {
+                                // Untrusted ARGB: zero alpha leaves the destination untouched,
+                                // and saturating blend prevents non-premultiplied RGB > A from
+                                // carrying across packed lanes.
+                                let masked = if source >> 24 == 0 { 0 } else { source };
+                                *pixel = over_saturating(scale_argb(masked, opacity), *pixel);
+                            }
+                        } else {
+                            for (pixel, &source) in destination.iter_mut().zip(source) {
+                                *pixel = over(scale_argb(source | 0xff00_0000, opacity), *pixel);
+                            }
                         }
                     } else if argb {
                         window_span(destination, source);
@@ -863,12 +883,13 @@ impl<'a> Canvas<'a> {
             }
             for column in target.x..target.x + target.width as i32 {
                 let local_x = (i64::from(column) - i64::from(x)) as u32;
-                let mut pixel = if local_x < buffer_width && local_y < buffer_height {
-                    scale_argb(
-                        source[local_y as usize * buffer_width as usize + local_x as usize]
-                            | opaque,
-                        opacity,
-                    )
+                let from_buffer = local_x < buffer_width && local_y < buffer_height;
+                let mut pixel = if from_buffer {
+                    let raw = source[local_y as usize * buffer_width as usize + local_x as usize];
+                    if argb && raw >> 24 == 0 {
+                        continue;
+                    }
+                    scale_argb(raw | opaque, opacity)
                 } else {
                     fallback_color
                 };
@@ -885,7 +906,11 @@ impl<'a> Canvas<'a> {
                     pixel = scale_argb(pixel, coverage);
                 }
                 let index = destination_row + column as usize;
-                self.pixels[index] = over(pixel, self.pixels[index]);
+                self.pixels[index] = if argb && from_buffer {
+                    over_saturating(pixel, self.pixels[index])
+                } else {
+                    over(pixel, self.pixels[index])
+                };
             }
         }
         self.push_damage(target);
@@ -1408,6 +1433,56 @@ mod tests {
         let mut canvas = Canvas::new(&mut pixels, 2, 1);
         canvas.blit_window_buffer(0, 0, 2, 1, 1, 1, &[0x0012_3456], false, 0, 0xffff_ffff);
         assert_eq!(pixels, [0xff12_3456, 0xffff_ffff]);
+    }
+
+    #[test]
+    fn faded_window_buffer_masks_zero_alpha_and_saturates_untrusted_argb() {
+        // Untrusted client pixels: zero-alpha with bright RGB, and non-premultiplied
+        // RGB > A that would carry across packed lanes without saturation.
+        let src = [
+            0x00ff_ffff,
+            0x80ff_ffff,
+            0x8000_00ff,
+            0x00ff_ffff,
+            0x80ff_ffff,
+            0x8000_00ff,
+        ];
+        // Straight span (radius = 0) at half opacity.
+        let mut pixels = vec![0xffff_ffff; 6];
+        let mut canvas = Canvas::new(&mut pixels, 3, 2);
+        canvas.set_opacity(128);
+        canvas.blit_window_buffer(0, 0, 3, 2, 3, 2, &src, true, 0, 0);
+        assert_eq!(pixels[0], 0xffff_ffff, "zero-alpha leaves dst unchanged");
+        assert_eq!(pixels[1], 0xffff_ffff, "non-premultiplied white saturates");
+        assert_eq!(
+            pixels[2] & 0x00ff_ff00,
+            0x00bf_bf00,
+            "blue overflow must not bleed into green: {:08x}",
+            pixels[2]
+        );
+        assert_eq!(pixels[2] & 0xff, 0xff, "blue channel saturates at 255");
+
+        // Rounded corner row (radius = 1) at half opacity: column 1 is interior
+        // (full coverage) and column 2 is in the rounded corner.
+        let mut corner_pixels = vec![0xffff_ffff; 6];
+        let mut canvas = Canvas::new(&mut corner_pixels, 3, 2);
+        canvas.set_opacity(128);
+        canvas.blit_window_buffer(0, 0, 3, 2, 3, 2, &src, true, 1, 0);
+        assert_eq!(
+            corner_pixels[3], 0xffff_ffff,
+            "zero-alpha in corner row leaves dst unchanged"
+        );
+        assert_eq!(
+            corner_pixels[4], 0xffff_ffff,
+            "non-premultiplied white in corner row saturates cleanly"
+        );
+        let r = (corner_pixels[5] >> 16) & 0xff;
+        let g = (corner_pixels[5] >> 8) & 0xff;
+        assert_eq!(
+            r, g,
+            "corner blue overflow must not bleed into green: {:08x}",
+            corner_pixels[5]
+        );
     }
 
     #[test]

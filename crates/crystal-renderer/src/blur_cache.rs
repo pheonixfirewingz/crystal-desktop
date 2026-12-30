@@ -52,6 +52,16 @@ impl BlurCache {
         self.entries.clear();
     }
 
+    /// Drops all cached blurs and releases every scratch allocation (used when
+    /// the output is blanked, lid-closed, or inactive).
+    pub fn release_memory(&mut self) {
+        self.entries = HashMap::new();
+        self.scratch = Vec::new();
+        self.window = Vec::new();
+        self.columns = Vec::new();
+        self.lines = glass::RowLines::default();
+    }
+
     /// The part of live glass `region` (at `radius`) to redraw when the
     /// pixels beneath it changed inside `changed`: `changed` grown by how
     /// far the blur spreads a change, aligned to the reduced-scale grid,
