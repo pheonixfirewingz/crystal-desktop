@@ -49,13 +49,14 @@ history lives in git.
 Cannot be implemented or verified without the target hardware:
 
 - [ ] **Multi-monitor & docks** (`crates/crystal-comp/src/drm/mod.rs`)
-  - Live test the multi-display DRM backend on docks (HDMI/DP/USB-C, MST),
-    two displays on one CRTC-poor GPU, and hotplug while blanked or on another VT.
-  - Banners on the focused screen, per-screen wallpaper choice, and choosing
-    the main display; screenshots and capture of displays other than the
-    primary.
-  - Rotation, mirror/single modes, saved profiles in Refract › Displays, window
-    restore on reconnect, and lid-closed docked mode.
+  - Dual-monitor HDMI (hotplug, per-screen taskbars, Refract › Displays
+    arrangement, mixed 100%/200% scaling, and per-display HDR10) works and is
+    verified live; still needs live verification on DP/USB-C docks, MST hubs,
+    CRTC-poor GPUs, and hotplug while blanked or on another VT.
+  - Remaining multi-monitor features: banners on the focused screen, per-screen
+    wallpaper choice, choosing the main display, screenshots/capture of
+    non-primary displays, rotation, mirror/single modes, saved profiles in
+    Refract › Displays, window restore on reconnect, and lid-closed docked mode.
 - [ ] **Multi-GPU & VRR**
   - Variable refresh rate (VRR / FreeSync / G-Sync) per output.
   - Hybrid GPU (PRIME / Optimus): secondary GPU buffer import and "Launch using
