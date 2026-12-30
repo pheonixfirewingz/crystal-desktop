@@ -15,7 +15,7 @@
 |---|---|
 | `lib.rs` | `App` trait, surfaces, run entry points (`run_with_options`, `run_without_surface`) |
 | `event_loop.rs`, `config.rs` | One `Runner` per app (one method/phase); session configuration followed by runner |
-| `client.rs`, `gpu.rs` | Wayland client (one connection, many surfaces); optional Vulkan/dma-buf `GpuSurface` |
+| `client.rs`, `outputs.rs`, `gpu.rs` | Wayland client (one connection, many surfaces); `wl_output`/`zxdg_output_v1` multi-display tracking; optional Vulkan/dma-buf `GpuSurface` |
 | `geom.rs`, `tree.rs` | `Rect`/`Size`/`Insets` & scale; retained widget tree, stable `WidgetId`, dirty flags |
 | `layout.rs`, `event.rs` | Containers (`Row`/`Column`/`Grid`/`Stack`/`Scroll`), measure + arrange; pointer/key/focus/long-press/double-click |
 | `text.rs`, `icon.rs` | Shaping/wrapping/selection/editing; Font Awesome SVG subset → cached alpha masks |
@@ -56,7 +56,7 @@ pub trait App {
   - Parse errors fire `on_config_error` and retain the last valid config (`Settings::file_is_valid`). Clones share one store and `Arc<Config>`. Omitting `RunOptions::config` (greeter, capture, tests) reads no file.
 - **Motion:** `config::animations_disabled()` is the sole reader of `CRYSTAL_DISABLE_ANIMATIONS` and `--no-animations`. `config::motion_policy` / `Settings::motion_policy` combines it with `animations` and power saver. Motion off disables caret blink.
 - **Caret blink:** Ticked by the runner on the last `set_focus(true)` field for 10 s after input, then held solid; no deadline when unfocused or motion off.
-- **Screens:** The runner binds every `wl_output` with its `zxdg_output_v1` (at most 16) and calls `on_outputs` whenever one comes, goes, or finishes a change (`done`): connector, model, mode and refresh, millimetres, logical position and size, so scale. `widgets::Arrangement` draws them as tiles at a fixed 320×180; the app drags with `ArrangementView` (one view per drag) and `snap` (beside a neighbour, sharing at least 64 units of edge, covering none).
+- **Screens:** The runner binds every `wl_output` with its `zxdg_output_v1` (at most 16) and calls `on_outputs` whenever one comes, goes, or finishes a change (`done`): connector, model, mode and refresh, millimetres, logical position and size, so scale. `widgets::Arrangement` draws them as numbered tiles at a fixed 320×180; the app drags with `ArrangementView` (one view per drag) or selects with `1`–`9` and nudges with `Shift+Arrows`, snapping via `snap` (beside a neighbour, sharing at least 64 units of edge, covering none).
 - **Dropped files:** When `accepts_files()` is true, the runner accepts `text/uri-list`, paints an accent border on a permanent wrapper panel around the primary view (hover repaints only the border), and delivers paths to `on_files`.
 
 ## GPU content
@@ -146,7 +146,7 @@ No raw Vulkan/GL handles exist outside `crystal-sys`; external apps (Firefox, mp
 
 ## Configuration (`crystal-config`)
 
-Owns schema-v1 `$XDG_CONFIG_HOME/crystal/config.json`: theme, accent, wallpaper, blur, animations, keyboard layout, Quick Settings state, `banner_seconds`, `muted_apps`, `taskbar_pins` (app ids or absolute paths), and `runners`.
+Owns schema-v1 `$XDG_CONFIG_HOME/crystal/config.json`: theme, accent, wallpaper (and `wallpaper_schedule`), blur, animations, jelly windows, keyboard layout, Quick Settings state, `banner_seconds`, `muted_apps`, `taskbar_pins` (app ids or absolute paths), `runners`, `accessibility`, `assistant` (AI connection policy), and preferences (including per-display `display_position:<connector>`, `display_scale:<connector>`, `hdr:<connector>`, and `hdr_sdr_white`).
 
 - Atomic writes: same-dir temp file → `fsync` → rename → parent-dir `fsync`.
 - Readers watch via inotify and reload live; malformed edits keep the last valid config and raise a config-error notification.

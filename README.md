@@ -19,9 +19,15 @@ which uses `image-webp`, `jxl-oxide`, and `resvg` for WebP, JPEG XL, and SVG
 boundary, also uses RustCrypto crates for the keyring's encrypted
 session, behind its own API.
 
-Out of the box you get the compositor, shell (taskbar, Start, Quick Settings,
-and notifications), a login manager, and the core apps: Onyx (terminal),
-Lattice (files), Refract (settings), Beryl (notes), and Opal (pictures).
+Out of the box you get the compositor (Vulkan and software renderers,
+multi-monitor hotplug, per-display scaling, per-display HDR10/BT.2100 PQ with
+HDR-aware Night Light and native GPU HDR wallpapers), the shell (per-screen
+taskbars, Start, Quick Settings, notifications, and XDG portals), a login
+manager (`crystal-greeter`), an input method (`crystal-ime`), screen capture
+(`crystal-capture`), a full accessibility stack (`crystal-reader` VoiceOver-style
+screen reader, `crystal-agent` consented MCP server, and `crystal-atspi` private
+AT-SPI2 bridge), and the core apps: Onyx (terminal), Lattice (files), Refract
+(settings), Beryl (notes), Opal (pictures), and Quartz (task manager).
 
 ## Design
 

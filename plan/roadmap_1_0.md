@@ -33,7 +33,8 @@ history lives in git.
     handle `pam_elogind.so`.
 - [ ] **Later memory/perf optimizations & minor hardening**
   - Drop software renderer's shadow framebuffer (only when scan-out readback
-    cost allows), render procedural wallpapers on demand into damage, release
+    cost allows), render software-path procedural wallpapers on demand into
+    damage (Vulkan already evaluates them directly on the GPU), and release
     shadow/glass buffers while blanked or lid-closed.
   - Minor audit follow-ups (low risk): explicit per-consumer cap on
     `A11yHub` `Consumer::events` before flush (`crates/crystal-comp/src/a11y.rs`),
@@ -50,9 +51,6 @@ Cannot be implemented or verified without the target hardware:
 - [ ] **Multi-monitor & docks** (`crates/crystal-comp/src/drm/mod.rs`)
   - Live test the multi-display DRM backend on docks (HDMI/DP/USB-C, MST),
     two displays on one CRTC-poor GPU, and hotplug while blanked or on another VT.
-  - Live test per-screen taskbars and Refract › Displays arrangement on the
-    eDP + 4K HDMI machine (drag, keyboard `1`–`9`/`Shift+Arrows`, 200% on the
-    4K, pointer crossing).
   - Banners on the focused screen, per-screen wallpaper choice, and choosing
     the main display; screenshots and capture of displays other than the
     primary.
@@ -66,11 +64,9 @@ Cannot be implemented or verified without the target hardware:
   - Tablet pads (`zwp_tablet_pad_v2`: express keys, rings, strips, dials) and
     per-output tablet mapping.
   - `wp_drm_lease_device_v1` for VR headsets.
-  - Live test HDR on the PDM280UHD over HDMI (EDID: PQ, BT.2020, 486 cd/m²;
-    i915 connector has `HDR_OUTPUT_METADATA`, `Colorspace`, `max bpc`), and
-    HDR video in a browser on it (YouTube's HDR formats).
-  - Real HDR display, touchscreens, and multi-vendor GPU verification (Intel,
-    AMD, NVIDIA proprietary & NVK, Vulkan + software fallback).
+  - Multi-vendor HDR display, touchscreen, and GPU verification (AMD, NVIDIA
+    proprietary & NVK, additional HDR panels, Vulkan + software fallback; Intel
+    i915 + PDM280UHD HDR10 PQ + YouTube HDR verified live).
 
 ---
 
