@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod image;
+pub use image::{ImageStatus, ImageVersion, LastUpdateRun};
 
 /// Least time between progress wakes while a command streams output, so a
 /// chatty package manager cannot cause a repaint storm.
@@ -213,6 +214,9 @@ pub struct UpdateSnapshot {
     /// image built before it carried a list), so updates cannot be counted;
     /// updating stays possible.
     pub system_unlisted: bool,
+    /// On Crystal Linux, running/installed/pending image versions from
+    /// `systemd-sysupdate list` and the last `crystal-update` run.
+    pub image_status: Option<ImageStatus>,
 }
 
 impl UpdateSnapshot {
@@ -685,6 +689,33 @@ pub fn save_updates_cache(path: &std::path::Path, snapshot: &UpdateSnapshot) -> 
     if snapshot.system_unlisted {
         body.push_str("unlisted=1\n");
     }
+    if let Some(status) = &snapshot.image_status {
+        if let Some(ver) = &status.running_version {
+            let _ = writeln!(body, "img_running={}", sanitize_field(ver));
+        }
+        if let Some(ver) = &status.pending_version {
+            let _ = writeln!(body, "img_pending={}", sanitize_field(ver));
+        }
+        if let Some(run) = &status.last_run {
+            let _ = writeln!(
+                body,
+                "img_last_run={}\t{}",
+                sanitize_field(&run.result),
+                sanitize_field(&run.timestamp)
+            );
+        }
+        for ver in &status.versions {
+            let _ = writeln!(
+                body,
+                "img_ver={}\t{}\t{}\t{}\t{}",
+                sanitize_field(&ver.version),
+                u8::from(ver.installed),
+                u8::from(ver.running),
+                u8::from(ver.pending),
+                u8::from(ver.available),
+            );
+        }
+    }
     for item in &snapshot.pending {
         let _ = writeln!(
             body,
@@ -742,6 +773,56 @@ pub fn load_updates_cache(path: &std::path::Path) -> Option<UpdateSnapshot> {
             "has_flatpak" => snap.has_flatpak = v == "1",
             "staged" => snap.staged = Some(v.to_owned()),
             "unlisted" => snap.system_unlisted = v == "1",
+            "img_running" if !v.is_empty() => {
+                snap.image_status
+                    .get_or_insert_with(ImageStatus::default)
+                    .running_version = Some(v.to_owned());
+            }
+            "img_pending" if !v.is_empty() => {
+                snap.image_status
+                    .get_or_insert_with(ImageStatus::default)
+                    .pending_version = Some(v.to_owned());
+            }
+            "img_last_run" => {
+                if let Some((result, timestamp)) = v.split_once('\t')
+                    && !result.is_empty()
+                {
+                    snap.image_status
+                        .get_or_insert_with(ImageStatus::default)
+                        .last_run = Some(LastUpdateRun {
+                        result: result.to_owned(),
+                        timestamp: timestamp.to_owned(),
+                    });
+                }
+            }
+            "img_ver" => {
+                let mut parts = v.splitn(5, '\t');
+                if let (
+                    Some(version),
+                    Some(installed),
+                    Some(running),
+                    Some(pending),
+                    Some(available),
+                ) = (
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                ) && !version.is_empty()
+                {
+                    snap.image_status
+                        .get_or_insert_with(ImageStatus::default)
+                        .versions
+                        .push(ImageVersion {
+                            version: version.to_owned(),
+                            installed: installed == "1",
+                            running: running == "1",
+                            pending: pending == "1",
+                            available: available == "1",
+                        });
+                }
+            }
             _ => {}
         }
     }
@@ -762,6 +843,13 @@ pub fn check_pending_snapshot() -> UpdateSnapshot {
     let flatpaks = has_flatpak.then(flatpak_installed_refs);
     let (pending, error) =
         collect_pending(&cancel, manager, aur_helper.as_deref(), flatpaks.as_deref());
+    let image_status =
+        (manager == Some(PackageManager::CrystalLinux)).then(image::crystal_image_status);
+    let staged = collect_staged(manager).or_else(|| {
+        image_status
+            .as_ref()
+            .and_then(|s| s.pending_version.clone())
+    });
     UpdateSnapshot {
         manager,
         aur_helper,
@@ -771,9 +859,10 @@ pub fn check_pending_snapshot() -> UpdateSnapshot {
         total_installed: 0,
         checked_at: Some(now_unix_secs()),
         error,
-        staged: collect_staged(manager),
+        staged,
         system_unlisted: manager == Some(PackageManager::CrystalLinux)
             && !image::crystal_has_package_list(),
+        image_status,
     }
 }
 
@@ -1055,6 +1144,15 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
         snapshot.pending = pending;
         snapshot.error = error;
         snapshot.staged = collect_staged(manager);
+        if manager == Some(PackageManager::CrystalLinux) {
+            let status = image::crystal_image_status();
+            if snapshot.staged.is_none()
+                && let Some(pending_ver) = status.pending_version.clone()
+            {
+                snapshot.staged = Some(pending_ver);
+            }
+            snapshot.image_status = Some(status);
+        }
     }
     snapshot.checked_at = Some(now_unix_secs());
     snapshot
@@ -2280,6 +2378,7 @@ mod tests {
             error: None,
             staged: None,
             system_unlisted: false,
+            image_status: None,
         };
         save_updates_cache(&path, &sample).unwrap();
         assert_eq!(load_updates_cache(&path), Some(sample));
@@ -2288,6 +2387,30 @@ mod tests {
             staged: Some("261227.1200".into()),
             system_unlisted: true,
             checked_at: Some(1_700_000_000),
+            image_status: Some(ImageStatus {
+                running_version: Some("261226.0800".into()),
+                pending_version: Some("261227.1200".into()),
+                versions: vec![
+                    ImageVersion {
+                        version: "261227.1200".into(),
+                        installed: true,
+                        running: false,
+                        pending: true,
+                        available: false,
+                    },
+                    ImageVersion {
+                        version: "261226.0800".into(),
+                        installed: true,
+                        running: true,
+                        pending: false,
+                        available: false,
+                    },
+                ],
+                last_run: Some(LastUpdateRun {
+                    result: "Succeeded".into(),
+                    timestamp: "Sun 2026-12-27 12:00:00 UTC".into(),
+                }),
+            }),
             ..UpdateSnapshot::default()
         };
         save_updates_cache(&path, &image).unwrap();

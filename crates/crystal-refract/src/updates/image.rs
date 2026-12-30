@@ -400,6 +400,204 @@ fn rpmvercmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// One image version reported by `systemd-sysupdate list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageVersion {
+    pub version: String,
+    pub installed: bool,
+    pub running: bool,
+    /// Installed in the inactive slot and newer than the running image.
+    pub pending: bool,
+    pub available: bool,
+}
+
+impl ImageVersion {
+    pub fn status_label(&self) -> &'static str {
+        if self.running {
+            "Running"
+        } else if self.pending {
+            "Pending (next restart)"
+        } else if self.installed {
+            "Installed (fallback)"
+        } else if self.available {
+            "Available"
+        } else {
+            "Listed"
+        }
+    }
+}
+
+/// Summary of the most recent `crystal-update.service` run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastUpdateRun {
+    pub result: String,
+    pub timestamp: String,
+}
+
+impl LastUpdateRun {
+    pub fn summary(&self) -> String {
+        if self.timestamp.is_empty() {
+            self.result.clone()
+        } else {
+            format!("{} · {}", self.result, self.timestamp)
+        }
+    }
+}
+
+/// Image version and update-service status on Crystal Linux.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageStatus {
+    pub running_version: Option<String>,
+    pub pending_version: Option<String>,
+    pub versions: Vec<ImageVersion>,
+    pub last_run: Option<LastUpdateRun>,
+}
+
+/// Parses `systemd-sysupdate list` output into structured image versions.
+pub fn parse_sysupdate_list(output: &str, running: Option<&str>) -> Vec<ImageVersion> {
+    let mut versions = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('(') {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if first.eq_ignore_ascii_case("VERSION") {
+            continue;
+        }
+        let (glyph, version) = match first {
+            "●" | "*" | "✓" | "+" | "↓" | "→" | "v" | "↻" | "@" | "✗" | "x" => {
+                let Some(ver) = tokens.next() else {
+                    continue;
+                };
+                (Some(first), ver)
+            }
+            _ => (None, first),
+        };
+        if version.is_empty()
+            || version.eq_ignore_ascii_case("VERSION")
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+        {
+            continue;
+        }
+        if versions.iter().any(|v: &ImageVersion| v.version == version) {
+            continue;
+        }
+        let installed = matches!(glyph, Some("●" | "*" | "✓" | "+" | "↻" | "@") | None);
+        let available = matches!(glyph, Some("↓" | "→" | "v" | "↻" | "@"));
+        let is_running = running == Some(version);
+        let pending = installed
+            && !is_running
+            && running.is_none_or(|cur| vercmp(version, cur) == Ordering::Greater);
+        versions.push(ImageVersion {
+            version: version.to_owned(),
+            installed,
+            running: is_running,
+            pending,
+            available,
+        });
+        if versions.len() >= 16 {
+            break;
+        }
+    }
+    versions.sort_by(|a, b| vercmp(&b.version, &a.version));
+    versions
+}
+
+/// Parses `systemctl show crystal-update.service --property=...` output.
+pub fn parse_last_update_run(output: &str) -> Option<LastUpdateRun> {
+    let mut active_state = "";
+    let mut result = "";
+    let mut start_ts = "";
+    let mut exit_ts = "";
+    let mut exit_status = "";
+    for line in output.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "ActiveState" => active_state = value,
+            "Result" => result = value,
+            "ExecMainStartTimestamp" => start_ts = value,
+            "ExecMainExitTimestamp" => exit_ts = value,
+            "ExecMainStatus" => exit_status = value,
+            _ => {}
+        }
+    }
+    if active_state == "activating" || active_state == "active" {
+        return Some(LastUpdateRun {
+            result: "Running".into(),
+            timestamp: start_ts.to_owned(),
+        });
+    }
+    let ts = if !exit_ts.is_empty() {
+        exit_ts
+    } else {
+        start_ts
+    };
+    if ts.is_empty() && matches!(result, "" | "success") && active_state != "failed" {
+        return None;
+    }
+    let label = match result {
+        "success" => "Succeeded".to_owned(),
+        "exit-code" if !exit_status.is_empty() && exit_status != "0" => {
+            format!("Failed (exit {exit_status})")
+        }
+        "timeout" => "Timed out".to_owned(),
+        "" if active_state == "failed" => "Failed".to_owned(),
+        "" => "Completed".to_owned(),
+        other => format!("Failed ({other})"),
+    };
+    Some(LastUpdateRun {
+        result: label,
+        timestamp: ts.to_owned(),
+    })
+}
+
+/// Collects running/installed/pending Crystal Linux image versions
+/// (`systemd-sysupdate list`) and the last `crystal-update.service` run.
+pub fn crystal_image_status() -> ImageStatus {
+    let running_version = running_image_version();
+    let mut list_cmd = Command::new("systemd-sysupdate");
+    list_cmd.args(["list", "--no-pager", "--no-legend"]);
+    let versions = capture(&mut list_cmd)
+        .ok()
+        .filter(|(code, _, _)| *code == 0)
+        .map(|(_, out, _)| parse_sysupdate_list(&out, running_version.as_deref()))
+        .unwrap_or_default();
+
+    let pending_version = crystal_staged().and_then(|s| s.version).or_else(|| {
+        versions
+            .iter()
+            .find(|v| v.pending)
+            .map(|v| v.version.clone())
+    });
+
+    let mut svc_cmd = Command::new("systemctl");
+    svc_cmd.args([
+        "show",
+        "crystal-update.service",
+        "--property=ActiveState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp,ExecMainStatus",
+    ]);
+    let last_run = capture(&mut svc_cmd)
+        .ok()
+        .filter(|(code, _, _)| *code == 0)
+        .and_then(|(_, out, _)| parse_last_update_run(&out));
+
+    ImageStatus {
+        running_version,
+        pending_version,
+        versions,
+        last_run,
+    }
+}
+
 /// rpm-ostree: one "System image" entry when the remote has a newer image.
 pub fn ostree_pending() -> Result<Vec<PendingUpdate>, String> {
     let mut cmd = Command::new("rpm-ostree");
@@ -531,5 +729,50 @@ mod tests {
             parse_ostree_version("nothing", Some("AvailableUpdate:")),
             None
         );
+    }
+
+    #[test]
+    fn parses_sysupdate_list_and_last_update_run() {
+        let out = "\
+  VERSION      TIMESTAMP                  PTFLAGS\n\
+● 261228.0900  Mon 2026-12-28 09:00:00    0\n\
+✓ 261227.1200  Sun 2026-12-27 12:00:00    0\n\
+↓ 261229.0800  Tue 2026-12-29 08:00:00    0\n\
+(3 versions listed)\n";
+        let versions = parse_sysupdate_list(out, Some("261227.1200"));
+        assert_eq!(versions.len(), 3);
+        // Sorted newest-first.
+        assert_eq!(versions[0].version, "261229.0800");
+        assert!(versions[0].available && !versions[0].installed);
+        assert_eq!(versions[1].version, "261228.0900");
+        assert!(versions[1].installed && versions[1].pending && !versions[1].running);
+        assert_eq!(versions[2].version, "261227.1200");
+        assert!(versions[2].installed && versions[2].running && !versions[2].pending);
+
+        let show_ok = "\
+ActiveState=inactive\n\
+Result=success\n\
+ExecMainStartTimestamp=Mon 2026-12-28 09:00:01 UTC\n\
+ExecMainExitTimestamp=Mon 2026-12-28 09:04:12 UTC\n\
+ExecMainStatus=0\n";
+        let run = parse_last_update_run(show_ok).expect("completed run");
+        assert_eq!(run.result, "Succeeded");
+        assert_eq!(run.timestamp, "Mon 2026-12-28 09:04:12 UTC");
+
+        let show_fail = "\
+ActiveState=failed\n\
+Result=exit-code\n\
+ExecMainExitTimestamp=Mon 2026-12-28 09:05:00 UTC\n\
+ExecMainStatus=1\n";
+        let run = parse_last_update_run(show_fail).expect("failed run");
+        assert_eq!(run.result, "Failed (exit 1)");
+
+        let show_never = "\
+ActiveState=inactive\n\
+Result=success\n\
+ExecMainStartTimestamp=\n\
+ExecMainExitTimestamp=\n\
+ExecMainStatus=0\n";
+        assert_eq!(parse_last_update_run(show_never), None);
     }
 }

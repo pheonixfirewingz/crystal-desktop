@@ -184,6 +184,14 @@ struct WifiJoin {
     deadline: Instant,
 }
 
+/// First-run setup enrolling a recovery key (and optional TPM2 + PIN) via
+/// `/usr/bin/crystal-secure-setup`.
+struct SecureSetup {
+    child: Child,
+    exit: OwnedFd,
+    deadline: Instant,
+}
+
 pub struct Daemon {
     config: Config,
     /// This program's path, read once at startup: after an update replaces
@@ -208,6 +216,7 @@ pub struct Daemon {
     restart_at: Option<(Instant, u16, Option<u16>)>,
     power: Vec<Child>,
     wifi_join: Option<WifiJoin>,
+    secure_setup: Option<SecureSetup>,
     dying: Vec<Dying>,
     staged_wallpaper: Option<PathBuf>,
     wallpaper_gen: u64,
@@ -252,6 +261,7 @@ impl Daemon {
             restart_at: None,
             power: Vec::new(),
             wifi_join: None,
+            secure_setup: None,
             dying: Vec::new(),
             staged_wallpaper: None,
             wallpaper_gen: 0,
@@ -927,6 +937,78 @@ impl Daemon {
         }
     }
 
+    fn run_secure_setup(&mut self, pin: &str) {
+        if self.secure_setup.is_some() {
+            self.send(&["setup-secure", "fail", "Wait a moment, then try again."]);
+            return;
+        }
+        let mut child = match setup::spawn_secure_setup(pin) {
+            Ok(child) => child,
+            Err(err) => {
+                self.send(&["setup-secure", "fail", &err.to_string()]);
+                return;
+            }
+        };
+        match crystal_sys::process::exit_notifier(&child) {
+            Ok(exit) => {
+                self.secure_setup = Some(SecureSetup {
+                    child,
+                    exit,
+                    deadline: Instant::now() + setup::SECURE_DEADLINE,
+                });
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.send(&["setup-secure", "fail", "Could not run crystal-secure-setup"]);
+            }
+        }
+    }
+
+    /// Answers the login screen once `crystal-secure-setup` exits or overstays.
+    fn secure_setup_events(&mut self) {
+        let Some(run) = &mut self.secure_setup else {
+            return;
+        };
+        let done = match run.child.try_wait() {
+            Ok(Some(status)) => Some(status.success()),
+            Ok(None) if Instant::now() < run.deadline => return,
+            _ => None,
+        };
+        let Some(mut run) = self.secure_setup.take() else {
+            return;
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        if let Some(out) = run.child.stdout.take() {
+            use std::io::Read;
+            let _ = out.take(64 * 1024).read_to_end(&mut stdout);
+        }
+        if let Some(err) = run.child.stderr.take() {
+            use std::io::Read;
+            let _ = err.take(64 * 1024).read_to_end(&mut stderr);
+        }
+        self.retire(run.child, run.exit, Duration::ZERO);
+        if done == Some(true) {
+            let text = String::from_utf8_lossy(&stdout);
+            let (key, pin_enrolled) = setup::parse_secure_setup_output(&text);
+            self.send(&[
+                "setup-secure",
+                "ok",
+                key.as_deref().unwrap_or(""),
+                if pin_enrolled { "1" } else { "0" },
+            ]);
+        } else {
+            let reason = String::from_utf8_lossy(&stderr).trim().to_owned();
+            let reason = if reason.is_empty() {
+                "Could not enroll the recovery key".to_owned()
+            } else {
+                reason.chars().take(200).collect()
+            };
+            self.send(&["setup-secure", "fail", &reason]);
+        }
+    }
+
     /// First-run setup is offered only while no person's account exists
     /// and the setup has not finished.
     fn setup_needed(&self) -> bool {
@@ -967,6 +1049,10 @@ impl Daemon {
                 }
                 if let ["setup-wifi", ssid, password] = fields.as_slice() {
                     self.join_wifi(ssid, password);
+                    return;
+                }
+                if let ["setup-secure", pin] = fields.as_slice() {
+                    self.run_secure_setup(pin);
                     return;
                 }
                 let admin = self.crystal_home().join("crystal-admin");
@@ -1348,10 +1434,20 @@ impl Daemon {
                 .wifi_join
                 .as_ref()
                 .map(|j| j.deadline.saturating_duration_since(now));
-            let timeout = [restart_wait, dying_wait, starting_wait, wifi_wait]
-                .into_iter()
-                .flatten()
-                .min();
+            let secure_wait = self
+                .secure_setup
+                .as_ref()
+                .map(|s| s.deadline.saturating_duration_since(now));
+            let timeout = [
+                restart_wait,
+                dying_wait,
+                starting_wait,
+                wifi_wait,
+                secure_wait,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let mut fds = vec![PollFd::readable(self.listener.as_fd())];
             let mut kinds = vec![0usize];
             if let Some(greeter) = &self.greeter {
@@ -1391,6 +1487,10 @@ impl Daemon {
             if let Some(join) = &self.wifi_join {
                 fds.push(PollFd::readable(join.exit.as_fd()));
                 kinds.push(8);
+            }
+            if let Some(run) = &self.secure_setup {
+                fds.push(PollFd::readable(run.exit.as_fd()));
+                kinds.push(9);
             }
             for dying in &self.dying {
                 if fds.len() < crystal_sys::poll::MAX_FDS {
@@ -1465,6 +1565,14 @@ impl Daemon {
                     .is_some_and(|j| Instant::now() >= j.deadline)
             {
                 self.wifi_events();
+            }
+            if ready.contains(&9)
+                || self
+                    .secure_setup
+                    .as_ref()
+                    .is_some_and(|s| Instant::now() >= s.deadline)
+            {
+                self.secure_setup_events();
             }
             if ready.contains(&3) {
                 self.login_events();

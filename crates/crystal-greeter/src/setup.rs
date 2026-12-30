@@ -37,6 +37,10 @@ use std::time::{Duration, Instant};
 
 /// Written by the daemon once the first account exists.
 pub const MARKER: &str = "/var/lib/crystal-greeter/setup-done";
+/// Crystal Linux recovery key / optional TPM2 + PIN setup script.
+pub const SECURE_SETUP: &str = "/usr/bin/crystal-secure-setup";
+/// How long `crystal-secure-setup` may run before the daemon terminates it.
+pub const SECURE_DEADLINE: Duration = Duration::from_secs(60);
 /// Pictures offered for the first account.
 const FACES_DIR: &str = "/usr/share/pixmaps/faces";
 const AVATAR_DIR: &str = "/var/lib/AccountsService/icons";
@@ -71,6 +75,63 @@ const FALLBACK_LOCALES: [&str; 8] = [
 ];
 
 // ── Daemon side ─────────────────────────────────────────────────────────
+
+/// Whether Crystal Linux's `crystal-secure-setup` helper is installed.
+pub fn secure_setup_available() -> bool {
+    Path::new(SECURE_SETUP).is_file()
+}
+
+/// Starts `/usr/bin/crystal-secure-setup` (run by the daemon, as root) to
+/// enroll a LUKS recovery key and optionally TPM2 + PIN. When `pin` is
+/// non-empty, passes `--pin` and supplies the PIN via `NEWPIN` (never argv).
+pub fn spawn_secure_setup(pin: &str) -> std::io::Result<std::process::Child> {
+    if !secure_setup_available() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "crystal-secure-setup is not installed",
+        ));
+    }
+    if pin.len() > 64 || pin.contains(['\n', '\0']) || (!pin.is_empty() && pin.len() < 4) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PIN must be 4–64 characters",
+        ));
+    }
+    let mut command = Command::new(SECURE_SETUP);
+    if !pin.is_empty() {
+        command.arg("--pin").env("NEWPIN", pin);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crystal_sys::process::spawn(&mut command)
+}
+
+/// Extracts the generated recovery key (if newly enrolled) and whether
+/// `TPM2 + PIN` was enrolled from `crystal-secure-setup` output.
+pub fn parse_secure_setup_output(stdout: &str) -> (Option<String>, bool) {
+    let mut recovery_key = None;
+    let mut pin_enrolled = false;
+    for line in stdout.lines().map(str::trim) {
+        if line.contains("TPM2 + PIN enrolled") {
+            pin_enrolled = true;
+            continue;
+        }
+        // `systemd-cryptenroll --recovery-key` prints 8 groups of 8 lowercase
+        // letters/digits joined by hyphens (or similar hyphenated key tokens).
+        if recovery_key.is_none()
+            && line.len() >= 20
+            && line.matches('-').count() >= 3
+            && line
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            recovery_key = Some(line.to_owned());
+        }
+    }
+    (recovery_key, pin_enrolled)
+}
 
 /// Whether the computer still needs its first-run setup: no person's
 /// account, and the setup never finished.
@@ -389,10 +450,11 @@ pub enum Step {
     TimeZone,
     Account,
     Privacy,
+    Security,
     Creating,
 }
 
-const STEPS: [Step; 6] = [
+const BASE_STEPS: &[Step] = &[
     Step::Language,
     Step::Keyboard,
     Step::Network,
@@ -401,14 +463,32 @@ const STEPS: [Step; 6] = [
     Step::Privacy,
 ];
 
-/// Account fields, in Tab order.
+const CRYSTAL_STEPS: &[Step] = &[
+    Step::Language,
+    Step::Keyboard,
+    Step::Network,
+    Step::TimeZone,
+    Step::Account,
+    Step::Privacy,
+    Step::Security,
+];
+
+/// Account, Wi-Fi, and Security fields, in Tab order.
 const NAME: usize = 0;
 const USER: usize = 1;
 const PASSWORD: usize = 2;
 const CONFIRM: usize = 3;
 const WIFI_PASSWORD: usize = 4;
+const SECURE_PIN: usize = 5;
+const SECURE_PIN_CONFIRM: usize = 6;
 /// Fields that mask their text until shown.
-const SECRET: [usize; 3] = [PASSWORD, CONFIRM, WIFI_PASSWORD];
+const SECRET: [usize; 5] = [
+    PASSWORD,
+    CONFIRM,
+    WIFI_PASSWORD,
+    SECURE_PIN,
+    SECURE_PIN_CONFIRM,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
@@ -440,21 +520,29 @@ pub struct Setup {
     wifi_busy: bool,
     wifi: Arc<Mutex<WifiResults>>,
     waker: Arc<crystal_sys::poll::Waker>,
-    fields: [TextField; 5],
+    fields: [TextField; 7],
     focus: usize,
     faces: Vec<(PathBuf, Arc<Thumbnail>)>,
     face: Option<usize>,
     location: bool,
     weather: bool,
+    secure_available: bool,
+    secure_pin_enabled: bool,
+    secure_busy: bool,
+    secure_done: bool,
+    secure_key: Option<String>,
+    secure_status: Option<String>,
     error: Option<String>,
 }
 
-const POINTER: [fn(EditorPointer) -> Msg; 5] = [
+const POINTER: [fn(EditorPointer) -> Msg; 7] = [
     |e| Msg::SetupPointer(0, e),
     |e| Msg::SetupPointer(1, e),
     |e| Msg::SetupPointer(2, e),
     |e| Msg::SetupPointer(3, e),
     |e| Msg::SetupPointer(4, e),
+    |e| Msg::SetupPointer(5, e),
+    |e| Msg::SetupPointer(6, e),
 ];
 
 fn fallback_locales() -> Vec<String> {
@@ -742,14 +830,30 @@ impl Setup {
                 TextField::password(),
                 TextField::password(),
                 TextField::password(),
+                TextField::password(),
+                TextField::password(),
             ],
             focus: NAME,
             faces: faces(),
             face: None,
             location: false,
             weather: false,
+            secure_available: secure_setup_available(),
+            secure_pin_enabled: false,
+            secure_busy: false,
+            secure_done: false,
+            secure_key: None,
+            secure_status: None,
             error: None,
         })
+    }
+
+    fn steps(&self) -> &'static [Step] {
+        if self.secure_available {
+            CRYSTAL_STEPS
+        } else {
+            BASE_STEPS
+        }
     }
 
     pub fn fd(&self) -> crystal_sys::fd::BorrowedFd<'_> {
@@ -800,6 +904,60 @@ impl Setup {
             Ok(ssid) => format!("Connected to {ssid}"),
             Err(reason) => reason.chars().take(200).collect(),
         });
+    }
+
+    /// The daemon's answer to `crystal-secure-setup`: `Ok((key, pin_enrolled))`
+    /// or `Err(reason)`.
+    pub fn secure_finished(&mut self, result: Result<(&str, bool), &str>) {
+        self.secure_busy = false;
+        match result {
+            Ok((key, pin_enrolled)) => {
+                self.secure_done = true;
+                self.secure_key = (!key.is_empty()).then(|| key.to_owned());
+                self.error = None;
+                self.secure_status = Some(match (self.secure_key.is_some(), pin_enrolled) {
+                    (true, true) => "Recovery key and TPM2 + PIN enrolled.".into(),
+                    (true, false) => "Recovery key enrolled.".into(),
+                    (false, true) => {
+                        "A recovery key was already enrolled; TPM2 + PIN is now enabled.".into()
+                    }
+                    (false, false) => "A recovery key is already enrolled.".into(),
+                });
+            }
+            Err(reason) => {
+                self.error = Some(reason.chars().take(200).collect());
+                self.secure_status = None;
+            }
+        }
+    }
+
+    fn run_secure_setup(&mut self, send: &mut dyn FnMut(&[&str])) {
+        if self.secure_busy || self.secure_done {
+            return;
+        }
+        self.error = None;
+        let pin = if self.secure_pin_enabled {
+            let pin_field = &self.fields[SECURE_PIN];
+            let len = pin_field.with_text(str::len);
+            let same =
+                pin_field.with_text(|p| self.fields[SECURE_PIN_CONFIRM].with_text(|c| c == p));
+            if len < 4 {
+                self.error = Some("Choose a boot PIN of at least 4 characters".into());
+                return;
+            }
+            if !same {
+                self.error = Some("The boot PINs do not match".into());
+                return;
+            }
+            let pin = self.fields[SECURE_PIN].take_secret();
+            drop(self.fields[SECURE_PIN_CONFIRM].take_secret());
+            pin
+        } else {
+            crystal_sys::secret::SecretString::new(String::new())
+        };
+        self.secure_busy = true;
+        self.secure_status = Some("Setting up disk recovery key…".into());
+        send(&["setup-secure", pin.as_str()]);
     }
 
     /// Whether a Wi-Fi worker may start now; says so when one runs.
@@ -927,20 +1085,31 @@ impl Setup {
                         self.set_focus(WIFI_PASSWORD);
                     }
                     Step::Account => self.face = (index < self.faces.len()).then_some(index),
-                    Step::Privacy | Step::Creating => {}
+                    Step::Privacy | Step::Security | Step::Creating => {}
                 }
             }
             Msg::SetupPrivacy(which) => match *which {
                 "location" => self.location = !self.location,
                 _ => self.weather = !self.weather,
             },
+            Msg::SetupSecurePin => {
+                if !self.secure_busy && !self.secure_done {
+                    self.secure_pin_enabled = !self.secure_pin_enabled;
+                    self.error = None;
+                    if self.secure_pin_enabled {
+                        self.set_focus(SECURE_PIN);
+                    }
+                }
+            }
+            Msg::SetupRunSecure => self.run_secure_setup(send),
             Msg::SetupJoin => self.join(send),
             Msg::SetupScan => self.scan(),
             Msg::SetupBack => {
-                if let Some(index) = STEPS.iter().position(|s| *s == self.step)
+                let steps = self.steps();
+                if let Some(index) = steps.iter().position(|s| *s == self.step)
                     && index > 0
                 {
-                    self.step = STEPS[index - 1];
+                    self.step = steps[index - 1];
                     self.error = None;
                 }
             }
@@ -1010,35 +1179,48 @@ impl Setup {
                 }
             }
             Step::Privacy => {
-                let text = |field: &TextField| field.with_text(str::to_owned);
-                let name = text(&self.fields[NAME]);
-                let mut user = text(&self.fields[USER]);
-                if user.is_empty() {
-                    user = suggest_user(&name);
+                if self.secure_available {
+                    self.step = Step::Security;
+                } else {
+                    self.finish_account(send);
                 }
-                let password = self.fields[PASSWORD].take_secret();
-                drop(self.fields[CONFIRM].take_secret());
-                let face = self
-                    .face
-                    .and_then(|i| self.faces.get(i))
-                    .map(|(p, _)| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let layout = self.layouts[self.layout].0.clone();
-                let on = |b: bool| if b { "on" } else { "off" };
-                send(&[
-                    "setup-account",
-                    &user,
-                    name.trim(),
-                    password.as_str(),
-                    &face,
-                    on(self.location),
-                    on(self.weather),
-                    &layout,
-                ]);
-                self.step = Step::Creating;
+            }
+            Step::Security => {
+                if !self.secure_busy {
+                    self.finish_account(send);
+                }
             }
             Step::Creating => {}
         }
+    }
+
+    fn finish_account(&mut self, send: &mut dyn FnMut(&[&str])) {
+        let text = |field: &TextField| field.with_text(str::to_owned);
+        let name = text(&self.fields[NAME]);
+        let mut user = text(&self.fields[USER]);
+        if user.is_empty() {
+            user = suggest_user(&name);
+        }
+        let password = self.fields[PASSWORD].take_secret();
+        drop(self.fields[CONFIRM].take_secret());
+        let face = self
+            .face
+            .and_then(|i| self.faces.get(i))
+            .map(|(p, _)| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let layout = self.layouts[self.layout].0.clone();
+        let on = |b: bool| if b { "on" } else { "off" };
+        send(&[
+            "setup-account",
+            &user,
+            name.trim(),
+            password.as_str(),
+            &face,
+            on(self.location),
+            on(self.weather),
+            &layout,
+        ]);
+        self.step = Step::Creating;
     }
 
     /// The daemon could not make the account: back to the account step.
@@ -1073,7 +1255,16 @@ impl Setup {
                 self.set_focus(next);
                 Redraw::View
             }
-            _ if matches!(self.step, Step::Account | Step::Network) => {
+            Key::Tab if self.step == Step::Security && self.secure_pin_enabled => {
+                let next = if self.focus == SECURE_PIN {
+                    SECURE_PIN_CONFIRM
+                } else {
+                    SECURE_PIN
+                };
+                self.set_focus(next);
+                Redraw::View
+            }
+            _ if matches!(self.step, Step::Account | Step::Network | Step::Security) => {
                 self.fields[self.focus].key(key, cx).redraw()
             }
             _ => Redraw::None,
@@ -1146,6 +1337,10 @@ impl Setup {
             Step::Privacy => (
                 "Privacy",
                 "Crystal sends nothing unless you turn it on here.",
+            ),
+            Step::Security => (
+                "Disk security",
+                "Enroll a recovery key for your encrypted disk and optionally require a boot PIN.",
             ),
             Step::Creating => ("Setting up", "Creating your account…"),
         };
@@ -1293,6 +1488,74 @@ impl Setup {
                     "weather",
                 ));
             }
+            Step::Security => {
+                if !self.secure_done {
+                    rows.push(
+                        Row::new(vec![
+                            Node::label(
+                                Label::new(
+                                    "Require a PIN at boot (TPM2 + PIN): protects a powered-off machine if stolen.",
+                                )
+                                .wrap(Some(3)),
+                            )
+                            .grow(1.0),
+                            Node::button(
+                                if self.secure_pin_enabled {
+                                    Button::new("On").primary()
+                                } else {
+                                    Button::new("Off")
+                                }
+                                .disabled(self.secure_busy)
+                                .on_click(Msg::SetupSecurePin),
+                            ),
+                        ])
+                        .with_gap(10.0)
+                        .with_align(Align::Center)
+                        .node()
+                        .fill_width(),
+                    );
+                    if self.secure_pin_enabled {
+                        rows.push(self.field(SECURE_PIN, "Boot PIN"));
+                        rows.push(self.field(SECURE_PIN_CONFIRM, "Confirm boot PIN"));
+                    }
+                    rows.push(Node::button(
+                        Button::new(if self.secure_busy {
+                            "Enrolling…"
+                        } else if self.secure_pin_enabled {
+                            "Enroll recovery key & PIN"
+                        } else {
+                            "Enroll recovery key"
+                        })
+                        .primary()
+                        .disabled(self.secure_busy)
+                        .on_click(Msg::SetupRunSecure),
+                    ));
+                }
+                if let Some(key) = &self.secure_key {
+                    rows.push(Node::label(
+                        Label::new(
+                            "Write down this recovery key and store it offline (shown once):",
+                        )
+                        .secondary()
+                        .wrap(Some(2)),
+                    ));
+                    rows.push(
+                        Node::panel_box(
+                            PanelBox::new(Node::label(
+                                Label::new(key.as_str())
+                                    .with_style(TextStyle::mono(13.0).with_align(TextAlign::Center))
+                                    .wrap(Some(3)),
+                            ))
+                            .with_radii(Radii::uniform(10.0))
+                            .with_padding(Insets::xy(12.0, 10.0)),
+                        )
+                        .fill_width(),
+                    );
+                }
+                if let Some(status) = &self.secure_status {
+                    rows.push(Node::label(Label::new(status.as_str()).secondary()));
+                }
+            }
             Step::Creating => {}
         }
         if let Some(error) = &self.error {
@@ -1303,23 +1566,34 @@ impl Setup {
             ));
         }
         if self.step != Step::Creating {
-            let index = STEPS.iter().position(|s| *s == self.step).unwrap_or(0);
+            let steps = self.steps();
+            let index = steps.iter().position(|s| *s == self.step).unwrap_or(0);
             let mut buttons = Vec::new();
             if index > 0 {
-                buttons.push(Node::button(Button::new("Back").on_click(Msg::SetupBack)));
+                buttons.push(Node::button(
+                    Button::new("Back")
+                        .disabled(self.secure_busy)
+                        .on_click(Msg::SetupBack),
+                ));
             }
             buttons.push(Node::label(
-                Label::new(format!("{} of {}", index + 1, STEPS.len()))
+                Label::new(format!("{} of {}", index + 1, steps.len()))
                     .with_style(TextStyle::caption())
                     .muted(),
             ));
             let next = match self.step {
                 Step::Network => "Skip or continue",
+                Step::Privacy if self.secure_available => "Next",
                 Step::Privacy => "Finish",
+                Step::Security if !self.secure_done => "Skip & finish",
+                Step::Security => "Finish",
                 _ => "Next",
             };
             buttons.push(Node::button(
-                Button::new(next).primary().on_click(Msg::SetupNext),
+                Button::new(next)
+                    .primary()
+                    .disabled(self.secure_busy)
+                    .on_click(Msg::SetupNext),
             ));
             rows.push(
                 Row::new(buttons)
@@ -1471,5 +1745,64 @@ mod tests {
             .is_none()
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn parses_crystal_secure_setup_output_and_validates_pin_flow() {
+        let out = "Recovery key for /dev/nvme0n1p2 (shown once):\n\
+                   abcd1234-efgh5678-ijkl9012-mnop3456-qrst7890-uvwx1234-yzab5678-cdef9012\n\
+                   TPM2 + PIN enrolled\n";
+        let (key, pin_enrolled) = parse_secure_setup_output(out);
+        assert_eq!(
+            key.as_deref(),
+            Some("abcd1234-efgh5678-ijkl9012-mnop3456-qrst7890-uvwx1234-yzab5678-cdef9012")
+        );
+        assert!(pin_enrolled);
+
+        let already = "a recovery key is already enrolled on /dev/nvme0n1p2\n";
+        assert_eq!(parse_secure_setup_output(already), (None, false));
+
+        // Security step validates matching >=4-char PIN when TPM2 + PIN is enabled.
+        let mut setup = Setup::new().unwrap();
+        setup.secure_available = true;
+        setup.step = Step::Security;
+        let mut sent: Vec<Vec<String>> = Vec::new();
+        let dispatch = |setup: &mut Setup, msg: &Msg, sent: &mut Vec<Vec<String>>| {
+            setup.update(msg, &mut |fields| {
+                sent.push(fields.iter().map(|s| (*s).to_owned()).collect());
+            });
+        };
+        dispatch(&mut setup, &Msg::SetupSecurePin, &mut sent);
+        assert!(setup.secure_pin_enabled);
+        setup.fields[SECURE_PIN].paste("123");
+        setup.fields[SECURE_PIN_CONFIRM].paste("123");
+        dispatch(&mut setup, &Msg::SetupRunSecure, &mut sent);
+        assert!(setup.error.is_some());
+        assert!(sent.is_empty());
+
+        drop(setup.fields[SECURE_PIN].take_secret());
+        drop(setup.fields[SECURE_PIN_CONFIRM].take_secret());
+        setup.fields[SECURE_PIN].paste("1234");
+        setup.fields[SECURE_PIN_CONFIRM].paste("5678");
+        dispatch(&mut setup, &Msg::SetupRunSecure, &mut sent);
+        assert!(setup.error.is_some());
+        assert!(sent.is_empty());
+
+        drop(setup.fields[SECURE_PIN].take_secret());
+        drop(setup.fields[SECURE_PIN_CONFIRM].take_secret());
+        setup.fields[SECURE_PIN].paste("1234");
+        setup.fields[SECURE_PIN_CONFIRM].paste("1234");
+        dispatch(&mut setup, &Msg::SetupRunSecure, &mut sent);
+        assert!(setup.error.is_none());
+        assert!(setup.secure_busy);
+        assert_eq!(sent, vec![vec!["setup-secure", "1234"]]);
+
+        setup.secure_finished(Ok((
+            "abcd1234-efgh5678-ijkl9012-mnop3456-qrst7890-uvwx1234-yzab5678-cdef9012",
+            true,
+        )));
+        assert!(!setup.secure_busy);
+        assert!(setup.secure_done);
+        assert!(setup.secure_key.is_some());
     }
 }

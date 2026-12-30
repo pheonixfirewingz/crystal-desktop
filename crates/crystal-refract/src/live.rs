@@ -1480,6 +1480,48 @@ impl Refract {
             },
         ];
 
+        // On Crystal Linux, show running/pending/installed image slots
+        // (`systemd-sysupdate list`) and the last `crystal-update` run.
+        if snap.manager == Some(PackageManager::CrystalLinux)
+            && let Some(status) = &snap.image_status
+        {
+            let mut image_rows = Vec::new();
+            if let Some(running) = &status.running_version {
+                image_rows.push(shown("Running image", running));
+            }
+            if let Some(pending) = &status.pending_version {
+                image_rows.push(row(
+                    "Pending image",
+                    Row::new(vec![
+                        value(format!("{pending} · next restart")),
+                        Node::button(
+                            Button::new("Restart now")
+                                .primary()
+                                .disabled(busy)
+                                .on_click(Msg::RestartForUpdate),
+                        ),
+                    ])
+                    .with_align(Align::Center)
+                    .with_gap(10.0)
+                    .node(),
+                ));
+            }
+            let last_run_text = status.last_run.as_ref().map_or_else(
+                || "Never".to_owned(),
+                crate::updates::LastUpdateRun::summary,
+            );
+            image_rows.push(shown("Last crystal-update run", &last_run_text));
+            for ver in &status.versions {
+                image_rows.push(shown(&format!("Image {}", ver.version), ver.status_label()));
+            }
+            if !image_rows.is_empty() {
+                content.push(section(
+                    image_rows,
+                    "System image versions from systemd-sysupdate. Updates apply to the inactive slot and take effect on restart; individual system packages cannot be removed.",
+                ));
+            }
+        }
+
         // Pending updates list ("what will be updated" / "what is being updated")
         if !snap.pending.is_empty() {
             let pages = snap.pending.len().div_ceil(PENDING_PER_PAGE);

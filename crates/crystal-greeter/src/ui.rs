@@ -70,6 +70,8 @@ pub enum Msg {
     SetupReveal(usize),
     SetupJoin,
     SetupScan,
+    SetupSecurePin,
+    SetupRunSecure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,6 +528,16 @@ impl Greeter {
             ["setup-wifi", "fail", reason] => {
                 if let Some(setup) = &mut self.setup {
                     setup.joined(Err(reason));
+                }
+            }
+            ["setup-secure", "ok", key, pin_enrolled] => {
+                if let Some(setup) = &mut self.setup {
+                    setup.secure_finished(Ok((key, *pin_enrolled == "1")));
+                }
+            }
+            ["setup-secure", "fail", reason] => {
+                if let Some(setup) = &mut self.setup {
+                    setup.secure_finished(Err(reason));
                 }
             }
             ["last", user, session] => {
@@ -1054,6 +1066,8 @@ impl App for Greeter {
                     | Msg::SetupReveal(_)
                     | Msg::SetupJoin
                     | Msg::SetupScan
+                    | Msg::SetupSecurePin
+                    | Msg::SetupRunSecure
             )
         {
             let (daemon, outbox) = (&mut self.daemon, &mut self.outbox);
@@ -1132,7 +1146,9 @@ impl App for Greeter {
             | Msg::SetupPointer(..)
             | Msg::SetupReveal(_)
             | Msg::SetupJoin
-            | Msg::SetupScan => return Redraw::None,
+            | Msg::SetupScan
+            | Msg::SetupSecurePin
+            | Msg::SetupRunSecure => return Redraw::None,
         }
         Redraw::View
     }
