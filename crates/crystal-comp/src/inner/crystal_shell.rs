@@ -1,10 +1,10 @@
 //! `crystal_shell_v1` requests from the trusted shell and the desktop.
 
 use super::{
-    ClientContext, DESKTOP_CLIENT, Object, RoutedInput, SurfaceKind, SurfaceRole, activate_window,
-    close_view, is_terminal_app_id, minimize_window, open_overview, open_switcher, protocol,
-    protocol_error, queue_input, set_keyboard_focus, set_keyboard_grab, sync_surfaces_into_wm,
-    sync_wm_to_surfaces_and_configure, unpack_size,
+    ClientContext, DESKTOP_CLIENT, Object, RoutedInput, SHELL_CLIENT, SurfaceKind, SurfaceRole,
+    activate_window, close_view, is_terminal_app_id, minimize_window, open_overview, open_switcher,
+    protocol, protocol_error, queue_input, set_keyboard_focus, set_keyboard_grab,
+    sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, unpack_size,
 };
 use crate::sync::Locked;
 use crate::wm::{self, LayoutMode, SnapTarget};
@@ -33,6 +33,7 @@ pub(super) fn dispatch(
                     protocol::SHELL_REQ_SET_ROLE
                         | protocol::SHELL_REQ_SET_POSITION
                         | protocol::SHELL_REQ_SET_LAYOUT_MODE
+                        | protocol::SHELL_REQ_SET_TITLE
                 )
             {
                 return Err(protocol_error("request unavailable to desktop peer"));
@@ -103,6 +104,27 @@ pub(super) fn dispatch(
                     snapshot.x = position.0;
                     snapshot.y = position.1;
                 }
+                return Ok(());
+            }
+            if message.opcode == protocol::SHELL_REQ_SET_TITLE {
+                let surface = reader.uint()?;
+                let title = reader.string()?;
+                if !matches!(
+                    objects.get(&surface),
+                    Some(Object::Surface {
+                        role: Some(SurfaceRole::Shell(_)),
+                        ..
+                    })
+                ) || title.len() > 255
+                {
+                    return Err(protocol_error("invalid shell surface title"));
+                }
+                let title = title.to_owned();
+                context
+                    .a11y
+                    .hub
+                    .locked()
+                    .name_surface(context.client_id, surface, &title);
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_LOGOUT {
@@ -332,6 +354,39 @@ pub(super) fn dispatch(
                 // Super 8): a plain key would take typing from every window.
                 if mods & (2 | 4 | 8) != 0 && input.portal_shortcuts.len() < 128 {
                     input.portal_shortcuts.push((shortcut_id, mods, key));
+                }
+                return Ok(());
+            }
+            // The AI connection prompt and its sessions belong to the shell
+            // alone, never to the desktop client.
+            if matches!(
+                message.opcode,
+                protocol::SHELL_REQ_AGENT_CONSENT_ANSWER
+                    | protocol::SHELL_REQ_END_AGENT_SESSIONS
+                    | protocol::SHELL_REQ_AGENT_LAUNCH_RESULT
+            ) {
+                if context.client_id != SHELL_CLIENT {
+                    return Err(protocol_error("AI connection requests are the shell's"));
+                }
+                match message.opcode {
+                    protocol::SHELL_REQ_AGENT_CONSENT_ANSWER => {
+                        let session = reader.uint()?;
+                        let grant = reader.uint()?;
+                        super::a11y_dispatch::with_a11y(context, |hub, _| {
+                            hub.answer_consent(session, grant);
+                        });
+                    }
+                    protocol::SHELL_REQ_AGENT_LAUNCH_RESULT => {
+                        let serial = reader.uint()?;
+                        let launched = reader.uint()? != 0;
+                        super::a11y_dispatch::with_a11y(context, |hub, _| {
+                            hub.launch_answered(serial, launched);
+                        });
+                    }
+                    _ => {
+                        context.input.locked().end_agent_sessions = true;
+                        context.bell.ring_compositor();
+                    }
                 }
                 return Ok(());
             }

@@ -1478,6 +1478,15 @@ pub(crate) fn editor_masked(widget: &dyn CustomWidget) -> bool {
 /// Describes `widget` when it is a [`TextArea`] or [`TextField`] node. The
 /// masked flag is read under the same lock as the text, and a masked
 /// editor's text is never copied.
+/// Whether `widget` paints the text field that has the keyboard: the only
+/// editor an accessibility `set_value` may type into.
+pub(crate) fn is_input_field(widget: &dyn CustomWidget) -> bool {
+    let Some(paint) = widget.as_any().downcast_ref::<EditorPaint>() else {
+        return false;
+    };
+    input_field().is_some_and(|field| Arc::ptr_eq(&field.0, &paint.editor.0))
+}
+
 pub(crate) fn editor_semantics(
     widget: &dyn CustomWidget,
     read_value: bool,

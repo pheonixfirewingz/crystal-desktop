@@ -244,6 +244,35 @@ impl ImeHub {
         queue.push_back(event);
     }
 
+    /// Whether `client` has the active text field.
+    pub(super) fn has_active(&self, client: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.client == client)
+    }
+
+    /// Commits `text` to `client`'s active text field as the input method
+    /// would (the AI connection's `type_text`). False when it has none.
+    pub(super) fn commit_for(&mut self, client: u64, text: &str) -> bool {
+        let Some(active) = self
+            .active
+            .as_ref()
+            .filter(|active| active.client == client)
+        else {
+            return false;
+        };
+        let (text_input, serial) = (active.text_input, active.serial);
+        self.queue_input_event(
+            client,
+            InputEvent::Commit {
+                text_input,
+                text: text.to_owned(),
+            },
+        );
+        self.queue_input_event(client, InputEvent::Done { text_input, serial });
+        true
+    }
+
     /// The input method's client, to wake after queueing for it.
     pub(super) fn method_client(&self) -> Option<u64> {
         self.method.map(|(client, _)| client)

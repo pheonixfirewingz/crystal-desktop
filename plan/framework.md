@@ -23,9 +23,9 @@
 | `thumbs.rs`, `a11y.rs` | Shared freedesktop thumbnail cache (MD5 URI, sandboxed thumbnailers, hard bounds); semantics & a11y export |
 | `widgets/` | One file per widget family |
 | `dnd.rs`, `format.rs`, `task.rs` | `text/uri-list` DnD + URI/shell quoting; byte sizes/natural sort; short-lived worker threads |
-| `apps.rs`, `appicon.rs`, `autostart.rs`, `runner.rs` | Installed desktop entries, icon-theme logos, XDG autostart, program runners |
+| `apps.rs`, `appicon.rs`, `autostart.rs`, `runner.rs` | Installed desktop entries (incl. Chromium web-a11y launch detection), icon-theme logos, XDG autostart, program runners |
 | `userdirs.rs`, `wallpaper.rs`, `sound.rs` | XDG user dirs, built-in wallpapers, event sounds |
-| `dbus.rs`, `dbus/` | Single D-Bus wire connection (`dbus/bus.rs`), notification service, system clients (BlueZ, NM, power, logind) |
+| `dbus.rs`, `dbus/` | Single D-Bus wire connection (`dbus/bus.rs`) and wire codec (`dbus::wire` for `crystal-atspi`), notification service, system clients (BlueZ, NM, power, logind) |
 | `pulse.rs`, `pipewire.rs`, `ipp.rs` | PulseAudio native client, PipeWire native client, IPP client for CUPS |
 
 `crystal-renderer` owns drawing primitives only (AA paths, icon masks, text runs). Only `crystal-sys` touches the OS.
@@ -165,10 +165,10 @@ Owns schema-v1 `$XDG_CONFIG_HOME/crystal/config.json`: theme, accent, wallpaper,
 ### Semantics (`crystal_ui::a11y`, contract in `accessibility.md`)
 
 - Default roles/labels come from widgets (`Button`, `IconButton`, `Chip`→`Toggle`, `Label`, `Slider` `NN%`, `SearchField`, `TextField`/`TextArea`; clickable panel/label/image/custom → `Button` from descendant text; layout containers & unstyled panels flatten; dividers, scrollbars, indicators, unlabelled images omit).
-- `Node::semantics(Semantics { role, label, description, sensitivity, live, checked })` is stored as `Option<Box<Semantics>>` (1 pointer when unset); shared builders annotate menus, tabs, dialogs, scrim (`Dismiss`), switches, and toggle tiles. Custom widgets implement `CustomWidget::describe`.
+- `Node::semantics(Semantics { role, label, description, sensitivity, live, checked })` is stored as `Option<Box<Semantics>>` (1 pointer when unset); `Node::person_only()` marks a node/subtree `Private` without overwriting other semantics; shared builders annotate menus, tabs, dialogs, scrim (`Dismiss`), switches, and toggle tiles. Custom widgets implement `CustomWidget::describe` and optionally `CustomWidget::text_content` (e.g. Onyx terminal grid). `Tree::path_at` resolves innermost-first drop target paths through `Scroll` clipping.
 - `Sensitivity::Secret` (subtree-wide; automatic on password `TextField`, even when shown) exports only role, explicit `Semantics::label`, and flags — never reads widget text into a `String`. `Private` is flagged for compositor enforcement.
 - `a11y::snapshot(&tree)` enforces limits, runs codec `sanitize` + `validate`, and uses stable `WidgetId`s (app key or structural hash of parent/index/kind). `a11y::perform` / `a11y::perform_at` (refuses `Stale` on generation mismatch) returns the node's `Msg` or a `Refusal`.
-- Runner binds `crystal_a11y_provider_v1`: zero work without a subscriber; snapshots build only on `snapshot_request`; subscribed surfaces send one `changed` per committed frame when `Tree::semantic_revision` advances (rebuilds/focus only, never hover/animation, and only structure changes inside secret subtrees). `Private` roots send `set_private` before first commit. `perform` dispatches through `update` (never synthesizes input).
+- Runner binds `crystal_a11y_provider_v1`: zero work without a subscriber; snapshots build only on `snapshot_request`; subscribed surfaces send one `changed` per committed frame when `Tree::semantic_revision` advances (rebuilds/focus only, never hover/animation, and only structure changes inside secret subtrees). `Private` roots send `set_private` before first commit. `perform` dispatches through `update` (and `SetValue` on a focused text field replaces its contents via committed input-method text, including masked password fields without reading them back).
 
 ## Testing
 

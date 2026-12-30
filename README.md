@@ -37,7 +37,7 @@ All design specs live in `plan/`:
 | [`design.md`](plan/design.md) | Look, adaptive colour, shell, Quick Settings & Usage, windows, notifications, phone layout, backends, input, Wayland protocols, efficiency budgets |
 | [`apps.md`](plan/apps.md) | Onyx, Beryl, Opal, Lattice, and Refract |
 | [`framework.md`](plan/framework.md) | `crystal-ui`, the app framework, and `crystal-config` |
-| [`accessibility.md`](plan/accessibility.md) | Accessibility tree, threat model, screen reader, and agent groundwork |
+| [`accessibility.md`](plan/accessibility.md) | Accessibility tree, threat model, screen reader, AI connection (MCP), and private AT-SPI2 bridge |
 | [`linux_distro.md`](plan/linux_distro.md) | Host packages, services, installing, the login manager, and Crystal Linux |
 | [`roadmap_1_0.md`](plan/roadmap_1_0.md) | Remaining work, hardware-blocked items, and live tests for 1.0 |
 | [`PORTING.md`](crates/crystal-sys/PORTING.md) | The OS boundary and porting to another OS |

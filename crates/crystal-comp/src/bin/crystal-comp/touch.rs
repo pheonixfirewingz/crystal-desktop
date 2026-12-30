@@ -44,6 +44,12 @@ pub struct TouchInput {
 }
 
 impl TouchInput {
+    /// A finger is down, natively or as the pointer: it finishes there
+    /// before the screen reader takes the touchscreen.
+    pub fn busy(&self) -> bool {
+        self.emulating.is_some() || !self.native.is_empty()
+    }
+
     /// The next queued emulated event.
     pub fn pop(&mut self) -> Option<InputEvent> {
         self.queued.pop_front()

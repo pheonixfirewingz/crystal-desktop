@@ -1002,6 +1002,7 @@ fn crystal_component(p: &ProcessInfo) -> Option<&'static str> {
         "crystal-admin" => "Crystal Admin Helper",
         "crystal-capture" => "Crystal Capture",
         "crystal-reader" => "Crystal Screen Reader",
+        "crystal-agent" => "Crystal AI Connection",
         "crystal-ime" => "Crystal Input Method",
         // The desktop icons; a Lattice without the flag is a file window.
         "crystal-lattice" if p.cmdline.split_whitespace().any(|arg| arg == "--desktop") => {

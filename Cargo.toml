@@ -19,7 +19,9 @@ members = [
     "crates/crystal-admin",
     "crates/crystal-capture",
     "crates/crystal-reader",
+    "crates/crystal-agent",
     "crates/crystal-ime",
+    "crates/crystal-atspi",
     "crates/crystal-acceptance",
 ]
 resolver = "3"

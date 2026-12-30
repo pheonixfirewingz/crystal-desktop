@@ -66,6 +66,8 @@ The higher priority wins a trade-off. Say so in the change description.
 | `crystal-opal` | Image viewer (PNG, JPEG, BMP, WebP, JPEG XL, SVG) |
 | `crystal-quartz` | Task manager: processes, performance, startup apps, services |
 | `crystal-reader` | Screen reader: the `crystal_a11y_consumer_v1` screen reader consumer, speech through speech-dispatcher or espeak-ng |
+| `crystal-agent` | AI connection: MCP server over the accessibility tree, consent every session, started per session by the compositor |
+| `crystal-atspi` | Private AT-SPI2 bus and bridge (`crystal_a11y_bridge_v1`): makes GTK, Qt, Chromium, Firefox, and Electron apps readable and operable under compositor policy, with no third-party AT access |
 | `crystal-ime` | Input method (the only `zwp_input_method_v2` client): Fcitx5/IBus bridge, candidate popup, emoji and symbol picker |
 | `crystal-capture` | The only program given screen pixels (`crystal_capture_v1`): prompt, screenshots, colour pick, recording, Screenshot/ScreenCast portal |
 | `crystal-acceptance` | Goldens, lock audit, portability checks |

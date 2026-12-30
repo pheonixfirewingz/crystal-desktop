@@ -48,6 +48,10 @@ pub struct Message {
     pub member: String,
     pub error_name: String,
     pub sender: String,
+    /// Header field 6, the addressee (read by a bus, [`wire`]).
+    pub destination: String,
+    /// The header flags byte (`NO_REPLY_EXPECTED` is 1).
+    pub flags: u8,
     pub unix_fds: u32,
     pub args: Vec<Value>,
     /// A method call's undecoded body, on a connection that serves calls
@@ -636,6 +640,44 @@ impl Bus {
     }
 }
 
+/// The message format for programs that are a bus themselves
+/// (`crystal-atspi` hosts the private accessibility bus): frame, decode,
+/// and encode whole messages. Decoding is bounded as for a client.
+pub mod wire {
+    use super::{Kind, Message, Value, value};
+    use std::io;
+
+    pub const NO_REPLY_EXPECTED: u8 = super::NO_REPLY_EXPECTED;
+
+    /// The length of the message at the start of `bytes`, once its fixed
+    /// header has arrived. An error ends the connection.
+    pub fn frame_length(bytes: &[u8]) -> io::Result<Option<usize>> {
+        super::message_length(bytes)
+    }
+
+    /// Decodes one whole message (`frame_length` bytes).
+    pub fn decode(bytes: &[u8]) -> io::Result<Message> {
+        super::decode_message(bytes, false)
+    }
+
+    /// Encodes a message: header fields as `(code, value)` (1 path,
+    /// 2 interface, 3 member, 4 error name, 5 reply serial, 6 destination,
+    /// 7 sender); the body signature is added from `args`.
+    pub fn encode(
+        kind: Kind,
+        flags: u8,
+        serial: u32,
+        mut fields: Vec<(u8, Value)>,
+        args: &[Value],
+    ) -> Vec<u8> {
+        let (signature, body) = value::encode_body(args);
+        if !signature.is_empty() {
+            fields.push((8, Value::Signature(signature)));
+        }
+        super::encode_message(kind, flags, serial, fields, &body)
+    }
+}
+
 /// The match rule for `NameOwnerChanged` of `name` alone, to learn when
 /// that peer leaves the bus. `None` for a name that cannot be quoted in a
 /// rule (empty, or holding `'`).
@@ -802,6 +844,7 @@ fn fixed_header(fixed: &[u8]) -> Message {
             _ => None,
         },
         serial: u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]),
+        flags: fixed[2],
         ..Message::default()
     }
 }
@@ -840,6 +883,7 @@ fn decode_header(bytes: &[u8]) -> io::Result<(Message, String, usize)> {
             Some(3) => message.member = text(),
             Some(4) => message.error_name = text(),
             Some(5) => message.reply_serial = value.as_u32(),
+            Some(6) => message.destination = text(),
             Some(7) => message.sender = text(),
             Some(8) => signature = text(),
             Some(9) => message.unix_fds = value.as_u32().unwrap_or(0),

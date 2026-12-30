@@ -493,14 +493,26 @@ impl PortalDialog {
         DialogOutcome::Changed
     }
 
+    /// Whether only the person may answer it: an access grant. The AI
+    /// connection never sees it; it may work the file, app, and print
+    /// choosers like any other window.
+    pub fn person_only(&self) -> bool {
+        matches!(self.dialog, Dialog::Access(_))
+    }
+
     pub fn view<M: Clone + From<PortalDialogMsg> + From<FileChooserMsg>>(
         &self,
         viewport: Size,
         breakpoint: Breakpoint,
     ) -> Node<M> {
-        match self.dialog.replacing() {
+        let view = match self.dialog.replacing() {
             Some(paths) => replace_view(paths, viewport),
             None => self.dialog.view(viewport, breakpoint),
+        };
+        if self.person_only() {
+            view.person_only()
+        } else {
+            view
         }
     }
 

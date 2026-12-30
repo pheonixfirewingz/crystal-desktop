@@ -607,42 +607,61 @@ pub const READING_AGENT: u32 = 2;
 /// I8: which consumers read windows right now, from the compositor's
 /// `a11y_reading` event only (no app can draw or hide it). The screen
 /// reader shows the accessibility figure, the agent an eye, both in
-/// `accent`. Not a button: it only informs.
+/// `accent`. The screen reader's figure only informs; the eye is a button
+/// that ends every AI connection session.
 pub fn reading_indicator(shell: &Shell) -> Option<Node<Msg>> {
     let kinds = shell.a11y_reading;
-    let mut icons = Vec::new();
-    let mut labels = Vec::new();
+    let mut items = Vec::new();
     if kinds & READING_SCREEN_READER != 0 {
-        icons.push(small_icon(
-            IconName::UniversalAccess,
-            ColorToken::Accent,
-            false,
-        ));
-        labels.push("Screen reader is reading windows");
+        items.push(reading_figure());
     }
     if kinds & READING_AGENT != 0 {
-        icons.push(small_icon(IconName::Eye, ColorToken::Accent, false));
-        labels.push("Assistant is reading windows");
+        items.push(
+            taskbar_button(
+                small_icon(IconName::Eye, ColorToken::Accent, false),
+                10.0,
+                true,
+            )
+            .on_click(Msg::EndAgentSessions)
+            .semantics(
+                crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button)
+                    .with_label("AI connection is reading windows. End the session")
+                    .with_live(true),
+            ),
+        );
     }
-    if icons.is_empty() {
+    if items.is_empty() {
         return None;
     }
     Some(
-        Node::panel_box(
-            PanelBox::new(
-                Row::new(icons)
-                    .with_gap(6.0)
-                    .with_align(Align::Center)
-                    .node(),
-            )
-            .with_padding(Insets::xy(8.0, 0.0)),
+        Row::new(items)
+            .with_gap(2.0)
+            .with_align(Align::Center)
+            .node(),
+    )
+}
+
+/// The screen reader's half of the reading indicator.
+fn reading_figure() -> Node<Msg> {
+    let icons = vec![small_icon(
+        IconName::UniversalAccess,
+        ColorToken::Accent,
+        false,
+    )];
+    Node::panel_box(
+        PanelBox::new(
+            Row::new(icons)
+                .with_gap(6.0)
+                .with_align(Align::Center)
+                .node(),
         )
-        .height_px(40.0)
-        .semantics(
-            crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Label)
-                .with_label(labels.join(", "))
-                .with_live(true),
-        ),
+        .with_padding(Insets::xy(8.0, 0.0)),
+    )
+    .height_px(40.0)
+    .semantics(
+        crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Label)
+            .with_label("Screen reader is reading windows")
+            .with_live(true),
     )
 }
 

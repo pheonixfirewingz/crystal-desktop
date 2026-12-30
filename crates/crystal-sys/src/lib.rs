@@ -1442,6 +1442,13 @@ pub mod process {
     pub fn parent_pid(pid: u32) -> Option<u32> {
         crate::platform::process::parent_pid(pid)
     }
+
+    /// The short command name process `pid` gave itself (Linux `comm`, at
+    /// most 15 bytes), or `None` when it is gone or unknown. The process
+    /// chooses it: a hint for people, never an identity.
+    pub fn name(pid: u32) -> Option<String> {
+        crate::platform::process::name(pid)
+    }
 }
 
 /// X11 display sockets, held until an X server started on demand takes
@@ -3866,6 +3873,7 @@ mod parity {
             let _: fn(&Path) -> io::Result<std::path::PathBuf> = b::fs::root_owned_file;
             let _: fn(u32) -> crate::process::ProcessOrigin = b::process::launch_origin;
             let _: fn(u32) -> Option<u32> = b::process::parent_pid;
+            let _: fn(u32) -> Option<String> = b::process::name;
             let _: fn(&str) -> io::Result<File> = b::shm::memfd;
             let _: fn(&str) -> io::Result<File> = b::shm::sealable_memfd;
             let _: fn(&File) -> io::Result<()> = b::shm::seal;

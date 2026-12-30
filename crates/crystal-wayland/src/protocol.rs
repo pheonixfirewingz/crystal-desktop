@@ -33,6 +33,10 @@ pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 25;
 pub const SHELL_REQ_SET_PIP: u16 = 26;
 pub const SHELL_REQ_SNAP_WINDOW: u16 = 27;
 pub const SHELL_REQ_SET_LOCK_INFO: u16 = 28;
+pub const SHELL_REQ_AGENT_CONSENT_ANSWER: u16 = 29;
+pub const SHELL_REQ_END_AGENT_SESSIONS: u16 = 30;
+pub const SHELL_REQ_AGENT_LAUNCH_RESULT: u16 = 31;
+pub const SHELL_REQ_SET_TITLE: u16 = 32;
 
 pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
 pub const SHELL_EVT_WINDOW: u16 = 1;
@@ -54,6 +58,11 @@ pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
 /// (or the display is off and will show nothing else), 0 when the
 /// session cannot lock (deterministic runs).
 pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
+/// An AI connection session asks for access: the shell prompts the
+/// person (`plan/accessibility.md`, "AI connection").
+pub const SHELL_EVT_AGENT_CONSENT: u16 = 15;
+pub const SHELL_EVT_AGENT_CONSENT_CANCEL: u16 = 16;
+pub const SHELL_EVT_AGENT_LAUNCH: u16 = 17;
 
 /// `open_panel` / `set_active_panel` panel numbers.
 pub const PANEL_START: u32 = 0;
@@ -106,6 +115,10 @@ pub const SHELL_REQUESTS: &[(u16, &str)] = &[
     (SHELL_REQ_SET_PIP, "set_pip"),
     (SHELL_REQ_SNAP_WINDOW, "snap_window"),
     (SHELL_REQ_SET_LOCK_INFO, "set_lock_info"),
+    (SHELL_REQ_AGENT_CONSENT_ANSWER, "agent_consent_answer"),
+    (SHELL_REQ_END_AGENT_SESSIONS, "end_agent_sessions"),
+    (SHELL_REQ_AGENT_LAUNCH_RESULT, "agent_launch_result"),
+    (SHELL_REQ_SET_TITLE, "set_title"),
 ];
 pub const SHELL_EVENTS: &[(u16, &str)] = &[
     (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -123,6 +136,9 @@ pub const SHELL_EVENTS: &[(u16, &str)] = &[
     (SHELL_EVT_SYSTEM_BELL, "system_bell"),
     (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
     (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
+    (SHELL_EVT_AGENT_CONSENT, "agent_consent"),
+    (SHELL_EVT_AGENT_CONSENT_CANCEL, "agent_consent_cancel"),
+    (SHELL_EVT_AGENT_LAUNCH, "agent_launch"),
 ];
 
 pub const CRYSTAL_THEME_VERSION: u32 = 2;

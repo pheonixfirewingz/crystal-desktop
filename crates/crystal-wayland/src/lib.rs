@@ -487,6 +487,26 @@ impl Output {
         Ok(())
     }
 
+    /// Queues a frame carrying several descriptors: the `n`th travels with
+    /// the frame's `n`th byte, so each is sent with a byte of its own.
+    fn push_many(&mut self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+        if self.bytes.len() + bytes.len() > MAX_OUTPUT_BYTES
+            || self.fds.len() + fds.len() > MAX_QUEUED_FDS
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                WireError::OutputFull,
+            ));
+        }
+        let position = self.start + self.bytes.len() as u64;
+        for (offset, fd) in fds.iter().enumerate() {
+            self.fds
+                .push_back((position + offset as u64, fd.try_clone_to_owned()?));
+        }
+        self.bytes.extend(bytes);
+        Ok(())
+    }
+
     /// Sends until the socket is full or nothing is left.
     fn flush(&mut self, stream: &UnixStream) -> io::Result<()> {
         loop {
@@ -707,6 +727,54 @@ impl Connection {
         let bytes = encode(sender, opcode, &args.finish()).map_err(io::Error::other)?;
         self.trace_send(sender, opcode, bytes.len(), 1);
         self.send_frame(&bytes, Some(fd))
+    }
+
+    /// Sends one message carrying every descriptor in `fds`, in order. Each
+    /// goes with a byte of its own (the first with the frame's first byte,
+    /// the next with the second, and so on), as a peer that queues
+    /// descriptors apart from frames expects.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Connection::send`], and [`io::ErrorKind::InvalidInput`]
+    /// for more descriptors than the frame has bytes.
+    pub fn send_fds(
+        &mut self,
+        sender: u32,
+        opcode: u16,
+        args: Arguments,
+        fds: &[BorrowedFd<'_>],
+    ) -> io::Result<()> {
+        let bytes = encode(sender, opcode, &args.finish()).map_err(io::Error::other)?;
+        if fds.len() > bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "more descriptors than frame bytes",
+            ));
+        }
+        self.trace_send(sender, opcode, bytes.len(), fds.len());
+        match fds {
+            [] => return self.send_frame(&bytes, None),
+            [fd] => return self.send_frame(&bytes, Some(*fd)),
+            _ => {}
+        }
+        if let Some(output) = self.output.as_mut() {
+            output.push_many(&bytes, fds)?;
+            return output.flush(&self.stream);
+        }
+        let last = fds.len() - 1;
+        for (index, fd) in fds.iter().enumerate() {
+            let piece = if index == last {
+                &bytes[index..]
+            } else {
+                &bytes[index..=index]
+            };
+            check_complete(
+                crystal_sys::net::send_with_fd(&self.stream, piece, *fd)?,
+                piece.len(),
+            )?;
+        }
+        Ok(())
     }
 
     fn interface(&self, object: u32) -> &'static str {
@@ -1041,6 +1109,45 @@ mod tests {
         assert_eq!(first.body, 9u32.to_ne_bytes());
         let second = receiver.receive().unwrap();
         assert_eq!((second.sender_id, second.fds.len()), (4, 0));
+    }
+
+    #[test]
+    fn one_message_carries_several_descriptors_in_order() {
+        use crystal_sys::fd::AsFd;
+        use std::io::{Read, Seek, Write};
+        for queued in [false, true] {
+            let (left, right) = UnixStream::pair().unwrap();
+            let mut sender = Connection::from_stream(left).unwrap();
+            if queued {
+                sender.queue_output();
+            }
+            let mut receiver = Connection::from_stream(right).unwrap();
+            receiver.register_fd_event(3, 1, 2);
+            let mut files: Vec<std::fs::File> = (0..2u8)
+                .map(|index| {
+                    let mut file = crystal_sys::shm::memfd("crystal-wayland-test").unwrap();
+                    file.write_all(&[index]).unwrap();
+                    file
+                })
+                .collect();
+            let fds: Vec<_> = files.iter().map(AsFd::as_fd).collect();
+            sender
+                .send_fds(3, 1, Arguments::new().uint(5), &fds)
+                .unwrap();
+            sender.send(4, 0, Arguments::new()).unwrap();
+            let message = receiver.receive().unwrap();
+            assert_eq!(message.body, 5u32.to_ne_bytes());
+            assert_eq!(message.fds.len(), 2);
+            for (index, fd) in message.fds.into_iter().enumerate() {
+                let mut file = std::fs::File::from(fd);
+                file.rewind().unwrap();
+                let mut byte = [0u8; 1];
+                file.read_exact(&mut byte).unwrap();
+                assert_eq!(byte[0], index as u8, "queued {queued}");
+            }
+            assert_eq!(receiver.receive().unwrap().sender_id, 4);
+            files.clear();
+        }
     }
 
     #[test]

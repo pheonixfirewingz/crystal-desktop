@@ -590,3 +590,219 @@ fn word_echo_survives_misaligned_caret_in_multibyte_text() {
     let out = update(&mut reader, document(2, "é ", 3, 3));
     assert_eq!(spoken(&out), [("é", true)]);
 }
+
+fn placed(mut node: A11yNode, x: i32, y: i32, width: u32, height: u32) -> A11yNode {
+    node.rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    node
+}
+
+/// A page with a heading, a link, a field, a switch, and a long label, laid
+/// out top to bottom, with nothing focused.
+fn page(generation: u64) -> A11ySnapshot {
+    let mut snapshot = tree(
+        generation,
+        vec![
+            placed(node(1, Role::Heading, "Intro"), 0, 0, 200, 20),
+            placed(
+                with(
+                    node(2, Role::Link, "Read more"),
+                    StateFlags::NONE,
+                    ActionFlags::ACTIVATE,
+                ),
+                0,
+                20,
+                200,
+                20,
+            ),
+            placed(
+                with(
+                    valued(node(3, Role::TextField, "Name"), "Ada"),
+                    StateFlags::NONE,
+                    ActionFlags::FOCUS,
+                ),
+                0,
+                40,
+                200,
+                20,
+            ),
+            placed(
+                with(
+                    node(4, Role::Toggle, "Wi-Fi"),
+                    StateFlags::NONE,
+                    ActionFlags::ACTIVATE,
+                ),
+                0,
+                60,
+                200,
+                20,
+            ),
+            placed(node(5, Role::Heading, "Details"), 0, 80, 200, 20),
+            placed(node(6, Role::Label, "one two\nthree"), 0, 100, 200, 40),
+        ],
+    );
+    snapshot.nodes[0].rect = Rect {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 140,
+    };
+    snapshot
+}
+
+#[test]
+fn the_rotor_moves_by_kind_and_through_text() {
+    let (mut reader, _) = reading(page(1));
+    let say_of = |out: Vec<Output>| spoken(&out).first().map(|(t, _)| t.to_string());
+    // The cursor starts on the first item: the next heading is "Details".
+    assert_eq!(
+        say_of(reader.command(COMMAND_ROTOR_DOWN)).as_deref(),
+        Some("Details, heading")
+    );
+    assert_eq!(
+        say_of(reader.command(COMMAND_ROTOR_DOWN)).as_deref(),
+        Some("No more headings")
+    );
+    assert_eq!(
+        say_of(reader.command(COMMAND_ROTOR_NEXT)).as_deref(),
+        Some("Links")
+    );
+    assert_eq!(
+        say_of(reader.command(COMMAND_ROTOR_UP)).as_deref(),
+        Some("Read more, link")
+    );
+    reader.command(COMMAND_ROTOR_NEXT);
+    assert_eq!(
+        say_of(reader.command(COMMAND_ROTOR_DOWN)).as_deref(),
+        Some("Name, text field, Ada"),
+        "form fields"
+    );
+    assert_eq!(
+        say_of(reader.command(COMMAND_ROTOR_DOWN)).as_deref(),
+        Some("Wi-Fi, switch, off")
+    );
+    // Back to the label, then step through its words and lines.
+    reader.command(COMMAND_LAST);
+    for _ in 0..4 {
+        reader.command(COMMAND_ROTOR_PREVIOUS);
+    }
+    assert_eq!(reader.rotor, Rotor::Words);
+    let words: Vec<_> = (0..4)
+        .filter_map(|_| say_of(reader.command(COMMAND_ROTOR_DOWN)))
+        .collect();
+    assert_eq!(words, ["one", "two", "three", "End"]);
+    reader.command(COMMAND_ROTOR_PREVIOUS);
+    assert_eq!(
+        say_of(reader.command(COMMAND_ROTOR_UP)).as_deref(),
+        Some("three"),
+        "lines from the end"
+    );
+    reader.command(COMMAND_ROTOR_NEXT);
+    reader.command(COMMAND_ROTOR_NEXT);
+    assert_eq!(
+        say_of(reader.command(COMMAND_ROTOR_DOWN)).as_deref(),
+        Some("o"),
+        "characters"
+    );
+}
+
+#[test]
+fn touch_explores_once_per_item_and_hints_follow() {
+    let (mut reader, _) = reading(page(1));
+    reader.set_hints(true);
+    let out = reader.explore(WINDOW, 10, 65);
+    assert_eq!(
+        spoken(&out),
+        [
+            ("Wi-Fi, switch, off", true),
+            ("Double-tap to toggle", false)
+        ]
+    );
+    assert_eq!(reader.highlight(), Some((WINDOW, (0, 60, 200, 20))));
+    assert!(reader.explore(WINDOW, 50, 70).is_empty(), "same item");
+    assert_eq!(
+        spoken(&reader.explore(WINDOW, 10, 45)),
+        [
+            ("Name, text field, Ada", true),
+            ("Double-tap to edit", false)
+        ]
+    );
+    // Keys bring back key hints.
+    reader.command(COMMAND_REPEAT);
+    assert_eq!(
+        spoken(&reader.command(COMMAND_PREVIOUS)),
+        [
+            ("Read more, link", true),
+            ("Super+Alt+Enter to open", false)
+        ]
+    );
+    assert!(reader.explore(0, 1, 1).is_empty(), "no window there");
+
+    // A finger on another window starts reading it, and the item under the
+    // finger is read once its tree arrives.
+    reader.window(OTHER, "org.crystal.Onyx", "Shell", false, false);
+    let out = reader.explore(OTHER, 10, 25);
+    let serial = snapshot_serial(&out);
+    let out = reader.snapshot(serial, Some(page(1)));
+    assert_eq!(
+        spoken(&out).last().copied(),
+        Some(("Double-tap to open", false))
+    );
+    assert_eq!(reader.highlight(), Some((OTHER, (0, 20, 200, 20))));
+}
+
+#[test]
+fn the_item_chooser_filters_and_jumps() {
+    let (mut reader, _) = reading(page(1));
+    let out = reader.command(COMMAND_CHOOSER);
+    assert_eq!(out[0], Output::CaptureKeys(true));
+    assert!(spoken(&out)[0].0.starts_with("Item chooser, 6 items"));
+    let typed = |reader: &mut Reader, text: &str| {
+        spoken(&reader.chooser_key(ChooserKey::Text(text.into())))[0]
+            .0
+            .to_owned()
+    };
+    assert_eq!(typed(&mut reader, "e"), "Intro, heading, 1 of 5");
+    assert_eq!(
+        spoken(&reader.chooser_key(ChooserKey::Down))[0].0,
+        "Read more, link, 2 of 5"
+    );
+    assert_eq!(typed(&mut reader, "t"), "Details, heading, 1 of 1");
+    assert_eq!(typed(&mut reader, "z"), "No match for etz");
+    reader.chooser_key(ChooserKey::Backspace);
+    reader.chooser_key(ChooserKey::Backspace);
+    for _ in 0..9 {
+        reader.chooser_key(ChooserKey::Down);
+    }
+    let out = reader.chooser_key(ChooserKey::Enter);
+    assert_eq!(out[0], Output::CaptureKeys(false));
+    assert_eq!(spoken(&out), [("one two\nthree", true)]);
+    assert_eq!(reader.highlight(), Some((WINDOW, (0, 100, 200, 40))));
+    assert!(reader.chooser_key(ChooserKey::Up).is_empty(), "closed");
+
+    reader.command(COMMAND_CHOOSER);
+    assert_eq!(
+        reader.chooser_key(ChooserKey::Escape),
+        [Output::CaptureKeys(false), say("Closed")]
+    );
+    reader.command(COMMAND_CHOOSER);
+    assert!(reader.keys_ended().is_empty());
+    assert!(reader.chooser_key(ChooserKey::Enter).is_empty());
+}
+
+#[test]
+fn the_curtain_toggles_with_an_announcement() {
+    let mut reader = Reader::new();
+    assert_eq!(
+        reader.command(COMMAND_CURTAIN),
+        [Output::Curtain(true), say("Screen curtain on")]
+    );
+    assert_eq!(
+        reader.command(COMMAND_CURTAIN),
+        [Output::Curtain(false), say("Screen curtain off")]
+    );
+}

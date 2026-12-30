@@ -1192,7 +1192,7 @@ pub mod power_profiles;
 pub mod system;
 mod value;
 pub use bluez::{Bluetooth, BluetoothDevice};
-pub use bus::{Bus, BusKind, Kind, Message, error_of, name_owner_match_rule, reply_result};
+pub use bus::{Bus, BusKind, Kind, Message, error_of, name_owner_match_rule, reply_result, wire};
 pub use value::Value;
 
 pub fn send_test_notification() -> io::Result<()> {

@@ -7,6 +7,7 @@ impl Shell {
     /// Polkit or a portal dialog becomes active or finishes.
     pub(crate) fn sync_modal(&mut self, cx: &mut UpdateCx) {
         let want_open = self.polkit_modal.is_some()
+            || !self.agent_prompts.is_empty()
             || self.portal_dialog.is_some()
             || self.end_session.is_some();
         if want_open {
@@ -17,7 +18,7 @@ impl Shell {
                 self.modal_mapped = true;
                 cx.open_surface(
                     MODAL,
-                    Self::shell_spec(protocol::ROLE_OVERLAY, self.output, (0, 0)),
+                    Self::shell_spec(MODAL, protocol::ROLE_OVERLAY, self.output, (0, 0)),
                 );
             }
             cx.invalidate_surface(MODAL, Redraw::View);

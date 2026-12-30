@@ -128,6 +128,7 @@ impl Shell {
             cx.open_surface(
                 BANNER,
                 Self::shell_spec(
+                    BANNER,
                     protocol::ROLE_NOTIFICATION,
                     (width + SHADOW_SIDE as u32 * 2, 1),
                     (0, 0),
@@ -342,6 +343,7 @@ impl Shell {
             cx.open_surface(
                 OSD,
                 Self::shell_spec(
+                    OSD,
                     protocol::ROLE_NOTIFICATION,
                     (osd::WIDTH + SHADOW_SIDE as u32 * 2, 1),
                     (0, 0),

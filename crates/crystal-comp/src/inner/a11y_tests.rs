@@ -117,7 +117,15 @@ impl Session {
     }
 
     fn bare_consumer(&mut self, kind: ConsumerKind) -> Connection {
-        let id = self.shared.a11y.locked().register_consumer(kind);
+        let id = {
+            let mut hub = self.shared.a11y.locked();
+            let id = hub.register_consumer(kind);
+            // Sessions here stand for ones the person allowed control.
+            if kind == ConsumerKind::Agent {
+                hub.grant_for_test(id, crate::a11y::Grant::Control);
+            }
+            id
+        };
         let mut consumer = self.connect(id, false);
         let globals = globals(&mut consumer);
         bind(
@@ -190,14 +198,14 @@ fn reader_policy() -> A11yPolicy {
     }
 }
 
-fn agent_policy(allow: &str, act: bool) -> A11yPolicy {
+/// The AI connection on, with `deny` left out of its reach.
+fn agent_policy(deny: &[&str], act: bool) -> A11yPolicy {
     A11yPolicy {
         screen_reader: true,
         assistant: AssistantSettings {
             enabled: true,
             act,
-            allow_apps: vec![allow.into()],
-            ..AssistantSettings::default()
+            deny_apps: deny.iter().map(|&app| app.into()).collect(),
         },
     }
 }
@@ -527,6 +535,38 @@ fn protocol_arguments_match_the_xml() {
         ["window_lo", "window_hi", "reason"]
     );
     assert_eq!(args(c, "event", "command"), ["command"]);
+    assert_eq!(
+        args(c, "request", "press_key"),
+        ["serial", "window_lo", "window_hi", "modifiers", "key"]
+    );
+    assert_eq!(
+        args(c, "request", "manage_window"),
+        ["serial", "window_lo", "window_hi", "op", "arg"]
+    );
+    assert_eq!(
+        args(c, "request", "switch_workspace"),
+        ["serial", "workspace"]
+    );
+    assert_eq!(
+        args(c, "request", "type_text"),
+        ["serial", "window_lo", "window_hi", "text"]
+    );
+    assert_eq!(
+        args(c, "request", "pointer"),
+        [
+            "serial",
+            "window_lo",
+            "window_hi",
+            "x",
+            "y",
+            "button",
+            "clicks"
+        ]
+    );
+    assert_eq!(
+        args(c, "request", "scroll"),
+        ["serial", "window_lo", "window_hi", "x", "y", "dx", "dy"]
+    );
     // Opcodes follow the order of the XML.
     let names = |kind: &str| -> Vec<String> {
         let start = xml.find(&format!("<interface name=\"{c}\"")).unwrap();
@@ -591,7 +631,7 @@ fn hello_must_come_first_once_and_match_the_spawned_kind() {
 
 #[test]
 fn window_identity_comes_from_the_compositor() {
-    let mut session = Session::new(agent_policy("org.example.Other", true));
+    let mut session = Session::new(agent_policy(&["crystal.onyx"], true));
     // Claims a Crystal app id and smuggles a bidi override and a zero-width
     // space into its title.
     let _app = session.app(APP, "crystal.onyx", "Bank\u{202E}lani\u{200B}giro");
@@ -604,7 +644,6 @@ fn window_identity_comes_from_the_compositor() {
         "crystal.shell",
         "Taskbar",
     );
-    assert_eq!(session.shared.a11y.locked().crystal_app(APP), Some(false));
     let mut reader = session.consumer(ConsumerKind::ScreenReader);
     let mut windows = HashMap::new();
     for _ in 0..2 {
@@ -621,16 +660,20 @@ fn window_identity_comes_from_the_compositor() {
     );
     assert_eq!(windows[&2], ("crystal.shell".into(), "Taskbar".into(), 1));
 
-    // Its app_id does not make it a Crystal app: the agent sees nothing, and
-    // the hidden window answers like a missing one (no denied, no reason).
+    // The agent's deny list matches the app_id the compositor holds: it sees
+    // only the shell, and the denied window answers like a missing one (no
+    // denied, no reason).
     let mut agent = session.consumer(ConsumerKind::Agent);
-    let events = roundtrip(&mut agent, 50);
-    assert!(
-        events
-            .iter()
-            .all(|event| event.opcode != CONSUMER_EVT_WINDOW || event.sender_id != CONSUMER)
-    );
-    for (serial, window) in [(3, 1), (4, 2), (5, 77)] {
+    let listed: Vec<u64> = roundtrip(&mut agent, 50)
+        .iter()
+        .filter(|event| event.opcode == CONSUMER_EVT_WINDOW && event.sender_id == CONSUMER)
+        .map(|event| {
+            let mut r = Reader::new(&event.body);
+            a11y::wire::join(r.uint().unwrap(), r.uint().unwrap())
+        })
+        .collect();
+    assert_eq!(listed, [2]);
+    for (serial, window) in [(3, 1), (5, 77)] {
         ask_snapshot(&mut agent, serial, window);
         let event = next(&mut agent, CONSUMER, CONSUMER_EVT_RESULT);
         assert_eq!(uints(&event, 2), [serial, OUTCOME_UNKNOWN]);
@@ -640,34 +683,6 @@ fn window_identity_comes_from_the_compositor() {
             .iter()
             .all(|e| e.opcode != CONSUMER_EVT_DENIED)
     );
-
-    // The compositor derives crystal_app from the peer's executable: this
-    // in-process client runs the test binary, so it counts when the
-    // compositor's directory is the test binary's, and only then.
-    let mut session = Session::new(reader_policy());
-    let own = crate::a11y::own_directory();
-    session.hub(|hub| hub.set_crystal_dir(own.clone()));
-    let _sibling = session.app(APP, "org.example.Anything", "Anything");
-    assert_eq!(session.shared.a11y.locked().crystal_app(APP), Some(true));
-    session.hub(|hub| hub.set_crystal_dir(Some("/nonexistent/crystal".into())));
-    let _stranger = session.app(APP + 1, "crystal.onyx", "Onyx");
-    assert_eq!(
-        session.shared.a11y.locked().crystal_app(APP + 1),
-        Some(false)
-    );
-    // H1: without the development override, a sibling that is not a
-    // root-owned install is no Crystal app.
-    if crystal_sys::process::user_id() != 0 {
-        session.hub(|hub| {
-            hub.set_crystal_dir(own);
-            hub.set_insecure_install(false);
-        });
-        let _unowned = session.app(APP + 2, "crystal.onyx", "Onyx");
-        assert_eq!(
-            session.shared.a11y.locked().crystal_app(APP + 2),
-            Some(false)
-        );
-    }
 }
 
 #[test]
@@ -712,15 +727,16 @@ fn nothing_is_served_while_locked_or_blanked() {
 
 #[test]
 fn secret_values_never_reach_consumers_and_the_agent_loses_private_subtrees() {
-    let mut session = Session::new(agent_policy("org.example.Mail", true));
+    let mut session = Session::new(agent_policy(&[], true));
     let mut app = session.app(APP, "org.example.Mail", "Mail");
     let mut reader = session.consumer(ConsumerKind::ScreenReader);
     ask_snapshot(&mut reader, 1, 1);
     answer_snapshot(&mut app, &leaky_tree());
     let tree = received_tree(&mut reader, 1);
     let password = tree.nodes.iter().find(|n| n.label == "Password").unwrap();
+    // A password field is written, never read.
     assert_eq!(password.value, None);
-    assert!(!password.actions.contains(ActionFlags::SET_VALUE));
+    assert!(password.actions.contains(ActionFlags::SET_VALUE));
     assert!(password.actions.contains(ActionFlags::FOCUS));
     // The screen reader may read private content.
     assert!(tree.nodes.iter().any(|n| n.label == "Dinner at 8, love M."));
@@ -731,22 +747,37 @@ fn secret_values_never_reach_consumers_and_the_agent_loses_private_subtrees() {
     let tree = received_tree(&mut agent, 2);
     assert!(tree.nodes.iter().all(|n| n.value.is_none()));
     assert!(tree.nodes.iter().all(|n| !n.label.contains("Dinner")));
-    // M4: no focus action for the agent.
+    // M4: the agent may focus and fill the password field, never read it.
+    let password = tree.nodes.iter().find(|n| n.label == "Password").unwrap();
+    assert_eq!(password.value, None);
     assert!(
-        tree.nodes
-            .iter()
-            .all(|n| !n.actions.contains(ActionFlags::FOCUS))
+        password
+            .actions
+            .contains(ActionFlags::SET_VALUE.union(ActionFlags::FOCUS))
     );
     let private = tree.nodes.iter().find(|n| n.id == 3).unwrap();
     assert_eq!(private.label, codec::PRIVATE_LABEL);
     assert!(private.children.is_empty());
 
-    // The agent may act only on what the snapshot offered, never on a
-    // secret node; the action reaches the app as its own event, with the
-    // snapshot's generation.
-    ask_perform(&mut agent, 3, 1, 2, 1, 3, "guess");
-    assert_eq!(result(&mut agent), (3, OUTCOME_DENIED));
-    ask_perform(&mut agent, 4, 1, 2, 1, 4, "");
+    // The agent may act only on what the snapshot offered; the action
+    // reaches the app as its own event, with the snapshot's generation. It
+    // fills the password field (written, never read back).
+    ask_perform(&mut agent, 3, 1, 2, 1, 3, "correct horse");
+    let event = next(&mut app, PROVIDER, PROVIDER_EVT_PERFORM);
+    let mut r = Reader::new(&event.body);
+    let serial = r.uint().unwrap();
+    let fields: Vec<u32> = (0..6).map(|_| r.uint().unwrap()).collect();
+    assert_eq!(fields, [SURFACE, 2, 0, 1, 0, 3]);
+    assert_eq!(r.string().unwrap(), "correct horse");
+    app.send(
+        PROVIDER,
+        PROVIDER_REQ_PERFORMED,
+        Arguments::new().uint(serial).uint(PERFORMED_OK),
+    )
+    .unwrap();
+    assert_eq!(result(&mut agent), (3, OUTCOME_OK));
+    // Nothing the private subtree offered is the agent's.
+    ask_perform(&mut agent, 4, 1, 4, 1, 1, "");
     assert_eq!(result(&mut agent), (4, OUTCOME_DENIED));
     // M1: another generation is refused before the app sees it.
     ask_perform(&mut agent, 5, 1, 5, 2, 1, "");
@@ -770,7 +801,7 @@ fn secret_values_never_reach_consumers_and_the_agent_loses_private_subtrees() {
 /// to the agent; the screen reader still sees it.
 #[test]
 fn surfaces_declared_private_never_reach_the_agent() {
-    let mut session = Session::new(agent_policy("org.example.Vault", true));
+    let mut session = Session::new(agent_policy(&[], true));
     let mut app = session.connect(APP, false);
     let names = globals(&mut app);
     bind(&mut app, &names, "wl_compositor", 4, 4);
@@ -1073,7 +1104,7 @@ fn reading_indicator_tracks_snapshots_subscriptions_and_disconnects() {
 
     // Switching the agent off disconnects it at once. A connected agent
     // receives the window list, so it reads from hello on.
-    session.set_policy(agent_policy("org.example.Mail", false));
+    session.set_policy(agent_policy(&[], false));
     let mut agent = session.consumer(ConsumerKind::Agent);
     assert_eq!(reading(&mut shell), [1, ConsumerKind::Agent.reading_bit()]);
     subscribe(&mut agent, 1, 1);
@@ -1087,4 +1118,619 @@ fn reading_indicator_tracks_snapshots_subscriptions_and_disconnects() {
     assert!(session.join_last().is_ok());
     // Whatever was already queued, the connection ends.
     assert!((0..64).any(|_| agent.receive().is_err()));
+}
+
+/// An AI client's `crystal-agent` passes its standard input and output
+/// through `crystal_agent_launcher_v1` and waits; the compositor's loop
+/// takes the launch, and `ended` tells the caller the session is over. The
+/// launcher gets no consumer global and cannot start twice.
+#[test]
+fn a_launcher_hands_its_pipes_over_and_hears_when_the_session_ends() {
+    const LAUNCHER: u32 = 6;
+    let mut session = Session::new(reader_policy());
+    let mut client = session.connect(APP, false);
+    let names = globals(&mut client);
+    assert!(!names.contains_key("crystal_a11y_consumer_v1"));
+    bind(
+        &mut client,
+        &names,
+        "crystal_agent_launcher_v1",
+        1,
+        LAUNCHER,
+    );
+    let (input, _input_peer) = UnixStream::pair().unwrap();
+    let (output, _output_peer) = UnixStream::pair().unwrap();
+    let fds = [
+        crystal_sys::fd::AsFd::as_fd(&input),
+        crystal_sys::fd::AsFd::as_fd(&output),
+    ];
+    client
+        .send_fds(LAUNCHER, LAUNCHER_REQ_START, Arguments::new(), &fds)
+        .unwrap();
+    roundtrip(&mut client, 90);
+    let launches: Vec<_> = session
+        .shared
+        .input
+        .locked()
+        .agent_launches
+        .drain(..)
+        .collect();
+    assert_eq!(launches.len(), 1);
+    assert_eq!((launches[0].client, launches[0].object), (APP, LAUNCHER));
+    assert!(!launches[0].requester.is_empty());
+
+    session
+        .shared
+        .input
+        .locked()
+        .agent_ended
+        .push_back((APP, LAUNCHER, ENDED_REVOKED));
+    session.shared.bell.ring(APP);
+    let ended = next(&mut client, LAUNCHER, LAUNCHER_EVT_ENDED);
+    assert_eq!(uints(&ended, 1), [ENDED_REVOKED]);
+
+    client
+        .send_fds(LAUNCHER, LAUNCHER_REQ_START, Arguments::new(), &fds)
+        .unwrap();
+    let thread = session.threads.remove(0);
+    assert!(thread.join().unwrap().is_err());
+    // The disconnect ends whatever session the client still had.
+    assert!(
+        session
+            .shared
+            .input
+            .locked()
+            .agent_launchers_gone
+            .contains(&(APP, u32::MAX))
+    );
+}
+
+/// The screen reader's cursor ring follows its window, the curtain and the
+/// ring end with the reader, captured keys and touch reach only it, and an
+/// agent may use none of these.
+#[test]
+fn the_reader_draws_its_cursor_and_curtain_and_takes_keys_and_touch() {
+    let mut session = Session::new(reader_policy());
+    let _app = session.app(APP, "org.example.Editor", "Notes");
+    session.shared.surfaces.locked()[0].x = 100;
+    session.shared.surfaces.locked()[0].y = 50;
+    let mut reader = session.consumer(ConsumerKind::ScreenReader);
+    let event = next(&mut reader, CONSUMER, CONSUMER_EVT_WINDOW);
+    let window = uints(&event, 2);
+    let overlay = |session: &Session| {
+        let surfaces = session.shared.surfaces.locked().clone();
+        session.shared.a11y.locked().reader_overlay(&surfaces, 0)
+    };
+    let send = |reader: &mut Connection, opcode: u16, args: Arguments| {
+        reader.send(CONSUMER, opcode, args).unwrap();
+    };
+    send(
+        &mut reader,
+        CONSUMER_REQ_HIGHLIGHT,
+        Arguments::new()
+            .uint(window[0])
+            .uint(window[1])
+            .int(4)
+            .int(6)
+            .uint(20)
+            .uint(10),
+    );
+    send(&mut reader, CONSUMER_REQ_CURTAIN, Arguments::new().uint(1));
+    send(
+        &mut reader,
+        CONSUMER_REQ_CAPTURE_KEYS,
+        Arguments::new().uint(1),
+    );
+    roundtrip(&mut reader, 90);
+    assert_eq!(
+        overlay(&session),
+        crate::a11y::ReaderOverlay {
+            highlight: Some((104, 56, 20, 10)),
+            curtain: true,
+        }
+    );
+
+    // Keys and touch reach the reader.
+    session.hub(|hub| {
+        assert!(hub.reader_capturing());
+        hub.reader_key(30, true);
+        hub.reader_explore(Some(((APP, SURFACE), 7, 8)), (107, 58));
+    });
+    assert_eq!(
+        uints(&next(&mut reader, CONSUMER, CONSUMER_EVT_KEY), 2),
+        [30, 1]
+    );
+    assert_eq!(
+        uints(&next(&mut reader, CONSUMER, CONSUMER_EVT_EXPLORE), 4),
+        [window[0], window[1], 7, 8]
+    );
+    // A lock ends the capture.
+    session.hub(|hub| hub.set_gate(true, true));
+    next(&mut reader, CONSUMER, CONSUMER_EVT_KEYS_ENDED);
+    session.hub(|hub| {
+        assert!(!hub.reader_capturing());
+        hub.set_gate(false, true);
+    });
+
+    // Switched off, nothing of the reader stays on screen.
+    session.set_policy(A11yPolicy {
+        screen_reader: false,
+        assistant: AssistantSettings::default(),
+    });
+    assert_eq!(overlay(&session), crate::a11y::ReaderOverlay::default());
+
+    // An agent may neither draw nor take keys.
+    session.set_policy(agent_policy(&[], true));
+    let mut agent = session.consumer(ConsumerKind::Agent);
+    send(&mut agent, CONSUMER_REQ_CURTAIN, Arguments::new().uint(1));
+    assert_eq!(error_code(&mut agent), CONSUMER_ERROR_NOT_READER);
+}
+
+fn press_key(agent: &mut Connection, serial: u32, window: u32, modifiers: u32, key: u32) {
+    agent
+        .send(
+            CONSUMER,
+            CONSUMER_REQ_PRESS_KEY,
+            Arguments::new()
+                .uint(serial)
+                .uint(window)
+                .uint(0)
+                .uint(modifiers)
+                .uint(key),
+        )
+        .unwrap();
+}
+
+/// The agent drives an app with no tree: keys, text, and clicks go to the
+/// window it may see and to nothing it may not; only it may send input.
+#[test]
+fn the_agent_sends_input_only_to_windows_it_may_control() {
+    let mut session = Session::new(agent_policy(&["org.example.Vault"], true));
+    let _app = session.app(APP, "org.example.Mail", "Mail");
+    let mut agent = session.consumer(ConsumerKind::Agent);
+    press_key(&mut agent, 1, 1, MOD_CTRL, 31);
+    assert_eq!(result(&mut agent), (1, OUTCOME_OK));
+    agent
+        .send(
+            CONSUMER,
+            CONSUMER_REQ_POINTER,
+            Arguments::new()
+                .uint(2)
+                .uint(1)
+                .uint(0)
+                .int(5)
+                .int(5)
+                .uint(1)
+                .uint(1),
+        )
+        .unwrap();
+    assert_eq!(result(&mut agent), (2, OUTCOME_OK));
+    // Outside the window: refused.
+    agent
+        .send(
+            CONSUMER,
+            CONSUMER_REQ_POINTER,
+            Arguments::new()
+                .uint(3)
+                .uint(1)
+                .uint(0)
+                .int(500)
+                .int(5)
+                .uint(1)
+                .uint(1),
+        )
+        .unwrap();
+    assert_eq!(result(&mut agent), (3, OUTCOME_REFUSED));
+    // A missing window answers unknown.
+    press_key(&mut agent, 4, 9, 0, 30);
+    assert_eq!(result(&mut agent), (4, OUTCOME_UNKNOWN));
+
+    // Without the control setting: denied.
+    session.set_policy(agent_policy(&[], false));
+    let mut agent = session.consumer(ConsumerKind::Agent);
+    press_key(&mut agent, 5, 1, 0, 30);
+    assert_eq!(result(&mut agent), (5, OUTCOME_DENIED));
+    // A key out of range ends the connection.
+    press_key(&mut agent, 6, 1, 0, 0);
+    assert_eq!(error_code(&mut agent), CONSUMER_ERROR_BAD_VALUE);
+
+    // The screen reader has the keyboard already: it may not inject.
+    let mut reader = session.consumer(ConsumerKind::ScreenReader);
+    press_key(&mut reader, 1, 1, 0, 30);
+    assert_eq!(error_code(&mut reader), CONSUMER_ERROR_NOT_AGENT);
+}
+
+/// What `agent_input::perform` queues for the window's client, and what it
+/// refuses.
+#[test]
+fn agent_input_reaches_only_the_target_window() {
+    use super::agent_input::{AgentInput, perform};
+    let now = Instant::now();
+    let mut hub = InputHub::default();
+    let mut surfaces = vec![
+        snapshot_of(
+            APP,
+            SURFACE,
+            SurfaceKind::Application,
+            "org.example.Mail",
+            "Mail",
+        ),
+        snapshot_of(8, 3, SurfaceKind::Application, "org.example.Other", "Other"),
+    ];
+    // The other app's window covers the right half of the mail window.
+    surfaces[1].x = 20;
+    sync_surfaces_into_wm(&mut hub, &surfaces);
+    let target = (APP, SURFACE);
+    let output = (800, 600);
+    let key = AgentInput::Key {
+        modifiers: MOD_SHIFT,
+        key: 30,
+    };
+    assert_eq!(
+        perform(&mut hub, &mut surfaces, target, key.clone(), output, now),
+        OUTCOME_OK
+    );
+    let queued: Vec<RoutedInput> = hub.queues.remove(&APP).unwrap().into();
+    let keys: Vec<_> = queued
+        .iter()
+        .filter_map(|event| match *event {
+            RoutedInput::Key { key, pressed } => Some((key, pressed)),
+            RoutedInput::Modifiers { depressed, .. } => Some((depressed + 1000, false)),
+            _ => None,
+        })
+        .collect();
+    // Shift held, the key, then the person's real modifiers.
+    assert!(
+        keys.ends_with(&[(1001, false), (30, true), (30, false), (1000, false)]),
+        "{keys:?}"
+    );
+    // Activation raised the mail window: the whole of it is its own now.
+    let click = |x| AgentInput::Pointer {
+        x,
+        y: 5,
+        button: 1,
+        clicks: 2,
+    };
+    assert_eq!(
+        perform(&mut hub, &mut surfaces, target, click(30), output, now),
+        OUTCOME_OK
+    );
+    let presses = hub.queues[&APP]
+        .iter()
+        .filter(|event| matches!(event, RoutedInput::PointerButton { pressed: true, .. }))
+        .count();
+    assert_eq!(presses, 2);
+    assert!(hub.client_buttons.is_empty(), "every press is released");
+    // Another window on top refuses the click, and sends it nowhere.
+    let index = surfaces.iter().position(|s| s.client_id == 8).unwrap();
+    let other = surfaces.remove(index);
+    surfaces.push(other);
+    sync_surfaces_into_wm(&mut hub, &surfaces);
+    hub.queues.clear();
+    assert_eq!(
+        perform(&mut hub, &mut surfaces, (8, 3), key, output, now),
+        OUTCOME_OK
+    );
+    hub.queues.clear();
+    // Raising the mail window again would uncover it; a shell panel or a
+    // held button makes the agent wait instead.
+    hub.active_panel = Some(protocol::PANEL_MODAL);
+    assert_eq!(
+        perform(&mut hub, &mut surfaces, target, click(30), output, now),
+        OUTCOME_BUSY
+    );
+    hub.active_panel = None;
+    hub.client_buttons.push((8, 0x110));
+    assert_eq!(
+        perform(&mut hub, &mut surfaces, target, click(30), output, now),
+        OUTCOME_BUSY
+    );
+    hub.client_buttons.clear();
+    assert!(hub.queues.values().all(|queue| queue.is_empty()));
+    // A shell overlay above the point refuses it.
+    let mut overlay = snapshot_of(SHELL_CLIENT, 1, SurfaceKind::Overlay, "crystal.shell", "");
+    overlay.width = 800;
+    overlay.height = 600;
+    surfaces.push(overlay);
+    sync_surfaces_into_wm(&mut hub, &surfaces);
+    assert_eq!(
+        perform(&mut hub, &mut surfaces, target, click(5), output, now),
+        OUTCOME_REFUSED
+    );
+    assert!(
+        !hub.queues.contains_key(&SHELL_CLIENT)
+            || hub.queues[&SHELL_CLIENT]
+                .iter()
+                .all(|event| !matches!(event, RoutedInput::PointerButton { .. }))
+    );
+}
+
+/// The AT-SPI bridge global is offered only to the compositor-attached bridge
+/// connection, routes requests for apps without a Crystal provider through
+/// the bridge while keeping compositor policy (secrets stripped, `deny_apps`
+/// hidden, `no_tree` returned when the bridge has no tree).
+#[test]
+fn atspi_bridge_serves_non_provider_apps_under_compositor_policy() {
+    const BRIDGE: u32 = 8;
+    let mut session = Session::new(agent_policy(&["org.example.Denied"], true));
+
+    // Public clients are never offered crystal_a11y_bridge_v1.
+    let mut plain_app = session.connect(APP, false);
+    let public_globals = globals(&mut plain_app);
+    assert!(!public_globals.contains_key("crystal_a11y_bridge_v1"));
+    bind(&mut plain_app, &public_globals, "wl_compositor", 4, 4);
+    plain_app
+        .send(4, 0, Arguments::new().new_id(SURFACE))
+        .unwrap();
+    roundtrip(&mut plain_app, 90);
+    session.map(
+        APP,
+        SURFACE,
+        SurfaceKind::Application,
+        "org.example.Foreign",
+        "Foreign",
+    );
+    // A second non-provider app in deny_apps.
+    let mut denied_app = session.connect(APP + 1, false);
+    let denied_globals = globals(&mut denied_app);
+    bind(&mut denied_app, &denied_globals, "wl_compositor", 4, 4);
+    denied_app
+        .send(4, 0, Arguments::new().new_id(SURFACE))
+        .unwrap();
+    roundtrip(&mut denied_app, 90);
+    session.map(
+        APP + 1,
+        SURFACE,
+        SurfaceKind::Application,
+        "org.example.Denied",
+        "Denied",
+    );
+
+    // Connect the privileged bridge.
+    let bridge_id = crate::a11y::next_bridge_client_id();
+    session.hub(|hub| hub.bridge_attached(bridge_id));
+    let mut bridge = session.connect(bridge_id, false);
+    let bridge_globals = globals(&mut bridge);
+    bind(
+        &mut bridge,
+        &bridge_globals,
+        "crystal_a11y_bridge_v1",
+        BRIDGE_VERSION,
+        BRIDGE,
+    );
+    bridge.register_fd_event(BRIDGE, BRIDGE_EVT_BUS_SOCKET, 1);
+
+    // Bridge receives enabled=1 and the non-provider window.
+    let enabled = next(&mut bridge, BRIDGE, BRIDGE_EVT_ENABLED);
+    assert_eq!(uints(&enabled, 1), [1]);
+    let win_evt = next(&mut bridge, BRIDGE, BRIDGE_EVT_WINDOW);
+    let win_id = join(uints(&win_evt, 2)[0], uints(&win_evt, 2)[1]);
+    assert_eq!(win_id, 1);
+
+    // Agent sees window 1 ("Foreign"), NOT window 2 ("Denied").
+    let mut agent = session.consumer(ConsumerKind::Agent);
+    let agent_win = next(&mut agent, CONSUMER, CONSUMER_EVT_WINDOW);
+    assert_eq!(uints(&agent_win, 2), win(1));
+    ask_snapshot(&mut agent, 1, 2);
+    assert_eq!(result(&mut agent), (1, OUTCOME_UNKNOWN));
+
+    // Snapshot for window 1 routes to the bridge; compositor strips secrets
+    // and private subtrees before delivering to the agent.
+    ask_snapshot(&mut agent, 2, 1);
+    let snap_req = next(&mut bridge, BRIDGE, BRIDGE_EVT_SNAPSHOT_REQUEST);
+    let req_serial = uints(&snap_req, 3)[0];
+    let bytes = codec::encode(&leaky_tree()).unwrap();
+    let file = crystal_sys::shm::sealed_memfd("bridge-snap", &bytes).unwrap();
+    bridge
+        .send_fd(
+            BRIDGE,
+            BRIDGE_REQ_SNAPSHOT,
+            Arguments::new().uint(req_serial).uint(bytes.len() as u32),
+            file.as_fd(),
+        )
+        .unwrap();
+    let tree = received_tree(&mut agent, 2);
+    // Secret value stripped by compositor even when supplied by the bridge.
+    assert!(
+        tree.nodes
+            .iter()
+            .filter(|n| n.states.contains(StateFlags::SECRET))
+            .all(|n| n.value.is_none() && n.selection.is_none())
+    );
+
+    // Bridge answering no_tree surfaces as OUTCOME_NO_TREE to the consumer.
+    ask_snapshot(&mut agent, 3, 1);
+    let snap_req2 = next(&mut bridge, BRIDGE, BRIDGE_EVT_SNAPSHOT_REQUEST);
+    let req_serial2 = uints(&snap_req2, 3)[0];
+    bridge
+        .send(
+            BRIDGE,
+            BRIDGE_REQ_NO_TREE,
+            Arguments::new().uint(req_serial2),
+        )
+        .unwrap();
+    assert_eq!(result(&mut agent), (3, OUTCOME_NO_TREE));
+}
+
+/// The agent can close, minimize, maximize, restore, fullscreen, and move
+/// application windows across workspaces, and switch workspaces; hidden
+/// apps answer unknown, read-only sessions answer denied, and screen
+/// readers cannot send these requests.
+#[test]
+fn agent_manages_windows_and_switches_workspaces() {
+    let mut session = Session::new(agent_policy(&["org.example.Vault"], true));
+    session.shared.input.locked().wm.set_layout_mode(
+        LayoutMode::Floating,
+        (800, 600),
+        (0, 0),
+        Instant::now(),
+    );
+    let mut app = session.connect(APP, false);
+    // Give SURFACE an xdg_toplevel so RoutedInput::Close delivers xdg_toplevel.close.
+    const WM_BASE: u32 = 20;
+    const XDG_SURFACE: u32 = 21;
+    const XDG_TOPLEVEL: u32 = 22;
+    let app_globals = globals(&mut app);
+    bind(&mut app, &app_globals, "wl_compositor", 4, 4);
+    bind(
+        &mut app,
+        &app_globals,
+        "crystal_a11y_provider_v1",
+        1,
+        PROVIDER,
+    );
+    bind(&mut app, &app_globals, "xdg_wm_base", 1, WM_BASE);
+    app.send(4, 0, Arguments::new().new_id(SURFACE)).unwrap();
+    app.send(
+        WM_BASE,
+        2, // get_xdg_surface
+        Arguments::new().new_id(XDG_SURFACE).object(SURFACE),
+    )
+    .unwrap();
+    app.send(XDG_SURFACE, 1, Arguments::new().new_id(XDG_TOPLEVEL))
+        .unwrap();
+    roundtrip(&mut app, 95);
+    session.map(
+        APP,
+        SURFACE,
+        SurfaceKind::Application,
+        "org.example.Notes",
+        "Notes",
+    );
+    let _denied = session.app(APP + 1, "org.example.Vault", "Vault");
+    let mut agent = session.consumer(ConsumerKind::Agent);
+    next(&mut agent, CONSUMER, CONSUMER_EVT_WINDOW);
+
+    let manage = |agent: &mut Connection, serial: u32, window: u32, op: u32, arg: u32| {
+        agent
+            .send(
+                CONSUMER,
+                CONSUMER_REQ_MANAGE_WINDOW,
+                Arguments::new()
+                    .uint(serial)
+                    .uint(window)
+                    .uint(0)
+                    .uint(op)
+                    .uint(arg),
+            )
+            .unwrap();
+    };
+
+    let app_surface = || {
+        session
+            .shared
+            .surfaces
+            .locked()
+            .iter()
+            .find(|s| s.client_id == APP)
+            .cloned()
+            .unwrap()
+    };
+
+    // Maximize, restore, minimize, move to workspace 3, close.
+    manage(&mut agent, 1, 1, WINDOW_OP_MAXIMIZE, 0);
+    assert_eq!(result(&mut agent), (1, OUTCOME_OK));
+    assert!(app_surface().maximized);
+
+    manage(&mut agent, 2, 1, WINDOW_OP_RESTORE, 0);
+    assert_eq!(result(&mut agent), (2, OUTCOME_OK));
+    assert!(!app_surface().maximized);
+
+    manage(&mut agent, 3, 1, WINDOW_OP_MINIMIZE, 0);
+    assert_eq!(result(&mut agent), (3, OUTCOME_OK));
+    assert!(app_surface().minimized);
+
+    manage(&mut agent, 4, 1, WINDOW_OP_RESTORE, 0);
+    assert_eq!(result(&mut agent), (4, OUTCOME_OK));
+    assert!(!app_surface().minimized);
+
+    manage(&mut agent, 5, 1, WINDOW_OP_MOVE_TO_WORKSPACE, 3);
+    assert_eq!(result(&mut agent), (5, OUTCOME_OK));
+    assert_eq!(app_surface().workspace, 2);
+
+    // Switch to workspace 3 (0-based 2).
+    agent
+        .send(
+            CONSUMER,
+            CONSUMER_REQ_SWITCH_WORKSPACE,
+            Arguments::new().uint(6).uint(3),
+        )
+        .unwrap();
+    assert_eq!(result(&mut agent), (6, OUTCOME_OK));
+    assert_eq!(session.shared.input.locked().active_workspace, 2);
+
+    // Denied window answers unknown.
+    manage(&mut agent, 7, 2, WINDOW_OP_CLOSE, 0);
+    assert_eq!(result(&mut agent), (7, OUTCOME_UNKNOWN));
+
+    // Close delivers xdg_toplevel.close (opcode 1) to the app.
+    manage(&mut agent, 8, 1, WINDOW_OP_CLOSE, 0);
+    assert_eq!(result(&mut agent), (8, OUTCOME_OK));
+    next(&mut app, XDG_TOPLEVEL, 1);
+
+    // Without act=true, both requests answer denied.
+    session.set_policy(agent_policy(&[], false));
+    let mut ro_agent = session.consumer(ConsumerKind::Agent);
+    manage(&mut ro_agent, 9, 1, WINDOW_OP_MINIMIZE, 0);
+    assert_eq!(result(&mut ro_agent), (9, OUTCOME_DENIED));
+    ro_agent
+        .send(
+            CONSUMER,
+            CONSUMER_REQ_SWITCH_WORKSPACE,
+            Arguments::new().uint(10).uint(1),
+        )
+        .unwrap();
+    assert_eq!(result(&mut ro_agent), (10, OUTCOME_DENIED));
+
+    // Screen reader cannot call manage_window.
+    let mut reader = session.consumer(ConsumerKind::ScreenReader);
+    manage(&mut reader, 1, 1, WINDOW_OP_CLOSE, 0);
+    assert_eq!(error_code(&mut reader), CONSUMER_ERROR_NOT_AGENT);
+}
+
+/// Open popups (menus, popovers) are exposed as readable windows, inheriting
+/// their client's app_id for deny_apps policy and their parent surface's
+/// privacy mark.
+#[test]
+fn popups_are_exposed_and_inherit_client_policy_and_privacy() {
+    let mut session = Session::new(agent_policy(&["org.example.Vault"], true));
+    let mut app = session.app(APP, "org.example.Mail", "Mail");
+    let _denied = session.app(APP + 1, "org.example.Vault", "Vault");
+
+    // Open a popup on the allowed app (empty app_id/title, as xdg_popup has).
+    const POPUP: u32 = 11;
+    app.send(4, 0, Arguments::new().new_id(POPUP)).unwrap();
+    roundtrip(&mut app, 91);
+    session.map(APP, POPUP, SurfaceKind::Popup, "", "");
+
+    // Open a popup on the denied app: must stay hidden even though its own app_id is "".
+    session.map(APP + 1, POPUP, SurfaceKind::Popup, "", "");
+
+    let mut agent = session.consumer(ConsumerKind::Agent);
+    let first = next(&mut agent, CONSUMER, CONSUMER_EVT_WINDOW);
+    let second = next(&mut agent, CONSUMER, CONSUMER_EVT_WINDOW);
+    let ids = [uints(&first, 2)[0], uints(&second, 2)[0]];
+    assert_eq!(ids, [1, 3]);
+    // Window 4 (denied app's popup) is hidden.
+    ask_snapshot(&mut agent, 1, 4);
+    assert_eq!(result(&mut agent), (1, OUTCOME_UNKNOWN));
+
+    // Reading window 3 (allowed app's popup) works through its provider.
+    ask_snapshot(&mut agent, 2, 3);
+    let request = next(&mut app, PROVIDER, PROVIDER_EVT_SNAPSHOT_REQUEST);
+    let [req_serial, req_surface] = uints(&request, 2)[..] else {
+        unreachable!()
+    };
+    assert_eq!(req_surface, POPUP);
+    let bytes = codec::encode(&leaky_tree()).unwrap();
+    let file = crystal_sys::shm::sealed_memfd("popup-tree", &bytes).unwrap();
+    app.send_fd(
+        PROVIDER,
+        PROVIDER_REQ_SNAPSHOT,
+        Arguments::new().uint(req_serial).uint(bytes.len() as u32),
+        file.as_fd(),
+    )
+    .unwrap();
+    let tree = received_tree(&mut agent, 2);
+    assert!(!tree.nodes.is_empty());
 }

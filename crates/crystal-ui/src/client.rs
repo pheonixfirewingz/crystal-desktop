@@ -96,6 +96,7 @@ const MAX_TRANSFER_BYTES: usize = 4 << 20;
 pub const CRYSTAL_SHELL_VERSION: u32 = 1;
 const SHELL_REQ_SET_ROLE: u16 = 6;
 const SHELL_REQ_SET_POSITION: u16 = 11;
+const SHELL_REQ_SET_TITLE: u16 = 32;
 
 /// Stable identifier for a surface managed by [`WaylandRuntime`] and [`crate::App`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -128,6 +129,9 @@ pub enum SurfaceRoleSpec {
     Shell {
         role: u32,
         position: (i32, i32),
+        /// How the screen reader and the AI connection name it
+        /// (`crystal_shell_v1.set_title`); empty sends nothing.
+        title: &'static str,
     },
     /// Input-method popup surface (`zwp_input_popup_surface_v2`), anchored
     /// to the active text cursor by the compositor.
@@ -1474,13 +1478,24 @@ impl WaylandRuntime {
                 self.connection.send(wl_surface, 6, Arguments::new())?;
                 (None, None, None, None, true)
             }
-            SurfaceRoleSpec::Shell { role, position } => {
+            SurfaceRoleSpec::Shell {
+                role,
+                position,
+                title,
+            } => {
                 if self.crystal_shell {
                     self.connection.send(
                         CRYSTAL_SHELL,
                         SHELL_REQ_SET_ROLE,
                         Arguments::new().object(wl_surface).uint(*role),
                     )?;
+                    if !title.is_empty() {
+                        self.connection.send(
+                            CRYSTAL_SHELL,
+                            SHELL_REQ_SET_TITLE,
+                            Arguments::new().object(wl_surface).string(title),
+                        )?;
+                    }
                     self.connection.send(
                         CRYSTAL_SHELL,
                         SHELL_REQ_SET_POSITION,

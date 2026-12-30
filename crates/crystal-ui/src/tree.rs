@@ -417,6 +417,16 @@ impl<Msg> Node<Msg> {
         self
     }
 
+    /// Marks this node and its subtree [`crate::a11y::Sensitivity::Private`],
+    /// keeping any other overrides: the agent never sees it. A root marked
+    /// so makes the whole window private (L2).
+    pub fn person_only(mut self) -> Self {
+        let mut semantics = self.semantics.take().map_or_else(Semantics::new, |s| *s);
+        semantics.sensitivity = crate::a11y::Sensitivity::Private;
+        self.semantics = Some(Box::new(semantics));
+        self
+    }
+
     /// Gives a control that shows no text of its own (a switch, a slider,
     /// a text field, any custom widget) `name` as its accessible label,
     /// taken from the row or caption beside it, so a screen reader says
@@ -1315,6 +1325,42 @@ impl<Msg> Tree<Msg> {
             }
         }
         node.is_hit_target().then_some(node.id)
+    }
+
+    /// The widgets under `point`, innermost first, respecting `Scroll`
+    /// clipping: what a drop there lands on, keyed nodes included.
+    pub fn path_at(&self, point: Point) -> Vec<WidgetId> {
+        let mut path = Vec::new();
+        let mut clip: Option<Rect> = None;
+        let mut next = self.root;
+        while let Some(idx) = next.take() {
+            let Some(node) = self.node(idx) else {
+                break;
+            };
+            let rect = match clip {
+                Some(c) => match node.cached_rect.intersect(c) {
+                    Some(rect) => rect,
+                    None => break,
+                },
+                None => node.cached_rect,
+            };
+            if !rect.contains(point) {
+                break;
+            }
+            path.push(node.id);
+            if matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+                clip = Some(rect);
+            }
+            // The topmost child holding the point, as hit testing picks.
+            next = node.children.iter().rev().copied().find(|&child| {
+                self.node(child).is_some_and(|child| {
+                    clip.map_or(Some(child.cached_rect), |c| child.cached_rect.intersect(c))
+                        .is_some_and(|rect| rect.contains(point))
+                })
+            });
+        }
+        path.reverse();
+        path
     }
 
     /// Finds the innermost `Scroll` container under `point` matching `axis`.

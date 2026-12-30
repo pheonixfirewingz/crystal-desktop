@@ -496,17 +496,17 @@ pub fn segmented<M>(options: impl IntoIterator<Item = (&'static str, bool, M)>) 
 /// Accent choices are theme inputs, resolved to the resulting theme's accent.
 pub fn swatches<M>(current: &str, select: impl Fn(&'static str) -> M) -> Node<M> {
     let choices = [
-        ("system", None),
-        ("#7b5cff", Some(0x7b5cff)),
-        ("#d9407a", Some(0xd9407a)),
-        ("#e0702a", Some(0xe0702a)),
-        ("#16a072", Some(0x16a072)),
-        ("#5b6474", Some(0x5b6474)),
+        ("system", "From the wallpaper", None),
+        ("#7b5cff", "Violet", Some(0x7b5cff)),
+        ("#d9407a", "Pink", Some(0xd9407a)),
+        ("#e0702a", "Orange", Some(0xe0702a)),
+        ("#16a072", "Green", Some(0x16a072)),
+        ("#5b6474", "Slate", Some(0x5b6474)),
     ];
     Row::new(
         choices
             .into_iter()
-            .map(|(id, rgb)| {
+            .map(|(id, name, rgb)| {
                 let s = crate::text::control_scale();
                 let dot = Node::panel_box(
                     PanelBox::new(Node::column(vec![]))
@@ -525,6 +525,7 @@ pub fn swatches<M>(current: &str, select: impl Fn(&'static str) -> M) -> Node<M>
                 .width_px(28.0 * s)
                 .height_px(28.0 * s)
                 .on_click(select(id))
+                .semantics(crate::a11y::Semantics::role(crate::a11y::Role::Button).with_label(name))
             })
             .collect(),
     )

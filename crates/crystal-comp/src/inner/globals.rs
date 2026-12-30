@@ -2,24 +2,24 @@
 //! socket and the `wp_security_context_v1` listeners.
 
 use super::{
-    ClientShared, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER,
-    GLOBAL_BACKGROUND_EFFECT, GLOBAL_CAPTURE_LAUNCHER, GLOBAL_COLOR_MANAGER,
-    GLOBAL_COLOR_REPRESENTATION, GLOBAL_COMMIT_TIMING, GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE,
-    GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL, GLOBAL_CRYSTAL_THEME,
-    GLOBAL_CURSOR_SHAPE, GLOBAL_DATA_DEVICE_MANAGER, GLOBAL_DECORATION_MANAGER, GLOBAL_FIFO,
-    GLOBAL_FIXES, GLOBAL_FOREIGN_EXPORTER_V1, GLOBAL_FOREIGN_EXPORTER_V2,
-    GLOBAL_FOREIGN_IMPORTER_V1, GLOBAL_FOREIGN_IMPORTER_V2, GLOBAL_FRACTIONAL_SCALE,
-    GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD, GLOBAL_INPUT_TIMESTAMPS,
-    GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT, GLOBAL_LINUX_DMABUF, GLOBAL_LINUX_DRM_SYNCOBJ,
-    GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS, GLOBAL_POINTER_GESTURES, GLOBAL_POINTER_WARP,
-    GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION, GLOBAL_RELATIVE_POINTER, GLOBAL_SEAT,
-    GLOBAL_SECURITY_CONTEXT, GLOBAL_SESSION_MANAGER, GLOBAL_SHM, GLOBAL_SINGLE_PIXEL_BUFFER,
-    GLOBAL_SUBCOMPOSITOR, GLOBAL_SYSTEM_BELL, GLOBAL_TABLET_MANAGER, GLOBAL_TEARING_CONTROL,
-    GLOBAL_TEXT_INPUT, GLOBAL_TOPLEVEL_DRAG, GLOBAL_TOPLEVEL_ICON, GLOBAL_TOPLEVEL_TAG,
-    GLOBAL_VIEWPORTER, GLOBAL_VIRTUAL_KEYBOARD, GLOBAL_WM_DIALOG, GLOBAL_XDG_ACTIVATION,
-    GLOBAL_XDG_OUTPUT, GLOBAL_XDG_SESSION_MANAGER, GLOBAL_XDG_WM_BASE, LINUX_DMABUF_VERSION,
-    NEXT_SANDBOX_CLIENT_ID, SecurityContext, capture_wire, color_management, input_method,
-    peer_shutdown, protocol, serve_client_with_security,
+    ClientShared, GLOBAL_A11Y_BRIDGE, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER,
+    GLOBAL_AGENT_LAUNCHER, GLOBAL_ALPHA_MODIFIER, GLOBAL_BACKGROUND_EFFECT,
+    GLOBAL_CAPTURE_LAUNCHER, GLOBAL_COLOR_MANAGER, GLOBAL_COLOR_REPRESENTATION,
+    GLOBAL_COMMIT_TIMING, GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE,
+    GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL, GLOBAL_CRYSTAL_THEME, GLOBAL_CURSOR_SHAPE,
+    GLOBAL_DATA_DEVICE_MANAGER, GLOBAL_DECORATION_MANAGER, GLOBAL_FIFO, GLOBAL_FIXES,
+    GLOBAL_FOREIGN_EXPORTER_V1, GLOBAL_FOREIGN_EXPORTER_V2, GLOBAL_FOREIGN_IMPORTER_V1,
+    GLOBAL_FOREIGN_IMPORTER_V2, GLOBAL_FRACTIONAL_SCALE, GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD,
+    GLOBAL_INPUT_TIMESTAMPS, GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT, GLOBAL_LINUX_DMABUF,
+    GLOBAL_LINUX_DRM_SYNCOBJ, GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS, GLOBAL_POINTER_GESTURES,
+    GLOBAL_POINTER_WARP, GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION, GLOBAL_RELATIVE_POINTER,
+    GLOBAL_SEAT, GLOBAL_SECURITY_CONTEXT, GLOBAL_SESSION_MANAGER, GLOBAL_SHM,
+    GLOBAL_SINGLE_PIXEL_BUFFER, GLOBAL_SUBCOMPOSITOR, GLOBAL_SYSTEM_BELL, GLOBAL_TABLET_MANAGER,
+    GLOBAL_TEARING_CONTROL, GLOBAL_TEXT_INPUT, GLOBAL_TOPLEVEL_DRAG, GLOBAL_TOPLEVEL_ICON,
+    GLOBAL_TOPLEVEL_TAG, GLOBAL_VIEWPORTER, GLOBAL_VIRTUAL_KEYBOARD, GLOBAL_WM_DIALOG,
+    GLOBAL_XDG_ACTIVATION, GLOBAL_XDG_OUTPUT, GLOBAL_XDG_SESSION_MANAGER, GLOBAL_XDG_WM_BASE,
+    LINUX_DMABUF_VERSION, NEXT_SANDBOX_CLIENT_ID, SecurityContext, capture_wire, color_management,
+    input_method, peer_shutdown, protocol, serve_client_with_security,
 };
 use crate::a11y;
 use crate::sync::Locked;
@@ -256,6 +256,9 @@ pub(super) struct GlobalOffer {
     pub(super) capture: bool,
     /// The input-method and virtual-keyboard managers.
     pub(super) ime: bool,
+    /// `crystal_a11y_bridge_v1`, and nothing else: the bridge draws no
+    /// windows and takes no input.
+    pub(super) a11y_bridge: bool,
     /// `zwp_linux_dmabuf_v1`.
     pub(super) dmabuf: bool,
     /// `wp_linux_drm_syncobj_manager_v1`.
@@ -274,10 +277,21 @@ pub(super) fn announce_globals(
         a11y_consumer,
         capture,
         ime,
+        a11y_bridge,
         dmabuf,
         syncobj,
         sandboxed,
     } = offer;
+    if a11y_bridge {
+        return connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_A11Y_BRIDGE)
+                .string("crystal_a11y_bridge_v1")
+                .uint(a11y::wire::BRIDGE_VERSION),
+        );
+    }
     if dmabuf {
         connection.send(
             registry,
@@ -440,6 +454,16 @@ pub(super) fn announce_globals(
                 .uint(GLOBAL_CAPTURE_LAUNCHER)
                 .string("crystal_capture_launcher_v1")
                 .uint(capture_wire::LAUNCHER_VERSION),
+        )?;
+        // Starting `crystal-agent` gives the caller nothing either: the one
+        // the compositor starts sees windows only once the person allows.
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_AGENT_LAUNCHER)
+                .string("crystal_agent_launcher_v1")
+                .uint(crate::a11y::wire::LAUNCHER_VERSION),
         )?;
     }
     connection.send(

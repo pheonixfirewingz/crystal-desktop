@@ -1,5 +1,7 @@
+mod agent_drag;
 mod apps;
 mod options;
+mod reader_touch;
 mod scenario;
 mod session;
 mod supervise;

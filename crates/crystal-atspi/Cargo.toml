@@ -1,0 +1,15 @@
+[package]
+name = "crystal-atspi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Crystal's AT-SPI bridge: the private accessibility bus, and other toolkits' apps for the screen reader and the AI connection"
+
+[dependencies]
+crystal-sys = { path = "../crystal-sys" }
+crystal-ui = { path = "../crystal-ui" }
+crystal-wayland = { path = "../crystal-wayland" }
+
+[lints]
+workspace = true

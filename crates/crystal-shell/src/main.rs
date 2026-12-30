@@ -11,6 +11,7 @@
 
 use crystal_ui::apps;
 use xdg_desktop_portal_crystal as portal;
+mod agent_consent;
 mod alerts;
 mod calendar;
 mod clipboard;
@@ -109,6 +110,25 @@ pub const CLIPBOARD: SurfaceId = SurfaceId(9);
 pub const OSD: SurfaceId = SurfaceId(10);
 /// Shared modal overlay surface for Polkit authentication and XDG portal dialogs.
 pub const MODAL: SurfaceId = SurfaceId(11);
+
+/// How the screen reader and the AI connection name each shell surface.
+fn surface_title(id: SurfaceId) -> &'static str {
+    match id {
+        TASKBAR => "Taskbar",
+        WALLPAPER => "Wallpaper",
+        START => "Start",
+        QUICK => "Quick Settings",
+        MENU => "Menu",
+        BANNER => "Notification",
+        CENTRE => "Notification centre",
+        STATUS_STRIP => "Status bar",
+        USAGE => "Usage",
+        CLIPBOARD => "Clipboard history",
+        OSD => "Volume and brightness",
+        MODAL => "Dialog",
+        _ => "Shell",
+    }
+}
 
 /// The taskbar and the phone's status strip are fixed-height bars: like
 /// Windows' taskbar, they follow Text size only up to Larger (130%), and
@@ -383,6 +403,10 @@ pub enum Msg {
     Alarm(Option<i32>),
     /// The end-session dialog's buttons.
     EndSession(session_end::EndMsg),
+    /// The AI connection prompt's buttons.
+    AgentConsent(agent_consent::ConsentMsg),
+    /// The reading indicator's eye: end every AI connection session.
+    EndAgentSessions,
     /// A playback command for the current media player.
     Media(media::Command),
     /// A notification's action button, by index into its actions.
@@ -547,6 +571,9 @@ pub struct Shell {
     polkit_modal: Option<polkit::PolkitModal>,
     /// Active portal modal dialog (FileChooser, capture confirmation, ...).
     portal_dialog: Option<portal::PortalDialog>,
+    /// AI connection sessions waiting for the person's answer; the first is
+    /// shown (above portal dialogs, below Polkit).
+    agent_prompts: std::collections::VecDeque<agent_consent::AgentConsent>,
     /// Whether `MODAL` overlay surface is currently open.
     modal_mapped: bool,
     /// Mapping from portal `(app_id, notification_id)` to Crystal notification id.
@@ -715,6 +742,29 @@ fn window_args(client: u64, surface: u32) -> Vec<WireArg> {
 }
 
 impl Shell {
+    /// The `MODAL` overlay: the first waiting dialog.
+    pub(crate) fn modal_view(&self) -> Node<Msg> {
+        let viewport = Size::new(self.output.0 as f32, self.output.1 as f32);
+        // Sign-in, AI connection, and power prompts are the person's alone:
+        // the agent never sees them (I6), so it cannot answer them.
+        if let Some(modal) = &self.polkit_modal {
+            modal.view(viewport).person_only()
+        } else if let Some(prompt) = self.agent_prompts.front() {
+            prompt.view(viewport).person_only()
+        } else if let Some(dialog) = &self.end_session {
+            dialog.view(viewport).person_only()
+        } else if let Some(dialog) = &self.portal_dialog {
+            let bp = if self.compact() {
+                crystal_ui::Breakpoint::Compact
+            } else {
+                crystal_ui::Breakpoint::Desktop
+            };
+            dialog.view(viewport, bp)
+        } else {
+            Node::column(Vec::new())
+        }
+    }
+
     pub fn quick(&self) -> &QuickSettings {
         &self.config.current().quick
     }
@@ -793,7 +843,22 @@ impl Shell {
     }
 
     fn spawn(&mut self, app: &AppEntry, extra: &[&std::ffi::OsStr]) {
-        self.track(apps::launch(app, extra), &app.name);
+        let web = [std::ffi::OsStr::new(apps::WEB_ACCESSIBILITY_ARG)];
+        let extra: Vec<&std::ffi::OsStr> =
+            if self.web_accessibility() && apps::is_chromium_command(&app.command) {
+                web.iter().chain(extra).copied().collect()
+            } else {
+                extra.to_vec()
+            };
+        self.track(apps::launch(app, &extra), &app.name);
+    }
+
+    /// Whether Chromium-based browsers start with their pages exposed: the
+    /// screen reader or the AI connection is switched on. (A browser that
+    /// was already running keeps what it started with.)
+    fn web_accessibility(&self) -> bool {
+        let config = self.config.current();
+        config.accessibility.screen_reader || config.assistant.enabled
     }
 
     /// Keeps a started child so it is reaped.
@@ -834,6 +899,31 @@ impl Shell {
         }
     }
 
+    /// An AI connection session's `launch`: only an entry Start lists,
+    /// never a path or a command (`agent_consent::find_app`).
+    fn launch_for_agent(&mut self, query: &str) -> bool {
+        if self.deterministic {
+            return false;
+        }
+        let Some(app) = agent_consent::find_app(&self.apps, query).cloned() else {
+            return false;
+        };
+        self.spawn(&app, &[]);
+        true
+    }
+
+    /// The person answered the AI connection prompt shown first.
+    fn answer_agent_prompt(&mut self, msg: agent_consent::ConsentMsg, cx: &mut UpdateCx) {
+        let Some(prompt) = self.agent_prompts.pop_front() else {
+            return;
+        };
+        cx.shell_request(
+            protocol::SHELL_REQ_AGENT_CONSENT_ANSWER,
+            vec![WireArg::Uint(prompt.session), WireArg::Uint(msg.grant())],
+        );
+        self.sync_modal(cx);
+    }
+
     fn launch_id(&mut self, id: &str, extra: &[&std::ffi::OsStr]) {
         if taskbar::is_program(id) {
             self.run_program(id);
@@ -841,7 +931,11 @@ impl Shell {
         }
         if let Some(app_id) = taskbar::flatpak_id(id) {
             let mut command = std::process::Command::new("flatpak");
-            command.arg("run").arg(app_id).args(extra);
+            command.arg("run").arg(app_id);
+            if self.web_accessibility() && apps::is_chromium_flatpak(app_id) {
+                command.arg(apps::WEB_ACCESSIBILITY_ARG);
+            }
+            command.args(extra);
             self.track(crystal_sys::process::spawn(&mut command), id);
             return;
         }
@@ -1091,9 +1185,13 @@ impl Shell {
 
     // ── Surfaces ────────────────────────────────────────────────────────
 
-    fn shell_spec(role: u32, size: (u32, u32), position: (i32, i32)) -> SurfaceSpec {
+    fn shell_spec(id: SurfaceId, role: u32, size: (u32, u32), position: (i32, i32)) -> SurfaceSpec {
         SurfaceSpec {
-            role: SurfaceRoleSpec::Shell { role, position },
+            role: SurfaceRoleSpec::Shell {
+                role,
+                position,
+                title: surface_title(id),
+            },
             initial_size: size,
             min_size: None,
             argb: true,
@@ -1121,7 +1219,7 @@ impl Shell {
                 self.status_strip_mapped = true;
                 cx.open_surface(
                     STATUS_STRIP,
-                    Self::shell_spec(protocol::ROLE_PANEL, size, (0, 0)),
+                    Self::shell_spec(STATUS_STRIP, protocol::ROLE_PANEL, size, (0, 0)),
                 );
             } else {
                 cx.resize_surface(STATUS_STRIP, size.0, size.1);
@@ -1317,7 +1415,7 @@ impl Shell {
                 let id = popover.id;
                 cx.open_surface(
                     id,
-                    Self::shell_spec(protocol::ROLE_POPOVER, (width, 1), (0, 0)),
+                    Self::shell_spec(id, protocol::ROLE_POPOVER, (width, 1), (0, 0)),
                 );
             }
             if open && which == Panel::Start {
@@ -1725,7 +1823,7 @@ impl Shell {
         if !mapped {
             cx.open_surface(
                 MENU,
-                Self::shell_spec(protocol::ROLE_OVERLAY, self.output, (0, 0)),
+                Self::shell_spec(MENU, protocol::ROLE_OVERLAY, self.output, (0, 0)),
             );
         }
         cx.invalidate_surface(MENU, Redraw::View);
@@ -2090,23 +2188,7 @@ impl App for Shell {
             ),
             BANNER => notify::banner_view(self),
             OSD => osd::view(self.osd.as_ref()),
-            MODAL => {
-                let viewport = Size::new(self.output.0 as f32, self.output.1 as f32);
-                if let Some(modal) = &self.polkit_modal {
-                    modal.view(viewport)
-                } else if let Some(dialog) = &self.end_session {
-                    dialog.view(viewport)
-                } else if let Some(dialog) = &self.portal_dialog {
-                    let bp = if self.compact() {
-                        crystal_ui::Breakpoint::Compact
-                    } else {
-                        crystal_ui::Breakpoint::Desktop
-                    };
-                    dialog.view(viewport, bp)
-                } else {
-                    Node::column(Vec::new())
-                }
-            }
+            MODAL => self.modal_view(),
             CENTRE => notify::centre_view(self),
             STATUS_STRIP => taskbar::status_strip_view(self),
             _ => taskbar::view(self),
@@ -2127,6 +2209,7 @@ impl App for Shell {
                 role: SurfaceRoleSpec::Shell {
                     role: protocol::ROLE_WALLPAPER,
                     position: (0, 0),
+                    title: surface_title(WALLPAPER),
                 },
                 initial_size: (1, 1),
                 min_size: None,
@@ -2264,6 +2347,14 @@ impl App for Shell {
                 self.on_end_session(msg, cx);
                 Redraw::None
             }
+            Msg::AgentConsent(msg) => {
+                self.answer_agent_prompt(msg, cx);
+                Redraw::None
+            }
+            Msg::EndAgentSessions => {
+                cx.shell_request(protocol::SHELL_REQ_END_AGENT_SESSIONS, Vec::new());
+                Redraw::None
+            }
             Msg::Media(command) => {
                 if let Some(media) = &mut self.media {
                     media.send(command);
@@ -2360,6 +2451,51 @@ impl App for Shell {
                     })
                     .map_err(Into::into)
             }
+            protocol::SHELL_EVT_AGENT_CONSENT => {
+                let mut reader = crystal_wayland::Reader::new(body);
+                (|| -> std::io::Result<()> {
+                    let session = reader.uint()?;
+                    let requester: String = reader.string()?.chars().take(64).collect();
+                    let control = reader.uint()? != 0;
+                    if !self.agent_prompts.iter().any(|p| p.session == session)
+                        && self.agent_prompts.len() < agent_consent::MAX_PROMPTS
+                    {
+                        self.agent_prompts.push_back(agent_consent::AgentConsent {
+                            session,
+                            requester,
+                            control,
+                        });
+                        self.sync_modal(cx);
+                    }
+                    Ok(())
+                })()
+                .map_err(Into::into)
+            }
+            protocol::SHELL_EVT_AGENT_CONSENT_CANCEL => crystal_wayland::Reader::new(body)
+                .uint()
+                .map(|session| {
+                    let before = self.agent_prompts.len();
+                    self.agent_prompts
+                        .retain(|prompt| prompt.session != session);
+                    if self.agent_prompts.len() != before {
+                        self.sync_modal(cx);
+                    }
+                })
+                .map_err(Into::into),
+            protocol::SHELL_EVT_AGENT_LAUNCH => {
+                let mut reader = crystal_wayland::Reader::new(body);
+                (|| -> std::io::Result<()> {
+                    let serial = reader.uint()?;
+                    let app = reader.string()?.to_owned();
+                    let launched = self.launch_for_agent(&app);
+                    cx.shell_request(
+                        protocol::SHELL_REQ_AGENT_LAUNCH_RESULT,
+                        vec![WireArg::Uint(serial), WireArg::Uint(u32::from(launched))],
+                    );
+                    Ok(())
+                })()
+                .map_err(Into::into)
+            }
             protocol::SHELL_EVT_MEDIA_KEY => crystal_wayland::Reader::new(body)
                 .uint()
                 .map(|key| self.on_media_key(key, cx))
@@ -2425,6 +2561,15 @@ impl App for Shell {
                     cx.invalidate_surface(MODAL, redraw);
                 }
                 return Some(Redraw::None);
+            }
+            if let Some(prompt) = self.agent_prompts.front() {
+                // Only Escape is the prompt's; Tab and Enter reach its
+                // buttons through the framework's keyboard focus.
+                if let Some(msg) = prompt.key(key) {
+                    self.answer_agent_prompt(msg, cx);
+                    return Some(Redraw::None);
+                }
+                return None;
             }
             if let Some(msg) = self.end_session.as_ref().and_then(|d| d.key(key)) {
                 self.on_end_session(msg, cx);
@@ -3094,6 +3239,7 @@ fn main() -> Result<()> {
         polkit,
         polkit_modal: None,
         portal_dialog: None,
+        agent_prompts: std::collections::VecDeque::new(),
         modal_mapped: false,
         portal_notif_ids: HashMap::new(),
         next_portal_notif_id: 0x8000_0000,
@@ -3209,7 +3355,12 @@ fn main() -> Result<()> {
         ..RunOptions::default()
     };
     crystal_ui::run_with_options(
-        Shell::shell_spec(protocol::ROLE_PANEL, (1, TASKBAR_SURFACE_HEIGHT), (0, 0)),
+        Shell::shell_spec(
+            TASKBAR,
+            protocol::ROLE_PANEL,
+            (1, TASKBAR_SURFACE_HEIGHT),
+            (0, 0),
+        ),
         options,
         shell,
     )?;

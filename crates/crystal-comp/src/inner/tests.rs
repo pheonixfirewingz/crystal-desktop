@@ -1,6 +1,6 @@
 use crate::sync::Locked;
 /// Globals every client sees (the shell and dma-buf add one each).
-const PUBLIC_GLOBALS: usize = 50;
+const PUBLIC_GLOBALS: usize = 51;
 use super::clipboard::{CLIP_FILES, CLIP_IMAGE, descends_from, files_entry, image_entry};
 use super::input::surface_stack_key;
 use super::*;
@@ -699,6 +699,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        atspi_bus: Mutex::new(None),
     };
     server.set_layout_mode(LayoutMode::Floating);
     server.forward_input(InputEvent::PointerMotion { x: 100.0, y: 35.0 });
@@ -969,6 +970,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        atspi_bus: Mutex::new(None),
     };
     server.set_layout_mode(LayoutMode::Floating);
     let configures = || {
@@ -1533,6 +1535,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        atspi_bus: Mutex::new(None),
     };
     server.forward_input(InputEvent::PointerButton {
         button: 0x110,
@@ -1652,6 +1655,8 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
     });
     let drop_event = target.receive().unwrap();
     assert_eq!((drop_event.sender_id, drop_event.opcode), (5, 4));
+    // The drop took the release: the source no longer holds the button.
+    assert!(server.input.locked().client_buttons.is_empty());
     let performed = source.receive().unwrap();
     assert_eq!((performed.sender_id, performed.opcode), (8, 3));
     target.send(offer, 3, Arguments::new()).unwrap();
@@ -2407,6 +2412,7 @@ fn drag_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        atspi_bus: Mutex::new(None),
     };
     server.input.locked().wm.set_layout_mode(
         LayoutMode::Floating,
@@ -2974,6 +2980,7 @@ pub(super) fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        atspi_bus: Mutex::new(None),
     }
 }
 
@@ -4568,6 +4575,20 @@ fn protocol_xml_matches_server_opcode_tables() {
             a11y::wire::CONSUMER_VERSION,
             a11y::wire::CONSUMER_REQUESTS,
             a11y::wire::CONSUMER_EVENTS,
+        ),
+        (
+            "crystal_a11y_v1.xml",
+            "crystal_agent_launcher_v1",
+            a11y::wire::LAUNCHER_VERSION,
+            a11y::wire::LAUNCHER_REQUESTS,
+            a11y::wire::LAUNCHER_EVENTS,
+        ),
+        (
+            "crystal_a11y_v1.xml",
+            "crystal_a11y_bridge_v1",
+            a11y::wire::BRIDGE_VERSION,
+            a11y::wire::BRIDGE_REQUESTS,
+            a11y::wire::BRIDGE_EVENTS,
         ),
         (
             "crystal_capture_v1.xml",

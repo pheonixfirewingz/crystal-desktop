@@ -146,6 +146,39 @@
       <arg name="media" type="string"/>
       <arg name="lines" type="string"/>
     </request>
+    <request name="agent_consent_answer">
+      <description summary="the person answered an AI connection prompt">
+        Answers agent_consent with the same session. grant is 0 (do not
+        allow), 1 (read windows), or 2 (read and control apps); 2 counts as
+        1 when the request did not ask for control. Only the shell can
+        answer: the AI connection itself never sees the prompt.
+      </description>
+      <arg name="session" type="uint"/>
+      <arg name="grant" type="uint"/>
+    </request>
+    <request name="end_agent_sessions">
+      <description summary="end every AI connection session now">
+        The person chose to stop the AI connection (from the reading
+        indicator). Every session ends; each needs a new prompt.
+      </description>
+    </request>
+    <request name="agent_launch_result">
+      <description summary="answers agent_launch">
+        launched is 1 when an app matched and was started, 0 otherwise.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="launched" type="uint"/>
+    </request>
+    <request name="set_title">
+      <description summary="name a shell surface for accessibility">
+        title (at most 255 bytes) names a surface given a shell role, as the
+        screen reader and the AI connection list it: "Taskbar", "Start",
+        "Desktop". Send it before the surface's first commit; a later one
+        replaces it. The desktop peer may name its own surface.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="title" type="string"/>
+    </request>
     <event name="windows_clear"/>
     <event name="window">
       <arg name="client_lo" type="uint"/>
@@ -249,7 +282,7 @@
         for the screen reader and bit 1 for the agent. The shell shows the
         reading indicator in the taskbar while active is 1. Apps never see
         this event and cannot suppress it
-        (plan/accessibility_agent_spec.md, I8). Not sent while nothing has
+        (plan/accessibility.md, I8). Not sent while nothing has
         ever been read.
       </description>
       <arg name="active" type="uint"/>
@@ -290,6 +323,37 @@
         it before letting the machine sleep.
       </description>
       <arg name="shown" type="uint"/>
+    </event>
+    <event name="agent_consent">
+      <description summary="an AI connection session asks for access">
+        Show a prompt the person must answer before the session sees any
+        window (plan/accessibility.md, "AI connection"). session numbers
+        the session and is never reused. requester is the name of the
+        program that started the session, as that program chose it
+        (untrusted text, at most 64 bytes). control is 1 when the session
+        asks to act in apps as well as read them, and Settings allow it.
+        Answer with agent_consent_answer. A session asks once: when it ends
+        first, agent_consent_cancel follows.
+      </description>
+      <arg name="session" type="uint"/>
+      <arg name="requester" type="string"/>
+      <arg name="control" type="uint"/>
+    </event>
+    <event name="agent_consent_cancel">
+      <description summary="the session behind a prompt ended">
+        Close the prompt for session; no answer is needed.
+      </description>
+      <arg name="session" type="uint"/>
+    </event>
+    <event name="agent_launch">
+      <description summary="an AI connection session asks to open an app">
+        app is a desktop entry id (with or without .desktop) or an app's
+        name, as the session wrote it (untrusted text). Start the entry Start
+        would show for it, if exactly one matches, the way Start launches
+        it; answer with agent_launch_result.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="app" type="string"/>
     </event>
   </interface>
 </protocol>

@@ -526,8 +526,30 @@ impl Refract {
                         "reader_echo",
                         &crystal_config::READER_ECHO_CHOICES,
                     ),
+                    self.flag(c, "Speak hints", "reader_hints", true),
                 ],
-                "Super+Ctrl+Enter turns it on or off anywhere. While it runs, hold Super+Alt: arrows move and repeat, Enter activates, Space focuses, H finds headings, W says where you are, Page Up and Page Down read other windows, and Escape stops speech. Rate, voice, and typing echo apply at once. It speaks through speech-dispatcher, or espeak-ng when that is missing, and reads the lock screen too.",
+                "Super+Ctrl+Enter turns it on or off anywhere. While it runs, hold Super+Alt: arrows move and repeat, Enter activates, Space focuses, H finds headings, W says where you are, Page Up and Page Down read other windows, I opens the item chooser, C draws the screen curtain, and Escape stops speech. Add Shift: Left and Right turn the rotor (headings, links, form fields, controls, lists, windows, lines, words, characters), Up and Down move by it. A ring shows the item being read. On a touchscreen, touch to hear what is under your finger, double-tap to activate, swipe left or right to move, swipe up or down to move by the rotor, turn two fingers to turn it, tap two fingers to stop speech, swipe two fingers up or down to read all, swipe three fingers to change window, and triple-tap three fingers for the screen curtain. Rate, voice, typing echo, and hints apply at once. It speaks through speech-dispatcher, or espeak-ng when that is missing, and reads the lock screen too.",
+            ),
+            section(
+                vec![
+                    row(
+                        "Let AI assistants ask for access",
+                        self.switch(
+                            "assistant",
+                            c.assistant.enabled,
+                            change("assistant", !c.assistant.enabled),
+                        ),
+                    ),
+                    row(
+                        "Let them control apps",
+                        self.switch(
+                            "assistant_act",
+                            c.assistant.act,
+                            change("assistant_act", !c.assistant.act),
+                        ),
+                    ),
+                ],
+                "The AI connection lets an assistant read and use your apps and desktop through the same tree the screen reader uses, never screenshots, and type, click, and scroll in apps that show no tree. It can fill in password fields but never read them, and never sees the lock screen, sign-in and permission prompts, or private windows. An assistant connects by running crystal-agent as its MCP server. Each session asks you first; your answer lasts only that session. While one reads windows, an eye shows in the taskbar: select it to end the session.",
             ),
             section(
                 vec![

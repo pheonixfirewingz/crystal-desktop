@@ -1806,7 +1806,7 @@ impl App for Lattice {
         self.drag_accepts_uri = true;
         self.drag_source_actions = source_actions;
         if self.desktop.is_none() {
-            self.drop_target = Some(self.hit_drop_target(point));
+            self.drop_target = Some(self.hit_drop_target(point, cx.drag_path()));
         }
         self.send_drag_acceptance(cx);
         Redraw::View
@@ -1820,7 +1820,7 @@ impl App for Lattice {
         if self.desktop.is_some() {
             return Redraw::None;
         }
-        let next = Some(self.hit_drop_target(point));
+        let next = Some(self.hit_drop_target(point, cx.drag_path()));
         if next != self.drop_target {
             self.drop_target = next;
             Redraw::View
@@ -1845,7 +1845,7 @@ impl App for Lattice {
         point: Point,
         action: u32,
         paths: Vec<PathBuf>,
-        _: &mut UpdateCx,
+        cx: &mut UpdateCx,
     ) -> Redraw {
         self.drag_accepts_uri = false;
         self.drag_source_actions = 0;
@@ -1856,7 +1856,7 @@ impl App for Lattice {
         let result = if self.desktop.is_some() {
             self.desktop_drop(point, action, &paths)
         } else {
-            let target = target.unwrap_or_else(|| self.hit_drop_target(point));
+            let target = target.unwrap_or_else(|| self.hit_drop_target(point, cx.drag_path()));
             self.window_drop(target, action, &paths)
         };
         self.report(result.map(|()| Redraw::View))

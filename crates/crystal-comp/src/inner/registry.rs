@@ -2,23 +2,23 @@
 
 use super::dispatch::seat_capabilities;
 use super::{
-    ClientContext, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER,
-    GLOBAL_BACKGROUND_EFFECT, GLOBAL_CAPTURE_LAUNCHER, GLOBAL_COLOR_MANAGER,
-    GLOBAL_COLOR_REPRESENTATION, GLOBAL_COMMIT_TIMING, GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE,
-    GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL, GLOBAL_CRYSTAL_THEME,
-    GLOBAL_CURSOR_SHAPE, GLOBAL_DATA_DEVICE_MANAGER, GLOBAL_DECORATION_MANAGER, GLOBAL_FIFO,
-    GLOBAL_FIXES, GLOBAL_FOREIGN_EXPORTER_V1, GLOBAL_FOREIGN_EXPORTER_V2,
-    GLOBAL_FOREIGN_IMPORTER_V1, GLOBAL_FOREIGN_IMPORTER_V2, GLOBAL_FRACTIONAL_SCALE,
-    GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD, GLOBAL_INPUT_TIMESTAMPS,
-    GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT, GLOBAL_LINUX_DMABUF, GLOBAL_LINUX_DRM_SYNCOBJ,
-    GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS, GLOBAL_POINTER_GESTURES, GLOBAL_POINTER_WARP,
-    GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION, GLOBAL_RELATIVE_POINTER, GLOBAL_SEAT,
-    GLOBAL_SECURITY_CONTEXT, GLOBAL_SESSION_MANAGER, GLOBAL_SHM, GLOBAL_SINGLE_PIXEL_BUFFER,
-    GLOBAL_SUBCOMPOSITOR, GLOBAL_SYSTEM_BELL, GLOBAL_TABLET_MANAGER, GLOBAL_TEARING_CONTROL,
-    GLOBAL_TEXT_INPUT, GLOBAL_TOPLEVEL_DRAG, GLOBAL_TOPLEVEL_ICON, GLOBAL_TOPLEVEL_TAG,
-    GLOBAL_VIEWPORTER, GLOBAL_VIRTUAL_KEYBOARD, GLOBAL_WM_DIALOG, GLOBAL_XDG_ACTIVATION,
-    GLOBAL_XDG_OUTPUT, GLOBAL_XDG_SESSION_MANAGER, GLOBAL_XDG_WM_BASE, GlobalOffer,
-    LINUX_DMABUF_VERSION, Object, OutputState, TOPLEVEL_ICON_PIXELS, announce_globals,
+    ClientContext, GLOBAL_A11Y_BRIDGE, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER,
+    GLOBAL_AGENT_LAUNCHER, GLOBAL_ALPHA_MODIFIER, GLOBAL_BACKGROUND_EFFECT,
+    GLOBAL_CAPTURE_LAUNCHER, GLOBAL_COLOR_MANAGER, GLOBAL_COLOR_REPRESENTATION,
+    GLOBAL_COMMIT_TIMING, GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE,
+    GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL, GLOBAL_CRYSTAL_THEME, GLOBAL_CURSOR_SHAPE,
+    GLOBAL_DATA_DEVICE_MANAGER, GLOBAL_DECORATION_MANAGER, GLOBAL_FIFO, GLOBAL_FIXES,
+    GLOBAL_FOREIGN_EXPORTER_V1, GLOBAL_FOREIGN_EXPORTER_V2, GLOBAL_FOREIGN_IMPORTER_V1,
+    GLOBAL_FOREIGN_IMPORTER_V2, GLOBAL_FRACTIONAL_SCALE, GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD,
+    GLOBAL_INPUT_TIMESTAMPS, GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT, GLOBAL_LINUX_DMABUF,
+    GLOBAL_LINUX_DRM_SYNCOBJ, GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS, GLOBAL_POINTER_GESTURES,
+    GLOBAL_POINTER_WARP, GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION, GLOBAL_RELATIVE_POINTER,
+    GLOBAL_SEAT, GLOBAL_SECURITY_CONTEXT, GLOBAL_SESSION_MANAGER, GLOBAL_SHM,
+    GLOBAL_SINGLE_PIXEL_BUFFER, GLOBAL_SUBCOMPOSITOR, GLOBAL_SYSTEM_BELL, GLOBAL_TABLET_MANAGER,
+    GLOBAL_TEARING_CONTROL, GLOBAL_TEXT_INPUT, GLOBAL_TOPLEVEL_DRAG, GLOBAL_TOPLEVEL_ICON,
+    GLOBAL_TOPLEVEL_TAG, GLOBAL_VIEWPORTER, GLOBAL_VIRTUAL_KEYBOARD, GLOBAL_WM_DIALOG,
+    GLOBAL_XDG_ACTIVATION, GLOBAL_XDG_OUTPUT, GLOBAL_XDG_SESSION_MANAGER, GLOBAL_XDG_WM_BASE,
+    GlobalOffer, LINUX_DMABUF_VERSION, Object, OutputState, TOPLEVEL_ICON_PIXELS, announce_globals,
     capture_wire, color_management, ensure_new_id, error, input_method, object_error,
     object_interface, protocol, protocol_error, read_new_id, send_output, with_a11y,
 };
@@ -69,6 +69,7 @@ pub(super) fn dispatch(
                         a11y_consumer: context.a11y.kind.is_some() && !sandboxed,
                         capture: context.capture_client && !sandboxed,
                         ime: input_method::is_ime_client(context.client_id) && !sandboxed,
+                        a11y_bridge: crate::a11y::is_bridge_client(context.client_id) && !sandboxed,
                         dmabuf,
                         syncobj,
                         sandboxed,
@@ -304,6 +305,13 @@ pub(super) fn dispatch(
                 {
                     Object::CaptureLauncher
                 }
+                (GLOBAL_AGENT_LAUNCHER, "crystal_agent_launcher_v1")
+                    if context.security_context.is_none()
+                        && version == a11y::wire::LAUNCHER_VERSION =>
+                {
+                    connection.register_fd_event(id, a11y::wire::LAUNCHER_REQ_START, 2);
+                    Object::AgentLauncher { started: false }
+                }
                 (GLOBAL_A11Y_PROVIDER, "crystal_a11y_provider_v1")
                     if version == a11y::wire::PROVIDER_VERSION
                         && !objects
@@ -313,6 +321,17 @@ pub(super) fn dispatch(
                     connection.register_fd_event(id, a11y::wire::PROVIDER_REQ_SNAPSHOT, 1);
                     with_a11y(context, super::a11y::A11yHub::provider_bound);
                     Object::A11yProvider
+                }
+                (GLOBAL_A11Y_BRIDGE, "crystal_a11y_bridge_v1")
+                    if crate::a11y::is_bridge_client(context.client_id)
+                        && context.security_context.is_none()
+                        && version == a11y::wire::BRIDGE_VERSION
+                        && !objects
+                            .values()
+                            .any(|object| matches!(object, Object::A11yBridge)) =>
+                {
+                    connection.register_fd_event(id, a11y::wire::BRIDGE_REQ_SNAPSHOT, 1);
+                    Object::A11yBridge
                 }
                 (GLOBAL_A11Y_CONSUMER, "crystal_a11y_consumer_v1")
                     if context.a11y.kind.is_some()

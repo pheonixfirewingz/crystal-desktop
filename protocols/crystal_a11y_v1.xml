@@ -8,7 +8,9 @@
     (crystal-wayland's a11y module) and accept actions on it. Only two
     trusted consumers, the screen reader and the AI agent, can ask for
     either, and only through the compositor, which applies policy to every
-    request and every answer. See plan/accessibility_agent_spec.md.
+    request and every answer. The agent runs only for an AI connection
+    session a person allowed (crystal_agent_launcher_v1). See
+    plan/accessibility.md.
 
     Snapshots travel as sealed memfds: created with sealing allowed, written
     once, then sealed against shrinking, growing, writing, and further
@@ -197,6 +199,9 @@
       <entry name="kind_mismatch" value="1" summary="hello named a kind other than the connection's"/>
       <entry name="bad_action" value="2" summary="an action code outside the action enum"/>
       <entry name="bad_value" value="3" summary="a value over 4096 bytes, or a value with an action other than set_value"/>
+      <entry name="access_requested" value="4" summary="request_access sent a second time"/>
+      <entry name="not_agent" value="5" summary="request_access from the screen reader"/>
+      <entry name="not_reader" value="6" summary="highlight, curtain, or capture_keys from an agent"/>
     </enum>
 
     <enum name="kind">
@@ -223,6 +228,7 @@
       <entry name="timeout" value="4" summary="the app did not answer in time"/>
       <entry name="invalid" value="5" summary="the app's snapshot failed validation"/>
       <entry name="busy" value="6" summary="too many requests pending"/>
+      <entry name="no_tree" value="7" summary="the window is listed but its app exposes no readable tree"/>
     </enum>
 
     <enum name="reason">
@@ -230,6 +236,14 @@
       <entry name="disabled" value="1" summary="this consumer is switched off"/>
       <entry name="policy" value="2" summary="the window's app is not allowed for this consumer"/>
       <entry name="private" value="3" summary="the window is private or the lock screen"/>
+      <entry name="consent" value="4" summary="the person has not allowed this AI connection session"/>
+    </enum>
+
+    <enum name="grant">
+      <description summary="what the person allowed an AI connection session"/>
+      <entry name="none" value="0" summary="nothing: the person declined, or has not answered"/>
+      <entry name="read" value="1" summary="read the windows policy allows"/>
+      <entry name="control" value="2" summary="read them and act in them"/>
     </enum>
 
     <enum name="command">
@@ -252,6 +266,12 @@
       <entry name="previous_heading" value="11" summary="Shift+H: the previous heading"/>
       <entry name="next_window" value="12" summary="Page Down: read the next window, focus unchanged"/>
       <entry name="previous_window" value="13" summary="Page Up: read the previous window"/>
+      <entry name="rotor_next" value="14" summary="Shift+Right (two fingers turned clockwise): the next rotor setting"/>
+      <entry name="rotor_previous" value="15" summary="Shift+Left (turned anticlockwise): the previous rotor setting"/>
+      <entry name="rotor_down" value="16" summary="Shift+Down (swipe down): the next item of the rotor's kind"/>
+      <entry name="rotor_up" value="17" summary="Shift+Up (swipe up): the previous item of the rotor's kind"/>
+      <entry name="curtain" value="18" summary="C (three-finger triple tap): screen curtain on or off"/>
+      <entry name="chooser" value="19" summary="I: the item chooser"/>
     </enum>
 
     <request name="hello">
@@ -304,6 +324,216 @@
       <arg name="generation_hi" type="uint"/>
       <arg name="action" type="uint" enum="action"/>
       <arg name="value" type="string"/>
+    </request>
+
+    <request name="request_access">
+      <description summary="ask the person for access (agent only)">
+        Until the person answers, the agent's window list is empty and
+        every window answers as missing. The compositor asks through a
+        prompt the shell draws, which no consumer can read, draw, or
+        answer. control is 1 to ask to act as well as read. Sent at most
+        once per connection: a second one is the access_requested error,
+        and one from the screen reader is not_agent. Answered by access.
+      </description>
+      <arg name="control" type="uint"/>
+    </request>
+
+    <request name="activate_window">
+      <description summary="raise and focus a window">
+        Brings the window to the front, on its workspace, with the keyboard,
+        as a click on its taskbar button would. The agent needs the
+        control grant. Answered by result with the same serial.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+    </request>
+
+    <request name="launch">
+      <description summary="open an app the way Start would">
+        app is a desktop entry id or an app name, at most 255 bytes. The
+        shell starts the entry Start shows for it when exactly one matches.
+        The agent needs the control grant. Answered by result: ok when it
+        started, unknown when nothing matched, denied without the grant.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="app" type="string"/>
+    </request>
+
+    <request name="highlight">
+      <description summary="outline the item being read (screen reader only)">
+        Draws the screen reader's cursor: an outline around x, y, width,
+        height in the window's surface-local logical pixels, over
+        everything else and following the window. window 0 removes it. It
+        is removed when the window goes away or is blocked, and when the
+        reader disconnects or is switched off. Apps never see it.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+    </request>
+
+    <request name="curtain">
+      <description summary="blank the screen while the reader runs (screen reader only)">
+        on 1 shows only black on every output, for privacy; input and
+        speech go on. The compositor lifts it when the reader asks, when
+        it disconnects, or when it is switched off, so nobody is left with
+        a black screen and no voice.
+      </description>
+      <arg name="on" type="uint"/>
+    </request>
+
+    <request name="capture_keys">
+      <description summary="take the keyboard for a reader mode (screen reader only)">
+        on 1: every key press and release goes to the reader as key and
+        reaches no app, until the reader sends 0. Modifiers still reach
+        apps too (none sticks), and so do keys pressed with Super and Ctrl
+        held (the screen reader's on/off shortcut among them). Only while
+        unlocked; a lock, a blank, or a VT switch ends it with keys_ended.
+      </description>
+      <arg name="on" type="uint"/>
+    </request>
+
+    <request name="press_key">
+      <description summary="press and release one key in a window (agent only)">
+        For apps that publish no tree. Brings the window to the front
+        (as activate_window), then sends it one press and release of evdev
+        key (1 to 767) with modifiers (a modifier_mask) held, straight to
+        that window: compositor shortcuts never see it. Answered by result
+        with the same serial: ok, unknown when the window is not one this
+        agent may see, denied without the control grant, busy while the
+        person has a shell panel, switcher, or drag open or another window
+        keeps the keyboard. Needs the control grant.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="modifiers" type="uint" enum="modifier_mask"/>
+      <arg name="key" type="uint"/>
+    </request>
+
+    <request name="type_text">
+      <description summary="type text into a window (agent only)">
+        Brings the window to the front, then types text (1 to 4096 bytes
+        of UTF-8, no NUL) into it: committed to its active text field when
+        it has one (a password field included: typing never reads it back),
+        else pressed key by key with the person's keyboard layout. A
+        character the layout cannot type answers invalid before anything
+        is typed. Otherwise answered as press_key. Needs the control grant.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="text" type="string"/>
+    </request>
+
+    <request name="pointer">
+      <description summary="move the pointer in a window and click (agent only)">
+        Brings the window to the front, moves the pointer to x, y in its
+        surface-local logical pixels, and clicks button (0 moves only, 1
+        left, 2 right, 3 middle) clicks times (0 to 3). Refused when the
+        point is outside the window or something else (another app, a
+        shell panel, a prompt) covers it there: answered as press_key, with
+        refused for a covered or outside point. Needs the control grant.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="button" type="uint"/>
+      <arg name="clicks" type="uint"/>
+    </request>
+
+    <request name="scroll">
+      <description summary="scroll a window with the wheel (agent only)">
+        As pointer, then turns the wheel dx clicks right and dy clicks down
+        (each -50 to 50; negative goes left or up). Answered as pointer.
+        Needs the control grant.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="dx" type="int"/>
+      <arg name="dy" type="int"/>
+    </request>
+
+    <request name="drag">
+      <description summary="drag from one window to another (agent only)">
+        Brings window to the front, presses the left button at x, y in
+        it, moves the pointer in steps to to_x, to_y in to_window (the
+        same window, another, or the desktop), and releases: a file
+        dragged from Files to a folder, the desktop, or an app. The start
+        point must be the window's own, as for pointer. Just before the
+        release the drop point is checked again; when something else covers
+        it there, the pointer goes back to the start and is released there
+        (the drag is cancelled), answered refused. Answered by result once
+        the button is up: busy while another drag runs. Needs the control
+        grant.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="to_window_lo" type="uint"/>
+      <arg name="to_window_hi" type="uint"/>
+      <arg name="to_x" type="int"/>
+      <arg name="to_y" type="int"/>
+    </request>
+
+    <enum name="modifier_mask" bitfield="true">
+      <entry name="shift" value="1"/>
+      <entry name="ctrl" value="2"/>
+      <entry name="alt" value="4"/>
+      <entry name="super" value="8"/>
+      <entry name="altgr" value="16"/>
+    </enum>
+
+    <enum name="window_op">
+      <description summary="a compositor window-management action (agent only)"/>
+      <entry name="close" value="0" summary="ask the window to close"/>
+      <entry name="minimize" value="1" summary="minimize the window"/>
+      <entry name="maximize" value="2" summary="maximize the window"/>
+      <entry name="restore" value="3" summary="unminimize, unmaximize, and leave fullscreen"/>
+      <entry name="fullscreen" value="4" summary="make the window fullscreen"/>
+      <entry name="move_to_workspace" value="5" summary="move the window to workspace arg (1 to 9)"/>
+    </enum>
+
+    <request name="manage_window">
+      <description summary="close, minimize, maximize, restore, fullscreen, or move a window (agent only)">
+        Applies op (a window_op) to an application window this agent may
+        see. For move_to_workspace, arg is the 1-based workspace number
+        (1 to 9); for all other ops arg must be 0. Out-of-range op or arg
+        is bad_value. Needs the control grant. Answered by result with
+        the same serial: ok, unknown when the window is not an application
+        window this agent may see, denied without the control grant, busy
+        while the person holds a panel, switcher, or drag, or refused when
+        the layout does not allow the operation (for example maximize on
+        phone layout).
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="op" type="uint" enum="window_op"/>
+      <arg name="arg" type="uint"/>
+    </request>
+
+    <request name="switch_workspace">
+      <description summary="switch to another workspace (agent only)">
+        Switches to the 1-based workspace number (1 to 9). Out-of-range
+        workspace is bad_value. Needs the control grant. Answered by
+        result with the same serial: ok, denied without the control grant
+        or while locked, busy while the person holds a panel, switcher, or
+        drag, or refused on phone layout.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="workspace" type="uint"/>
     </request>
 
     <event name="window">
@@ -387,6 +617,229 @@
         reached no app. At most 32 commands are queued; more are dropped.
       </description>
       <arg name="command" type="uint" enum="command"/>
+    </event>
+
+    <event name="transport">
+      <description summary="the AI client's pipes (agent only)">
+        Sent once, first, to an agent: input carries what the AI client
+        writes, and output takes what the agent answers (the standard
+        input and output of the crystal-agent that asked for the session,
+        passed through by the compositor). The session ends when input
+        closes.
+      </description>
+      <arg name="input" type="fd"/>
+      <arg name="output" type="fd"/>
+    </event>
+
+    <event name="access">
+      <description summary="the person answered request_access">
+        grant is a grant value. It holds until the connection closes: the
+        next session asks again.
+      </description>
+      <arg name="grant" type="uint" enum="grant"/>
+    </event>
+
+    <event name="explore">
+      <description summary="a finger rests here (screen reader only)">
+        While the reader listens, a touchscreen explores instead of
+        tapping: window is the window under the finger (0 for none) and x,
+        y are surface-local logical pixels. Other gestures arrive as
+        command.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </event>
+
+    <event name="key">
+      <description summary="a captured key (screen reader only)">
+        key is an evdev key code, pressed 1 or 0. Sent only between
+        capture_keys 1 and 0 or keys_ended.
+      </description>
+      <arg name="key" type="uint"/>
+      <arg name="pressed" type="uint"/>
+    </event>
+
+    <event name="keys_ended">
+      <description summary="the compositor ended capture_keys"/>
+    </event>
+  </interface>
+
+  <interface name="crystal_agent_launcher_v1" version="1">
+    <description summary="start an AI connection session">
+      Offered to every client that did not connect through a security
+      context. A crystal-agent started by an AI client (an MCP server on
+      standard input and output) passes its standard input and output
+      here; when Settings allow the AI connection, the compositor starts
+      its own crystal-agent from the root-owned install, hands it the
+      pipes and a consumer connection, and that one serves the AI client.
+      The caller gets no consumer connection and sees no window. The
+      session ends when its crystal-agent exits (the AI client closed its
+      input), when this object is destroyed or its client disconnects, or
+      when the person ends it; each new session asks the person again.
+    </description>
+
+    <enum name="error">
+      <entry name="already_started" value="0" summary="start sent a second time"/>
+    </enum>
+
+    <enum name="reason">
+      <entry name="finished" value="0" summary="the session's crystal-agent exited"/>
+      <entry name="disabled" value="1" summary="the AI connection is off in Settings"/>
+      <entry name="busy" value="2" summary="too many sessions run"/>
+      <entry name="unavailable" value="3" summary="crystal-agent is not installed where the compositor trusts it"/>
+      <entry name="revoked" value="4" summary="the person ended the session"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="end the session"/>
+    </request>
+
+    <request name="start">
+      <description summary="start a session on these pipes">
+        input and output are the AI client's pipes (what it writes, and
+        where it reads answers). Answered by ended when the session ends,
+        or at once when it cannot start.
+      </description>
+      <arg name="input" type="fd"/>
+      <arg name="output" type="fd"/>
+    </request>
+
+    <event name="ended">
+      <description summary="the session ended or never started">
+        reason is a reason value. Nothing more is sent.
+      </description>
+      <arg name="reason" type="uint" enum="reason"/>
+    </event>
+  </interface>
+
+  <interface name="crystal_a11y_bridge_v1" version="1">
+    <description summary="trees for apps that do not speak crystal_a11y_provider_v1">
+      Offered only on the connection the compositor makes for
+      crystal-atspi, which it starts from the root-owned install like the
+      consumers. The bridge hosts the session's private AT-SPI2 bus (the
+      socket arrives in bus_socket) and answers for every window whose
+      client provides no tree: GTK, Qt, browsers, and Electron apps. Apps
+      on that bus can talk only to the bridge, so no other assistive
+      technology can read them.
+
+      The bridge is a provider for other clients' windows: it gets the same
+      subscribe, snapshot_request, and perform events, named by window id
+      instead of wl_surface, and answers the same way. The compositor
+      still applies all policy to every request and answer, and attaches
+      every window's identity itself. Everything the bridge sends is
+      treated as untrusted app data.
+    </description>
+
+    <enum name="error">
+      <entry name="unsealed" value="0" summary="a snapshot memfd lacks a seal or is not a memfd"/>
+      <entry name="too_large" value="1" summary="snapshot size over 1 MiB or past the end of the file"/>
+      <entry name="bad_serial" value="2" summary="an answer to a serial that is not pending"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop bridging"/>
+    </request>
+
+    <request name="snapshot">
+      <description summary="answer a snapshot_request">
+        As crystal_a11y_provider_v1.snapshot.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="fd" type="fd"/>
+      <arg name="size" type="uint"/>
+    </request>
+
+    <request name="changed">
+      <description summary="a subscribed window's tree changed">
+        Coalesced by the compositor to at most one per window per 100 ms.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+    </request>
+
+    <request name="performed">
+      <description summary="answer a perform event"/>
+      <arg name="serial" type="uint"/>
+      <arg name="result" type="uint"/>
+    </request>
+
+    <request name="no_tree">
+      <description summary="the window's app exports nothing">
+        Answers a snapshot_request or perform for a window the bridge
+        cannot find on its bus. The consumer is told the window is unknown
+        to the tree (its app shows nothing readable).
+      </description>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <event name="bus_socket">
+      <description summary="the listening socket of the private AT-SPI2 bus">
+        Sent once, right after the global is bound. Apps find it through
+        AT_SPI_BUS_ADDRESS and org.a11y.Bus.
+      </description>
+      <arg name="fd" type="fd"/>
+    </event>
+
+    <event name="enabled">
+      <description summary="whether anything may read apps now">
+        1 while the screen reader or the AI connection is switched on in
+        Settings: the bridge then tells apps that accessibility is on
+        (org.a11y.Status.IsEnabled), so they export their trees. Sent after
+        bus_socket and on every change.
+      </description>
+      <arg name="on" type="uint"/>
+    </event>
+
+    <event name="window">
+      <description summary="a window without its own tree, or a change to one">
+        pid is the process holding the window's Wayland connection (0 when
+        unknown). Sent again when the title, focus, or geometry changes.
+        x, y, width, and height place the window in its surface: snapshot
+        coordinates are relative to the window, so a toolkit that counts
+        its shadow is moved by x and y.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="pid" type="uint"/>
+      <arg name="app_id" type="string"/>
+      <arg name="title" type="string"/>
+      <arg name="focused" type="uint"/>
+      <arg name="x" type="int" summary="where the window starts in its surface (a client-drawn shadow)"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="uint" summary="the window's size in logical pixels"/>
+      <arg name="height" type="uint"/>
+    </event>
+
+    <event name="window_removed">
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+    </event>
+
+    <event name="subscribe">
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="on" type="uint"/>
+    </event>
+
+    <event name="snapshot_request">
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+    </event>
+
+    <event name="perform">
+      <description summary="as crystal_a11y_provider_v1.perform"/>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="node_lo" type="uint"/>
+      <arg name="node_hi" type="uint"/>
+      <arg name="generation_lo" type="uint"/>
+      <arg name="generation_hi" type="uint"/>
+      <arg name="action" type="uint"/>
+      <arg name="value" type="string"/>
     </event>
   </interface>
 </protocol>

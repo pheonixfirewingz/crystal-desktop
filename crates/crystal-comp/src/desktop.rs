@@ -765,6 +765,11 @@ pub struct DesktopState {
     transition_veil: u8,
     /// The visual bell is showing: the screen is tinted with the accent.
     bell_flash: bool,
+    /// The screen reader's cursor, in output pixels: drawn as a ring
+    /// around it, over everything.
+    reader_highlight: Option<Rect>,
+    /// The screen reader's screen curtain: only black is shown.
+    reader_curtain: bool,
     /// Accessibility text scale (`1.0` at Default, up to `2.0` at Double).
     text_scale: f32,
 }
@@ -904,6 +909,8 @@ impl DesktopState {
             kiosk_mode: false,
             transition_veil: 0,
             bell_flash: false,
+            reader_highlight: None,
+            reader_curtain: false,
             text_scale: 1.0,
             osd_pill: None,
             labels: Labels::default(),
@@ -930,6 +937,28 @@ impl DesktopState {
             self.bell_flash = on;
             self.invalidate_full();
         }
+    }
+
+    /// The screen reader's cursor ring (output pixels) and curtain. Only
+    /// what changed is damaged: the ring's edges, or everything for the
+    /// curtain.
+    pub fn set_reader_overlay(&mut self, highlight: Option<Rect>, curtain: bool) {
+        if curtain != self.reader_curtain {
+            self.reader_curtain = curtain;
+            self.invalidate_full();
+        }
+        if highlight != self.reader_highlight {
+            let width = self.reader_ring_width();
+            for ring in [self.reader_highlight, highlight].into_iter().flatten() {
+                self.pending_damage
+                    .extend(ring_edges(ring, width + 1).into_iter().flatten());
+            }
+            self.reader_highlight = highlight;
+        }
+    }
+
+    fn reader_ring_width(&self) -> u32 {
+        self.scale_u32(3).max(2)
     }
 
     pub fn transition_veil(&self) -> u8 {
@@ -1702,6 +1731,10 @@ impl DesktopState {
             partial && blur_cache.holds_glass(region, radius)
         });
         for rect in &damage {
+            // Behind the screen curtain nothing is composed: it is all black.
+            if self.reader_curtain {
+                break;
+            }
             for (clip, first_layer) in self.split_by_cover(*rect, &live_blur_regions) {
                 painter.set_clip(clip);
                 self.compose(&mut painter, first_layer);
@@ -1744,6 +1777,33 @@ impl DesktopState {
                     painter.text(font, *rect, x, *y, text, *color, *size);
                 }
             }
+        }
+        if let Some(ring) = self.reader_highlight.filter(|_| !self.reader_curtain) {
+            // An accent ring with a dark edge outside it, so it shows on
+            // any background.
+            let width = self.reader_ring_width();
+            let accent = 0xff00_0000 | (self.tokens.accent & 0xff_ffff);
+            for (edges, color) in [
+                (ring_edges(ring, width + 1), 0xcc00_0000),
+                (ring_edges(ring, width), accent),
+            ] {
+                for rect in &damage {
+                    for edge in edges.iter().flatten() {
+                        if let Some(clip) = rect.intersect(*edge) {
+                            painter.set_clip(clip);
+                            painter.fill(clip, color);
+                        }
+                    }
+                }
+            }
+            painter.set_clip(full);
+        }
+        if self.reader_curtain {
+            for rect in &damage {
+                painter.set_clip(*rect);
+                painter.fill(*rect, 0xff00_0000);
+            }
+            painter.set_clip(full);
         }
         if self.bell_flash {
             let color = crystal_renderer::rgba(self.tokens.accent & 0xff_ffff, 0x99);
@@ -1975,6 +2035,8 @@ impl DesktopState {
             || self.damage_overlay
             || self.transition_veil > 0
             || self.bell_flash
+            || self.reader_curtain
+            || self.reader_highlight.is_some()
             || !self.view().is_identity()
             || self.layers.last().is_none_or(|layer| {
                 !matches!(layer.kind, LayerKind::Application | LayerKind::Subsurface)
@@ -4860,6 +4922,39 @@ fn fit_text_in_place(font: &mut SoftwareFont, text: &mut String, size: u16, widt
     text.push('…');
 }
 
+/// The four bands of a ring `width` pixels wide just outside `rect`
+/// (top, bottom, left, right). Empty bands are `None`.
+fn ring_edges(rect: Rect, width: u32) -> [Option<Rect>; 4] {
+    let w = width as i32;
+    let outer_x = rect.x.saturating_sub(w);
+    let outer_y = rect.y.saturating_sub(w);
+    let outer_width = rect.width.saturating_add(2 * width);
+    let band = |x: i32, y: i32, width: u32, height: u32| {
+        (width > 0 && height > 0).then_some(Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    };
+    [
+        band(outer_x, outer_y, outer_width, width),
+        band(
+            outer_x,
+            rect.y.saturating_add(rect.height as i32),
+            outer_width,
+            width,
+        ),
+        band(outer_x, rect.y, width, rect.height),
+        band(
+            rect.x.saturating_add(rect.width as i32),
+            rect.y,
+            width,
+            rect.height,
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6791,6 +6886,59 @@ mod tests {
         // Nothing changed: no frame.
         desktop.set_bell_flash(false);
         assert!(!desktop.render(&mut backend).unwrap());
+    }
+
+    /// The screen reader's cursor is a ring outside the item, damaged by
+    /// its edges alone; the curtain shows only black and lifts cleanly.
+    #[test]
+    fn reader_ring_and_curtain_draw_over_everything() {
+        let mut backend = HeadlessBackend::new(64, 64).unwrap();
+        let mut desktop = DesktopState::new(64, 64);
+        desktop.set_layers(vec![solid_wallpaper(64, 64, 0xff80_a0c0)]);
+        assert!(desktop.render(&mut backend).unwrap());
+        let plain = backend.framebuffer().to_vec();
+        let item = Rect {
+            x: 20,
+            y: 20,
+            width: 10,
+            height: 10,
+        };
+        desktop.set_reader_overlay(Some(item), false);
+        assert!(
+            desktop
+                .pending_damage
+                .iter()
+                .all(|rect| rect.width <= 18 && rect.height <= 18),
+            "only the ring's edges are damaged: {:?}",
+            desktop.pending_damage
+        );
+        assert!(desktop.render(&mut backend).unwrap());
+        let at =
+            |backend: &mut HeadlessBackend, x: usize, y: usize| backend.framebuffer()[y * 64 + x];
+        assert_ne!(
+            at(&mut backend, 18, 25),
+            0xff80_a0c0,
+            "the ring left of the item"
+        );
+        assert_eq!(
+            at(&mut backend, 25, 25),
+            0xff80_a0c0,
+            "the item itself stays visible"
+        );
+        assert_eq!(at(&mut backend, 5, 5), 0xff80_a0c0);
+        desktop.set_reader_overlay(Some(item), true);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert!(
+            backend
+                .framebuffer()
+                .iter()
+                .all(|&pixel| pixel == 0xff00_0000)
+        );
+        desktop.set_reader_overlay(None, false);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert!(backend.framebuffer() == &plain[..], "the ring is gone too");
+        desktop.set_reader_overlay(None, false);
+        assert!(!desktop.render(&mut backend).unwrap(), "nothing changed");
     }
 
     fn magnifier_config(mode: &str) -> crystal_config::Config {
