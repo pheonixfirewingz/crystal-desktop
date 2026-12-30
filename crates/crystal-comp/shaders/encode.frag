@@ -1,11 +1,11 @@
 #version 450
 // The composed frame to the scan-out image, when it is not composed there
 // directly: HDR, the magnifier, or a colour filter.
-// params.x: SDR white in cd/m² for a BT.2100 PQ signal from extended sRGB
-// (see color.glsl), 0 for SDR. params.y: colour filter, 0 off, 1 matrix,
+// params.x: SDR white in cd/m² for a BT.2100 PQ signal from extended
+// gamma 2.2 (see color.glsl), 0 for SDR. params.y: colour filter, 0 off, 1 matrix,
 // 2 matrix then inversion. params.z: enlargement, 1 none. params.w: width
 // of the lens frame inside rect, 0 none.
-// extra.rgb: Night Light gains in linear light (HDR). extra.a: the lens
+// extra.rgb: Night Light Bradford LMS gains (HDR). extra.a: the lens
 // frame's colour, 0xRRGGBB. extra2.xy: scene position shown at the output's
 // origin. color, radii, shape: the filter's rows.
 // Colour-managed surfaces were already fitted to the display's peak when
@@ -37,8 +37,11 @@ void main() {
         c = filtered == 2 ? 1.0 - clamp(c, 0.0, 1.0) : max(c, 0.0);
     }
     if (pc.params.x > 0.0) {
-        vec3 linear = srgb_decode(c);
-        vec3 bt2020 = max(linear * BT709_TO_BT2020, 0.0) * pc.extra.rgb;
+        vec3 linear = gamma22_decode(c);
+        vec3 bt2020 = max(linear * BT709_TO_BT2020, 0.0);
+        if (pc.extra.rgb != vec3(1.0)) {
+            bt2020 = max(((bt2020 * BT2020_TO_LMS) * pc.extra.rgb) * LMS_TO_BT2020, 0.0);
+        }
         c = pq_encode(bt2020 * pc.params.x);
     }
     result = vec4(c, 1.0);

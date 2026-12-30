@@ -216,7 +216,14 @@ fn planckian_rgb(kelvin: u32) -> [f64; 3] {
     mul_vec(to_rgb, planckian(kelvin).to_xyz())
 }
 
-/// Linear-light channel gains that turn the display's white into a black
+/// XYZ to Bradford cone-response (LMS) space, for chromatic adaptation.
+const XYZ_TO_BRADFORD_LMS: [[f64; 3]; 3] = [
+    [0.8951, 0.2664, -0.1614],
+    [-0.7502, 1.7135, 0.0367],
+    [0.0389, -0.0685, 1.0296],
+];
+
+/// Linear-light channel gains that turn an sRGB display's white into a black
 /// body at `kelvin`: `[1, 1, 1]` at [`NEUTRAL_KELVIN`] and above, warmer
 /// (less blue, then less green) below it. The brightest channel stays 1.
 pub fn white_balance(kelvin: u32) -> [f64; 3] {
@@ -228,6 +235,38 @@ pub fn white_balance(kelvin: u32) -> [f64; 3] {
     let gains = [0, 1, 2].map(|c| (warm[c] / neutral[c]).max(0.0));
     let peak = gains.iter().copied().fold(f64::MIN, f64::max).max(1e-9);
     gains.map(|gain| (gain / peak).clamp(0.0, 1.0))
+}
+
+/// Bradford cone-response (LMS) gains for HDR-aware Night Light in BT.2020
+/// linear light: `[1, 1, 1]` at [`NEUTRAL_KELVIN`] and above, warmer below it.
+///
+/// Applying sRGB `white_balance` gains directly to BT.2020 channels shifts
+/// white far too red because BT.2020's primaries are much wider than sRGB.
+/// Scaling in Bradford LMS space instead performs perceptual chromatic
+/// adaptation to `planckian(kelvin)` while preserving hue relationships across
+/// sRGB, Display P3, and BT.2020 content; normalized so BT.2020 white's
+/// brightest channel stays at `1.0` without clipping HDR highlights.
+pub fn white_balance_lms(kelvin: u32) -> [f64; 3] {
+    if kelvin >= NEUTRAL_KELVIN {
+        return [1.0; 3];
+    }
+    let neutral = mul_vec(XYZ_TO_BRADFORD_LMS, planckian(NEUTRAL_KELVIN).to_xyz());
+    let warm = mul_vec(
+        XYZ_TO_BRADFORD_LMS,
+        planckian(kelvin.max(WARMEST_KELVIN)).to_xyz(),
+    );
+    let ratio = [0, 1, 2].map(|c| (warm[c] / neutral[c]).max(0.0));
+    let bt2020_to_xyz = Primaries::BT2020.to_xyz();
+    let bt2020_to_lms = mul(XYZ_TO_BRADFORD_LMS, bt2020_to_xyz);
+    let lms_to_bt2020 = invert(bt2020_to_lms);
+    let white_lms = mul_vec(bt2020_to_lms, [1.0, 1.0, 1.0]);
+    let adapted_white = mul_vec(lms_to_bt2020, [0, 1, 2].map(|c| white_lms[c] * ratio[c]));
+    let peak = adapted_white
+        .iter()
+        .copied()
+        .fold(f64::MIN, f64::max)
+        .max(1e-9);
+    ratio.map(|gain| (gain / peak).max(0.0))
 }
 
 /// A CRTC gamma lookup table, one 16-bit curve per channel.
@@ -881,6 +920,44 @@ mod tests {
         // Continuous at the neutral end.
         let nearly = white_balance(6400);
         assert!(nearly.iter().all(|&gain| gain > 0.95), "{nearly:?}");
+    }
+
+    #[test]
+    fn hdr_white_balance_lms_matches_sdr_white_point_without_clipping() {
+        assert_eq!(white_balance_lms(6500), [1.0; 3]);
+        assert_eq!(white_balance_lms(9000), [1.0; 3]);
+        let nearly = white_balance_lms(6400);
+        assert!(nearly.iter().all(|&gain| gain > 0.95), "{nearly:?}");
+
+        let srgb_to_xyz = Primaries::SRGB.to_xyz();
+        let bt2020_to_xyz = Primaries::BT2020.to_xyz();
+        let bt2020_to_lms = mul(XYZ_TO_BRADFORD_LMS, bt2020_to_xyz);
+        let lms_to_bt2020 = invert(bt2020_to_lms);
+        for kelvin in [4500, 3400, 2700, 2000] {
+            let sdr_xyz = mul_vec(srgb_to_xyz, white_balance(kelvin));
+            let sdr_sum = sdr_xyz[0] + sdr_xyz[1] + sdr_xyz[2];
+            let (sx, sy) = (sdr_xyz[0] / sdr_sum, sdr_xyz[1] / sdr_sum);
+
+            let lms_gains = white_balance_lms(kelvin);
+            let white_lms = mul_vec(bt2020_to_lms, [1.0, 1.0, 1.0]);
+            let hdr_bt2020 = mul_vec(
+                lms_to_bt2020,
+                [0, 1, 2].map(|c| white_lms[c] * lms_gains[c]),
+            );
+            let peak = hdr_bt2020.iter().copied().fold(f64::MIN, f64::max);
+            assert!(
+                (peak - 1.0).abs() < 1e-6,
+                "{kelvin}K HDR white peak should be 1.0, got {peak}"
+            );
+            let hdr_xyz = mul_vec(bt2020_to_xyz, hdr_bt2020.map(|v| v.max(0.0)));
+            let hdr_sum = hdr_xyz[0] + hdr_xyz[1] + hdr_xyz[2];
+            let (hx, hy) = (hdr_xyz[0] / hdr_sum, hdr_xyz[1] / hdr_sum);
+            let dist = (sx - hx).hypot(sy - hy);
+            assert!(
+                dist < 0.003,
+                "{kelvin}K HDR white ({hx:.4},{hy:.4}) diverged from SDR ({sx:.4},{sy:.4}) by {dist:.5}"
+            );
+        }
     }
 
     /// Luminance in cd/m² to a PQ signal value (0–1): the inverse of

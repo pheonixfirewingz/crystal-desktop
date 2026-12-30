@@ -443,7 +443,7 @@ impl ColorState {
                 .and_then(|edid| edid.hdr)
                 .and_then(|hdr| hdr.max_nits)
                 .map(|nits| nits as f32),
-            gains: self.wanted.gains.map(|gain| gain as f32),
+            gains: self.wanted.hdr_gains.map(|gain| gain as f32),
         })
     }
 }
@@ -1025,7 +1025,7 @@ impl DrmBackend {
             return;
         }
         let encoding_changed = self.head.color.wanted.hdr_sdr_white != color.hdr_sdr_white
-            || self.head.color.wanted.gains != color.gains;
+            || self.head.color.wanted.hdr_gains != color.hdr_gains;
         self.head.color.wanted = color.clone();
         if self.hdr_switch_wanted() {
             if let Err(error) = self.switch_hdr() {

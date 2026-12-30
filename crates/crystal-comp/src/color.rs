@@ -10,7 +10,9 @@
 
 use crate::desktop::OutputColor;
 use crystal_config::{Config, DisplayColor, NightLight};
-use crystal_renderer::color::{ColorFilter, IccProfile, MAX_ICC_BYTES, parse_icc, white_balance};
+use crystal_renderer::color::{
+    ColorFilter, IccProfile, MAX_ICC_BYTES, parse_icc, white_balance, white_balance_lms,
+};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -44,18 +46,21 @@ impl ColorController {
             .and_then(|profile| profile.vcgt.clone())
             .map(Arc::new);
         let night = NightLight::from_config(config);
-        let gains = match crystal_sys::time::local_time() {
+        let (gains, hdr_gains) = match crystal_sys::time::local_time() {
             Some(now) => {
                 let state = night.evaluate(&now, crystal_config::utc_offset_minutes(&now));
                 self.deadline = state
                     .next_change
                     .and_then(|wait| SystemTime::now().checked_add(wait));
-                state.kelvin.map_or([1.0; 3], white_balance)
+                state.kelvin.map_or(([1.0; 3], [1.0; 3]), |kelvin| {
+                    (white_balance(kelvin), white_balance_lms(kelvin))
+                })
             }
-            None => [1.0; 3],
+            None => ([1.0; 3], [1.0; 3]),
         };
         OutputColor {
             gains,
+            hdr_gains,
             calibration,
             hdr_sdr_white: display.any_hdr().then_some(display.sdr_white_nits),
             hdr_displays: crate::desktop::HdrDisplays {
@@ -202,6 +207,11 @@ mod tests {
             color.gains[2] < 0.5 && color.gains[0] == 1.0,
             "{:?}",
             color.gains
+        );
+        assert!(
+            color.hdr_gains[2] < 0.2 && color.hdr_gains[0] > color.hdr_gains[1],
+            "{:?}",
+            color.hdr_gains
         );
         assert_eq!(color.hdr_sdr_white, Some(250));
         assert!(color.hdr_displays.wants(true, "eDP-1"));

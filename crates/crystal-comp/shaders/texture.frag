@@ -8,7 +8,7 @@
 // the shown size, extra.zw: where the shown window starts, both in the
 // turned buffer.
 // Colour-managed surfaces (wp_color_management_v1 / frog_color_management_v1)
-// are converted to the composition space (extended sRGB, see color.glsl):
+// are converted to the composition space (extended gamma 2.2, see color.glsl):
 // extra2.x transfer function (0 sRGB/ext-sRGB, 1 PQ, 2 linear scaled by
 // extra2.w, 3 gamma 2.2, 4 BT.1886, 5 HLG, 6 power curve with exponent
 // extra2.w), extra2.y primaries (0 sRGB, 1 BT.2020, 2 Display P3, 3 DCI-P3,
@@ -77,7 +77,7 @@ vec4 to_composition(vec4 texel) {
         }
         linear = clamp(tone_map(linear, peak, 1.0), 0.0, 1.0);
     }
-    vec3 encoded = clamp(srgb_encode(linear), vec3(-65000.0), vec3(65000.0));
+    vec3 encoded = clamp(gamma22_encode(linear), vec3(-65000.0), vec3(65000.0));
     return vec4(encoded * texel.a, texel.a);
 }
 

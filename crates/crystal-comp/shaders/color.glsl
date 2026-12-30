@@ -1,8 +1,9 @@
 // Colour conversions shared by the HDR shaders. Composition works in
-// "extended sRGB": sRGB-encoded values where 1.0 is SDR white, values
-// above it are brighter (HDR only), and negative values are colours
-// outside BT.709. SDR content therefore blends exactly as it does on an
-// SDR display.
+// "extended gamma 2.2": power-2.2-encoded values where 1.0 is SDR white,
+// values above it are brighter (HDR only), and negative values are colours
+// outside BT.709. Using pure power 2.2 (matching physical SDR displays)
+// avoids the piecewise sRGB linear toe lifting SDR shadows and dark UI in
+// HDR mode, while SDR content blends exactly as on an SDR display.
 
 // Row-major constants: `v * M` applies the matrix as written.
 const mat3 BT709_TO_BT2020 = mat3(
@@ -37,6 +38,15 @@ const mat3 ADOBE_RGB_TO_BT2020 = mat3(
     0.877334, 0.077494, 0.045172,
     0.096623, 0.891527, 0.011850,
     0.022921, 0.043037, 0.934042);
+// BT.2020 linear <-> Bradford cone-response (LMS) space for HDR-aware Night Light.
+const mat3 BT2020_TO_LMS = mat3(
+    0.640124, 0.305534, -0.004280,
+    -0.027709, 1.054288, 0.013857,
+    0.006783, -0.011914, 1.094898);
+const mat3 LMS_TO_BT2020 = mat3(
+    1.542725, -0.446952, 0.011687,
+    0.040666, 0.936590, -0.011695,
+    -0.009114, 0.012960, 0.913128);
 
 vec3 srgb_decode(vec3 c) {
     vec3 a = abs(c);
@@ -47,6 +57,18 @@ vec3 srgb_decode(vec3 c) {
 vec3 srgb_encode(vec3 c) {
     vec3 a = abs(c);
     vec3 encoded = mix(a * 12.92, 1.055 * pow(max(a, 0.0031308), vec3(1.0 / 2.4)) - 0.055, greaterThan(a, vec3(0.0031308)));
+    return sign(c) * encoded;
+}
+
+vec3 gamma22_decode(vec3 c) {
+    vec3 a = abs(c);
+    vec3 linear = mix(vec3(0.0), pow(max(a, 1e-7), vec3(2.2)), greaterThan(a, vec3(1e-7)));
+    return sign(c) * linear;
+}
+
+vec3 gamma22_encode(vec3 c) {
+    vec3 a = abs(c);
+    vec3 encoded = mix(vec3(0.0), pow(max(a, 1e-7), vec3(1.0 / 2.2)), greaterThan(a, vec3(1e-7)));
     return sign(c) * encoded;
 }
 

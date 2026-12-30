@@ -114,7 +114,7 @@ pub struct HdrEncoding {
     pub sdr_white_nits: f32,
     /// The display's peak luminance, cd/m²; `None` when it does not say.
     pub peak_nits: Option<f32>,
-    /// Night Light's linear-light channel gains.
+    /// Night Light's Bradford LMS chromatic-adaptation gains (`[1; 3]`: off).
     pub gains: [f32; 3],
 }
 
@@ -2141,9 +2141,9 @@ impl crate::desktop::Backend for OffscreenBackend {
 }
 
 /// Converts 10-bit PQ scan-out words (`XRGB2101010`, BT.2020) back to
-/// sRGB `XRGB8888` with `sdr_white_nits` as white: for captures only.
+/// gamma-2.2 `XRGB8888` with `sdr_white_nits` as white: for captures only.
 fn decode_pq_pixels(pixels: &mut [u32], sdr_white_nits: f32) {
-    use crystal_renderer::color::{Primaries, linear_to_srgb, pq_to_nits};
+    use crystal_renderer::color::{Primaries, pq_to_nits};
     let to_srgb = Primaries::BT2020.conversion_to(&Primaries::SRGB);
     // 1024 entries per channel: the PQ curve is costly, the matrix is not.
     let nits: Vec<f64> = (0..1024)
@@ -2153,8 +2153,8 @@ fn decode_pq_pixels(pixels: &mut [u32], sdr_white_nits: f32) {
         let channel = |shift: u32| nits[((*pixel >> shift) & 1023) as usize];
         let rgb = [channel(20), channel(10), channel(0)];
         let out = to_srgb.map(|row| {
-            let value = row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2];
-            (linear_to_srgb(value.clamp(0.0, 1.0)) * 255.0).round() as u32
+            let value = (row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2]).clamp(0.0, 1.0);
+            (value.powf(1.0 / 2.2) * 255.0).round() as u32
         });
         *pixel = 0xff00_0000 | (out[0] << 16) | (out[1] << 8) | out[2];
     }
@@ -2767,14 +2767,15 @@ mod tests {
             assert!(mean < 1.5, "mean difference {mean}");
             assert!(far < 0.01, "{:.2}% far", far * 100.0);
         }
-        // Night Light in HDR warms the encoded frame, not the composed one.
+        // Night Light in HDR warms the encoded frame via Bradford LMS
+        // chromatic adaptation, not the composed buffer.
         gpu_backend
             .gpu
             .set_hdr(
                 Some(HdrEncoding {
                     sdr_white_nits: 203.0,
                     peak_nits: Some(600.0),
-                    gains: [1.0, 0.8, 0.5],
+                    gains: crystal_renderer::color::white_balance_lms(4000).map(|gain| gain as f32),
                 }),
                 Format::Xrgb2101010,
             )
@@ -3073,7 +3074,10 @@ mod tests {
                 return;
             }
         };
-        let (w, h) = (2, 1);
+        // Pixel 0: pure black; Pixel 1: pure BT.2020 red at ~486 nits
+        // (8-bit PQ code 172 -> ~491 nits; clamped cleanly to 486-nit peak);
+        // Pixel 2: SDR white (203 nits, 8-bit PQ code 148).
+        let (w, h) = (3, 1);
         let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
         gpu.add_offscreen_target_in(Format::Xrgb2101010).unwrap();
         gpu.set_hdr(
@@ -3091,10 +3095,13 @@ mod tests {
             width: w,
             height: h,
         };
-        // Pixel 0: pure black; Pixel 1: pure BT.2020 red at ~486 nits
-        // (8-bit PQ code 172 -> ~491 nits; clamped cleanly to 486-nit peak).
         let pq_486: u32 = 172;
-        let pixels = vec![0xff00_0000, 0xff00_0000 | (pq_486 << 16)];
+        let pq_203: u32 = 148;
+        let pixels = vec![
+            0xff00_0000,
+            0xff00_0000 | (pq_486 << 16),
+            0xff00_0000 | (pq_203 << 16) | (pq_203 << 8) | pq_203,
+        ];
         let mut window = layer(1, LayerKind::Application, full, pixels, false, vec![]);
         window.color = Some(SurfaceColor {
             transfer: Transfer::Pq,
@@ -3115,22 +3122,28 @@ mod tests {
         assert_eq!((r0, g0, b0), (0, 0, 0), "PQ black must stay exact 0");
         let (r1, g1, b1) = unpack(raw[1]);
         let r1_nits = pq_to_nits(f64::from(r1) / 1023.0);
+        let g1_nits = pq_to_nits(f64::from(g1) / 1023.0);
+        let b1_nits = pq_to_nits(f64::from(b1) / 1023.0);
         assert!(
             (r1_nits - 486.0).abs() <= 25.0,
             "pure BT.2020 red at 486 nits was crushed to {r1_nits:.1} nits (raw=({r1},{g1},{b1}))"
         );
+        // FP16 round-trip through extended gamma 2.2 leaves at most ~0.03 nits
+        // (~0.006% of peak) of cross-channel rounding noise.
         assert!(
-            g1 <= 4 && b1 <= 4,
-            "pure BT.2020 red leaked into G/B: raw=({r1},{g1},{b1})"
+            g1_nits < 0.1 && b1_nits < 0.1,
+            "pure BT.2020 red leaked into G/B: G={g1_nits:.3} B={b1_nits:.3} nits (raw=({r1},{g1},{b1}))"
         );
 
-        // Now turn Night Light on (strong warmth): pure BT.2020 red must still
-        // have zero green/blue leak.
+        // Now turn Night Light on at maximum warmth (2000 K) via Bradford LMS:
+        // black stays 0, pure BT.2020 red keeps zero blue leak, and white adapts
+        // to the true 2000 K BT.2020 white point (~[1.0, 0.43, 0.065] relative)
+        // instead of the over-reddened sRGB-in-BT.2020 distortion.
         gpu.set_hdr(
             Some(HdrEncoding {
                 sdr_white_nits: 203.0,
                 peak_nits: Some(486.0),
-                gains: [1.0, 0.48, 0.05],
+                gains: crystal_renderer::color::white_balance_lms(2000).map(|gain| gain as f32),
             }),
             Format::Xrgb2101010,
         )
@@ -3141,11 +3154,80 @@ mod tests {
         gpu.window(&window, (w, h), 0, 0);
         gpu.finish().unwrap();
         let raw = device.read_pixels(&gpu.targets[0].image).unwrap();
-        let (r1, g1, b1) = unpack(raw[1]);
-        assert!(
-            g1 <= 4 && b1 <= 4,
-            "Night Light desaturated pure BT.2020 red: raw=({r1},{g1},{b1})"
+        assert_eq!(
+            unpack(raw[0]),
+            (0, 0, 0),
+            "PQ black stays 0 under Night Light"
         );
+        let (_, _, b1) = unpack(raw[1]);
+        assert!(
+            b1 <= 4,
+            "Night Light leaked blue into pure BT.2020 red: {b1}"
+        );
+        let (rw, gw, bw) = unpack(raw[2]);
+        let [rn, gn, bn] = [rw, gw, bw].map(|code| pq_to_nits(f64::from(code) / 1023.0));
+        assert!(
+            (gn / rn - 0.43).abs() < 0.04 && (bn / rn - 0.065).abs() < 0.02,
+            "2000K HDR white ratio off: R={rn:.1} G={gn:.1} B={bn:.1} (G/R={:.3}, B/R={:.3})",
+            gn / rn,
+            bn / rn
+        );
+    }
+
+    /// Undescribed SDR content encoded for HDR must follow pure gamma 2.2
+    /// (matching physical SDR monitors), not the piecewise sRGB linear toe
+    /// that lifts dark shadows 2x-4x and makes SDR UI look washed out.
+    #[test]
+    fn sdr_shadows_in_hdr_follow_gamma22_not_piecewise_srgb() {
+        use crystal_renderer::color::pq_to_nits;
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let codes: [u32; 5] = [0, 10, 20, 40, 255];
+        let (w, h) = (codes.len() as u32, 1);
+        let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+        gpu.add_offscreen_target_in(Format::Xrgb2101010).unwrap();
+        gpu.set_hdr(
+            Some(HdrEncoding {
+                sdr_white_nits: 203.0,
+                peak_nits: Some(486.0),
+                gains: [1.0; 3],
+            }),
+            Format::Xrgb2101010,
+        )
+        .unwrap();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let pixels: Vec<u32> = codes
+            .iter()
+            .map(|&v| 0xff00_0000 | (v << 16) | (v << 8) | v)
+            .collect();
+        let window = layer(1, LayerKind::Application, full, pixels, false, vec![]);
+        let glass = GlassCache::default();
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.window(&window, (w, h), 0, 0);
+        gpu.finish().unwrap();
+        let raw = device.read_pixels(&gpu.targets[0].image).unwrap();
+        for (idx, &code) in codes.iter().enumerate() {
+            let pq_r = (raw[idx] >> 20) & 1023;
+            let got_nits = pq_to_nits(f64::from(pq_r) / 1023.0);
+            let expected_nits = (f64::from(code) / 255.0).powf(2.2) * 203.0;
+            let tol = (expected_nits * 0.08).max(0.08);
+            assert!(
+                (got_nits - expected_nits).abs() <= tol,
+                "SDR code {code}/255 encoded to {got_nits:.3} nits, expected gamma-2.2 {expected_nits:.3} nits"
+            );
+        }
     }
 
     /// A scaled surface with a cropped source window (`wp_viewport.set_source`)

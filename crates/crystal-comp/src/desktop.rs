@@ -359,8 +359,11 @@ impl VideoRate {
 /// The colour an output should show (Refract › Displays).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputColor {
-    /// Night Light's linear-light channel gains (`[1, 1, 1]`: off).
+    /// Night Light's sRGB linear-light channel gains (`[1, 1, 1]`: off).
     pub gains: [f64; 3],
+    /// Night Light's Bradford LMS chromatic-adaptation gains for HDR
+    /// BT.2020 output (`[1, 1, 1]`: off).
+    pub hdr_gains: [f64; 3],
     /// Calibration curves from the display's ICC profile.
     pub calibration: Option<Arc<crystal_renderer::color::Vcgt>>,
     /// Send an HDR signal (when the display and renderer can), with SDR
@@ -377,6 +380,7 @@ impl Default for OutputColor {
     fn default() -> Self {
         Self {
             gains: [1.0; 3],
+            hdr_gains: [1.0; 3],
             calibration: None,
             hdr_sdr_white: None,
             hdr_displays: HdrDisplays::default(),
@@ -466,7 +470,9 @@ impl SurfaceColor {
     pub fn is_srgb(&self) -> bool {
         let extended =
             self.max_nits > 0 && (self.reference_nits == 0 || self.max_nits > self.reference_nits);
-        self.transfer == Transfer::Srgb && self.primaries == ColorPrimaries::Srgb && !extended
+        matches!(self.transfer, Transfer::Srgb | Transfer::Gamma22)
+            && self.primaries == ColorPrimaries::Srgb
+            && !extended
     }
 }
 
