@@ -1078,10 +1078,25 @@ impl Daemon {
                 }
             }
             ["power", action @ ("poweroff" | "reboot" | "suspend")] => {
-                let mut command = std::process::Command::new("systemctl");
-                command.arg(action);
-                if let Ok(child) = crystal_sys::process::spawn(&mut command) {
-                    self.power.push(child);
+                let system_action = match *action {
+                    "poweroff" => crystal_sys::power::SystemAction::PowerOff,
+                    "reboot" => crystal_sys::power::SystemAction::Reboot,
+                    _ => crystal_sys::power::SystemAction::Suspend,
+                };
+                // Prefer logind/elogind over D-Bus so we never require `systemctl`;
+                // fall back to direct sysfs / standard power commands if no login1
+                // service is running.
+                if let Err(dbus_err) =
+                    crystal_ui::dbus::system::login_power(system_action, Duration::from_secs(3))
+                {
+                    log(format!(
+                        "login1 D-Bus {action} unavailable ({dbus_err}); falling back to system power"
+                    ));
+                    match crystal_sys::power::perform(system_action) {
+                        Ok(Some(child)) => self.power.push(child),
+                        Ok(None) => {}
+                        Err(err) => log(format!("power {action} failed: {err}")),
+                    }
                 }
             }
             _ => {}

@@ -33,8 +33,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 const TRUSTED_BIN_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
-const LOGIND_DROPIN: &str = "/etc/systemd/logind.conf.d/60-crystal.conf";
-const SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
+const SYSTEMD_LOGIND_DROPIN: &str = "/etc/systemd/logind.conf.d/60-crystal.conf";
+const SYSTEMD_SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
+const ELOGIND_LOGIND_DROPIN: &str = "/etc/elogind/logind.conf.d/60-crystal.conf";
+const ELOGIND_SLEEP_DROPIN: &str = "/etc/elogind/sleep.conf.d/60-crystal.conf";
+const ELOGIND_PID_FILE: &str = "/run/elogind.pid";
 const LID_ACTIONS: [&str; 6] = [
     "suspend",
     "suspend-then-hibernate",
@@ -129,19 +132,17 @@ fn run(args: &[&str]) -> Result {
             if !LID_ACTIONS.contains(battery) || !LID_ACTIONS.contains(plugged) {
                 return Err(Error::Usage);
             }
-            write_root_file(LOGIND_DROPIN, &logind_dropin(battery, plugged))?;
-            // logind rereads its configuration on SIGHUP.
-            tool(
-                "systemctl",
-                &["kill", "--signal=HUP", "systemd-logind.service"],
-                None,
-            )
+            let backend = LogindBackend::detect();
+            write_root_file(backend.logind_dropin(), &logind_dropin(battery, plugged))?;
+            // logind and elogind both reread their configuration on SIGHUP.
+            reload_logind(backend)
         }
         ["hibernate-delay", delay] => {
             if !HIBERNATE_DELAYS.contains(delay) {
                 return Err(Error::Usage);
             }
-            write_root_file(SLEEP_DROPIN, &sleep_dropin(delay))
+            let backend = LogindBackend::detect();
+            write_root_file(backend.sleep_dropin(), &sleep_dropin(delay))
         }
         ["disk-password", device] => disk_password(device),
         ["system-upgrade"] => system_upgrade(),
@@ -217,9 +218,12 @@ fn disk_password(device: &str) -> Result {
 
 fn system_upgrade() -> Result {
     if Path::new(IMAGE_UPDATER).is_file() {
-        return status(
-            Command::new(trusted("systemctl")?).args(["start", "crystal-update.service"]),
-        );
+        if Path::new("/run/systemd/system").is_dir()
+            && let Ok(systemctl) = trusted("systemctl")
+        {
+            return status(Command::new(systemctl).args(["start", "crystal-update.service"]));
+        }
+        return status(&mut Command::new(IMAGE_UPDATER));
     }
     let pm = PackageManager::detect()?;
     status(
@@ -467,6 +471,75 @@ fn block_device(device: &str) -> Result<PathBuf> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogindBackend {
+    Systemd,
+    Elogind,
+}
+
+impl LogindBackend {
+    fn detect() -> Self {
+        let systemd_running = Path::new("/run/systemd/system").is_dir();
+        let elogind_present = Path::new("/etc/elogind").is_dir()
+            || Path::new(ELOGIND_PID_FILE).is_file()
+            || trusted("elogind").is_ok();
+        Self::choose(systemd_running, elogind_present)
+    }
+
+    const fn choose(systemd_running: bool, elogind_present: bool) -> Self {
+        if systemd_running {
+            Self::Systemd
+        } else if elogind_present {
+            Self::Elogind
+        } else {
+            Self::Systemd
+        }
+    }
+
+    const fn logind_dropin(self) -> &'static str {
+        match self {
+            Self::Systemd => SYSTEMD_LOGIND_DROPIN,
+            Self::Elogind => ELOGIND_LOGIND_DROPIN,
+        }
+    }
+
+    const fn sleep_dropin(self) -> &'static str {
+        match self {
+            Self::Systemd => SYSTEMD_SLEEP_DROPIN,
+            Self::Elogind => ELOGIND_SLEEP_DROPIN,
+        }
+    }
+}
+
+fn reload_logind(backend: LogindBackend) -> Result {
+    match backend {
+        LogindBackend::Systemd => {
+            if trusted("systemctl").is_ok() {
+                return tool(
+                    "systemctl",
+                    &["kill", "--signal=HUP", "systemd-logind.service"],
+                    None,
+                );
+            }
+            tool("pkill", &["-HUP", "-x", "systemd-logind"], None)
+        }
+        LogindBackend::Elogind => {
+            if let Ok(pid_text) = std::fs::read_to_string(ELOGIND_PID_FILE)
+                && let Ok(pid) = pid_text.trim().parse::<u32>()
+                && pid > 1
+                && crystal_sys::process::name(pid).as_deref() == Some("elogind")
+            {
+                let pid_str = pid.to_string();
+                return tool("kill", &["-HUP", &pid_str], None);
+            }
+            if trusted("pkill").is_ok() {
+                return tool("pkill", &["-HUP", "-x", "elogind"], None);
+            }
+            Ok(())
+        }
+    }
+}
+
 fn logind_dropin(battery: &str, plugged: &str) -> String {
     format!(
         "# Written by Crystal Refract (Battery > When the lid closes).\n[Login]\n\
@@ -560,5 +633,29 @@ mod tests {
         let mut huge = PNG_SIGNATURE.to_vec();
         huge.resize(MAX_AVATAR + 1, 0);
         assert!(!valid_avatar(&huge));
+    }
+
+    #[test]
+    fn selects_systemd_or_elogind_dropin_paths() {
+        assert_eq!(LogindBackend::choose(true, true), LogindBackend::Systemd);
+        assert_eq!(LogindBackend::choose(true, false), LogindBackend::Systemd);
+        assert_eq!(LogindBackend::choose(false, true), LogindBackend::Elogind);
+        assert_eq!(LogindBackend::choose(false, false), LogindBackend::Systemd);
+        assert_eq!(
+            LogindBackend::Systemd.logind_dropin(),
+            "/etc/systemd/logind.conf.d/60-crystal.conf"
+        );
+        assert_eq!(
+            LogindBackend::Systemd.sleep_dropin(),
+            "/etc/systemd/sleep.conf.d/60-crystal.conf"
+        );
+        assert_eq!(
+            LogindBackend::Elogind.logind_dropin(),
+            "/etc/elogind/logind.conf.d/60-crystal.conf"
+        );
+        assert_eq!(
+            LogindBackend::Elogind.sleep_dropin(),
+            "/etc/elogind/sleep.conf.d/60-crystal.conf"
+        );
     }
 }

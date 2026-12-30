@@ -211,21 +211,35 @@ crystal_install_greeter() {
     crystal_install_unlock_pam
     sudo install -Dm 644 session/greeter/crystal-greeter.sysusers /usr/lib/sysusers.d/crystal-greeter.conf
     sudo install -Dm 644 session/greeter/crystal-greeter.tmpfiles /usr/lib/tmpfiles.d/crystal-greeter.conf
-    sudo systemd-sysusers crystal-greeter.conf
-    sudo systemd-tmpfiles --create crystal-greeter.conf
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        sudo systemd-sysusers crystal-greeter.conf
+    elif ! id -u crystal-greeter >/dev/null 2>&1; then
+        sudo useradd -r -s /usr/bin/nologin -d /var/lib/crystal-greeter -G video,input crystal-greeter
+    fi
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+        sudo systemd-tmpfiles --create crystal-greeter.conf
+    else
+        sudo install -d -m 0750 -o crystal-greeter -g crystal-greeter /var/lib/crystal-greeter
+    fi
     [ -f /etc/crystal/greeter.conf ] ||
         sudo install -Dm 644 session/greeter/greeter.conf /etc/crystal/greeter.conf
-    sudo install -Dm 644 session/greeter/crystal-greeter.service /usr/lib/systemd/system/crystal-greeter.service
+    if [ -d /usr/lib/systemd/system ] || command -v systemctl >/dev/null 2>&1; then
+        sudo install -Dm 644 session/greeter/crystal-greeter.service /usr/lib/systemd/system/crystal-greeter.service
+    fi
 
     sudo install -Dm 644 session/org.crystal.admin.policy /usr/share/polkit-1/actions/org.crystal.admin.policy
     sudo install -Dm 644 session/50-crystal-timezone.rules /usr/share/polkit-1/rules.d/50-crystal-timezone.rules
     sudo install -Dm 644 session/90-crystal-geoclue.conf /etc/geoclue/conf.d/90-crystal.conf
     # Input devices need a seat ACL only while another display manager
     # starts Crystal.
-    if [ "$enable_greeter" -eq 1 ] || systemctl is-enabled --quiet crystal-greeter.service 2>/dev/null; then
+    if [ "$enable_greeter" -eq 1 ] || (command -v systemctl >/dev/null 2>&1 && systemctl is-enabled --quiet crystal-greeter.service 2>/dev/null); then
         crystal_install_system_extras 0
     else
         crystal_install_system_extras 1
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        echo "installed Crystal to /usr/lib/crystal (non-systemd init: configure /usr/lib/crystal/crystal-greeter in your init manager)"
+        return
     fi
     sudo systemctl daemon-reload
     echo "installed Crystal to /usr/lib/crystal with crystal-greeter.service"
@@ -268,7 +282,7 @@ crystal_finish_install() {
         crystal_install_unlock_pam
         # Never re-add the seat ACL while crystal-greeter is the display
         # manager: it would let every process of the user read the keyboard.
-        if systemctl is-enabled --quiet crystal-greeter.service 2>/dev/null; then
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled --quiet crystal-greeter.service 2>/dev/null; then
             crystal_install_system_extras 0
         else
             crystal_install_system_extras 1

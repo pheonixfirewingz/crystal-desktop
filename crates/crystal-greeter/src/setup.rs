@@ -109,7 +109,13 @@ pub fn suggest_user(full_name: &str) -> String {
     }
 }
 
-fn system_call(destination: &str, path: &str, interface: &str, member: &str, args: &[Value]) {
+fn system_call(
+    destination: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    args: &[Value],
+) -> bool {
     let result = Bus::open(BusKind::System).and_then(|mut bus| {
         bus.call_wait(
             destination,
@@ -122,7 +128,9 @@ fn system_call(destination: &str, path: &str, interface: &str, member: &str, arg
     });
     if let Err(error) = result {
         eprintln!("crystal-greeter: setup {member}: {error}");
+        return false;
     }
+    true
 }
 
 /// Applies one setup message from the login screen (root). Returns the
@@ -130,7 +138,7 @@ fn system_call(destination: &str, path: &str, interface: &str, member: &str, arg
 pub fn apply(message: &[&str], admin: &Path) -> Option<Vec<String>> {
     match message {
         ["setup-locale", locale] if valid_locale(locale) => {
-            system_call(
+            if !system_call(
                 "org.freedesktop.locale1",
                 "/org/freedesktop/locale1",
                 "org.freedesktop.locale1",
@@ -142,11 +150,21 @@ pub fn apply(message: &[&str], admin: &Path) -> Option<Vec<String>> {
                     },
                     Value::Bool(false),
                 ],
-            );
+            ) {
+                // Non-systemd fallback: write /etc/locale.conf directly as root.
+                let body = format!("LANG={locale}\n");
+                if let Err(err) = crystal_sys::fs::write_atomic(
+                    Path::new("/etc/locale.conf"),
+                    body.as_bytes(),
+                    Some(0o644),
+                ) {
+                    eprintln!("crystal-greeter: setup write /etc/locale.conf: {err}");
+                }
+            }
             None
         }
         ["setup-keyboard", layout] if valid_layout(layout) => {
-            system_call(
+            if !system_call(
                 "org.freedesktop.locale1",
                 "/org/freedesktop/locale1",
                 "org.freedesktop.locale1",
@@ -159,7 +177,17 @@ pub fn apply(message: &[&str], admin: &Path) -> Option<Vec<String>> {
                     Value::Bool(true),
                     Value::Bool(false),
                 ],
-            );
+            ) {
+                // Non-systemd fallback: write /etc/vconsole.conf directly as root.
+                let body = format!("KEYMAP={layout}\n");
+                if let Err(err) = crystal_sys::fs::write_atomic(
+                    Path::new("/etc/vconsole.conf"),
+                    body.as_bytes(),
+                    Some(0o644),
+                ) {
+                    eprintln!("crystal-greeter: setup write /etc/vconsole.conf: {err}");
+                }
+            }
             None
         }
         ["setup-timezone", zone] if valid_zone(zone) => {
@@ -167,6 +195,20 @@ pub fn apply(message: &[&str], admin: &Path) -> Option<Vec<String>> {
                 crystal_ui::dbus::system::set_timezone_unattended(zone, Duration::from_secs(5))
             {
                 eprintln!("crystal-greeter: setup SetTimezone: {error}");
+                // Non-systemd fallback: point /etc/localtime at the zoneinfo file.
+                let target = Path::new("/usr/share/zoneinfo").join(zone);
+                let tmp = Path::new("/etc/.localtime.crystal");
+                let _ = std::fs::remove_file(tmp);
+                if crystal_sys::fs::symlink(&target, tmp).is_ok() {
+                    let _ = std::fs::rename(tmp, "/etc/localtime");
+                }
+                if Path::new("/etc/timezone").exists() {
+                    let _ = crystal_sys::fs::write_atomic(
+                        Path::new("/etc/timezone"),
+                        format!("{zone}\n").as_bytes(),
+                        Some(0o644),
+                    );
+                }
             }
             None
         }
@@ -419,28 +461,48 @@ fn fallback_locales() -> Vec<String> {
     FALLBACK_LOCALES.iter().map(|l| (*l).to_owned()).collect()
 }
 
-/// The installed UTF-8 locales (`localectl list-locales`); run on a worker
-/// thread, since it spawns a process.
+/// The installed UTF-8 locales (`localectl list-locales`, falling back to
+/// POSIX `locale -a` on non-systemd systems); run on a worker thread.
 fn installed_locales() -> Vec<String> {
     let mut command = Command::new("localectl");
     command.arg("list-locales");
     let listed = run_until(&mut command, None, SCAN_DEADLINE)
         .filter(|(status, _)| status.success())
-        .map(|(_, stdout)| {
-            String::from_utf8_lossy(&stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|l| valid_locale(l) && l.ends_with("UTF-8"))
-                .take(MAX_ROWS)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+        .map(|(_, stdout)| parse_utf8_locales(&String::from_utf8_lossy(&stdout)))
+        .unwrap_or_default();
+    if !listed.is_empty() {
+        return listed;
+    }
+    let mut locale_cmd = Command::new("locale");
+    locale_cmd.arg("-a");
+    let listed = run_until(&mut locale_cmd, None, SCAN_DEADLINE)
+        .filter(|(status, _)| status.success())
+        .map(|(_, stdout)| parse_utf8_locales(&String::from_utf8_lossy(&stdout)))
         .unwrap_or_default();
     if listed.is_empty() {
         fallback_locales()
     } else {
         listed
     }
+}
+
+fn parse_utf8_locales(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in stdout.lines().map(str::trim) {
+        let normalized = if let Some(prefix) = raw.strip_suffix(".utf8") {
+            format!("{prefix}.UTF-8")
+        } else {
+            raw.to_owned()
+        };
+        if valid_locale(&normalized) && normalized.ends_with(".UTF-8") && !out.contains(&normalized)
+        {
+            out.push(normalized);
+            if out.len() >= MAX_ROWS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Runs `command` with `input` on its standard input (zeroed after it is

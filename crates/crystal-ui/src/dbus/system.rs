@@ -69,6 +69,30 @@ pub fn login_can(bus: &mut Bus, member: &str, timeout: std::time::Duration) -> b
         .unwrap_or(false)
 }
 
+/// Requests a machine power transition (`Suspend`, `Reboot`, or `PowerOff`)
+/// through `org.freedesktop.login1.Manager` (implemented by both
+/// `systemd-logind` and `elogind`) without shelling out to `systemctl`.
+pub fn login_power(
+    action: crystal_sys::power::SystemAction,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let member = match action {
+        crystal_sys::power::SystemAction::Suspend => "Suspend",
+        crystal_sys::power::SystemAction::Reboot => "Reboot",
+        crystal_sys::power::SystemAction::PowerOff => "PowerOff",
+    };
+    let mut bus = Bus::open(super::BusKind::System)?;
+    bus.call_wait(
+        LOGIN,
+        LOGIN_PATH,
+        MANAGER,
+        member,
+        &[Value::Bool(false)],
+        timeout,
+    )
+    .map(|_| ())
+}
+
 /// logind's `ListInhibitors`: an `a(ssssuu)` array of what, who, why,
 /// mode, uid and pid. Waits up to `timeout`.
 pub fn login_inhibitors(bus: &mut Bus, timeout: std::time::Duration) -> io::Result<Value> {

@@ -17,7 +17,16 @@ use crystal_ui::dbus::{Bus, BusKind, Value};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
-const SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
+const SYSTEMD_SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
+const ELOGIND_SLEEP_DROPIN: &str = "/etc/elogind/sleep.conf.d/60-crystal.conf";
+
+fn sleep_dropin_paths() -> [&'static str; 2] {
+    if std::path::Path::new("/run/systemd/system").is_dir() {
+        [SYSTEMD_SLEEP_DROPIN, ELOGIND_SLEEP_DROPIN]
+    } else {
+        [ELOGIND_SLEEP_DROPIN, SYSTEMD_SLEEP_DROPIN]
+    }
+}
 
 /// What closing the lid does (logind's `HandleLidSwitch*` values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,8 +138,9 @@ fn read_policy(bus: &mut Bus) -> Option<Policy> {
         lid_plugged: action("HandleLidSwitchExternalPower", LidAction::Suspend),
         can_hibernate,
         can_suspend_then_hibernate,
-        hibernate_delay: std::fs::read_to_string(SLEEP_DROPIN)
-            .ok()
+        hibernate_delay: sleep_dropin_paths()
+            .into_iter()
+            .find_map(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| parse_delay(&text)),
     })
 }

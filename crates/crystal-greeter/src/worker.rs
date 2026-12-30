@@ -1,11 +1,13 @@
 //! Per-session PAM worker process (`crystal-greeter --worker`).
 //!
-//! `pam_systemd` registers a logind session for the process that calls
-//! `pam_open_session`, moving that process into `session-X.scope`. Running
-//! each greeter or user session inside its own short-lived root worker keeps
-//! the display-manager daemon in `crystal-greeter.service` so every session
-//! gets a clean logind scope, `XDG_RUNTIME_DIR`, and seat ACLs, and releases
-//! its VT completely when the worker closes PAM and exits.
+//! `pam_systemd` / `pam_elogind` registers a logind session for the process
+//! that calls `pam_open_session`, moving that process into a session scope.
+//! Running each greeter or user session inside its own short-lived root worker
+//! keeps the display-manager daemon separate so every session gets a clean
+//! logind/elogind scope, `XDG_RUNTIME_DIR`, and seat ACLs, and releases its VT
+//! completely when the worker closes PAM and exits. On systems without either
+//! PAM session module, the worker ensures `/run/user/<uid>` exists so the
+//! session still starts cleanly.
 
 use crate::config;
 use crate::wire;
@@ -235,6 +237,7 @@ fn run_greeter(
     }
     pam.open_session(&mut |_| None)?;
     let mut env = pam.env();
+    ensure_runtime_dir(&user, &mut env);
     let home = user.home.to_string_lossy().into_owned();
     env.extend(
         [
@@ -424,6 +427,7 @@ fn open_and_run_user_session(
     }
     pam.open_session(&mut |_| None)?;
     let mut env = pam.env();
+    ensure_runtime_dir(&user, &mut env);
     let home = user.home.to_string_lossy().into_owned();
     let shell = user.shell.to_string_lossy().into_owned();
     env.extend(
@@ -486,6 +490,23 @@ fn open_and_run_user_session(
     wait_child(&mut child, stream, reader, broker.as_mut());
     drop(pam);
     Ok(())
+}
+
+/// Ensures `XDG_RUNTIME_DIR` is present in `env` when neither `pam_systemd.so`
+/// nor `pam_elogind.so` created one (e.g. minimal non-logind systems).
+fn ensure_runtime_dir(user: &User, env: &mut Vec<(String, String)>) {
+    if env
+        .iter()
+        .any(|(k, v)| k == "XDG_RUNTIME_DIR" && !v.is_empty())
+    {
+        return;
+    }
+    let dir = PathBuf::from(format!("/run/user/{}", user.uid));
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = crystal_sys::fs::set_mode(&dir, 0o700);
+        let _ = crystal_sys::fs::chown(&dir, user.uid, user.gid);
+        env.push(("XDG_RUNTIME_DIR".into(), dir.to_string_lossy().into_owned()));
+    }
 }
 
 /// Waits for `child` to exit; if the daemon asks to stop (or closes the

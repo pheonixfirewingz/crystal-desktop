@@ -312,24 +312,36 @@ pub fn set_platform_profile(profile: &str) -> std::io::Result<()> {
 /// Triggers a machine power transition without requiring systemd.
 ///
 /// For `Suspend`, writes `"mem\n"` directly to `/sys/power/state` when
-/// writable (returning `Ok(None)`), falling back to `zzz` or `systemctl
-/// suspend` if permission is denied. For `Reboot` and `PowerOff`, spawns
-/// the standard `reboot` / `poweroff` command (returning `Ok(Some(child))`
-/// so the caller can reap it).
+/// writable (returning `Ok(None)`), falling back to `zzz`, `loginctl suspend`,
+/// or `systemctl suspend` if permission is denied. For `Reboot` and
+/// `PowerOff`, spawns the standard `reboot` / `poweroff` command (falling back
+/// to `loginctl` or `systemctl`, returning `Ok(Some(child))` so the caller can
+/// reap it).
 pub fn perform(action: crate::power::SystemAction) -> std::io::Result<Option<std::process::Child>> {
     use crate::power::SystemAction;
     match action {
         SystemAction::Suspend => match std::fs::write("/sys/power/state", b"mem\n") {
             Ok(()) => Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                spawn_first(&[&["zzz"], &["systemctl", "suspend"]]).map(Some)
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => spawn_first(&[
+                &["zzz"],
+                &["loginctl", "suspend"],
+                &["systemctl", "suspend"],
+            ])
+            .map(Some),
             Err(error) => Err(error),
         },
-        SystemAction::Reboot => spawn_first(&[&["reboot"], &["systemctl", "reboot"]]).map(Some),
-        SystemAction::PowerOff => {
-            spawn_first(&[&["poweroff"], &["systemctl", "poweroff"]]).map(Some)
-        }
+        SystemAction::Reboot => spawn_first(&[
+            &["reboot"],
+            &["loginctl", "reboot"],
+            &["systemctl", "reboot"],
+        ])
+        .map(Some),
+        SystemAction::PowerOff => spawn_first(&[
+            &["poweroff"],
+            &["loginctl", "poweroff"],
+            &["systemctl", "poweroff"],
+        ])
+        .map(Some),
     }
 }
 
