@@ -1767,6 +1767,7 @@ fn greeter_config_for_user(
         "contrast",
         "bold_text",
         "display_scale",
+        "main_display",
         "night_light",
         "night_light_warmth",
         "night_light_schedule",
@@ -1775,6 +1776,12 @@ fn greeter_config_for_user(
     ] {
         if let Some(value) = user_config.preferences.get(key) {
             cfg.preferences.insert(key.to_owned(), value.clone());
+        }
+    }
+    // Each display's own scale, and where it stands.
+    for (key, value) in &user_config.preferences {
+        if key.starts_with("display_scale:") || key.starts_with("display_position:") {
+            cfg.preferences.insert(key.clone(), value.clone());
         }
     }
     cfg
@@ -1854,6 +1861,21 @@ mod tests {
         assert_eq!(greeter.preference("clock_24h", "on"), "off");
         assert_eq!(greeter.preference("night_light", "off"), "on");
         assert!(!greeter.preferences.contains_key("default_browser"));
+    }
+
+    #[test]
+    fn the_login_screen_is_on_the_users_main_display() {
+        let mut user = crystal_config::Config::default();
+        for (key, value) in [
+            ("main_display", "HDMI-A-1"),
+            ("display_scale:HDMI-A-1", "200%"),
+        ] {
+            user.preferences.insert(key.into(), value.into());
+        }
+        let greeter = greeter_config_for_user(&user, "midnight".into(), None);
+        assert_eq!(greeter.main_display(), Some("HDMI-A-1"));
+        let scale = greeter.display_preference("display_scale", "HDMI-A-1", true);
+        assert_eq!(scale, Some("200%"));
     }
 
     #[test]

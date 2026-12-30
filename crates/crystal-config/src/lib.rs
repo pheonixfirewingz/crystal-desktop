@@ -948,6 +948,25 @@ impl Config {
         self.preferences.get(key).map_or(default, String::as_str)
     }
 
+    /// The preference `key` of the display on `connector`: its own
+    /// `key:<connector>`, else, for the main display, the plain `key`.
+    /// Settings stay with a display whether or not it is the main one.
+    pub fn display_preference(&self, key: &str, connector: &str, main: bool) -> Option<&str> {
+        self.preferences
+            .get(&format!("{key}:{connector}"))
+            .or_else(|| self.preferences.get(key).filter(|_| main))
+            .map(String::as_str)
+    }
+
+    /// The connector of the display chosen as the main one
+    /// (`main_display`); `None` leaves the choice to Crystal.
+    pub fn main_display(&self) -> Option<&str> {
+        self.preferences
+            .get("main_display")
+            .map(String::as_str)
+            .filter(|connector| !connector.is_empty())
+    }
+
     /// Variables that give apps without a settings portal (Qt, X11, and
     /// anything drawing its own pointer) the pointer and text size. Empty
     /// at the default sizes, so the user's own values stay.

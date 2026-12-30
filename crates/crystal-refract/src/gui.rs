@@ -276,7 +276,9 @@ impl Page {
             Self::Wallpaper => {
                 "dark background aurora midnight dusk ember snow nebula schedule holiday season"
             }
-            Self::Display => "resolution scale brightness night light refresh",
+            Self::Display => {
+                "resolution scale brightness night light refresh main display arrangement"
+            }
             Self::Accessibility => {
                 "text size bold contrast magnifier zoom lens colour color filter greyscale invert blind transparency motion sticky slow bounce mouse keys dwell click bell flash"
             }

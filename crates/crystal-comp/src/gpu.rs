@@ -2101,6 +2101,9 @@ pub struct OffscreenBackend {
     pub gpu: GpuPainter,
     /// Every other head's (`--extra-head`).
     extra: Vec<GpuPainter>,
+    /// Every head's name, the primary's first.
+    names: Vec<String>,
+    heads_changed: bool,
     /// The head the per-display methods address.
     current: usize,
     /// The target read back by [`Backend::framebuffer`] (captures only).
@@ -2119,6 +2122,8 @@ impl OffscreenBackend {
         Self {
             gpu,
             extra: Vec::new(),
+            names: vec!["Offscreen-0".into()],
+            heads_changed: false,
             current: 0,
             readback: Vec::new(),
             waited: std::time::Duration::ZERO,
@@ -2129,6 +2134,7 @@ impl OffscreenBackend {
 
     /// Adds a display beyond the primary, drawn by `gpu`.
     pub fn add_head(&mut self, gpu: GpuPainter) {
+        self.names.push(format!("Offscreen-{}", self.names.len()));
         self.extra.push(gpu);
     }
 
@@ -2151,11 +2157,34 @@ impl crate::desktop::Backend for OffscreenBackend {
     fn heads(&self) -> Vec<crate::outputs::HeadInfo> {
         std::iter::once(self.gpu.size())
             .chain(self.extra.iter().map(GpuPainter::size))
-            .enumerate()
-            .map(|(index, size)| {
-                crate::outputs::HeadInfo::sized(&format!("Offscreen-{index}"), size)
-            })
+            .zip(&self.names)
+            .map(|(size, name)| crate::outputs::HeadInfo::sized(name, size))
             .collect()
+    }
+    /// The first display and the chosen one trade places; an earlier
+    /// choice is undone first.
+    fn set_main_display(&mut self, name: Option<&str>) {
+        let index = |names: &[String], wanted: &str| names.iter().position(|n| n == wanted);
+        let main = name
+            .filter(|name| index(&self.names, name).is_some())
+            .unwrap_or("Offscreen-0")
+            .to_owned();
+        if self.names[0] == main {
+            return;
+        }
+        for wanted in ["Offscreen-0", &main] {
+            if let Some(index @ 1..) = index(&self.names, wanted) {
+                std::mem::swap(&mut self.gpu, &mut self.extra[index - 1]);
+                self.names.swap(0, index);
+                self.heads_changed = true;
+            }
+        }
+    }
+    fn primary_name(&self) -> &str {
+        &self.names[0]
+    }
+    fn take_heads_changed(&mut self) -> bool {
+        std::mem::take(&mut self.heads_changed)
     }
     fn select_head(&mut self, head: usize) {
         self.current = head.min(self.extra.len());

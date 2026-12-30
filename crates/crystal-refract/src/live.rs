@@ -782,12 +782,7 @@ impl Refract {
         if arrangement.is_none() {
             screen.extend([
                 shown("Resolution", hw.display()),
-                self.choice(
-                    "Scale",
-                    "display_scale",
-                    c.preference("display_scale", crystal_config::DISPLAY_SCALE_CHOICES[0]),
-                    &crystal_config::DISPLAY_SCALE_CHOICES,
-                ),
+                self.scale_row(),
                 shown(
                     "Active scale",
                     format!("{:.0}%", cx.scale().factor() * 100.0),
@@ -888,12 +883,12 @@ impl Refract {
             .display_edid
             .as_ref()
             .is_some_and(crystal_renderer::color::EdidInfo::supports_pq);
-        let hdr_on = c.preference("hdr", "off") == "on";
+        let hdr_on = self.hdr_on();
         // With several screens, HDR is chosen per screen in Arrangement.
         let several = self.displays.outputs.len() > 1;
         if several || hdr_display || hdr_on {
             if !several {
-                rows.push(self.toggle_row("HDR", "hdr", hdr_on));
+                rows.push(self.hdr_row());
             }
             if crate::displays::any_hdr(c) {
                 let current =

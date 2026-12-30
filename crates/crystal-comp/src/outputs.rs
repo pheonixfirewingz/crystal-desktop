@@ -2,8 +2,7 @@
 //! and at what scale.
 //!
 //! The desktop is one logical plane. The first head (index 0, the
-//! primary) sits at the origin and owns the shell's taskbar and work-area
-//! reservations; the others continue it to the right, top-aligned, unless
+//! primary: the main display) sits at the origin; the others continue it to the right, top-aligned, unless
 //! the config places them. Each head has its own scale: a window keeps its
 //! logical size when it moves between screens and is drawn at the scale of
 //! each screen it shows on.
@@ -222,6 +221,21 @@ impl Layout {
     }
 }
 
+/// Where a point on a display at `from` is once the display is at `to`:
+/// the same place on it. `None` when the point is not on it.
+pub fn follow_rect(from: Rect, to: Rect, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+    if !contains(from, x, y) {
+        return None;
+    }
+    let along = |value: f64, from: i32, length: u32, to: i32, to_length: u32| {
+        f64::from(to) + (value - f64::from(from)) * f64::from(to_length) / f64::from(length)
+    };
+    Some((
+        along(x, from.x, from.width, to.x, to.width),
+        along(y, from.y, from.height, to.y, to.height),
+    ))
+}
+
 /// `rect` (logical) times `scale_120`, covering every pixel it touches.
 pub fn scale_rect(rect: Rect, scale_120: u32) -> Rect {
     if scale_120 == 120 {
@@ -344,6 +358,14 @@ mod tests {
         let layout = Layout::arrange(&[laptop(), monitor_4k()], &above, |_| 120);
         assert_eq!(layout.heads[1].logical, rect(0, -1440, 2560, 1440));
         assert_eq!(layout.bounds(), rect(0, -1440, 2560, 2520));
+    }
+
+    #[test]
+    fn the_pointer_keeps_its_place_on_a_display_that_moved() {
+        let (from, to) = (rect(1920, 0, 1920, 1080), rect(0, 0, 3840, 2160));
+        assert_eq!(follow_rect(from, to, (2020.0, 50.0)), Some((200.0, 100.0)));
+        assert_eq!(follow_rect(from, to, (100.0, 50.0)), None);
+        assert_eq!(follow_rect(rect(0, 0, 0, 0), to, (0.0, 0.0)), None);
     }
 
     #[test]

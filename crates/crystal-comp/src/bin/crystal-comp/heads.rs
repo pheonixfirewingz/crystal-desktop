@@ -47,9 +47,7 @@ fn extra_scale_120(options: &Options, config: &crystal_config::Config, info: &He
     if options.deterministic {
         return options.scale_120.unwrap_or(120);
     }
-    if let Some(choice) = config
-        .preferences
-        .get(&format!("display_scale:{}", info.name))
+    if let Some(choice) = config.display_preference("display_scale", &info.name, false)
         && let Some(scale) = crystal_config::display_scale_120(choice)
     {
         return scale;
@@ -119,6 +117,17 @@ impl Heads {
             return false;
         }
         let infos = backend.heads();
+        // Positions are relative to the chosen main display; while another
+        // stands in for it, that one is the origin.
+        let origin = infos
+            .first()
+            .filter(|primary| {
+                config
+                    .main_display()
+                    .is_some_and(|main| main != primary.name)
+            })
+            .and_then(|primary| configured_position(config, &primary.name))
+            .unwrap_or_default();
         let placements: Vec<Placement> = infos
             .iter()
             .enumerate()
@@ -130,7 +139,8 @@ impl Heads {
                     }
                 } else {
                     Placement {
-                        position: configured_position(config, &info.name),
+                        position: configured_position(config, &info.name)
+                            .map(|(x, y)| (x.saturating_sub(origin.0), y.saturating_sub(origin.1))),
                         scale_120: Some(extra_scale_120(options, config, info)),
                     }
                 }

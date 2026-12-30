@@ -1,19 +1,25 @@
 //! Refract › Displays › Arrangement: every screen as a tile, dragged to
-//! where it stands so the pointer crosses where the person expects, and
-//! each screen's own scale.
+//! where it stands so the pointer crosses where the person expects, which
+//! one is the main display, and each screen's own scale and HDR.
 //!
-//! The compositor reads `display_position:<connector>` (the logical
-//! top-left corner, the main display at the origin) and
-//! `display_scale:<connector>` (the main display keeps `display_scale`),
-//! and lays the screens out again as soon as the config changes.
+//! The compositor reads `main_display` (a connector),
+//! `display_position:<connector>` (the logical top-left corner, the main
+//! display at the origin), and `display_scale:<connector>` and
+//! `hdr:<connector>`, and lays the screens out again as soon as the config
+//! changes. The plain `display_scale` and `hdr` are the main display's
+//! while it has no choice of its own.
 
 use crate::gui::{Msg, Refract};
 use crate::pages::{Item, section, shown};
+use crystal_config::Config;
 use crystal_ui::geom::Point;
 use crystal_ui::layout::{Justify, Row};
 use crystal_ui::outputs::OutputInfo;
+use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::row;
-use crystal_ui::widgets::{ArrangedDisplay, Arrangement, ArrangementView, DisplayRect, snap};
+use crystal_ui::widgets::{
+    ArrangedDisplay, Arrangement, ArrangementView, Button, DisplayRect, snap,
+};
 
 /// What the arrangement page does.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,7 +31,13 @@ pub enum DisplayMsg {
     Scale(String),
     /// Turns HDR on or off for the selected screen.
     Hdr(bool),
+    /// Makes the selected screen the main display.
+    MakeMain,
 }
+
+/// The per-screen preferences, with what each is when never chosen.
+const SCALE: (&str, &str) = ("display_scale", crystal_config::DISPLAY_SCALE_CHOICES[0]);
+const HDR: (&str, &str) = ("hdr", "off");
 
 /// A screen being dragged.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,24 +73,38 @@ fn rect_of(output: &OutputInfo) -> DisplayRect {
     )
 }
 
-/// The preference holding screen `index`'s scale.
-fn scale_key(outputs: &[OutputInfo], index: usize) -> String {
-    match index {
-        0 => "display_scale".into(),
-        _ => format!("display_scale:{}", outputs[index].name),
+/// Where screen `index`'s choice for `key` is kept: under its connector,
+/// or the plain `key` for a main screen that has none there.
+fn key_for(
+    config: &Config,
+    outputs: &[OutputInfo],
+    (key, _): (&str, &str),
+    index: usize,
+) -> String {
+    let own = outputs
+        .get(index)
+        .map(|output| format!("{key}:{}", output.name));
+    match own {
+        Some(own) if index > 0 || config.preferences.contains_key(&own) => own,
+        _ => key.into(),
     }
 }
 
-/// The preference sending HDR to screen `index`.
-fn hdr_key(outputs: &[OutputInfo], index: usize) -> String {
-    match index {
-        0 => "hdr".into(),
-        _ => format!("hdr:{}", outputs[index].name),
-    }
+/// Screen `index`'s choice for `key`.
+fn value_of<'c>(
+    config: &'c Config,
+    outputs: &[OutputInfo],
+    (key, default): (&str, &'c str),
+    index: usize,
+) -> &'c str {
+    let name = outputs.get(index).map_or("", |output| output.name.as_str());
+    config
+        .display_preference(key, name, index == 0)
+        .unwrap_or(default)
 }
 
 /// Whether any screen is set to get HDR.
-pub(crate) fn any_hdr(config: &crystal_config::Config) -> bool {
+pub(crate) fn any_hdr(config: &Config) -> bool {
     crystal_config::DisplayColor::from_config(config).any_hdr()
 }
 
@@ -94,8 +120,14 @@ fn title(output: &OutputInfo) -> &str {
 impl Displays {
     /// New displays arrived; a drag over the old ones ends.
     pub fn set_outputs(&mut self, outputs: &[OutputInfo]) {
+        // The selection follows its screen when the order changes.
+        let selected = self
+            .outputs
+            .get(self.selected)
+            .and_then(|old| outputs.iter().position(|new| new.name == old.name))
+            .unwrap_or(self.selected);
         self.outputs = outputs.to_vec();
-        self.selected = self.selected.min(outputs.len().saturating_sub(1));
+        self.selected = selected.min(outputs.len().saturating_sub(1));
         self.drag = None;
     }
 
@@ -162,22 +194,22 @@ impl Displays {
         true
     }
 
-    /// Ends a drag: the preferences that place every screen beyond the
-    /// main one, the main one back at the origin.
+    /// Ends a drag: the preferences that place every screen, the main one
+    /// back at the origin.
     fn drop(&mut self) -> Option<Vec<(String, String)>> {
         let drag = self.drag.take()?;
         if !drag.moved {
             return None;
         }
-        Some(self.positions_for(&drag.rects))
+        Some(self.positions_for(&drag.rects, 0))
     }
 
-    fn positions_for(&self, rects: &[DisplayRect]) -> Vec<(String, String)> {
-        let origin = rects[0];
+    /// The preferences placing every screen relative to screen `main`.
+    fn positions_for(&self, rects: &[DisplayRect], main: usize) -> Vec<(String, String)> {
+        let origin = rects[main];
         self.outputs
             .iter()
             .zip(rects)
-            .skip(1)
             .map(|(output, rect)| {
                 (
                     format!("display_position:{}", output.name),
@@ -185,6 +217,31 @@ impl Displays {
                 )
             })
             .collect()
+    }
+
+    /// The preferences that make the selected screen the main display. No
+    /// screen moves, and each keeps its scale and HDR choice.
+    fn make_main(&self, config: &Config) -> Option<Vec<(String, String)>> {
+        let main = self.selected;
+        if main == 0 {
+            return None;
+        }
+        let output = self.outputs.get(main)?;
+        let rects: Vec<DisplayRect> = self.outputs.iter().map(rect_of).collect();
+        let mut entries = self.positions_for(&rects, main);
+        entries.push(("main_display".into(), output.name.clone()));
+        for preference in [SCALE, HDR] {
+            // The plain key follows whichever screen is main, so both
+            // screens' choices move to their own keys.
+            for index in [0, main] {
+                entries.push((
+                    format!("{}:{}", preference.0, self.outputs[index].name),
+                    value_of(config, &self.outputs, preference, index).into(),
+                ));
+            }
+            entries.push((preference.0.into(), preference.1.into()));
+        }
+        Some(entries)
     }
 
     /// Selects screen `index` if present.
@@ -244,7 +301,7 @@ impl Displays {
                 snap(&others, jump, 60).filter(|&rect| rect != moving)
             })?;
         rects[self.selected] = placed;
-        let entries = self.positions_for(&rects);
+        let entries = self.positions_for(&rects, 0);
         // Update local positions immediately so consecutive key presses build
         // on the new placement even before the compositor's wl_output updates.
         let origin = rects[0];
@@ -272,15 +329,25 @@ impl Refract {
             },
             DisplayMsg::Scale(choice) => {
                 self.selected = None;
-                let key = scale_key(&self.displays.outputs, self.displays.selected);
+                let key = self.display_key(SCALE);
                 self.save_all(vec![(key, choice)]);
                 true
             }
             DisplayMsg::Hdr(on) => {
-                let key = hdr_key(&self.displays.outputs, self.displays.selected);
+                let key = self.display_key(HDR);
                 self.animate_switch(&key, on);
                 self.save_all(vec![(key, if on { "on" } else { "off" }.into())]);
                 true
+            }
+            DisplayMsg::MakeMain => {
+                self.selected = None;
+                match self.displays.make_main(self.store.current()) {
+                    Some(entries) => {
+                        self.save_all(entries);
+                        true
+                    }
+                    None => false,
+                }
             }
         };
         if changed {
@@ -288,6 +355,59 @@ impl Refract {
         } else {
             crystal_ui::Redraw::None
         }
+    }
+
+    /// Where the selected screen's choice for `preference` is kept.
+    fn display_key(&self, preference: (&str, &str)) -> String {
+        let displays = &self.displays;
+        key_for(
+            self.store.current(),
+            &displays.outputs,
+            preference,
+            displays.selected,
+        )
+    }
+
+    /// The selected screen's scale (the only one's, with one screen).
+    pub(crate) fn scale_row(&self) -> Item {
+        let displays = &self.displays;
+        self.picker(
+            "Scale",
+            "display_arrangement_scale",
+            value_of(
+                self.store.current(),
+                &displays.outputs,
+                SCALE,
+                displays.selected,
+            ),
+            crystal_config::DISPLAY_SCALE_CHOICES
+                .iter()
+                .map(|&choice| (choice, Msg::Displays(DisplayMsg::Scale(choice.into())))),
+        )
+    }
+
+    /// Whether the selected screen is set to get HDR.
+    pub(crate) fn hdr_on(&self) -> bool {
+        let displays = &self.displays;
+        value_of(
+            self.store.current(),
+            &displays.outputs,
+            HDR,
+            displays.selected,
+        ) == "on"
+    }
+
+    /// The selected screen's HDR switch.
+    pub(crate) fn hdr_row(&self) -> Item {
+        let on = self.hdr_on();
+        row(
+            "HDR",
+            self.switch(
+                &self.display_key(HDR),
+                on,
+                Msg::Displays(DisplayMsg::Hdr(!on)),
+            ),
+        )
     }
 
     /// Arrangement and scale for computers with more than one screen.
@@ -323,20 +443,6 @@ impl Refract {
             .on_pointer_drag(|point| Msg::Displays(DisplayMsg::Drag(point)))
             .on_pointer_up(|point| Msg::Displays(DisplayMsg::Up(point)));
         let output = &displays.outputs[displays.selected];
-        let key = scale_key(&displays.outputs, displays.selected);
-        let config = self.store.current();
-        let current = config
-            .preferences
-            .get(&key)
-            .map_or(crystal_config::DISPLAY_SCALE_CHOICES[0], String::as_str);
-        let scale = self.picker(
-            "Scale",
-            "display_arrangement_scale",
-            current,
-            crystal_config::DISPLAY_SCALE_CHOICES
-                .iter()
-                .map(|&choice| (choice, Msg::Displays(DisplayMsg::Scale(choice.into())))),
-        );
         let mode = if output.refresh_mhz > 0 {
             format!(
                 "{} × {} at {} Hz",
@@ -347,15 +453,21 @@ impl Refract {
         } else {
             format!("{} × {}", output.mode.0, output.mode.1)
         };
-        let hdr_key = hdr_key(&displays.outputs, displays.selected);
-        let hdr_on = config.preference(&hdr_key, "off") == "on";
-        let hdr = if displays.hdr.get(displays.selected) == Some(&true) || hdr_on {
-            row(
-                "HDR",
-                self.switch(&hdr_key, hdr_on, Msg::Displays(DisplayMsg::Hdr(!hdr_on))),
-            )
+        let hdr = if displays.hdr.get(displays.selected) == Some(&true) || self.hdr_on() {
+            self.hdr_row()
         } else {
             shown("HDR", "This screen does not support HDR")
+        };
+        let main = if displays.selected == 0 {
+            shown("Main display", "This is your main display")
+        } else {
+            row(
+                "Main display",
+                Node::button(
+                    Button::new("Make this my main display")
+                        .on_click(Msg::Displays(DisplayMsg::MakeMain)),
+                ),
+            )
         };
         Some(section(
             vec![
@@ -365,21 +477,18 @@ impl Refract {
                     .fill_width(),
                 shown(
                     &format!("Screen {}", displays.selected + 1),
-                    if displays.selected == 0 {
-                        format!("{} (main)", title(output))
-                    } else {
-                        title(output).to_owned()
-                    },
+                    title(output).to_owned(),
                 ),
+                main,
                 shown("Resolution", mode),
-                scale,
+                self.scale_row(),
                 shown(
                     "Active scale",
                     format!("{}%", (output.scale_120() * 100 + 60) / 120),
                 ),
                 hdr,
             ],
-            "Drag the screens (or press 1–9 and Shift+Arrows) to match where they stand on your desk; the pointer moves between them where their edges touch. Select a screen to change its scale or HDR. HDR needs the Automatic renderer and switches immediately.",
+            "Drag the screens (or press 1–9 and Shift+Arrows) to match where they stand on your desk; the pointer moves between them where their edges touch. Select a screen to change its scale or HDR, or to make it the main display: the one with the full taskbar and the login screen. HDR needs the Automatic renderer and switches immediately.",
         ))
     }
 }
@@ -425,7 +534,10 @@ mod tests {
         assert!(displays.drag(left));
         assert_eq!(
             displays.drop(),
-            Some(vec![("display_position:HDMI-A-1".into(), "-1920,0".into())])
+            Some(vec![
+                ("display_position:eDP-1".into(), "0,0".into()),
+                ("display_position:HDMI-A-1".into(), "-1920,0".into())
+            ])
         );
     }
 
@@ -439,8 +551,8 @@ mod tests {
         let below = Point::new(start.x + 1920.0 * view.scale, start.y + 1080.0 * view.scale);
         assert!(displays.drag(below));
         let entries = displays.drop().unwrap();
-        assert_eq!(entries[0].0, "display_position:HDMI-A-1");
-        let (x, y) = entries[0].1.split_once(',').unwrap();
+        assert_eq!(entries[1].0, "display_position:HDMI-A-1");
+        let (x, y) = entries[1].1.split_once(',').unwrap();
         assert_eq!(y, "-1080");
         assert!(x.parse::<i32>().unwrap().abs() < 1920);
     }
@@ -451,8 +563,42 @@ mod tests {
         displays.down(centre(&displays, 0));
         assert_eq!(displays.selected, 0);
         assert_eq!(displays.drop(), None);
-        assert_eq!(scale_key(&displays.outputs, 0), "display_scale");
-        assert_eq!(scale_key(&displays.outputs, 1), "display_scale:HDMI-A-1");
+        let config = Config::default();
+        let key = |index| key_for(&config, &displays.outputs, SCALE, index);
+        assert_eq!(key(0), "display_scale");
+        assert_eq!(key(1), "display_scale:HDMI-A-1");
+    }
+
+    #[test]
+    fn a_new_main_display_moves_no_screen_and_keeps_every_choice() {
+        let mut displays = two();
+        let mut config = Config::default();
+        for (key, value) in [("display_scale", "150%"), ("hdr:HDMI-A-1", "on")] {
+            config.preferences.insert(key.into(), value.into());
+        }
+        // The main display already is.
+        assert_eq!(displays.make_main(&config), None);
+        assert!(displays.select(1));
+        for (key, value) in displays.make_main(&config).unwrap() {
+            config.preferences.insert(key, value);
+        }
+        assert_eq!(config.main_display(), Some("HDMI-A-1"));
+        assert_eq!(config.preference("display_position:eDP-1", ""), "-1920,0");
+        assert_eq!(config.preference("display_position:HDMI-A-1", ""), "0,0");
+        // The compositor lists the new main display first; the selection
+        // stays on it.
+        displays.set_outputs(&[
+            output("HDMI-A-1", (0, 0), (1920, 1080)),
+            output("eDP-1", (-1920, 0), (1920, 1080)),
+        ]);
+        assert_eq!(displays.selected, 0);
+        let value = |preference, index| value_of(&config, &displays.outputs, preference, index);
+        assert_eq!((value(SCALE, 0), value(HDR, 0)), ("Auto", "on"));
+        assert_eq!((value(SCALE, 1), value(HDR, 1)), ("150%", "off"));
+        assert_eq!(
+            key_for(&config, &displays.outputs, SCALE, 0),
+            "display_scale:HDMI-A-1"
+        );
     }
 
     #[test]
@@ -463,19 +609,22 @@ mod tests {
         // Pushing left from the right side hops screen 2 to the left of screen 1.
         assert_eq!(
             displays.nudge(-1, 0),
-            Some(vec![("display_position:HDMI-A-1".into(), "-1920,0".into())])
+            Some(vec![
+                ("display_position:eDP-1".into(), "0,0".into()),
+                ("display_position:HDMI-A-1".into(), "-1920,0".into())
+            ])
         );
         // Pushing down slides screen 2 down along the shared vertical edge.
         assert_eq!(
             displays.nudge(0, 1),
-            Some(vec![(
-                "display_position:HDMI-A-1".into(),
-                "-1920,120".into()
-            )])
+            Some(vec![
+                ("display_position:eDP-1".into(), "0,0".into()),
+                ("display_position:HDMI-A-1".into(), "-1920,120".into())
+            ])
         );
         // Pushing right hops back to the right side of screen 1.
         let right = displays.nudge(1, 0).unwrap();
-        assert_eq!(right[0].0, "display_position:HDMI-A-1");
-        assert!(right[0].1.starts_with("1920,"));
+        assert_eq!(right[1].0, "display_position:HDMI-A-1");
+        assert!(right[1].1.starts_with("1920,"));
     }
 }

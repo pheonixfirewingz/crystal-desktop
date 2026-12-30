@@ -65,7 +65,7 @@ impl ColorController {
             hdr_sdr_white: display.any_hdr().then_some(display.sdr_white_nits),
             hdr_displays: crate::desktop::HdrDisplays {
                 main: display.hdr,
-                others: display.hdr_displays,
+                own: display.hdr_displays,
             },
             filter: match config.preference("color_filter", "Off") {
                 "Greyscale" => ColorFilter::Greyscale,
@@ -220,6 +220,8 @@ mod tests {
         assert_eq!(other.hdr_sdr_white, Some(203));
         assert!(!other.hdr_displays.wants(true, "eDP-1"));
         assert!(other.hdr_displays.wants(false, "HDMI-A-1"));
+        // Its own choice stays with it as the main display.
+        assert!(other.hdr_displays.wants(true, "HDMI-A-1"));
         assert_eq!(controller.deadline(), None);
         assert!(!controller.due());
 

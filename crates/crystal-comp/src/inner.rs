@@ -2479,8 +2479,9 @@ impl InnerServer {
         }
     }
 
-    /// Publishes where every display shows the desktop. The primary's size
-    /// and scale also come through [`Self::set_output_geometry`].
+    /// Publishes where every display shows the desktop, with the primary's
+    /// size and scale (as [`Self::set_output_geometry`]): in one step, so
+    /// no window is sized for a display it is not on.
     pub fn set_heads(&self, layout: &crate::outputs::Layout) {
         let mut shared = self.gpu.heads.locked();
         let mut heads = Vec::with_capacity(layout.heads.len());
@@ -2511,15 +2512,41 @@ impl InnerServer {
             shared.ids.remove(&primary.info.name);
         }
         if shared.heads != heads {
+            // Which display each one was before: windows stay on theirs.
+            let previous: Vec<Option<usize>> = heads
+                .iter()
+                .enumerate()
+                .map(|(index, head)| {
+                    if shared.heads.is_empty() {
+                        return (index == 0).then_some(0);
+                    }
+                    shared.heads.iter().position(|old| old.name == head.name)
+                })
+                .collect();
             shared.heads = heads;
             shared.generation += 1;
             let areas: Vec<Rect> = shared.heads.iter().map(|head| head.logical).collect();
+            let resized = shared.heads.first().is_some_and(|primary| {
+                self.store_output_geometry(primary.physical, primary.scale_120)
+                    .size
+            });
             drop(shared);
             let output = unpack_size(self.output_size.load(Ordering::Acquire));
+            let phone = wm::is_phone_output(output);
+            if resized {
+                self.theme.locked().compact = phone;
+            }
             let mut surfaces = self.surfaces.locked();
             let mut hub = self.input.locked();
             let reserved = (hub.reserved_top, hub.reserved_bottom);
-            hub.wm.set_heads(&areas, output, reserved, Instant::now());
+            let now = Instant::now();
+            if resized {
+                hub.wm.set_phone(phone, output, reserved, now);
+            }
+            hub.wm.set_heads(&areas, &previous, output, reserved, now);
+            if resized {
+                close_resized_views(&mut hub, &mut surfaces, output, phone, now);
+            }
             hub.head_areas = areas;
             hub.active_workspace = hub.wm.active_workspace();
             if hub.head_areas.len() < 2 {
@@ -2539,7 +2566,12 @@ impl InnerServer {
         self.input.locked().head_areas.clone()
     }
 
-    pub fn set_output_geometry(&self, phys_w: u32, phys_h: u32, scale_120: u32) {
+    /// Stores the primary's size and scale; tells what changed.
+    fn store_output_geometry(
+        &self,
+        (phys_w, phys_h): (u32, u32),
+        scale_120: u32,
+    ) -> GeometryChange {
         let scale_120 = scale_120.max(120);
         let phys_packed = (u64::from(phys_w) << 32) | u64::from(phys_h);
         let (width, height) = Self::logical_output_size(phys_w, phys_h, scale_120);
@@ -2550,7 +2582,16 @@ impl InnerServer {
             != phys_packed;
         let scale_changed = self.output_scale_120.swap(scale_120, Ordering::AcqRel) != scale_120;
         let size_changed = self.output_size.swap(size, Ordering::AcqRel) != size;
-        if size_changed {
+        GeometryChange {
+            size: size_changed,
+            any: size_changed || phys_changed || scale_changed,
+        }
+    }
+
+    pub fn set_output_geometry(&self, phys_w: u32, phys_h: u32, scale_120: u32) {
+        let changed = self.store_output_geometry((phys_w, phys_h), scale_120);
+        if changed.size {
+            let (width, height) = unpack_size(self.output_size.load(Ordering::Acquire));
             let phone = wm::is_phone_output((width, height));
             self.theme.locked().compact = phone;
             let mut surfaces = self.surfaces.locked();
@@ -2560,24 +2601,14 @@ impl InnerServer {
             if !hub.wm.set_phone(phone, (width, height), reserved, now) {
                 hub.wm.relayout_all((width, height), reserved, now);
             }
-            if !phone {
-                hub.switcher = None;
-                hub.home_swipe = None;
-            } else if hub.switcher.is_some() {
-                // The cards were cut for the old size.
-                hub.switcher = None;
-            }
-            if hub.alt_tab.is_some() || hub.overview.is_some() {
-                // Laid out for the old size.
-                close_view(&mut hub, &mut surfaces, None, (width, height), now);
-            }
+            close_resized_views(&mut hub, &mut surfaces, (width, height), phone, now);
             let focus = hub.wm.focused();
             set_keyboard_focus(&mut hub, focus);
             sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
             drop(hub);
             drop(surfaces);
         }
-        if size_changed || phys_changed || scale_changed {
+        if changed.any {
             self.bell.ring_clients();
         }
     }
@@ -5580,6 +5611,31 @@ pub(super) struct HeadState {
     pub mm: (u32, u32),
     pub scale_120: u32,
     pub refresh_mhz: u32,
+}
+
+/// What [`InnerServer::store_output_geometry`] changed.
+struct GeometryChange {
+    /// The logical size.
+    size: bool,
+    any: bool,
+}
+
+/// Closes what was laid out for the primary's old size: the phone
+/// switcher's cards, Alt+Tab, and the overview.
+fn close_resized_views(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    output: (u32, u32),
+    phone: bool,
+    now: Instant,
+) {
+    hub.switcher = None;
+    if !phone {
+        hub.home_swipe = None;
+    }
+    if hub.alt_tab.is_some() || hub.overview.is_some() {
+        close_view(hub, surfaces, None, output, now);
+    }
 }
 
 /// Every display, and a generation bumped when any changes.

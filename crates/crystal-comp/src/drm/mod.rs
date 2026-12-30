@@ -309,6 +309,8 @@ pub struct DrmBackend {
     /// Every display by index, `None` at `current` (it is in `head`).
     parked: Vec<Option<Head>>,
     current: usize,
+    /// The connector chosen as the main display, first while connected.
+    main_display: Option<String>,
     /// Displays were connected or disconnected since the session asked.
     heads_changed: bool,
     /// The colour the session asked for last, for displays that connect
@@ -539,6 +541,7 @@ impl DrmBackend {
             head,
             parked,
             current: 0,
+            main_display: None,
             heads_changed: false,
             color: OutputColor::default(),
             hotplug,
@@ -623,7 +626,37 @@ impl DrmBackend {
         results
     }
 
-    /// The primary head's output (touchscreens and tablets map onto it).
+    /// Puts the heads in order: the main display, then built-in panels.
+    fn order_heads(&mut self) {
+        self.select(0);
+        let before = self.primary_output().connector;
+        let first = self.take_current_for_rescan();
+        let mut heads: Vec<Head> = std::iter::once(first)
+            .chain(self.parked.iter_mut().filter_map(Option::take))
+            .collect();
+        heads.sort_by_key(|head| display_order(&head.output, self.main_display.as_deref()));
+        self.install_heads(heads);
+        if self.primary_output().connector != before {
+            self.heads_changed = true;
+            if self.head.rect.width == 0 {
+                // Not laid out yet: the pointer starts on the main display.
+                self.pointer = (
+                    f64::from(self.head.output.width) / 2.0,
+                    f64::from(self.head.output.height) / 2.0,
+                );
+            }
+        }
+    }
+
+    /// Takes `heads` (at least one), the primary first.
+    fn install_heads(&mut self, heads: Vec<Head>) {
+        let mut heads = heads.into_iter();
+        self.head = heads.next().expect("the backend drives a display");
+        self.parked = std::iter::once(None).chain(heads.map(Some)).collect();
+        self.current = 0;
+    }
+
+    /// The primary head's output.
     fn primary_output(&self) -> &Output {
         if self.current == 0 {
             &self.head.output
@@ -672,13 +705,14 @@ impl DrmBackend {
     /// Follows connector hotplug: opens new displays, closes those that
     /// went. Displays that stayed keep everything.
     fn rescan_outputs(&mut self) {
-        let outputs = match self.card.outputs() {
+        let mut outputs = match self.card.outputs() {
             Ok(outputs) => outputs,
             Err(error) => {
                 eprintln!("crystal-drm: display rescan failed: {error}");
                 return;
             }
         };
+        outputs.sort_by_key(|output| display_order(output, self.main_display.as_deref()));
         let connectors: Vec<u32> = outputs.iter().map(|output| output.connector).collect();
         let current: Vec<u32> = self.each_head(|backend| backend.head.output.connector);
         if connectors == current {
@@ -710,7 +744,7 @@ impl DrmBackend {
                 close_head(&self.card, &mut head, self.session_active);
             }
         }
-        // Open what came, in the card's order.
+        // Open what came, in order.
         let mut heads = Vec::with_capacity(outputs.len());
         for output in outputs {
             if let Some(index) = kept
@@ -739,10 +773,7 @@ impl DrmBackend {
         if heads.is_empty() {
             return;
         }
-        let mut heads = heads.into_iter();
-        self.head = heads.next().expect("checked non-empty");
-        self.parked = std::iter::once(None).chain(heads.map(Some)).collect();
-        self.current = 0;
+        self.install_heads(heads);
         self.heads_changed = true;
         // New displays (and a new main one) take the session's colour.
         let color = self.color.clone();
@@ -1192,9 +1223,23 @@ impl DrmBackend {
         }
     }
 
-    /// A touch position (fractions of the screen) in output pixels.
+    /// A touch position (fractions of the screen) in desktop units: on the
+    /// built-in panel, else on the primary.
     fn output_point(&self, x: f64, y: f64) -> (f64, f64) {
         let output = self.primary_output();
+        let panel = std::iter::once(&self.head)
+            .chain(self.parked.iter().flatten())
+            .find(|head| head.output.internal);
+        if let Some(panel) = panel
+            && panel.output.connector != output.connector
+            && panel.rect.width > 0
+        {
+            let rect = panel.rect;
+            return (
+                f64::from(rect.x) + x * f64::from(rect.width.saturating_sub(1)),
+                f64::from(rect.y) + y * f64::from(rect.height.saturating_sub(1)),
+            );
+        }
         (
             x * f64::from(output.width.saturating_sub(1)),
             y * f64::from(output.height.saturating_sub(1)),
@@ -1243,7 +1288,7 @@ impl DrmBackend {
                         SeatEvent::Gesture(gesture) => {
                             frame.events.push(InputEvent::Gesture(gesture));
                         }
-                        // The touchscreen covers the one output.
+                        // The touchscreen covers the built-in panel.
                         SeatEvent::TouchDown { slot, x, y } => {
                             let (x, y) = self.output_point(x, y);
                             frame.events.push(InputEvent::TouchDown { id: slot, x, y });
@@ -1258,7 +1303,7 @@ impl DrmBackend {
                             frame.events.push(InputEvent::TouchUp { id: slot });
                         }
                         SeatEvent::TouchFrame => frame.events.push(InputEvent::TouchFrame),
-                        // The tablet covers the one output too.
+                        // The tablet covers it too.
                         SeatEvent::Tablet(mut tablet) => {
                             use crystal_sys::input::TabletEvent;
                             if let TabletEvent::Proximity { axes, .. }
@@ -2556,6 +2601,17 @@ impl Backend for DrmBackend {
             .collect()
     }
 
+    fn set_main_display(&mut self, name: Option<&str>) {
+        if self.main_display.as_deref() != name {
+            self.main_display = name.map(str::to_owned);
+            self.order_heads();
+        }
+    }
+
+    fn primary_name(&self) -> &str {
+        &self.primary_output().name
+    }
+
     fn select_head(&mut self, head: usize) {
         self.select(head);
     }
@@ -2566,11 +2622,18 @@ impl Backend for DrmBackend {
 
     fn set_head_rects(&mut self, rects: &[Rect]) {
         let mut rects = rects.iter().copied();
-        self.each_head(|backend| {
-            if let Some(rect) = rects.next() {
-                backend.head.rect = rect;
-            }
+        let pointer = self.pointer;
+        let moved = self.each_head(|backend| {
+            let next = rects.next()?;
+            let last = std::mem::replace(&mut backend.head.rect, next);
+            crate::outputs::follow_rect(last, next, pointer)
         });
+        // The pointer stays where it is on its display.
+        if let Some((x, y)) = moved.into_iter().flatten().next()
+            && (x, y) != pointer
+        {
+            self.warp_pointer(x, y);
+        }
         // A display that went may have held the pointer.
         let inside = self.on_screen(self.pointer, self.pointer);
         if inside != self.pointer {
@@ -2711,8 +2774,18 @@ fn vt_for_key(key: u16) -> Option<u16> {
     }
 }
 
+/// Sorts displays: the one chosen as main, built-in panels, then by
+/// connector.
+fn display_order(output: &Output, main: Option<&str>) -> (bool, bool, u32) {
+    (
+        main != Some(output.name.as_str()),
+        !output.internal,
+        output.connector,
+    )
+}
+
 /// The first card with a connected display, and every display on it,
-/// the primary first.
+/// built-in panels first.
 fn open_card(device: Option<&Path>) -> io::Result<(Card, Vec<Output>)> {
     let candidates = match device {
         Some(path) => vec![path.to_path_buf()],

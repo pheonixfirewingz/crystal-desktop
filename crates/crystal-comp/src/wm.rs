@@ -922,6 +922,8 @@ pub struct WindowManager {
     shown: Vec<u8>,
     /// The display with the focus (the pointer's): `0` is the primary.
     focused_head: usize,
+    /// The primary's logical size when the displays were last laid out.
+    primary_size: Option<(u32, u32)>,
     /// The display each workspace was last shown on.
     home: [u8; WORKSPACE_COUNT],
 }
@@ -954,86 +956,109 @@ impl WindowManager {
             heads: Vec::new(),
             shown: vec![0],
             focused_head: 0,
+            primary_size: None,
             home: [0; WORKSPACE_COUNT],
         }
     }
 
     /// Lays workspaces out on the displays: `areas` is every display's
-    /// logical area, the primary (at the origin, reserved for the shell)
-    /// first. A new display shows the lowest workspace no display shows,
-    /// an empty one when there is one; windows on a display that went move
-    /// to the primary's workspace.
+    /// logical area, the primary (at the origin) first, and `previous` the
+    /// index each one had before, `None` for a new one. Windows and
+    /// workspaces stay on their display when it moves, the primary's place
+    /// included. A new display shows the lowest workspace no display
+    /// shows, an empty one when there is one; windows on a display that
+    /// went move to the focused one, or the primary when that went too.
     pub fn set_heads(
         &mut self,
         areas: &[Rect],
+        previous: &[Option<usize>],
         output: (u32, u32),
         reserved: (u32, u32),
         now: Instant,
     ) {
         let heads: Vec<Rect> = areas.iter().skip(1).copied().collect();
-        if heads == self.heads {
-            return;
-        }
         let old_count = self.head_count();
         let new_count = heads.len() + 1;
-        let mut shown = self.shown_workspaces();
-        // Windows on displays that went join the remaining active display's
-        // workspace (or the primary's when the focused display itself went).
-        let target_head = if self.focused_head < new_count {
-            self.focused_head
-        } else {
-            0
-        };
-        let target_ws = shown[target_head];
-        let target_area = self.head_area(target_head, output, reserved);
-        for (head, &gone) in shown.iter().enumerate().take(old_count).skip(new_count) {
-            let from = self.head_area(head, output, reserved);
-            for w in self.windows.iter_mut().filter(|w| w.workspace == gone) {
-                w.workspace = target_ws;
-                w.float_frame = move_frame(w.float_frame, from, target_area);
-                w.remembered_float_frame = move_frame(w.remembered_float_frame, from, target_area);
-            }
+        let mut previous = previous.to_vec();
+        previous.resize(new_count, None);
+        // A new primary takes the place of a display that went.
+        if previous[0].is_none() {
+            previous[0] = (0..old_count).find(|old| !previous.contains(&Some(*old)));
         }
-        shown.truncate(new_count);
-        let old_heads = std::mem::replace(&mut self.heads, heads);
-        // Workspaces at home on a display that went, or moved, follow.
+        let old_output = self.primary_size.replace(output).unwrap_or(output);
+        let unmoved = new_count == old_count
+            && previous
+                .iter()
+                .enumerate()
+                .all(|(index, old)| *old == Some(index));
+        if unmoved && heads == self.heads {
+            return;
+        }
+        let now_at = |old: usize| previous.iter().position(|&index| index == Some(old));
+        let old_shown = self.shown_workspaces();
+        let old_areas: Vec<Rect> = (0..old_count)
+            .map(|head| self.head_area(head, old_output, reserved))
+            .collect();
+        let old_heads: Vec<usize> = (0..WORKSPACE_COUNT as u8)
+            .map(|ws| self.workspace_head(ws))
+            .collect();
+        self.heads = heads;
+        let mut shown: Vec<Option<u8>> = previous
+            .iter()
+            .map(|old| old.and_then(|old| old_shown.get(old).copied()))
+            .collect();
+        self.focused_head = now_at(self.focused_head).unwrap_or(0);
+        let target_ws = shown[self.focused_head].unwrap_or(self.active_workspace);
+        let mut joining = Vec::new();
         for ws in 0..WORKSPACE_COUNT as u8 {
-            let home = usize::from(self.home[usize::from(ws)]);
-            if home == 0 {
+            let old = old_heads[usize::from(ws)];
+            let (head, joins) = match now_at(old) {
+                Some(head) => (head, ws),
+                None if old_shown[old] == ws => (self.focused_head, target_ws),
+                None => (0, ws),
+            };
+            self.home[usize::from(ws)] = if joins == ws { head as u8 } else { 0 };
+            // The primary's own resize leaves its windows where they are.
+            let from = old_areas[old];
+            let to = if (old, head) == (0, 0) {
+                from
+            } else {
+                self.head_area(head, output, reserved)
+            };
+            if joins == ws && from == to {
                 continue;
             }
-            let from = old_heads.get(home - 1).copied();
-            let to = self.heads.get(home - 1).copied();
-            if from == to {
-                continue;
+            for w in self.windows.iter_mut().filter(|w| w.workspace == ws) {
+                w.float_frame = move_frame(w.float_frame, from, to);
+                w.remembered_float_frame = move_frame(w.remembered_float_frame, from, to);
             }
-            let target = to.unwrap_or_else(|| work_area(output, reserved));
-            if let Some(from) = from {
-                for w in self.windows.iter_mut().filter(|w| w.workspace == ws) {
-                    w.float_frame = move_frame(w.float_frame, from, target);
-                    w.remembered_float_frame = move_frame(w.remembered_float_frame, from, target);
-                }
-            }
-            if to.is_none() {
-                self.home[usize::from(ws)] = 0;
+            if joins != ws {
+                joining.push(ws);
             }
         }
-        while shown.len() < new_count {
+        for w in self
+            .windows
+            .iter_mut()
+            .filter(|w| joining.contains(&w.workspace))
+        {
+            w.workspace = target_ws;
+        }
+        for head in 0..new_count {
+            if shown[head].is_some() {
+                continue;
+            }
             let occupied = |ws: u8| self.windows.iter().any(|w| w.workspace == ws);
-            let free = (0..WORKSPACE_COUNT as u8).filter(|ws| !shown.contains(ws));
+            let free = (0..WORKSPACE_COUNT as u8).filter(|ws| !shown.contains(&Some(*ws)));
             let next = free
                 .clone()
                 .find(|&ws| !occupied(ws))
                 .or_else(|| free.clone().next())
                 .unwrap_or(MAX_WORKSPACE);
-            self.home[usize::from(next)] = shown.len() as u8;
-            shown.push(next);
+            self.home[usize::from(next)] = head as u8;
+            shown[head] = Some(next);
         }
-        if self.focused_head >= new_count {
-            self.focused_head = 0;
-        }
-        self.active_workspace = shown[self.focused_head];
-        self.shown = shown;
+        self.shown = shown.into_iter().flatten().collect();
+        self.active_workspace = self.shown[self.focused_head];
         self.workspace_slide = None;
         if !self.focused.is_some_and(|id| self.window_on_shown(id)) {
             self.focused = self.top_window(self.active_workspace);
@@ -2767,7 +2792,7 @@ mod tests {
             width: 400,
             height: 300,
         };
-        wm.set_heads(&[primary, side], FHD, RESERVE, now);
+        wm.set_heads(&[primary, side], &[Some(0), None], FHD, RESERVE, now);
         assert_eq!(wm.shown_workspaces(), vec![0, 1]);
         wm.insert_window((1, 1), frame, FHD, RESERVE, now);
         assert!(on(&wm, (1, 1), primary));
@@ -2797,11 +2822,51 @@ mod tests {
         assert!(on(&wm, (2, 1), work_area(FHD, RESERVE)));
         assert_eq!(wm.focused_head(), 0);
         // Unplugged, its windows come to the primary.
-        wm.set_heads(&[primary], FHD, RESERVE, now);
+        wm.set_heads(&[primary], &[Some(0)], FHD, RESERVE, now);
         assert_eq!(wm.head_count(), 1);
         assert_eq!(wm.window((1, 1)).unwrap().workspace, 0);
         assert!(on(&wm, (1, 1), work_area(FHD, RESERVE)));
         assert!(!wm.focus_head(1));
+    }
+
+    #[test]
+    fn windows_stay_on_their_display_when_the_main_one_changes() {
+        let now = Instant::now();
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        const QHD: (u32, u32) = (2560, 1440);
+        let mut wm = WindowManager::new();
+        wm.layout_mode = LayoutMode::Floating;
+        let (laptop, monitor) = (rect(0, 0, 1920, 1080), rect(1920, 0, 2560, 1440));
+        wm.set_heads(&[laptop, monitor], &[Some(0), None], FHD, RESERVE, now);
+        wm.insert_window((1, 1), rect(100, 100, 400, 300), FHD, RESERVE, now);
+        assert!(wm.focus_head(1));
+        wm.insert_window((2, 1), rect(2200, 200, 400, 300), FHD, RESERVE, now);
+        let frame = |wm: &WindowManager, id| wm.window(id).unwrap().target_frame;
+        let (first, second) = (frame(&wm, (1, 1)), frame(&wm, (2, 1)));
+        // The monitor becomes the main display: the laptop is left of it,
+        // and both windows only follow the new origin.
+        let swapped = [rect(0, 0, 2560, 1440), rect(-1920, 0, 1920, 1080)];
+        wm.set_heads(&swapped, &[Some(1), Some(0)], QHD, RESERVE, now);
+        let shifted = |frame: Rect| Rect {
+            x: frame.x - 1920,
+            ..frame
+        };
+        assert_eq!(wm.shown_workspaces(), vec![1, 0]);
+        assert_eq!((wm.focused_head(), wm.active_workspace()), (0, 1));
+        assert_eq!(frame(&wm, (1, 1)), shifted(first));
+        assert_eq!(frame(&wm, (2, 1)), shifted(second));
+        assert_eq!(wm.focused(), Some((2, 1)));
+        // Unplugged, the main display's window comes to the laptop.
+        wm.set_heads(&[laptop], &[Some(1)], FHD, RESERVE, now);
+        assert_eq!(wm.shown_workspaces(), vec![0]);
+        assert_eq!(frame(&wm, (1, 1)), first);
+        assert_eq!(wm.window((2, 1)).unwrap().workspace, 0);
+        assert!(frame(&wm, (2, 1)).x >= 0);
     }
 
     #[test]

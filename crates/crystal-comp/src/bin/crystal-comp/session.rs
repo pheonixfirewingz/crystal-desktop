@@ -228,6 +228,11 @@ fn apply_color<B: Backend>(
     wanted.filter
 }
 
+/// The display Refract's choice makes the main one.
+fn main_display<'c>(config: &'c crystal_config::Config, options: &Options) -> Option<&'c str> {
+    config.main_display().filter(|_| !options.deterministic)
+}
+
 fn consumer_wanted(config: &crystal_config::Config, kind: ConsumerKind, options: &Options) -> bool {
     !options.deterministic
         && match kind {
@@ -361,6 +366,7 @@ impl<'a, B: Backend> Session<'a, B> {
         // Publish the real output size and scale before any client can create
         // a toplevel; initial window placement and fractional scale derive
         // from it.
+        backend.set_main_display(main_display(config.current(), options));
         let (width, height) = backend.size();
         let active_scale_120 = resolve_scale_120(
             options,
@@ -368,6 +374,7 @@ impl<'a, B: Backend> Session<'a, B> {
             backend.scale_120(),
             width,
             height,
+            backend.primary_name(),
         );
         inner.set_output_geometry(width, height, active_scale_120);
         sync_client_buffers(&inner, &backend)?;
@@ -739,6 +746,8 @@ impl<'a, B: Backend> Session<'a, B> {
                 &mut self.provisional,
             );
             apply_input_config(&mut self.backend, config, options, self.last_idle_inhibited);
+            // Before the colour: HDR can depend on which display is main.
+            self.backend.set_main_display(main_display(config, options));
             self.color_filter = apply_color(&mut self.color, &mut self.backend, config, options);
             self.inner.set_keyboard_layout_config(
                 self.backend.num_keyboard_layouts(),
@@ -1305,16 +1314,15 @@ impl<'a, B: Backend> Session<'a, B> {
             self.backend.scale_120(),
             output_width,
             output_height,
+            self.backend.primary_name(),
         );
         if next_scale_120 != self.active_scale_120 {
             self.active_scale_120 = next_scale_120;
             self.surfaces_changed = true;
             self.heads.dirty = true;
         }
-        self.inner
-            .set_output_geometry(output_width, output_height, self.active_scale_120);
-        self.desktop
-            .set_output_geometry_120(output_width, output_height, self.active_scale_120);
+        // The heads first: they carry the primary's new size with its new
+        // place, so windows change once.
         if self.heads.relayout(
             &mut self.backend,
             &self.inner,
@@ -1323,7 +1331,15 @@ impl<'a, B: Backend> Session<'a, B> {
             self.active_scale_120,
         ) {
             self.surfaces_changed = true;
+            self.desktop.output_replaced();
+            for desktop in self.heads.desktops() {
+                desktop.output_replaced();
+            }
         }
+        self.inner
+            .set_output_geometry(output_width, output_height, self.active_scale_120);
+        self.desktop
+            .set_output_geometry_120(output_width, output_height, self.active_scale_120);
         let (_, logical_output_height) =
             InnerServer::logical_output_size(output_width, output_height, self.active_scale_120);
         logical_output_height

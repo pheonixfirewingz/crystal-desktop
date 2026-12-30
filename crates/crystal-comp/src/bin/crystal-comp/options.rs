@@ -106,6 +106,7 @@ pub(crate) fn resolve_scale_120(
     backend_scale_120: u32,
     phys_w: u32,
     phys_h: u32,
+    name: &str,
 ) -> u32 {
     if let Some(scale) = options.scale_120 {
         return scale;
@@ -113,7 +114,7 @@ pub(crate) fn resolve_scale_120(
     if options.deterministic {
         return 120;
     }
-    if let Some(choice) = config.preferences.get("display_scale")
+    if let Some(choice) = config.display_preference("display_scale", name, true)
         && let Some(scale) = crystal_config::display_scale_120(choice)
     {
         return scale;

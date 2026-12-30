@@ -27,10 +27,13 @@ Cannot be implemented or verified without the target hardware:
     arrangement, mixed 100%/200% scaling, and per-display HDR10) works and is
     verified live; still needs live verification on DP/USB-C docks, MST hubs,
     CRTC-poor GPUs, and hotplug while blanked or on another VT.
-  - Remaining multi-monitor features: banners on the focused screen, per-screen
-    wallpaper choice, choosing the main display, screenshots/capture of
-    non-primary displays, rotation, mirror/single modes, saved profiles in
+  - Changing the main display on real hardware (offscreen it works): HDR and
+    scale staying with each screen, touch on a panel that is not the main
+    display, unplugging and reconnecting the main one.
+  - Remaining multi-monitor features: banners on the focused screen,
+    screenshots/capture of non-primary displays, saved profiles in
     Refract › Displays, window restore on reconnect, and lid-closed docked mode.
+    Rotation and mirroring come after 1.0 (below).
 - [ ] **Multi-GPU & VRR**
   - Variable refresh rate (VRR / FreeSync / G-Sync) per output.
   - Hybrid GPU (PRIME / Optimus): secondary GPU buffer import and "Launch using
@@ -79,6 +82,14 @@ has been run there and removed from this list:
 - [ ] **Images dragged out of a web page:** Lattice and the desktop take only
   `file://` items, so a picture dropped from a browser is ignored without a word.
   Take the image data the browser offers, or show the drop as refused.
+
+## After 1.0
+
+Decided: small things that do not hold up 1.0. Do not start them before it.
+
+- **Display rotation:** portrait and upside-down screens.
+- **Display mirroring:** duplicating one screen on another, and showing the
+  desktop on only one of the connected screens.
 
 ## 1.0 Release Gates
 

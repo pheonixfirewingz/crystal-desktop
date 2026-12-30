@@ -178,10 +178,10 @@ impl NightLight {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayColor {
     /// Send an HDR (BT.2100 PQ) signal to the main display when it
-    /// accepts one (`hdr`).
+    /// accepts one (`hdr`) and has no choice of its own.
     pub hdr: bool,
-    /// The other displays to send HDR to, by connector (`hdr:<connector>`).
-    pub hdr_displays: Vec<String>,
+    /// Each display's own choice, by connector (`hdr:<connector>`).
+    pub hdr_displays: Vec<(String, bool)>,
     /// Luminance of SDR white in HDR mode, cd/m².
     pub sdr_white_nits: u32,
     /// The display's ICC profile.
@@ -191,7 +191,7 @@ pub struct DisplayColor {
 impl DisplayColor {
     /// Whether any display should get an HDR signal.
     pub fn any_hdr(&self) -> bool {
-        self.hdr || !self.hdr_displays.is_empty()
+        self.hdr || self.hdr_displays.iter().any(|&(_, on)| on)
     }
 
     pub fn from_config(config: &Config) -> Self {
@@ -201,10 +201,9 @@ impl DisplayColor {
             hdr_displays: config
                 .preferences
                 .iter()
-                .filter(|(_, value)| value.as_str() == "on")
-                .filter_map(|(key, _)| key.strip_prefix("hdr:"))
+                .filter_map(|(key, value)| Some((key.strip_prefix("hdr:")?, value == "on")))
                 .take(16)
-                .map(str::to_owned)
+                .map(|(connector, on)| (connector.to_owned(), on))
                 .collect(),
             sdr_white_nits: config
                 .preference("hdr_sdr_white", HDR_SDR_WHITE_CHOICES[2])
@@ -624,6 +623,20 @@ mod tests {
         let color =
             DisplayColor::from_config(&config(&[("hdr:HDMI-A-1", "on"), ("hdr:DP-1", "off")]));
         assert!(!color.hdr && color.any_hdr());
-        assert_eq!(color.hdr_displays, ["HDMI-A-1"]);
+        assert_eq!(
+            color.hdr_displays,
+            [("DP-1".to_owned(), false), ("HDMI-A-1".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn a_displays_own_setting_wins_over_the_main_ones() {
+        let config = config(&[("display_scale", "150%"), ("display_scale:DP-1", "200%")]);
+        let scale = |connector, main| config.display_preference("display_scale", connector, main);
+        assert_eq!(scale("DP-1", true), Some("200%"));
+        assert_eq!(scale("DP-1", false), Some("200%"));
+        assert_eq!(scale("eDP-1", true), Some("150%"));
+        assert_eq!(scale("eDP-1", false), None);
+        assert_eq!(config.main_display(), None);
     }
 }

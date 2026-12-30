@@ -389,21 +389,21 @@ impl Default for OutputColor {
     }
 }
 
-/// The displays to send HDR to: the main one, and others by connector.
+/// The displays to send HDR to: each one's own choice by connector, and
+/// the main one's when it has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HdrDisplays {
     pub main: bool,
-    pub others: Vec<String>,
+    pub own: Vec<(String, bool)>,
 }
 
 impl HdrDisplays {
     /// Whether display `connector`, the main one when `main`, wants HDR.
     pub fn wants(&self, main: bool, connector: &str) -> bool {
-        if main {
-            self.main
-        } else {
-            self.others.iter().any(|name| name == connector)
-        }
+        self.own
+            .iter()
+            .find(|(name, _)| name == connector)
+            .map_or(main && self.main, |&(_, on)| on)
     }
 }
 
@@ -1096,6 +1096,14 @@ impl DesktopState {
             self.measure_osd_text();
             self.invalidate_full();
         }
+    }
+    /// The displays were laid out anew: this one may be drawn by another
+    /// renderer and cursor plane now, so nothing cached counts.
+    pub fn output_replaced(&mut self) {
+        self.blur_cache.clear();
+        self.glass_cache_dirty = true;
+        self.cursor_shape_changed = true;
+        self.invalidate_full();
     }
     #[inline]
     fn scale_factor(&self) -> f32 {
@@ -4721,6 +4729,14 @@ pub trait Backend {
             refresh_mhz: self.refresh_mhz(),
             ..crate::outputs::HeadInfo::sized("Crystal-0", self.size())
         }]
+    }
+    /// Makes the display named `name` the primary while it is connected;
+    /// `None` returns to the backend's own choice (a built-in panel).
+    /// Reported by [`Self::take_heads_changed`] when the order changed.
+    fn set_main_display(&mut self, _name: Option<&str>) {}
+    /// The primary's name, as in [`Self::heads`].
+    fn primary_name(&self) -> &str {
+        "Crystal-0"
     }
     /// Points the per-display methods at head `head` (an index into
     /// [`Self::heads`]). Single-display backends ignore it.
