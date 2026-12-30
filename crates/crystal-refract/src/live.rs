@@ -261,9 +261,17 @@ impl Refract {
         let c = self.store.current();
         let Some(bluetooth) = hw.bluetooth.as_ref().filter(|bluetooth| bluetooth.present) else {
             let note = match hw.bluetooth.as_ref().and_then(|b| b.error.as_ref()) {
-                Some(error) => format!(
-                    "{error}. Start it once with “sudo systemctl enable --now bluetooth.service”; Crystal picks it up as soon as it runs."
-                ),
+                Some(error) => {
+                    if std::path::Path::new("/run/systemd/system").is_dir() {
+                        format!(
+                            "{error}. Start it once with “sudo systemctl enable --now bluetooth.service”; Crystal picks it up as soon as it runs."
+                        )
+                    } else {
+                        format!(
+                            "{error}. Start the Bluetooth service (bluetoothd) in your init manager; Crystal picks it up as soon as it runs."
+                        )
+                    }
+                }
                 None => hw
                     .bus_error
                     .clone()
@@ -1821,9 +1829,13 @@ impl Refract {
             Some(_) => rows.push(shown("Set time automatically", "No time service")),
             None => rows.push(shown("Set time automatically", "Unavailable")),
         }
-        let current = timedate.map_or("System local time", |t| t.timezone.as_str());
+        let local_tz = local_timezone();
+        let current = timedate
+            .map(|t| t.timezone.as_str())
+            .or(local_tz.as_deref())
+            .unwrap_or("System local time");
         let mut zones: Vec<&str> = TIME_ZONES.to_vec();
-        if !zones.contains(&current) && timedate.is_some() {
+        if !zones.contains(&current) && (timedate.is_some() || local_tz.is_some()) {
             zones.insert(0, current);
         }
         if timedate.is_some() {
@@ -2178,4 +2190,47 @@ fn input_method_rows(refract: &Refract, c: &Config) -> Vec<Item> {
         ));
     }
     rows
+}
+
+/// Reads the system timezone directly from `/etc/localtime` (symlink target
+/// under `zoneinfo/`) or `/etc/timezone` without requiring `timedated`.
+fn local_timezone() -> Option<String> {
+    if let Ok(target) = std::fs::read_link("/etc/localtime")
+        && let Some(zone) = parse_zoneinfo_link(&target)
+    {
+        return Some(zone);
+    }
+    std::fs::read_to_string("/etc/timezone")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.contains(".."))
+}
+
+fn parse_zoneinfo_link(target: &std::path::Path) -> Option<String> {
+    let text = target.to_str()?;
+    let idx = text.find("zoneinfo/")?;
+    let zone = text[idx + "zoneinfo/".len()..].trim_matches('/');
+    (!zone.is_empty() && zone.len() <= 64 && !zone.contains("..")).then(|| zone.to_owned())
+}
+
+#[cfg(test)]
+mod local_tz_tests {
+    use super::parse_zoneinfo_link;
+    use std::path::Path;
+
+    #[test]
+    fn parses_localtime_zoneinfo_symlink_directly() {
+        assert_eq!(
+            parse_zoneinfo_link(Path::new("/usr/share/zoneinfo/America/New_York")).as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(
+            parse_zoneinfo_link(Path::new("../usr/share/zoneinfo/UTC")).as_deref(),
+            Some("UTC")
+        );
+        assert_eq!(
+            parse_zoneinfo_link(Path::new("/usr/share/zoneinfo/../etc/passwd")),
+            None
+        );
+    }
 }

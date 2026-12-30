@@ -7,32 +7,47 @@ notifications, lock screen, idle handling, Bluetooth/Polkit agents, gestures,
 portal backend, power modes, and login avatars—do not add `power-profiles-daemon`,
 `tuned`, or `tlp`. Keep this list in step with code changes.
 
-## Base & systemd
+## Base, Kernel Direct Paths & Privilege Boundaries
 
 A minimal Arch base (`base`, `linux`, `linux-firmware`) supplies `systemd`
 (logind, timedated, localed, coredump), `dbus`, `pam`, `cryptsetup`, `tzdata`,
 `hwdata`, and `shared-mime-info`.
 
-The compositor, shell, greeter, and apps run without systemd: DRM opens via
-seat ACL or `video`; input comes from `crystal-greeter`'s root worker (or
-`71-crystal-input.rules` under another DM); VT switching uses ioctls;
-`crystal-greeter` calls `org.freedesktop.login1` over D-Bus (works with both
-`systemd-logind` and `elogind`) and falls back to `crystal_sys::power`
-(`/sys/power/state`, `zzz`, `loginctl`, `reboot`/`poweroff`, `systemctl`);
-greeter PAM includes optional `pam_elogind.so` alongside `pam_systemd.so` with
-an `XDG_RUNTIME_DIR` fallback; first-run setup falls back to `locale -a` and
-direct `/etc/locale.conf`, `/etc/vconsole.conf`, `/etc/localtime` writes when
-`localed`/`timedated` are absent; and `crystal-admin` + `crystal-refract`
-support `/etc/elogind/{logind,sleep}.conf.d` drop-ins and SIGHUP reloads.
+Crystal's design rule is **direct kernel/filesystem first**: anything that does
+not require root privilege or multi-session coordination is handled directly by
+Crystal through `crystal-sys` and standard kernel interfaces, with zero systemd
+requirement. Privileged or cross-session boundaries are isolated and documented
+explicitly below.
 
-| systemd part | Used for | Non-systemd replacement |
+### Handled Directly by Crystal / Kernel (Unprivileged, No systemd Required)
+
+| Capability | Where in codebase | Direct mechanism |
 |---|---|---|
-| `logind` / `pam_systemd` | Session registration, Polkit subject (`GetSessionByPID`), backlight fallback, shutdown inhibitor warnings, lid/hibernate queries, greeter power | `elogind` + `pam_elogind` (supported natively) |
-| `logind.conf.d` / `sleep.conf.d` | `crystal-admin lid` and `hibernate-delay` drop-ins + reload | `/etc/elogind/{logind,sleep}.conf.d` + SIGHUP (supported natively) |
-| `timedated` / `localed` | Timezone, NTP, locale, keyboard layout (`SetLocale`, `SetX11Keyboard`) | `openrc-settingsd` or direct `/etc/locale.conf`, `/etc/vconsole.conf`, `/etc/localtime` fallbacks in greeter/setup |
-| `systemd-coredump` / `coredumpctl` | Crash notifications & saved reports (`/var/lib/systemd/coredump`) | None (silent without it; new `crystal_sys::crash` backend needed) |
-| `systemd-udevd` | Device nodes, `90-crystal-power.rules`, `/run/udev/data` phone names | `eudev` |
-| PID 1 / user units | `crystal-greeter.service`, sysusers/tmpfiles, PipeWire/WirePlumber, Quartz service list | OpenRC/runit/s6 supervising greeter + `/run/crystal-greeter` + PipeWire |
+| Display scan-out, modesetting, HDR, gamma, CTM, hotplug | `crystal-sys::drm`, `crystal-comp/src/drm/` | `/dev/dri/card*` KMS ioctls + `NETLINK_KOBJECT_UEVENT` |
+| VT switching & active-VT tracking | `crystal-sys::vt`, `crystal-greeter/src/worker.rs` | `/dev/tty` ioctls + `/sys/class/tty/tty0/active` (`POLLPRI`) |
+| Input devices & VT revocation | `crystal-sys::input`, `crystal-greeter/src/worker.rs` | `crystal-greeter`'s own root input broker + `EVIOCREVOKE` (never relies on `logind` `TakeDevice`) |
+| Battery, backlight (when writable), platform power profile | `crystal-sys::power`, `crystal-shell`, `crystal-refract` | `/sys/class/power_supply`, `/sys/class/backlight`, `/sys/firmware/acpi/platform_profile` |
+| Radio kill switches (Wi-Fi / Bluetooth) | `crystal-sys::rfkill`, `crystal-shell`, `crystal-refract`, `crystal-greeter` | `/dev/rfkill` |
+| Network links & hostname | `crystal-sys::route`, `crystal-shell`, `crystal-refract` | Linux `rtnetlink` + `uname` |
+| Audio mixer fallback | `crystal-sys::alsa` | `/dev/snd/controlC*` |
+| Process/cgroup/CPU/GPU/disk telemetry & PTYs | `crystal-sys::{system, pty}`, `crystal-quartz`, `crystal-onyx` | `/proc`, `/sys/fs/cgroup`, `/sys/devices/system/cpu`, `/dev/ptmx` |
+| Installed locales, current timezone, keyboard defaults | `crystal-greeter/src/setup.rs`, `crystal-refract/src/live.rs`, `crystal-config/src/xkb.rs` | POSIX `locale -a` + `/etc/locale.gen`, `/etc/localtime` symlink + `/etc/timezone`, `/etc/vconsole.conf` / `00-keyboard.conf` |
+| Kernel suspend/hibernate capability & lid policy reads | `crystal-refract/src/power.rs` | `/sys/power/state`, `/proc/swaps`, and direct drop-in reads when `login1` is absent |
+| Service listing in Quartz | `crystal-quartz/src/telemetry.rs` | Auto-detects systemd, OpenRC (`rc-status`), runit (`/var/service`, `/run/runit/service`), or s6 (`/run/service`) |
+| App sandboxing & thumbnailer confinement | `crystal-sys::process::spawn_confined`, `crystal-lattice` | `unshare(CLONE_NEWUSER \| CLONE_NEWNET)`, `prlimit64`, `PR_SET_NO_NEW_PRIVS` |
+
+### Where Privilege or Multi-Session Coordination Is Required (and Why)
+
+| Capability | Where in codebase | Why unprivileged/kernel-only isn't enough | Handled by (systemd / non-systemd) |
+|---|---|---|---|
+| Session registration & Polkit `allow_active` | `crystal-greeter` PAM, `crystal-shell/src/polkit.rs` | Polkit (external daemon used by NetworkManager, `udisks2`, `fwupd`, `cups-pk-helper`, `pkexec`) requires a seat manager (`GetSessionByPID`) because the Linux kernel has no concept of an "active local graphical session". | `systemd-logind` + `pam_systemd.so`, or `elogind` + `pam_elogind.so`; `crystal-greeter/src/worker.rs` creates `XDG_RUNTIME_DIR` directly if neither ran. |
+| Sleep/shutdown inhibitors & multi-user checks | `crystal-shell/src/session_end.rs`, `crystal-greeter/src/daemon.rs`, `crystal-ui/src/dbus/system.rs` | Calling `/sys/power/state` or `reboot(2)` directly skips other apps' sleep/shutdown inhibitors and other logged-in users, and requires `root`/`CAP_SYS_BOOT`. | `org.freedesktop.login1` D-Bus (`systemd-logind` or `elogind`) first; `crystal-greeter` falls back directly to `crystal_sys::power` (`/sys/power/state`, `zzz`, `loginctl`, `reboot`/`poweroff`). |
+| Lid-switch & hibernate-delay policy writes | `crystal-admin/src/main.rs`, `crystal-refract/src/power.rs` | Writing `/etc/*` requires root; on systems running `logind`/`elogind`, that daemon owns `SW_LID` across VTs, login screens, and RTC wakealarms so Crystal configures it instead of double-suspending. | `pkexec crystal-admin` writes `/etc/systemd/{logind,sleep}.conf.d/60-crystal.conf` or `/etc/elogind/{logind,sleep}.conf.d/60-crystal.conf` + `SIGHUP`. |
+| Changing system timezone, NTP, locale, console keymap | `crystal-refract/src/hardware.rs`, `crystal-shell/src/location.rs`, `crystal-greeter/src/setup.rs` | Mutating `/etc/localtime`, `/etc/locale.conf`, `/etc/vconsole.conf`, and `clock_settime` requires root / `CAP_SYS_TIME`. | `org.freedesktop.timedate1` / `org.freedesktop.locale1` (`systemd-timedated`/`localed` or `openrc-settingsd`); `crystal-greeter`'s root daemon falls back directly to writing `/etc/locale.conf`, `/etc/vconsole.conf`, and `/etc/localtime`. |
+| Backlight write fallback (no udev rule) | `crystal-ui/src/dbus/system.rs`, `session/90-crystal-power.rules` | `/sys/class/backlight/*/brightness` is root-owned by default unless a udev/eudev rule grants write access. | Direct sysfs write first; `org.freedesktop.login1.Session.SetBrightness` (`logind`/`elogind`) only when sysfs is not writable. |
+| System coredump notifications | `crystal-sys/src/linux/crash.rs`, `crystal-shell/src/crash.rs` | The Linux kernel has a single global `/proc/sys/kernel/core_pattern` pipe handler. | `systemd-coredump` + `coredumpctl` when present; degrades cleanly to silent without it. |
+| Boot-time greeter supervision & user daemons | `session/greeter/crystal-greeter.service`, `session/install-common.sh` | PID 1 owns starting the display manager on boot and supervising services like PipeWire/WirePlumber. | systemd units on systemd distros; OpenRC / runit / s6 service scripts on non-systemd distros (`install-common.sh` skips `systemctl` cleanly and uses `useradd`/`install -d` fallbacks). |
+| Image-based OS updates & LUKS recovery enrollment | `crystal-refract/src/updates/image.rs`, `crystal-greeter/src/setup.rs`, `crystal-admin/src/main.rs` | Writing A/B OS partitions and enrolling LUKS2/TPM2 slots require root and Crystal Linux's image tooling. | Optional Crystal Linux only (`systemd-sysupdate`, `crystal-update-run`, `crystal-secure-setup`); unused on package-based or non-systemd distros. |
 
 ## Packages
 

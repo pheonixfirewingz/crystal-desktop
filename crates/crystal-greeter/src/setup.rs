@@ -549,29 +549,52 @@ fn fallback_locales() -> Vec<String> {
     FALLBACK_LOCALES.iter().map(|l| (*l).to_owned()).collect()
 }
 
-/// The installed UTF-8 locales (`localectl list-locales`, falling back to
-/// POSIX `locale -a` on non-systemd systems); run on a worker thread.
+/// The installed UTF-8 locales, read directly without systemd: POSIX
+/// `locale -a` first, then uncommented entries in `/etc/locale.gen`, then
+/// the built-in fallback list. Run on a worker thread.
 fn installed_locales() -> Vec<String> {
-    let mut command = Command::new("localectl");
-    command.arg("list-locales");
-    let listed = run_until(&mut command, None, SCAN_DEADLINE)
-        .filter(|(status, _)| status.success())
-        .map(|(_, stdout)| parse_utf8_locales(&String::from_utf8_lossy(&stdout)))
-        .unwrap_or_default();
-    if !listed.is_empty() {
-        return listed;
-    }
     let mut locale_cmd = Command::new("locale");
     locale_cmd.arg("-a");
     let listed = run_until(&mut locale_cmd, None, SCAN_DEADLINE)
         .filter(|(status, _)| status.success())
         .map(|(_, stdout)| parse_utf8_locales(&String::from_utf8_lossy(&stdout)))
         .unwrap_or_default();
-    if listed.is_empty() {
-        fallback_locales()
-    } else {
-        listed
+    if !listed.is_empty() {
+        return listed;
     }
+    if let Ok(text) = std::fs::read_to_string("/etc/locale.gen") {
+        let from_gen = parse_locale_gen(&text);
+        if !from_gen.is_empty() {
+            return from_gen;
+        }
+    }
+    fallback_locales()
+}
+
+fn parse_locale_gen(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(token) = line.split_whitespace().next() else {
+            continue;
+        };
+        let normalized = if let Some(prefix) = token.strip_suffix(".utf8") {
+            format!("{prefix}.UTF-8")
+        } else {
+            token.to_owned()
+        };
+        if valid_locale(&normalized) && normalized.ends_with(".UTF-8") && !out.contains(&normalized)
+        {
+            out.push(normalized);
+            if out.len() >= MAX_ROWS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn parse_utf8_locales(stdout: &str) -> Vec<String> {
@@ -1804,5 +1827,14 @@ mod tests {
         assert!(!setup.secure_busy);
         assert!(setup.secure_done);
         assert!(setup.secure_key.is_some());
+    }
+
+    #[test]
+    fn parses_uncommented_utf8_locales_from_locale_gen() {
+        let contents = "# Commented\n#de_DE.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\nfr_FR.utf8 UTF-8\nC\n";
+        assert_eq!(
+            parse_locale_gen(contents),
+            vec!["en_US.UTF-8".to_owned(), "fr_FR.UTF-8".to_owned()]
+        );
     }
 }

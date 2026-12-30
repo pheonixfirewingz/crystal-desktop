@@ -17,8 +17,18 @@ use crystal_ui::dbus::{Bus, BusKind, Value};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const SYSTEMD_LOGIND_DROPIN: &str = "/etc/systemd/logind.conf.d/60-crystal.conf";
+const ELOGIND_LOGIND_DROPIN: &str = "/etc/elogind/logind.conf.d/60-crystal.conf";
 const SYSTEMD_SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
 const ELOGIND_SLEEP_DROPIN: &str = "/etc/elogind/sleep.conf.d/60-crystal.conf";
+
+fn logind_dropin_paths() -> [&'static str; 2] {
+    if std::path::Path::new("/run/systemd/system").is_dir() {
+        [SYSTEMD_LOGIND_DROPIN, ELOGIND_LOGIND_DROPIN]
+    } else {
+        [ELOGIND_LOGIND_DROPIN, SYSTEMD_LOGIND_DROPIN]
+    }
+}
 
 fn sleep_dropin_paths() -> [&'static str; 2] {
     if std::path::Path::new("/run/systemd/system").is_dir() {
@@ -122,6 +132,56 @@ pub fn parse_delay(dropin: &str) -> Option<String> {
     })
 }
 
+/// Reads the lid actions written in Crystal's `logind.conf.d/60-crystal.conf`
+/// drop-in (used when neither systemd-logind nor elogind answers on D-Bus).
+pub fn parse_lid_dropin(dropin: &str) -> (Option<LidAction>, Option<LidAction>) {
+    let mut battery = None;
+    let mut plugged = None;
+    for line in dropin.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("HandleLidSwitch=") {
+            battery = LidAction::parse(value.trim());
+        } else if let Some(value) = line.strip_prefix("HandleLidSwitchExternalPower=") {
+            plugged = LidAction::parse(value.trim());
+        }
+    }
+    (battery, plugged)
+}
+
+/// Checks `/sys/power/state` and `/proc/swaps` directly (unprivileged kernel
+/// reads) to tell whether the kernel supports suspend and hibernate.
+pub fn parse_kernel_power_caps(power_state: &str, proc_swaps: &str) -> (bool, bool) {
+    let states: Vec<&str> = power_state.split_whitespace().collect();
+    let can_suspend = states.iter().any(|&s| matches!(s, "mem" | "freeze"));
+    let has_swap = proc_swaps
+        .lines()
+        .skip(1)
+        .any(|line| !line.trim().is_empty());
+    let can_hibernate = states.contains(&"disk") && has_swap;
+    (can_hibernate, can_suspend && can_hibernate)
+}
+
+fn read_kernel_policy() -> Option<Policy> {
+    let power_state = std::fs::read_to_string("/sys/power/state").ok()?;
+    let proc_swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
+    let (can_hibernate, can_suspend_then_hibernate) =
+        parse_kernel_power_caps(&power_state, &proc_swaps);
+    let (lid_battery, lid_plugged) = logind_dropin_paths()
+        .into_iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_lid_dropin(&text))
+        .unwrap_or((None, None));
+    Some(Policy {
+        lid_battery: lid_battery.unwrap_or(LidAction::Suspend),
+        lid_plugged: lid_plugged.unwrap_or(LidAction::Suspend),
+        can_hibernate,
+        can_suspend_then_hibernate,
+        hibernate_delay: sleep_dropin_paths()
+            .into_iter()
+            .find_map(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| parse_delay(&text)),
+    })
+}
+
 fn read_policy(bus: &mut Bus) -> Option<Policy> {
     let props = system::login_properties(bus, TIMEOUT).ok()?;
     let action = |name: &str, default: LidAction| {
@@ -154,11 +214,11 @@ fn read_snapshot() -> Snapshot {
     match Bus::open(BusKind::System) {
         Ok(mut bus) => Snapshot {
             modes: power_profiles::read(&mut bus),
-            policy: read_policy(&mut bus),
+            policy: read_policy(&mut bus).or_else(read_kernel_policy),
         },
         Err(_) => Snapshot {
             modes: None,
-            policy: None,
+            policy: read_kernel_policy(),
         },
     }
 }
@@ -291,5 +351,29 @@ mod tests {
         assert!(!policy.uses_suspend_then_hibernate());
         assert_eq!(LidAction::parse("poweroff"), Some(LidAction::PowerOff));
         assert_eq!(LidAction::parse("halt"), None);
+    }
+
+    #[test]
+    fn reads_kernel_power_caps_and_lid_dropins_without_logind() {
+        let swaps =
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t8388604\t0\t100\n";
+        assert_eq!(
+            parse_kernel_power_caps("freeze mem disk\n", swaps),
+            (true, true)
+        );
+        assert_eq!(
+            parse_kernel_power_caps("freeze mem disk\n", "Filename\tType\n"),
+            (false, false)
+        );
+        assert_eq!(
+            parse_kernel_power_caps("freeze mem\n", swaps),
+            (false, false)
+        );
+
+        let dropin = "[Login]\nHandleLidSwitch=lock\nHandleLidSwitchExternalPower=ignore\n";
+        assert_eq!(
+            parse_lid_dropin(dropin),
+            (Some(LidAction::Lock), Some(LidAction::Ignore))
+        );
     }
 }

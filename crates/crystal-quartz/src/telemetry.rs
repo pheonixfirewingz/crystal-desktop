@@ -10,6 +10,8 @@ use crystal_sys::system::{
 use crystal_ui::apps::AppEntry;
 use crystal_ui::autostart::{self, AutostartEntry, AutostartSource};
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -233,7 +235,7 @@ pub struct StartupEntry {
     pub source: &'static str,
 }
 
-/// Discovered systemd service unit.
+/// Discovered system or user service (systemd, OpenRC, runit, or s6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceEntry {
     pub name: String,
@@ -877,10 +879,30 @@ pub struct ServiceList {
     pub note: Option<String>,
 }
 
-/// Lists systemd services (user, then system), each `systemctl` call
-/// limited to [`SYSTEMCTL_TIMEOUT`]. Blocks: run it on a `Task`, never on
-/// the UI thread.
+/// Lists services for the active init system (systemd when `/run/systemd/system`
+/// exists, otherwise OpenRC `rc-status`, runit `/var/service` or
+/// `/run/runit/service`, or s6 `/run/service`). Blocks: run on a `Task`, never
+/// on the UI thread.
 pub fn load_services() -> ServiceList {
+    if Path::new("/run/systemd/system").is_dir() {
+        return load_systemd_services();
+    }
+    if let Some(list) = load_openrc_services() {
+        return list;
+    }
+    if let Some(list) = load_supervised_services(&["/var/service", "/run/runit/service"], "runit") {
+        return list;
+    }
+    if let Some(list) = load_supervised_services(&["/run/service"], "s6") {
+        return list;
+    }
+    ServiceList {
+        entries: Vec::new(),
+        note: Some("No supported service manager detected (systemd, OpenRC, runit, or s6).".into()),
+    }
+}
+
+fn load_systemd_services() -> ServiceList {
     let mut list = ServiceList::default();
     let mut notes = Vec::new();
     for (scope, user) in [("User", true), ("System", false)] {
@@ -920,6 +942,109 @@ pub fn load_services() -> ServiceList {
     list.entries.sort_by(|a, b| a.name.cmp(&b.name));
     list.note = (!notes.is_empty()).then(|| notes.join(" "));
     list
+}
+
+fn load_openrc_services() -> Option<ServiceList> {
+    let output = output_within("rc-status", &["--all", "--nocolor"], SYSTEMCTL_TIMEOUT)?;
+    let text = String::from_utf8_lossy(&output);
+    let mut entries = parse_openrc_status(&text);
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let truncated = entries.len() > MAX_SERVICES_PER_SCOPE;
+    let total = entries.len();
+    entries.truncate(MAX_SERVICES_PER_SCOPE);
+    Some(ServiceList {
+        entries,
+        note: truncated
+            .then(|| format!("Showing {MAX_SERVICES_PER_SCOPE} of {total} OpenRC services.")),
+    })
+}
+
+fn parse_openrc_status(text: &str) -> Vec<ServiceEntry> {
+    let mut out = Vec::new();
+    let mut runlevel = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Runlevel:") {
+            runlevel = rest.trim().to_owned();
+            continue;
+        }
+        if let Some(bracket) = trimmed.rfind('[')
+            && trimmed.ends_with(']')
+        {
+            let name = trimmed[..bracket].trim();
+            let status = trimmed[bracket + 1..trimmed.len() - 1].trim();
+            if name.is_empty() || name.contains(' ') {
+                continue;
+            }
+            let active = match status {
+                "started" => "active",
+                "stopped" => "inactive",
+                "crashed" => "failed",
+                other => other,
+            };
+            let description = if runlevel.is_empty() {
+                "OpenRC service".to_owned()
+            } else {
+                format!("OpenRC ({runlevel})")
+            };
+            out.push(ServiceEntry {
+                name: name.to_owned(),
+                active: active.to_owned(),
+                sub: status.to_owned(),
+                description,
+                scope: "System",
+            });
+        }
+    }
+    out
+}
+
+fn load_supervised_services(dirs: &[&str], manager: &str) -> Option<ServiceList> {
+    let dir = dirs.iter().map(Path::new).find(|p| p.is_dir())?;
+    let mut entries = read_supervised_dir(dir, manager);
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let total = entries.len();
+    let truncated = total > MAX_SERVICES_PER_SCOPE;
+    entries.truncate(MAX_SERVICES_PER_SCOPE);
+    Some(ServiceList {
+        entries,
+        note: truncated
+            .then(|| format!("Showing {MAX_SERVICES_PER_SCOPE} of {total} {manager} services.")),
+    })
+}
+
+fn read_supervised_dir(dir: &Path, manager: &str) -> Vec<ServiceEntry> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let stat_text = fs::read_to_string(path.join("supervise/stat"))
+            .ok()
+            .map(|s| s.trim().to_owned());
+        let (active, sub) = match stat_text.as_deref() {
+            Some("run") => ("active".to_owned(), "running".to_owned()),
+            Some("down") => ("inactive".to_owned(), "stopped".to_owned()),
+            Some(other) if !other.is_empty() => ("active".to_owned(), other.to_owned()),
+            _ => ("unknown".to_owned(), "supervised".to_owned()),
+        };
+        out.push(ServiceEntry {
+            name,
+            active,
+            sub,
+            description: format!("{manager} service"),
+            scope: "System",
+        });
+    }
+    out
 }
 
 /// Runs `program` and returns its standard output if it succeeds within
@@ -1968,6 +2093,24 @@ mod tests {
             }
         );
         assert_eq!(row.impact, "Low");
+
+        let openrc = parse_openrc_status(
+            "Runlevel: default\n dbus [ started ]\n bluetoothd [ stopped ]\n failed-svc [ crashed ]\n",
+        );
+        assert_eq!(openrc.len(), 3);
+        assert_eq!(
+            (openrc[0].name.as_str(), openrc[0].active.as_str()),
+            ("dbus", "active")
+        );
+        assert_eq!(
+            (openrc[1].name.as_str(), openrc[1].active.as_str()),
+            ("bluetoothd", "inactive")
+        );
+        assert_eq!(
+            (openrc[2].name.as_str(), openrc[2].active.as_str()),
+            ("failed-svc", "failed")
+        );
+        assert_eq!(openrc[0].description, "OpenRC (default)");
     }
 
     #[test]

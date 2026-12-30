@@ -118,6 +118,14 @@ idle desktop must make zero wakeups. Any target OS backend should expose
 readiness for sockets, PTYs, file/device watches, display vblanks, and signals
 through the same wait primitive.
 
+### Direct kernel vs. privileged / multi-session boundaries
+
+Crystal handles everything that does not require root privilege or multi-session
+coordination directly via `crystal-sys` and kernel/filesystem interfaces. See
+[plan/linux_distro.md](../../plan/linux_distro.md#base-kernel-direct-paths--privilege-boundaries)
+for the complete matrix of what is handled directly versus where privilege or
+session coordination is required and why.
+
 ### Minimum set for a nested bring-up
 
 You do not need every module at once to boot Crystal on a new OS. A minimal
