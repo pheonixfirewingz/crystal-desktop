@@ -104,7 +104,7 @@ struct Running {
     child: Child,
     exited: OwnedFd,
     started: Instant,
-    /// Picker requests go here.
+    /// Picker, OSK, and X11 commands go here.
     commands: ChildStdin,
     engine: Engine,
 }
@@ -116,11 +116,13 @@ impl Drop for Running {
     }
 }
 
-/// Keeps `crystal-ime` running while an engine is configured, and starts
-/// it for the picker otherwise.
+/// Keeps `crystal-ime` running while an engine or on-screen keyboard is
+/// active, and starts it on demand for the picker otherwise.
 pub struct ImeSupervisor {
     insecure: bool,
     engine: Engine,
+    osk_enabled: bool,
+    output_width: u32,
     running: Option<Running>,
     restart_at: Option<Instant>,
     backoff: Duration,
@@ -134,12 +136,18 @@ impl ImeSupervisor {
         Self {
             insecure,
             engine: Engine::None,
+            osk_enabled: false,
+            output_width: 0,
             running: None,
             restart_at: None,
             backoff: BACKOFF_START,
             reported: false,
             x11_display: None,
         }
+    }
+
+    fn resident(&self) -> bool {
+        self.engine != Engine::None || self.osk_enabled
     }
 
     /// The X11 display runs (`Some`) or stopped: `crystal-ime` asks its
@@ -166,7 +174,8 @@ impl ImeSupervisor {
     }
 
     /// Applies the configured engine: a new engine restarts `crystal-ime`
-    /// with it; `None` stops a resident one.
+    /// with it; `None` stops a resident one unless the on-screen keyboard
+    /// still needs it.
     pub fn set_engine(&mut self, inner: &InnerServer, engine: Engine) {
         if engine == self.engine {
             return;
@@ -176,8 +185,60 @@ impl ImeSupervisor {
         self.backoff = BACKOFF_START;
         self.reported = false;
         self.running = None;
-        if engine != Engine::None {
+        if self.resident() {
             self.start(inner, false);
+        }
+    }
+
+    /// Enables or disables automatic on-screen keyboard mode (phone layout,
+    /// 2-in-1 tablet mode, or touch session) for `output_width` logical px.
+    pub fn set_osk(&mut self, inner: &InnerServer, enabled: bool, output_width: u32) {
+        let width = output_width.clamp(320, 4096);
+        if self.osk_enabled == enabled && (!enabled || self.output_width == width) {
+            return;
+        }
+        self.osk_enabled = enabled;
+        self.output_width = width;
+        if enabled {
+            if let Some(running) = self.running.as_mut() {
+                if running
+                    .commands
+                    .write_all(format!("o 1 {width}\n").as_bytes())
+                    .is_ok()
+                {
+                    return;
+                }
+                self.running = None;
+            }
+            self.start(inner, false);
+        } else if let Some(running) = self.running.as_mut()
+            && running.commands.write_all(b"o 0\n").is_err()
+        {
+            self.running = None;
+        }
+    }
+
+    /// Explicit `zwp_text_input_v3` `show_input_panel` / `hide_input_panel`
+    /// request from the focused text field.
+    pub fn set_osk_visible(&mut self, inner: &InnerServer, visible: bool, output_width: u32) {
+        let width = output_width.clamp(320, 4096);
+        self.output_width = width;
+        let line = if visible {
+            format!("k 1 {width}\n")
+        } else {
+            "k 0\n".to_owned()
+        };
+        if let Some(running) = self.running.as_mut() {
+            if running.commands.write_all(line.as_bytes()).is_ok() {
+                return;
+            }
+            self.running = None;
+        }
+        if visible {
+            self.start(inner, false);
+            if let Some(running) = self.running.as_mut() {
+                let _ = running.commands.write_all(line.as_bytes());
+            }
         }
     }
 
@@ -195,7 +256,15 @@ impl ImeSupervisor {
 
     fn start(&mut self, inner: &InnerServer, picker: bool) {
         let own = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-        match spawn(inner, &own, self.insecure, self.engine, picker) {
+        match spawn(
+            inner,
+            &own,
+            self.insecure,
+            self.engine,
+            picker,
+            self.osk_enabled,
+            self.output_width,
+        ) {
             Ok(running) => {
                 self.running = Some(running);
                 self.restart_at = None;
@@ -226,12 +295,12 @@ impl ImeSupervisor {
             && !matches!(running.child.try_wait(), Ok(None))
         {
             let stable = running.started.elapsed() >= STABLE_RUN;
-            let resident = running.engine != Engine::None;
+            let was_resident = running.engine != Engine::None || self.osk_enabled;
             self.running = None;
             if stable {
                 self.backoff = BACKOFF_START;
             }
-            if resident && self.engine != Engine::None {
+            if was_resident && self.resident() {
                 eprintln!(
                     "{EXECUTABLE} exited; restarting in {}ms",
                     self.backoff.as_millis()
@@ -239,9 +308,7 @@ impl ImeSupervisor {
                 self.schedule_restart();
             }
         }
-        if self.engine != Engine::None
-            && self.running.is_none()
-            && self.restart_at.is_some_and(|at| now >= at)
+        if self.resident() && self.running.is_none() && self.restart_at.is_some_and(|at| now >= at)
         {
             self.restart_at = None;
             self.start(inner, false);
@@ -270,6 +337,8 @@ fn spawn(
     insecure: bool,
     engine: Engine,
     picker: bool,
+    osk: bool,
+    output_width: u32,
 ) -> io::Result<Running> {
     let executable = executable(own, insecure)?;
     let (server, client) = crystal_sys::net::UnixStream::pair()?;
@@ -281,6 +350,12 @@ fn spawn(
         .stdin(Stdio::piped());
     if picker {
         command.arg("--picker");
+    }
+    if osk {
+        command.arg("--osk");
+        if output_width > 0 {
+            command.arg(format!("--width={output_width}"));
+        }
     }
     let mut child = crystal_sys::process::spawn_with_fd(&mut command, client.as_fd(), 3)?;
     drop(client);

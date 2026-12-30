@@ -210,6 +210,9 @@ pub(super) struct ImeHub {
     /// `Super+.` was pressed: the main loop asks `crystal-ime` for the
     /// emoji picker.
     pub(super) picker_requested: bool,
+    /// `zwp_text_input_v3` `show_input_panel` (`Some(true)`) or
+    /// `hide_input_panel` (`Some(false)`), consumed by the main loop.
+    pub(super) osk_requested: Option<bool>,
     /// The picker was asked for with no text field active: it shows in
     /// the middle of the output, takes the keyboard, and its pick goes to
     /// the clipboard. Ends with the input method's popups.
@@ -354,13 +357,35 @@ pub(super) fn grab_modifiers(hub: &mut InputHub, modifiers: [u32; 4]) {
     }
 }
 
-/// Places `crystal-ime`'s popups at the active text cursor and hides them
-/// while no text input is active. With `notify`, a changed cursor
-/// rectangle is queued for the popup (the caller wakes the input method).
+/// Height of `crystal-ime`'s bottom-docked on-screen keyboard (`crystal-ime/src/osk.rs`).
+const OSK_HEIGHT: u32 = 236;
+
+/// Whether `surface` is `crystal-ime`'s bottom-docked on-screen keyboard
+/// rather than a caret-anchored candidate strip or the emoji picker.
+fn is_osk_popup(surface: &SurfaceSnapshot, free_picker: bool) -> bool {
+    !free_picker && surface.height == OSK_HEIGHT && surface.width >= 320
+}
+
+/// Bottom inset below the docked on-screen keyboard: clears the phone home
+/// bar in phone layout and leaves a small glass margin on tablet/desktop.
+fn osk_bottom_inset(phone: bool) -> i32 {
+    if phone {
+        crystal_renderer::Theme::PHONE_HOME_BAR_HEIGHT as i32
+    } else {
+        8
+    }
+}
+
+/// Places `crystal-ime`'s popups: the on-screen keyboard docks centred at
+/// the bottom of the output, while candidate/picker popups anchor to the
+/// active text cursor (clamped above any open on-screen keyboard) and hide
+/// while nothing is active. With `notify`, a changed cursor rectangle is
+/// queued for the popup (the caller wakes the input method).
 pub(super) fn place_popups(
     ime: &mut ImeHub,
     surfaces: &mut [SurfaceSnapshot],
     output: (u32, u32),
+    phone: bool,
     notify: bool,
 ) {
     let Some((method_client, _)) = ime.method else {
@@ -386,6 +411,27 @@ pub(super) fn place_popups(
             height: cursor.height,
         })
     });
+    // Place any on-screen keyboard popup first so caret-anchored candidate
+    // popups stay above it rather than overlapping the keys.
+    let mut caret_output = output;
+    if anchor.is_some() {
+        let inset = osk_bottom_inset(phone);
+        for surface in surfaces.iter_mut() {
+            if surface.client_id != method_client
+                || !ime
+                    .popups
+                    .iter()
+                    .any(|&(wl_surface, _)| wl_surface == surface.surface_id)
+                || !is_osk_popup(surface, ime.free_picker)
+            {
+                continue;
+            }
+            surface.minimized = false;
+            surface.x = (output.0 as i32 - surface.width as i32).max(0) / 2;
+            surface.y = (output.1 as i32 - surface.height as i32 - inset).max(0);
+            caret_output.1 = caret_output.1.min(surface.y.max(0) as u32);
+        }
+    }
     let mut changed = Vec::new();
     for surface in surfaces.iter_mut() {
         if surface.client_id != method_client {
@@ -398,6 +444,12 @@ pub(super) fn place_popups(
         else {
             continue;
         };
+        if is_osk_popup(surface, ime.free_picker) {
+            if anchor.is_none() {
+                surface.minimized = true;
+            }
+            continue;
+        }
         let Some(cursor) = anchor else {
             // A free picker sits in the upper middle of the output.
             surface.minimized = !ime.free_picker;
@@ -408,7 +460,7 @@ pub(super) fn place_popups(
             continue;
         };
         surface.minimized = false;
-        let (x, y) = popup_position(cursor, (surface.width, surface.height), output);
+        let (x, y) = popup_position(cursor, (surface.width, surface.height), caret_output);
         surface.x = x;
         surface.y = y;
         let rect = Rect {
@@ -610,9 +662,19 @@ pub(super) fn dispatch(
                 seen.push(action);
             }
         }
-        // show_input_panel and hide_input_panel (version 2): hints for an
-        // on-screen keyboard, which Crystal does not have.
-        (Some(Object::TextInput(text_input)), 9 | 10) if text_input.version >= 2 => {}
+        // show_input_panel (9) and hide_input_panel (10) (version 2): hint
+        // the compositor to show or hide the on-screen keyboard.
+        (Some(Object::TextInput(text_input)), opcode @ (9 | 10)) if text_input.version >= 2 => {
+            let mut hub = context.input.locked();
+            if hub
+                .ime
+                .active
+                .as_ref()
+                .is_some_and(|a| (a.client, a.text_input) == (context.client_id, id))
+            {
+                hub.ime.osk_requested = Some(opcode == 9);
+            }
+        }
 
         // zwp_input_method_manager_v2
         (Some(Object::InputMethodManager), 0) => {
@@ -960,8 +1022,9 @@ fn commit_text_input(objects: &mut HashMap<u32, Object>, id: u32, context: &Clie
     } else if was_active {
         hub.ime.deactivate();
     }
+    let phone = hub.wm.is_phone();
     let InputHub { ime, .. } = &mut *hub;
-    place_popups(ime, &mut surfaces, output, true);
+    place_popups(ime, &mut surfaces, output, phone, true);
     let ring = hub
         .ime
         .method_client()

@@ -74,10 +74,10 @@ use self::dispatch::{
 use self::input::{
     BTN_LEFT, abandon_gestures, activate_window, anchor_subsurface, apply_home_gesture,
     begin_resize, close_panel, close_view, contact_drag_input, content_rect, end_popup_grab,
-    end_resize, follow_anchors, hit_menu, hit_surface, hit_window, hub_pointer_x, hub_pointer_y,
-    keyboard_target, lock_session, mark_touch, minimize_window, open_alt_tab, open_overview,
-    open_switcher, phone_go_home, pointer_lock_allowed, popup_focus, queue_input,
-    refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
+    end_resize, follow_anchors, handle_touchpad_gesture, hit_menu, hit_surface, hit_window,
+    hub_pointer_x, hub_pointer_y, keyboard_target, lock_session, mark_touch, minimize_window,
+    open_alt_tab, open_overview, open_switcher, phone_go_home, pointer_lock_allowed, popup_focus,
+    queue_input, refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
     route_alt_tab_input, route_overview_input, route_switcher_input, send_resize_configure,
     set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
     sync_surfaces_into_wm, sync_surfaces_into_wm_if_changed, sync_wm_to_surfaces_and_configure,
@@ -718,6 +718,44 @@ type WmSyncKey = (u64, u64, Option<(u64, u32)>);
 /// Every surface's snapshot, counting its changes.
 type SurfaceList = Tracked<Vec<SurfaceSnapshot>>;
 
+/// An active swipe on the phone home bar, driven by a native touch contact
+/// (`touch_id: Some(id)`) or pointer fallback (`touch_id: None`).
+#[derive(Clone, Copy, Debug)]
+struct HomeSwipe {
+    touch_id: Option<i32>,
+    start_x: f64,
+    start_y: f64,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwipeAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// An active compositor-intercepted 3- or 4-finger touchpad swipe.
+#[derive(Clone, Copy, Debug)]
+struct TouchpadSwipe {
+    dx: f64,
+    dy: f64,
+    axis: Option<SwipeAxis>,
+}
+
+/// Whether logical `y` lies inside the active phone home bar strip.
+fn home_bar_at(hub: &InputHub, output: (u32, u32), y: f64) -> bool {
+    hub.active_panel.is_none()
+        && hub.wm.is_phone()
+        && hub.switcher.is_none()
+        && y >= f64::from(output.1.saturating_sub(Theme::PHONE_HOME_BAR_HEIGHT))
+        && hub
+            .wm
+            .phone_front()
+            .and_then(|id| hub.wm.window(id))
+            .is_some_and(|w| !w.fullscreen)
+}
+
 #[derive(Default)]
 struct InputHub {
     queues: HashMap<u64, InputQueue>,
@@ -814,8 +852,12 @@ struct InputHub {
     /// Built on the first key typed into the overview search and dropped
     /// when the overview closes.
     search_xkb: Option<crystal_sys::xkb::State>,
-    /// Where a press on the phone home bar started, while the swipe lasts.
-    home_swipe: Option<(f64, f64)>,
+    /// Active swipe on the phone home bar (native touch or pointer).
+    home_swipe: Option<HomeSwipe>,
+    /// Active native touch contact driving the phone app switcher.
+    switcher_touch: Option<i32>,
+    /// Active 3- or 4-finger compositor touchpad swipe.
+    touchpad_swipe: Option<TouchpadSwipe>,
     /// Last locked modifiers (Caps Lock / Num Lock) for synthetic paste.
     locked_modifiers: u32,
     /// Last depressed and latched modifiers (re-sent on per-window layout switches).
@@ -1482,6 +1524,12 @@ impl InnerServer {
         std::mem::take(&mut self.input.locked().ime.picker_requested)
     }
 
+    /// `zwp_text_input_v3` `show_input_panel` (`Some(true)`) or
+    /// `hide_input_panel` (`Some(false)`) since the last call.
+    pub fn take_osk_request(&self) -> Option<bool> {
+        self.input.locked().ime.osk_requested.take()
+    }
+
     /// Disconnects every consumer of `kind` now and drops its subscriptions
     /// and pending requests (the consumer was switched off).
     pub fn close_a11y_consumers(&self, kind: ConsumerKind) {
@@ -1692,7 +1740,8 @@ impl InnerServer {
         follow_anchors(&mut surfaces);
         // Input method popups follow the text cursor and hide while no
         // text field is active.
-        input_method::place_popups(&mut input.ime, &mut surfaces, output, false);
+        let phone = input.wm.is_phone();
+        input_method::place_popups(&mut input.ime, &mut surfaces, output, phone, false);
         surfaces.retain(|surface| surface.kind != SurfaceKind::Popup || !surface.minimized);
         let keys = stack_keys(&input.wm, &surfaces);
         let mut keyed = surfaces.into_iter().zip(keys).collect::<Vec<_>>();
@@ -1944,20 +1993,26 @@ impl InnerServer {
         }
     }
 
-    /// Whether a touch at `(x, y)` (logical) lands in the content of a
-    /// window whose client takes touch. Anywhere else (Crystal's title
+    /// Whether a touch at `(x, y)` (logical) is handled natively as touch
+    /// (the phone home bar, the phone app switcher, or the content of a
+    /// window whose client takes `wl_touch`). Anywhere else (Crystal's title
     /// bars, the shell, clients without `wl_touch`, modal shell state) the
     /// caller turns it into pointer input.
     pub fn wants_touch(&self, x: f64, y: f64) -> bool {
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let surfaces = self.surfaces.locked();
         let hub = self.input.locked();
         if hub.active_panel.is_some()
-            || hub.switcher.is_some()
             || hub.alt_tab.is_some()
             || hub.overview.is_some()
-            || hub.home_swipe.is_some()
             || !hub.popup_grabs.is_empty()
         {
+            return false;
+        }
+        if hub.switcher.is_some() || home_bar_at(&hub, output, y) {
+            return true;
+        }
+        if hub.home_swipe.is_some() {
             return false;
         }
         hit_window(&surfaces, &hub.wm, hub.active_workspace, x, y).is_some_and(
@@ -3083,7 +3138,8 @@ impl InnerServer {
         let mut surfaces = self.surfaces.locked();
         let mut hub = self.input.locked();
         sync_surfaces_into_wm(&mut hub, &surfaces);
-        input_method::place_popups(&mut hub.ime, &mut surfaces, output, true);
+        let phone = hub.wm.is_phone();
+        input_method::place_popups(&mut hub.ime, &mut surfaces, output, phone, true);
         let reserved = (hub.reserved_top, hub.reserved_bottom);
         release_stale_pointer_lock(&mut hub);
         if track_held(&mut hub, event) {
@@ -3145,12 +3201,12 @@ impl InnerServer {
                     set_keyboard_focus(&mut hub, next_focus);
                     sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
                 }
-                if let Some((start_x, start_y)) = hub.home_swipe {
+                if let Some(swipe) = hub.home_swipe.as_mut().filter(|s| s.touch_id.is_none()) {
+                    swipe.x = x;
+                    swipe.y = y;
+                    let (dx, dy) = (x - swipe.start_x, swipe.start_y - y);
                     // The front app follows the finger.
-                    hub.wm.set_phone_drag(Some(PhoneDrag {
-                        dx: x - start_x,
-                        dy: start_y - y,
-                    }));
+                    hub.wm.set_phone_drag(Some(PhoneDrag { dx, dy }));
                     return;
                 }
                 if hub.active_panel.is_some() {
@@ -3533,31 +3589,26 @@ impl InnerServer {
                     hub.snap_popup = None;
                     hub.wm.set_snap_preview(None);
                 }
-                if let Some((start_x, start_y)) = hub.home_swipe {
+                if let Some(swipe) = hub.home_swipe.filter(|s| s.touch_id.is_none()) {
                     if !pressed {
                         hub.home_swipe = None;
                         hub.wm.set_phone_drag(None);
                         let gesture = phone::resolve_home_swipe(
-                            hub.pointer_x - start_x,
-                            start_y - hub.pointer_y,
+                            hub.pointer_x - swipe.start_x,
+                            swipe.start_y - hub.pointer_y,
                         );
                         apply_home_gesture(&mut hub, &mut surfaces, gesture, output);
                     }
                     return;
                 }
-                if button == BTN_LEFT
-                    && pressed
-                    && hub.active_panel.is_none()
-                    && hub.wm.is_phone()
-                    && hub.pointer_y
-                        >= f64::from(output.1.saturating_sub(Theme::PHONE_HOME_BAR_HEIGHT))
-                    && hub
-                        .wm
-                        .phone_front()
-                        .and_then(|id| hub.wm.window(id))
-                        .is_some_and(|w| !w.fullscreen)
-                {
-                    hub.home_swipe = Some((hub.pointer_x, hub.pointer_y));
+                if button == BTN_LEFT && pressed && home_bar_at(&hub, output, hub.pointer_y) {
+                    hub.home_swipe = Some(HomeSwipe {
+                        touch_id: None,
+                        start_x: hub.pointer_x,
+                        start_y: hub.pointer_y,
+                        x: hub.pointer_x,
+                        y: hub.pointer_y,
+                    });
                     update_pointer_focus(&mut hub, None);
                     return;
                 }
@@ -3952,6 +4003,10 @@ impl InnerServer {
                 }
             }
             InputEvent::Gesture(gesture) => {
+                if handle_touchpad_gesture(&mut hub, &mut surfaces, gesture, output, reserved, now)
+                {
+                    return;
+                }
                 use crystal_sys::input::Gesture;
                 let begins = matches!(
                     gesture,
@@ -3975,6 +4030,19 @@ impl InnerServer {
             }
             InputEvent::TouchDown { id, x, y } => {
                 const MAX_TOUCH_POINTS: usize = 16;
+                if hub.home_swipe.is_some() {
+                    return;
+                }
+                if hub.touch_points.is_empty() && home_bar_at(&hub, output, y) {
+                    hub.home_swipe = Some(HomeSwipe {
+                        touch_id: Some(id),
+                        start_x: x,
+                        start_y: y,
+                        x,
+                        y,
+                    });
+                    return;
+                }
                 let hit = hit_window(&surfaces, &hub.wm, hub.active_workspace, x, y).filter(
                     |&(client, _, _, local_y)| {
                         local_y >= 0.0 && hub.touch_clients.get(&client) > Some(&0)
@@ -4020,6 +4088,13 @@ impl InnerServer {
                 );
             }
             InputEvent::TouchMotion { id, x, y } => {
+                if let Some(swipe) = hub.home_swipe.as_mut().filter(|s| s.touch_id == Some(id)) {
+                    swipe.x = x;
+                    swipe.y = y;
+                    let (dx, dy) = (x - swipe.start_x, swipe.start_y - y);
+                    hub.wm.set_phone_drag(Some(PhoneDrag { dx, dy }));
+                    return;
+                }
                 if let Some(point) = hub.touch_points.get_mut(&id) {
                     point.at = (x, y);
                     let TouchPoint {
@@ -4035,6 +4110,14 @@ impl InnerServer {
                 }
             }
             InputEvent::TouchUp { id } => {
+                if let Some(swipe) = hub.home_swipe.filter(|s| s.touch_id == Some(id)) {
+                    hub.home_swipe = None;
+                    hub.wm.set_phone_drag(None);
+                    let gesture =
+                        phone::resolve_home_swipe(swipe.x - swipe.start_x, swipe.start_y - swipe.y);
+                    apply_home_gesture(&mut hub, &mut surfaces, gesture, output);
+                    return;
+                }
                 if let Some(TouchPoint { client, .. }) = hub.touch_points.remove(&id) {
                     mark_touch(&mut hub, client);
                     queue_input(&mut hub, client, RoutedInput::TouchUp { id });
@@ -4043,6 +4126,10 @@ impl InnerServer {
             InputEvent::Tablet(event) => tablet::route(&mut hub, &mut surfaces, event),
             InputEvent::TouchFrame | InputEvent::TouchCancel => {
                 let cancel = event == InputEvent::TouchCancel;
+                if cancel && hub.home_swipe.is_some_and(|s| s.touch_id.is_some()) {
+                    hub.home_swipe = None;
+                    hub.wm.set_phone_drag(None);
+                }
                 let mut clients = std::mem::take(&mut hub.touch_dirty);
                 if cancel {
                     clients.extend(hub.touch_points.drain().map(|(_, point)| point.client));

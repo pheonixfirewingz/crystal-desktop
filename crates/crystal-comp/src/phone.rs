@@ -507,6 +507,12 @@ impl Switcher {
         changed && press.card.is_some()
     }
 
+    /// Cancels an in-progress card press (e.g. `wl_touch.cancel`), snapping
+    /// cards back without opening or closing anything.
+    pub fn cancel_press(&mut self) {
+        self.press = None;
+    }
+
     pub fn release(&mut self, now: Instant) -> SwitcherAction {
         let Some(press) = self.press.take() else {
             return SwitcherAction::None;

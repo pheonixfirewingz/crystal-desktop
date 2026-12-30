@@ -602,8 +602,11 @@ pub(super) fn stacked_candidates<'a>(
                     surface.workspace == workspace || wm.shows_window(id, surface.workspace)
                 }
         }
-        // Input method popups are hidden while no text field is active.
-        SurfaceKind::Popup => !modal && !surface.minimized,
+        // Input method popups (candidates, emoji picker, on-screen keyboard)
+        // stay clickable even over modal shell panels like Start search.
+        SurfaceKind::Popup => {
+            (!modal || super::input_method::is_ime_client(surface.client_id)) && !surface.minimized
+        }
         SurfaceKind::Desktop | SurfaceKind::Panel | SurfaceKind::Notification => !modal,
         // While a shell panel is open only the shell's popovers and
         // menus take input.
@@ -790,6 +793,8 @@ pub(super) fn open_switcher(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], ou
     close_panel(hub);
     hub.request_panel(protocol::PANEL_SWITCHER);
     hub.home_swipe = None;
+    hub.switcher_touch = None;
+    hub.touchpad_swipe = None;
     hub.wm.set_phone_drag(None);
     let sources = card_sources(surfaces, hub.wm.phone_recent());
     let animations = hub.wm.animations_enabled();
@@ -838,7 +843,7 @@ pub(super) fn refresh_switcher_snapshots(hub: &mut InputHub, surfaces: &[Surface
     switcher.update_snapshots(&sources)
 }
 
-/// Input while the switcher is open: it takes the pointer and keyboard.
+/// Input while the switcher is open: it takes touch, pointer, and keyboard.
 pub(super) fn route_switcher_input(
     hub: &mut InputHub,
     surfaces: &mut Vec<SurfaceSnapshot>,
@@ -849,6 +854,34 @@ pub(super) fn route_switcher_input(
         return;
     };
     let action = match event {
+        InputEvent::TouchDown { id, x, y } => {
+            if hub.switcher_touch.is_none() {
+                hub.switcher_touch = Some(id);
+                switcher.press(x, y)
+            } else {
+                SwitcherAction::None
+            }
+        }
+        InputEvent::TouchMotion { id, x, y } => {
+            if hub.switcher_touch == Some(id) {
+                switcher.motion(x, y);
+            }
+            SwitcherAction::None
+        }
+        InputEvent::TouchUp { id } => {
+            if hub.switcher_touch == Some(id) {
+                hub.switcher_touch = None;
+                switcher.release(now)
+            } else {
+                SwitcherAction::None
+            }
+        }
+        InputEvent::TouchCancel => {
+            if hub.switcher_touch.take().is_some() {
+                switcher.cancel_press();
+            }
+            SwitcherAction::None
+        }
         InputEvent::PointerMotion { x, y } => {
             hub.pointer_x = x;
             hub.pointer_y = y;
@@ -896,12 +929,14 @@ pub(super) fn route_switcher_input(
         }
         SwitcherAction::Open(id) => {
             hub.switcher = None;
+            hub.switcher_touch = None;
             phone_activate(hub, surfaces, id);
         }
         SwitcherAction::Close(id) => {
             queue_input(hub, id.0, RoutedInput::Close { surface: id.1 });
             if hub.switcher.as_ref().is_some_and(Switcher::finished) {
                 hub.switcher = None;
+                hub.switcher_touch = None;
                 phone_go_home(hub);
             } else {
                 refresh_switcher_snapshots(hub, surfaces);
@@ -909,9 +944,13 @@ pub(super) fn route_switcher_input(
         }
         SwitcherAction::Home => {
             hub.switcher = None;
+            hub.switcher_touch = None;
             phone_go_home(hub);
         }
-        SwitcherAction::Return => hub.switcher = None,
+        SwitcherAction::Return => {
+            hub.switcher = None;
+            hub.switcher_touch = None;
+        }
     }
 }
 
@@ -1269,6 +1308,109 @@ pub(super) fn search_text(hub: &mut InputHub, key: u32, pressed: bool) -> Option
     state.key_utf8(key)
 }
 
+/// Travel (logical pixels) before a 3- or 4-finger touchpad swipe locks
+/// onto horizontal (workspace) or vertical (overview) axis.
+const TOUCHPAD_SWIPE_AXIS_LOCK: f64 = 12.0;
+/// Minimum travel (logical pixels) for a 3- or 4-finger touchpad swipe to
+/// commit on release.
+const TOUCHPAD_SWIPE_THRESHOLD: f64 = 48.0;
+
+/// Handles 3- and 4-finger touchpad swipes at the compositor level:
+/// horizontal swipes step workspaces; vertical swipe up opens the overview
+/// and swipe down closes it. Returns `true` when the gesture was consumed
+/// by the compositor (and must not be forwarded to clients).
+pub(super) fn handle_touchpad_gesture(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    gesture: crystal_sys::input::Gesture,
+    output: (u32, u32),
+    reserved: (u32, u32),
+    now: Instant,
+) -> bool {
+    use super::{SwipeAxis, TouchpadSwipe};
+    use crystal_sys::input::Gesture;
+
+    match gesture {
+        Gesture::SwipeBegin { fingers: 3 | 4 } => {
+            let inhibited = keyboard_target(hub)
+                .is_some_and(|focused| hub.shortcut_inhibitors.contains(&focused));
+            if hub.wm.is_phone()
+                || inhibited
+                || hub.active_panel.is_some()
+                || hub.alt_tab.is_some()
+                || hub.switcher.is_some()
+            {
+                return false;
+            }
+            hub.touchpad_swipe = Some(TouchpadSwipe {
+                dx: 0.0,
+                dy: 0.0,
+                axis: None,
+            });
+            true
+        }
+        Gesture::SwipeUpdate { dx, dy } => {
+            let Some(swipe) = hub.touchpad_swipe.as_mut() else {
+                return false;
+            };
+            swipe.dx += dx;
+            swipe.dy += dy;
+            if swipe.axis.is_none()
+                && swipe.dx.abs().max(swipe.dy.abs()) >= TOUCHPAD_SWIPE_AXIS_LOCK
+            {
+                swipe.axis = Some(if swipe.dx.abs() >= swipe.dy.abs() {
+                    SwipeAxis::Horizontal
+                } else {
+                    SwipeAxis::Vertical
+                });
+            }
+            true
+        }
+        Gesture::SwipeEnd { cancelled } => {
+            let Some(swipe) = hub.touchpad_swipe.take() else {
+                return false;
+            };
+            if cancelled {
+                return true;
+            }
+            let axis = swipe.axis.unwrap_or_else(|| {
+                if swipe.dx.abs() >= swipe.dy.abs() {
+                    SwipeAxis::Horizontal
+                } else {
+                    SwipeAxis::Vertical
+                }
+            });
+            match axis {
+                SwipeAxis::Horizontal if swipe.dx.abs() >= TOUCHPAD_SWIPE_THRESHOLD => {
+                    // Swipe left moves to the next workspace; right to the previous.
+                    let delta = if swipe.dx < 0.0 { 1 } else { -1 };
+                    if hub.wm.step_workspace(delta, output, reserved, now) {
+                        hub.active_workspace = hub.wm.active_workspace();
+                        if hub.overview.is_some() {
+                            refresh_views(hub, surfaces, now);
+                        } else {
+                            hub.pointer_focus = None;
+                            let next_focus = hub.wm.focused();
+                            set_keyboard_focus(hub, next_focus);
+                        }
+                        sync_wm_to_surfaces_and_configure(hub, surfaces);
+                    }
+                }
+                SwipeAxis::Vertical if swipe.dy.abs() >= TOUCHPAD_SWIPE_THRESHOLD => {
+                    if swipe.dy < 0.0 {
+                        open_overview(hub, surfaces, output, now);
+                    } else if hub.overview.is_some() {
+                        close_view(hub, surfaces, None, output, now);
+                    }
+                }
+                _ => {}
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Input while the overview is open: it takes the pointer and keyboard.
 pub(super) fn route_overview_input(
     hub: &mut InputHub,
@@ -1277,6 +1419,11 @@ pub(super) fn route_overview_input(
     output: (u32, u32),
     now: Instant,
 ) {
+    if let InputEvent::Gesture(gesture) = event {
+        let reserved = (hub.reserved_top, hub.reserved_bottom);
+        handle_touchpad_gesture(hub, surfaces, gesture, output, reserved, now);
+        return;
+    }
     let (x, y) = (hub.pointer_x, hub.pointer_y);
     let action = match event {
         InputEvent::PointerMotion { x, y } => {
@@ -1513,6 +1660,8 @@ pub(super) fn abandon_gestures(hub: &mut InputHub) {
     end_resize(hub);
     hub.resize_hover = None;
     hub.home_swipe = None;
+    hub.switcher_touch = None;
+    hub.touchpad_swipe = None;
     hub.wm.set_phone_drag(None);
     hub.super_down = false;
     hub.super_tap = false;

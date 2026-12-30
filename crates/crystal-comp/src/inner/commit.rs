@@ -961,7 +961,8 @@ pub(super) fn commit_surface(
         let output = unpack_size(context.output_size.load(Ordering::Acquire));
         let mut surfaces = context.shared.locked();
         let mut hub = context.input.locked();
-        input_method::place_popups(&mut hub.ime, &mut surfaces, output, true);
+        let phone = hub.wm.is_phone();
+        input_method::place_popups(&mut hub.ime, &mut surfaces, output, phone, true);
     }
     let target = context.presentation.load(Ordering::Acquire) + 1;
     // A commit that changes nothing on screen still gets its

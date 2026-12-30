@@ -4921,6 +4921,11 @@ pub trait Backend {
     fn touch_available(&self) -> bool {
         false
     }
+    /// A convertible 2-in-1 is currently folded into tablet mode
+    /// (`LIBINPUT_SWITCH_TABLET_MODE`).
+    fn tablet_mode(&self) -> bool {
+        false
+    }
     /// The device (`dev_t`) and (fourcc, modifier) pairs of client dma-bufs
     /// the painter can draw, while it can. `None`: clients use SHM.
     fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {

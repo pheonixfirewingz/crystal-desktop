@@ -343,6 +343,7 @@ pub struct DrmBackend {
     session_active: bool,
     blanked: bool,
     lid_closed: bool,
+    tablet_mode: bool,
     seamless_exit: bool,
     /// Idle blank and idle lock, counted from the last input.
     idle: crate::idle::IdleTimer,
@@ -559,6 +560,7 @@ impl DrmBackend {
             session_active: true,
             blanked: false,
             lid_closed: false,
+            tablet_mode: false,
             seamless_exit: options.seamless_exit,
             idle: crate::idle::IdleTimer::new(options.idle_blank, Instant::now()),
             idle_lock_due: false,
@@ -1271,7 +1273,9 @@ impl DrmBackend {
                         SeatEvent::LidClosed(closed) => {
                             self.handle_lid_switch(closed, now);
                         }
-                        SeatEvent::TabletMode(_) => {}
+                        SeatEvent::TabletMode(on) => {
+                            self.tablet_mode = on;
+                        }
                     }
                 }
             }
@@ -2053,6 +2057,10 @@ impl Backend for DrmBackend {
 
     fn touch_available(&self) -> bool {
         matches!(&self.input, InputSource::Session(session) if session.has_touch())
+    }
+
+    fn tablet_mode(&self) -> bool {
+        self.tablet_mode
     }
 
     fn resize(&mut self, _: u32, _: u32) -> io::Result<()> {

@@ -436,7 +436,7 @@ fn a_free_picker_sits_mid_screen_takes_keys_and_copies_its_pick() {
     {
         let mut surfaces = session.shared.surfaces.locked();
         let mut hub = session.shared.input.locked();
-        input_method::place_popups(&mut hub.ime, &mut surfaces, (800, 600), true);
+        input_method::place_popups(&mut hub.ime, &mut surfaces, (800, 600), false, true);
         let popup = surfaces.last().unwrap();
         assert_eq!((popup.x, popup.y, popup.minimized), (200, 100, false));
     }
@@ -492,4 +492,116 @@ fn text_input_v2_takes_actions_and_panel_hints_and_refuses_bad_actions() {
         }
     };
     assert!(error);
+}
+
+#[test]
+fn osk_popup_docks_at_bottom_and_panel_hints_toggle_osk_request() {
+    let session = Session::new();
+    let mut app = session.connect(APP);
+    let globals = globals(&mut app);
+    bind(&mut app, &globals, "wl_compositor", 4, 4);
+    bind(&mut app, &globals, "wl_seat", 7, 5);
+    bind(&mut app, &globals, "zwp_text_input_manager_v3", 2, 6);
+    app.send(4, 0, Arguments::new().new_id(SURFACE)).unwrap();
+    app.send(5, 1, Arguments::new().new_id(KEYBOARD)).unwrap();
+    roundtrip(&mut app, 89);
+    session
+        .shared
+        .surfaces
+        .locked()
+        .push(snapshot(APP, SURFACE, 100, 50));
+    session.focus(Some((APP, SURFACE)));
+    app.send(6, 1, Arguments::new().new_id(TEXT_INPUT).object(5))
+        .unwrap();
+    next(&mut app, TEXT_INPUT, 0);
+    let mut ime = method(&session);
+    let ime_client = session.shared.input.locked().ime.method_client().unwrap();
+
+    // Activate the app's text input near the bottom of the screen.
+    app.send(TEXT_INPUT, 1, Arguments::new()).unwrap();
+    app.send(
+        TEXT_INPUT,
+        6,
+        Arguments::new().int(100).int(450).int(2).int(20),
+    )
+    .unwrap();
+    app.send(TEXT_INPUT, 7, Arguments::new()).unwrap();
+    roundtrip(&mut app, 90);
+    next(&mut ime, METHOD, 5);
+
+    // `show_input_panel` (9) and `hide_input_panel` (10) record OSK requests.
+    app.send(TEXT_INPUT, 9, Arguments::new()).unwrap();
+    roundtrip(&mut app, 91);
+    assert_eq!(
+        session.shared.input.locked().ime.osk_requested.take(),
+        Some(true)
+    );
+    app.send(TEXT_INPUT, 10, Arguments::new()).unwrap();
+    roundtrip(&mut app, 92);
+    assert_eq!(
+        session.shared.input.locked().ime.osk_requested.take(),
+        Some(false)
+    );
+
+    // Open both a candidate strip popup and an OSK popup.
+    const CAND_SURFACE: u32 = 12;
+    const CAND_POPUP: u32 = 13;
+    const OSK_SURFACE: u32 = 14;
+    const OSK_POPUP: u32 = 15;
+    for (surf, pop) in [(CAND_SURFACE, CAND_POPUP), (OSK_SURFACE, OSK_POPUP)] {
+        ime.send(8, 0, Arguments::new().new_id(surf)).unwrap();
+        ime.send(METHOD, 4, Arguments::new().new_id(pop).object(surf))
+            .unwrap();
+    }
+    roundtrip(&mut ime, 93);
+    {
+        let mut surfaces = session.shared.surfaces.locked();
+        let mut cand = snapshot(ime_client, CAND_SURFACE, 0, 0);
+        cand.kind = SurfaceKind::Popup;
+        cand.width = 240;
+        cand.height = 52;
+        surfaces.push(cand);
+        let mut osk = snapshot(ime_client, OSK_SURFACE, 0, 0);
+        osk.kind = SurfaceKind::Popup;
+        osk.width = 720;
+        osk.height = 236;
+        surfaces.push(osk);
+    }
+
+    // Tablet/desktop layout: OSK docks centered with 8px margin; candidates stay above it.
+    {
+        let mut surfaces = session.shared.surfaces.locked();
+        let mut hub = session.shared.input.locked();
+        input_method::place_popups(&mut hub.ime, &mut surfaces, (1000, 800), false, true);
+        let cand = surfaces
+            .iter()
+            .find(|s| s.surface_id == CAND_SURFACE)
+            .unwrap();
+        let osk = surfaces
+            .iter()
+            .find(|s| s.surface_id == OSK_SURFACE)
+            .unwrap();
+        assert!(!osk.minimized);
+        assert_eq!((osk.x, osk.y), (140, 800 - 236 - 8));
+        assert!(cand.y + cand.height as i32 <= osk.y);
+
+        // Phone layout: OSK clears the 24px home bar.
+        surfaces
+            .iter_mut()
+            .find(|s| s.surface_id == OSK_SURFACE)
+            .unwrap()
+            .width = 390;
+        input_method::place_popups(&mut hub.ime, &mut surfaces, (390, 844), true, false);
+        let osk = surfaces
+            .iter()
+            .find(|s| s.surface_id == OSK_SURFACE)
+            .unwrap();
+        assert_eq!(
+            (osk.x, osk.y),
+            (
+                0,
+                844 - 236 - crystal_renderer::Theme::PHONE_HOME_BAR_HEIGHT as i32
+            )
+        );
+    }
 }

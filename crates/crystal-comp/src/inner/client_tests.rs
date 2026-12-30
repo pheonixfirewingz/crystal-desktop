@@ -1449,7 +1449,9 @@ fn touchpad_gestures_go_to_the_surface_under_the_pointer_without_pointer_frames(
     });
     sync(&mut client, 90);
     for gesture in [
-        Gesture::SwipeBegin { fingers: 3 },
+        // 3- and 4-finger swipes are handled by the compositor for workspaces
+        // and overview; other finger counts pass through to the client.
+        Gesture::SwipeBegin { fingers: 5 },
         Gesture::SwipeUpdate { dx: 1.5, dy: -2.0 },
         Gesture::SwipeEnd { cancelled: false },
         // Nobody asked for pinches.
@@ -1470,7 +1472,7 @@ fn touchpad_gestures_go_to_the_surface_under_the_pointer_without_pointer_frames(
     let mut begin = Reader::new(&swipe[0].body);
     let _serial = begin.uint().unwrap();
     let _time = begin.uint().unwrap();
-    assert_eq!((begin.uint().unwrap(), begin.uint().unwrap()), (SURFACE, 3));
+    assert_eq!((begin.uint().unwrap(), begin.uint().unwrap()), (SURFACE, 5));
     let mut update = Reader::new(&swipe[1].body);
     let _time = update.uint().unwrap();
     assert_eq!((update.int().unwrap(), update.int().unwrap()), (384, -512));
@@ -3341,4 +3343,242 @@ fn single_poll_set_serves_public_sandboxed_and_attached_clients_concurrently() {
     drop(shell);
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn three_and_four_finger_touchpad_swipes_switch_workspaces_and_toggle_overview() {
+    use crystal_sys::input::Gesture;
+    const GESTURES: u32 = 68;
+    const SWIPE: u32 = 69;
+    let server = test_server(Vec::new());
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    bind_through(&mut client, 66, &[("zwp_pointer_gestures_v1", 3, GESTURES)]);
+    client
+        .send(GESTURES, 0, Arguments::new().new_id(SWIPE).object(POINTER))
+        .unwrap();
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    server.forward_input(InputEvent::PointerMotion {
+        x: x + 1.0,
+        y: y + 1.0,
+    });
+    sync(&mut client, 90);
+
+    assert_eq!(server.input.locked().active_workspace, 0);
+
+    // 3-finger swipe left moves to the next workspace without forwarding to client.
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 3 },
+        Gesture::SwipeUpdate { dx: -30.0, dy: 2.0 },
+        Gesture::SwipeUpdate {
+            dx: -30.0,
+            dy: -1.0,
+        },
+        Gesture::SwipeEnd { cancelled: false },
+    ] {
+        server.forward_input(InputEvent::Gesture(gesture));
+    }
+    assert_eq!(server.input.locked().active_workspace, 1);
+
+    // 4-finger swipe right moves back to workspace 0.
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 4 },
+        Gesture::SwipeUpdate { dx: 60.0, dy: 0.0 },
+        Gesture::SwipeEnd { cancelled: false },
+    ] {
+        server.forward_input(InputEvent::Gesture(gesture));
+    }
+    assert_eq!(server.input.locked().active_workspace, 0);
+
+    // Cancelled 3-finger swipe does nothing.
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 3 },
+        Gesture::SwipeUpdate { dx: -80.0, dy: 0.0 },
+        Gesture::SwipeEnd { cancelled: true },
+    ] {
+        server.forward_input(InputEvent::Gesture(gesture));
+    }
+    assert_eq!(server.input.locked().active_workspace, 0);
+
+    // 3-finger swipe up opens overview; 4-finger swipe down closes it.
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 3 },
+        Gesture::SwipeUpdate { dx: 1.0, dy: -70.0 },
+        Gesture::SwipeEnd { cancelled: false },
+    ] {
+        server.forward_input(InputEvent::Gesture(gesture));
+    }
+    assert!(server.input.locked().overview.is_some());
+
+    // Horizontal 3-finger swipe inside overview steps workspace too.
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 3 },
+        Gesture::SwipeUpdate { dx: -70.0, dy: 0.0 },
+        Gesture::SwipeEnd { cancelled: false },
+    ] {
+        server.forward_input(InputEvent::Gesture(gesture));
+    }
+    assert_eq!(server.input.locked().active_workspace, 1);
+    assert!(server.input.locked().overview.is_some());
+
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 4 },
+        Gesture::SwipeUpdate { dx: 0.0, dy: 70.0 },
+        Gesture::SwipeEnd { cancelled: false },
+    ] {
+        server.forward_input(InputEvent::Gesture(gesture));
+    }
+    assert!(server.input.locked().overview.is_none());
+
+    // None of those compositor swipes leaked to the client's swipe object.
+    let events = sync(&mut client, 91);
+    assert!(
+        !events.iter().any(|e| e.sender_id == SWIPE),
+        "compositor-handled 3/4-finger swipes must not reach the client"
+    );
+
+    // When the focused surface inhibits compositor shortcuts, 3-finger swipes pass through.
+    // Disable workspace slide animation so the return to workspace 0 settles immediately.
+    {
+        let mut surfaces = server.surfaces.locked();
+        let mut hub = server.input.locked();
+        let reserved = (hub.reserved_top, hub.reserved_bottom);
+        hub.wm.set_animations_enabled(false);
+        hub.wm
+            .set_workspace(0, (800, 600), reserved, Instant::now());
+        hub.active_workspace = 0;
+        hub.shortcut_inhibitors.insert((APP, SURFACE));
+        super::input::set_keyboard_focus(&mut hub, Some((APP, SURFACE)));
+        super::input::sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+    }
+    let (x, y) = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| s.client_id == APP && s.surface_id == SURFACE)
+        .map(|s| (f64::from(s.x), f64::from(s.y)))
+        .unwrap();
+    server.forward_input(InputEvent::PointerMotion {
+        x: x + 1.0,
+        y: y + 1.0,
+    });
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 3 },
+        Gesture::SwipeUpdate { dx: -60.0, dy: 0.0 },
+        Gesture::SwipeEnd { cancelled: false },
+    ] {
+        server.forward_input(InputEvent::Gesture(gesture));
+    }
+    assert_eq!(server.input.locked().active_workspace, 0);
+    let inhibited_events = sync(&mut client, 92);
+    assert_eq!(
+        inhibited_events
+            .iter()
+            .filter(|e| e.sender_id == SWIPE)
+            .map(|e| e.opcode)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+
+    drop(client);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn phone_home_bar_and_switcher_handle_native_touch_without_pointer_emulation() {
+    let server = test_server(Vec::new());
+    server.set_output_size(390, 844);
+    let (mut client, thread) = app(&server, APP);
+    map_app_surface(&mut client);
+    sync(&mut client, 90);
+
+    assert!(server.is_phone());
+    // Sync the mapped surface into the WM and place the pointer away from the bar.
+    server.forward_input(InputEvent::PointerMotion { x: 100.0, y: 100.0 });
+    assert!(server.home_bar_visible());
+    let bar_y = 844.0 - 8.0;
+    assert!(
+        server.wants_touch(195.0, bar_y),
+        "phone home bar must be claimed natively by touch"
+    );
+
+    // Cancel mid-swipe restores state without going home.
+    server.forward_input(InputEvent::TouchDown {
+        id: 1,
+        x: 195.0,
+        y: bar_y,
+    });
+    server.forward_input(InputEvent::TouchMotion {
+        id: 1,
+        x: 195.0,
+        y: bar_y - 60.0,
+    });
+    assert!(server.input.locked().wm.phone_drag().is_some());
+    server.forward_input(InputEvent::TouchCancel);
+    assert!(server.input.locked().wm.phone_drag().is_none());
+    assert!(server.home_bar_visible());
+
+    // Short upward touch swipe goes home without moving the pointer.
+    server.forward_input(InputEvent::TouchDown {
+        id: 2,
+        x: 195.0,
+        y: bar_y,
+    });
+    server.forward_input(InputEvent::TouchMotion {
+        id: 2,
+        x: 195.0,
+        y: bar_y - 80.0,
+    });
+    server.forward_input(InputEvent::TouchUp { id: 2 });
+    assert!(server.input.locked().wm.phone_front().is_none());
+    {
+        let hub = server.input.locked();
+        assert_eq!((hub.pointer_x, hub.pointer_y), (100.0, 100.0));
+    }
+
+    // Re-activate app and long upward touch swipe opens the app switcher.
+    {
+        let mut surfaces = server.surfaces.locked();
+        let mut hub = server.input.locked();
+        super::input::phone_activate(&mut hub, &mut surfaces, (APP, SURFACE));
+    }
+    assert!(server.home_bar_visible());
+    server.forward_input(InputEvent::TouchDown {
+        id: 3,
+        x: 195.0,
+        y: bar_y,
+    });
+    server.forward_input(InputEvent::TouchMotion {
+        id: 3,
+        x: 195.0,
+        y: bar_y - 180.0,
+    });
+    server.forward_input(InputEvent::TouchUp { id: 3 });
+    assert!(server.input.locked().switcher.is_some());
+    assert!(
+        server.wants_touch(195.0, 400.0),
+        "phone switcher must take native touch"
+    );
+
+    // Tapping empty space at the top of the switcher goes home natively.
+    server.forward_input(InputEvent::TouchDown {
+        id: 4,
+        x: 195.0,
+        y: 10.0,
+    });
+    server.forward_input(InputEvent::TouchUp { id: 4 });
+    assert!(server.input.locked().switcher.is_none());
+    {
+        let hub = server.input.locked();
+        assert_eq!((hub.pointer_x, hub.pointer_y), (100.0, 100.0));
+    }
+
+    drop(client);
+    let _ = thread.join().unwrap();
 }

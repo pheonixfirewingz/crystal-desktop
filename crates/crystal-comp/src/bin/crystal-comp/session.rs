@@ -111,6 +111,10 @@ pub(super) struct Session<'a, B: Backend> {
     /// buttons.
     lock_pointer: (f64, f64),
     touch_input: touch::TouchInput,
+    /// True after a touch down until a physical keyboard key is pressed
+    /// (keeps the on-screen keyboard available in touch sessions without
+    /// spawning it on desktop-only sessions).
+    touch_active: bool,
     /// The touchscreen while the screen reader listens.
     reader_touch: crate::reader_touch::ReaderGestures,
     /// The AI connection's `drag`, while it runs.
@@ -516,6 +520,7 @@ impl<'a, B: Backend> Session<'a, B> {
             lock_shown: crystal_comp::lock::LockShown::default(),
             lock_pointer: (0.0, 0.0),
             touch_input: touch::TouchInput::default(),
+            touch_active: false,
             reader_touch: crate::reader_touch::ReaderGestures::default(),
             agent_drag: None,
             lock_keys: LockKeys::default(),
@@ -771,6 +776,19 @@ impl<'a, B: Backend> Session<'a, B> {
         if self.inner.take_emoji_picker_request() && !self.options.deterministic {
             self.ime.show_picker(&self.inner);
         }
+        if !self.options.deterministic {
+            let logical_width = (u64::from(self.backend.size().0) * 120
+                / u64::from(self.active_scale_120.max(1)))
+            .max(320) as u32;
+            let osk_wanted =
+                self.inner.is_phone() || self.backend.tablet_mode() || self.touch_active;
+            self.ime.set_osk(&self.inner, osk_wanted, logical_width);
+            if let Some(show) = self.inner.take_osk_request()
+                && (!show || osk_wanted || self.backend.touch_available())
+            {
+                self.ime.set_osk_visible(&self.inner, show, logical_width);
+            }
+        }
         if self
             .desktop_client
             .as_mut()
@@ -943,6 +961,11 @@ impl<'a, B: Backend> Session<'a, B> {
                     | InputEvent::TouchFrame
                     | InputEvent::TouchCancel
             );
+            if matches!(event, InputEvent::TouchDown { .. }) {
+                self.touch_active = true;
+            } else if matches!(event, InputEvent::Key { pressed: true, .. }) {
+                self.touch_active = false;
+            }
             if touch
                 && (self.reader_touch.active()
                     || (self.inner.reader_listening() && !self.touch_input.busy()))

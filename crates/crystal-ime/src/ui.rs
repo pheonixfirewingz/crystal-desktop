@@ -3,6 +3,7 @@
 
 use crate::emoji::{self, Group, Item};
 use crate::engine::{Candidates, PageDirection};
+use crate::osk::OskKey;
 use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::layout::{Align, Column, Grid, PanelBox, PressStyle, Row};
 use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
@@ -16,6 +17,7 @@ pub enum Msg {
     Pick(usize),
     Tab(usize),
     Scroll(i32),
+    Osk(OskKey),
 }
 
 /// Popup padding and gaps, logical pixels.

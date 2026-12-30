@@ -23,6 +23,7 @@ mod engine;
 mod fcitx;
 mod ibus;
 mod keys;
+mod osk;
 mod ui;
 
 use crystal_sys::fd::AsFd;
@@ -33,6 +34,7 @@ use crystal_ui::{
 };
 use engine::{Candidates, ContentType, Engine, Event, Preedit, Reply};
 use keys::{Decided, KeyQueue, Keyboard, Repeat};
+use osk::{OnScreenKeyboard, OskAction};
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::process::ExitCode;
@@ -42,9 +44,14 @@ use std::time::Instant;
 use ui::{Msg, Picker, PickerAction};
 
 const POPUP: SurfaceId = SurfaceId(1);
+const OSK: SurfaceId = SurfaceId(2);
 const SRC_ENGINE_CHILD: u32 = 1;
 const SRC_STDIN: u32 = 2;
 const SRC_ENGINE_BUS: u32 = 3;
+/// Minimal keymap placeholder uploaded to `zwp_virtual_keyboard_v1` when
+/// the on-screen keyboard sends control keys without an active keyboard
+/// grab (`crystal-comp` interprets virtual keys with its own keymap).
+const FALLBACK_KEYMAP: &str = "xkb_keymap {}\n";
 
 /// The text input's state, double-buffered until `done`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,6 +85,18 @@ struct Ime {
     picker_wanted: bool,
     /// Logical size of the currently open `InputPopup` surface, if any.
     popup_size: Option<(u32, u32)>,
+    /// On-screen keyboard state (touch, 2-in-1 tablet mode, phone).
+    osk: OnScreenKeyboard,
+    /// Auto-show the on-screen keyboard whenever a text field is active.
+    osk_enabled: bool,
+    /// Explicit `show_input_panel` override for the current active field.
+    osk_forced: bool,
+    /// User tapped Dismiss (`⌄`) for the current active field.
+    osk_dismissed: bool,
+    /// Logical width of the output hosting the on-screen keyboard.
+    osk_output_width: u32,
+    /// Logical size of the currently open OSK `InputPopup` surface, if any.
+    osk_size: Option<(u32, u32)>,
     stdin: io::Stdin,
     stdin_open: bool,
     /// A command line read in part.
@@ -95,7 +114,21 @@ impl Ime {
         if self.popup_size.take().is_some() {
             cx.close_surface(POPUP);
         }
+        if self.osk_size.take().is_some() {
+            cx.close_surface(OSK);
+        }
         cx.quit();
+    }
+
+    fn ensure_virtual_keymap(&mut self, cx: &mut UpdateCx) {
+        if self.keymap.is_none() {
+            cx.virtual_keyboard_keymap(FALLBACK_KEYMAP.to_owned());
+            self.keymap = Some(FALLBACK_KEYMAP.to_owned());
+        }
+    }
+
+    fn should_exit_idle(&self) -> bool {
+        self.picker_only && !self.osk_enabled && self.picker.is_none() && self.osk_size.is_none()
     }
 
     fn engine_lost(&mut self, error: io::Error, cx: &mut UpdateCx) -> Redraw {
@@ -121,6 +154,9 @@ impl Ime {
                 self.field = Field::default();
                 self.preedit = Preedit::default();
                 self.candidates = None;
+                self.osk_dismissed = false;
+                self.osk_forced = false;
+                self.osk.apply_content_type(ContentType::default());
                 if let Some(engine) = self.engine.as_mut() {
                     if let Err(error) = engine.focus_in() {
                         return self.engine_lost(error, cx);
@@ -134,6 +170,7 @@ impl Ime {
                     picker.copies = false;
                     redraw = redraw.max(self.sync_popup(cx));
                 }
+                redraw = redraw.max(self.sync_osk(cx));
             }
             Some(false) => return self.deactivate(cx),
             None => {}
@@ -142,6 +179,10 @@ impl Ime {
             return redraw;
         }
         let field = std::mem::take(&mut self.pending_field);
+        if field.content != self.field.content {
+            self.osk.apply_content_type(field.content);
+            redraw = redraw.max(self.sync_osk(cx));
+        }
         if let Some(engine) = self.engine.as_mut() {
             if (field.content != self.field.content || self.field == Field::default())
                 && let Err(error) = engine.set_content_type(field.content)
@@ -169,6 +210,8 @@ impl Ime {
         self.preedit = Preedit::default();
         self.candidates = None;
         self.picker = None;
+        self.osk_forced = false;
+        self.osk_dismissed = false;
         self.repeat.stop(None);
         if let Some(engine) = self.engine.as_mut() {
             let err = engine.focus_out().and_then(|()| engine.reset());
@@ -181,8 +224,8 @@ impl Ime {
         if !self.engine_ready() {
             self.release_keyboard(cx);
         }
-        let redraw = self.sync_popup(cx);
-        if self.picker_only {
+        let redraw = self.sync_popup(cx).max(self.sync_osk(cx));
+        if self.should_exit_idle() {
             self.shutdown(cx);
         }
         redraw
@@ -303,7 +346,7 @@ impl Ime {
         picker.copies = !self.active;
         self.picker = Some(picker);
         cx.input_method_grab_keyboard();
-        self.sync_popup(cx)
+        self.sync_popup(cx).max(self.sync_osk(cx))
     }
 
     fn close_picker(&mut self, cx: &mut UpdateCx) -> Redraw {
@@ -312,11 +355,48 @@ impl Ime {
         if !self.engine_ready() {
             self.release_keyboard(cx);
         }
-        let redraw = self.sync_popup(cx);
-        if self.picker_only {
+        let redraw = self.sync_popup(cx).max(self.sync_osk(cx));
+        if self.should_exit_idle() {
             self.shutdown(cx);
         }
         redraw
+    }
+
+    fn sync_osk(&mut self, cx: &mut UpdateCx) -> Redraw {
+        let show = self.active
+            && self.picker.is_none()
+            && !self.osk_dismissed
+            && (self.osk_enabled || self.osk_forced);
+        let wanted = show.then(|| osk::osk_size(self.osk_output_width));
+        match (wanted, self.osk_size) {
+            (None, Some(_)) => {
+                self.osk_size = None;
+                cx.close_surface(OSK);
+                Redraw::None
+            }
+            (None, None) => Redraw::None,
+            (Some(size), None) => {
+                self.osk_size = Some(size);
+                cx.open_surface(
+                    OSK,
+                    SurfaceSpec {
+                        role: SurfaceRoleSpec::InputPopup,
+                        initial_size: size,
+                        min_size: None,
+                        argb: true,
+                    },
+                );
+                Redraw::View
+            }
+            (Some(size), Some(old)) => {
+                if size != old {
+                    self.osk_size = Some(size);
+                    cx.resize_surface(OSK, size.0, size.1);
+                }
+                cx.invalidate_surface(OSK, Redraw::View);
+                Redraw::View
+            }
+        }
     }
 
     fn handle_engine(&mut self, replies: Vec<Reply>, cx: &mut UpdateCx) -> Redraw {
@@ -507,6 +587,33 @@ impl Ime {
                         );
                     }
                 }
+                Some(Command::OskMode { enabled, width }) => {
+                    self.osk_enabled = enabled;
+                    if let Some(width) = width {
+                        self.osk_output_width = width;
+                    }
+                    if !enabled {
+                        self.osk_forced = false;
+                    }
+                    redraw = redraw.max(self.sync_osk(cx));
+                    if !enabled && !self.engine_ready() && self.picker.is_none() {
+                        self.shutdown(cx);
+                        return Redraw::None;
+                    }
+                }
+                Some(Command::OskVisible { visible, width }) => {
+                    if let Some(width) = width {
+                        self.osk_output_width = width;
+                    }
+                    if visible {
+                        self.osk_dismissed = false;
+                        self.osk_forced = true;
+                    } else {
+                        self.osk_dismissed = true;
+                        self.osk_forced = false;
+                    }
+                    redraw = redraw.max(self.sync_osk(cx));
+                }
                 None => {}
             }
         }
@@ -535,6 +642,14 @@ impl App for Ime {
             ui::candidates(&list)
         } else {
             Node::column(Vec::new())
+        }
+    }
+
+    fn view_surface(&self, surface: SurfaceId, cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
+        if surface == OSK {
+            self.osk.view()
+        } else {
+            self.view(cx)
         }
     }
 
@@ -569,6 +684,33 @@ impl App for Ime {
                     return self.sync_popup(cx);
                 }
                 Redraw::None
+            }
+            Msg::Osk(key) => {
+                let layer_before = self.osk.layer();
+                match self.osk.press(&key) {
+                    OskAction::Redraw => self.sync_osk(cx),
+                    OskAction::Commit(text) => {
+                        if self.active {
+                            cx.input_method_commit(self.done, Some(text), None, None);
+                        }
+                        if self.osk.layer() != layer_before {
+                            self.sync_osk(cx)
+                        } else {
+                            Redraw::None
+                        }
+                    }
+                    OskAction::VirtualKey(evdev) => {
+                        self.ensure_virtual_keymap(cx);
+                        cx.virtual_keyboard_key(evdev, true);
+                        cx.virtual_keyboard_key(evdev, false);
+                        Redraw::None
+                    }
+                    OskAction::Dismiss => {
+                        self.osk_dismissed = true;
+                        self.osk_forced = false;
+                        self.sync_osk(cx)
+                    }
+                }
             }
         }
     }
@@ -700,12 +842,41 @@ enum Command {
     Picker,
     /// `x :1`: X11 apps run on this display.
     X11(String),
+    /// `o 1 [width]` / `o 0`: enable or disable automatic on-screen keyboard.
+    OskMode { enabled: bool, width: Option<u32> },
+    /// `k 1 [width]` / `k 0`: explicitly show or hide the on-screen keyboard.
+    OskVisible { visible: bool, width: Option<u32> },
+}
+
+fn parse_osk_args(rest: &str) -> Option<(bool, Option<u32>)> {
+    let mut parts = rest.split_whitespace();
+    let flag = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let width = match parts.next() {
+        Some(raw) => {
+            let value = raw.parse::<u32>().ok()?;
+            Some(value.clamp(320, 4096))
+        }
+        None => None,
+    };
+    parts.next().is_none().then_some((flag, width))
 }
 
 fn parse_command(line: &str) -> Option<Command> {
     let line = line.trim();
     if line == "p" {
         return Some(Command::Picker);
+    }
+    if let Some(rest) = line.strip_prefix("o ") {
+        let (enabled, width) = parse_osk_args(rest)?;
+        return Some(Command::OskMode { enabled, width });
+    }
+    if let Some(rest) = line.strip_prefix("k ") {
+        let (visible, width) = parse_osk_args(rest)?;
+        return Some(Command::OskVisible { visible, width });
     }
     let display = line.strip_prefix("x ")?.trim();
     // `:N` only: the display is passed on to the engine and `ibus-x11`.
@@ -717,18 +888,29 @@ fn parse_command(line: &str) -> Option<Command> {
 struct Options {
     engine: String,
     picker: bool,
+    osk: bool,
+    width: u32,
 }
 
 fn options() -> Result<Options, String> {
     let mut options = Options {
         engine: "none".into(),
         picker: false,
+        osk: false,
+        width: 0,
     };
     for arg in std::env::args().skip(1) {
         if let Some(engine) = arg.strip_prefix("--engine=") {
             options.engine = engine.to_owned();
         } else if arg == "--picker" {
             options.picker = true;
+        } else if arg == "--osk" {
+            options.osk = true;
+        } else if let Some(raw) = arg.strip_prefix("--width=") {
+            options.width = raw
+                .parse::<u32>()
+                .map_err(|_| format!("invalid width {raw}"))?
+                .clamp(320, 4096);
         } else {
             return Err(format!("unknown argument {arg}"));
         }
@@ -760,14 +942,14 @@ fn run() -> io::Result<bool> {
             }
         },
     };
-    if engine.is_none() && !options.picker {
-        // Nothing to do until the picker is asked for: stay small.
+    if engine.is_none() && !options.picker && !options.osk {
+        // Nothing to do until the picker or OSK is asked for: stay small.
         eprintln!("crystal-ime: no engine; waiting for the picker");
     }
     let failed = Arc::new(AtomicBool::new(false));
     let ime = Ime {
         engine,
-        picker_only: options.picker && options.engine == "none",
+        picker_only: options.picker && options.engine == "none" && !options.osk,
         keyboard: Keyboard::default(),
         keymap: None,
         keys: KeyQueue::default(),
@@ -783,6 +965,12 @@ fn run() -> io::Result<bool> {
         picker: None,
         picker_wanted: options.picker,
         popup_size: None,
+        osk: OnScreenKeyboard::default(),
+        osk_enabled: options.osk,
+        osk_forced: false,
+        osk_dismissed: false,
+        osk_output_width: options.width,
+        osk_size: None,
         stdin: io::stdin(),
         stdin_open: true,
         command: Vec::new(),
@@ -818,6 +1006,36 @@ mod tests {
     fn commands_are_parsed_strictly() {
         assert_eq!(parse_command("p"), Some(Command::Picker));
         assert_eq!(parse_command("x :1"), Some(Command::X11(":1".into())));
+        assert_eq!(
+            parse_command("o 1 390"),
+            Some(Command::OskMode {
+                enabled: true,
+                width: Some(390)
+            })
+        );
+        assert_eq!(
+            parse_command("o 0"),
+            Some(Command::OskMode {
+                enabled: false,
+                width: None
+            })
+        );
+        assert_eq!(
+            parse_command("k 1 800"),
+            Some(Command::OskVisible {
+                visible: true,
+                width: Some(800)
+            })
+        );
+        assert_eq!(
+            parse_command("k 0"),
+            Some(Command::OskVisible {
+                visible: false,
+                width: None
+            })
+        );
+        assert_eq!(parse_command("o 2"), None);
+        assert_eq!(parse_command("o 1 extra args"), None);
         assert_eq!(parse_command("x :1; rm -rf /"), None);
         assert_eq!(parse_command("x host:0"), None);
         assert_eq!(parse_command("x :"), None);
