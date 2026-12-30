@@ -9,7 +9,7 @@ use crystal_ui::geom::{Insets, Point, Size};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Justify, Row};
 use crystal_ui::text::{FontWeight, TextStyle};
-use crystal_ui::theme::ColorToken;
+use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{Button, Icon, Label, Thumbnail, pill_button};
 use crystal_ui::{App, Redraw, UpdateCx, ViewCx};
@@ -178,6 +178,7 @@ impl App for Prompt {
         // The window is the dialog: the card spans it less the margin.
         let viewport = cx.viewport();
         crystal_ui::widgets::dialog_card(rows, 14.0, viewport.width, viewport)
+            .glass(WidgetGlass::Read)
     }
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
@@ -546,6 +547,8 @@ impl App for Editor {
         .node()
         .fill_width()
         .fill_height()
+        // Text over the bare window would run into what lies behind it.
+        .glass(WidgetGlass::Read)
     }
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
