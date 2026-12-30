@@ -2258,6 +2258,10 @@ impl Backend for DrmBackend {
         primary.gpu.as_ref()?.read_surface((client, surface))
     }
 
+    fn trim_uploads(&mut self, now: Instant) -> Option<Instant> {
+        self.gpu_device.as_ref()?.trim_uploads(now)
+    }
+
     fn try_direct_scanout(&mut self, buffer: &Arc<ClientBuffer>, _: Duration) -> io::Result<bool> {
         // Legacy page flips keep the CRTC's pixel format (XRGB8888). The
         // kernel waits for the fences the dma-buf carries: the client's

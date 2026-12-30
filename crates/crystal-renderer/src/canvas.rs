@@ -5,7 +5,8 @@ use crate::coverage::{
     CornerMask, RoundedAxes, erfc_approx, rounded_coverage, rounded_distance,
     rounded_distance_corners,
 };
-use crate::path::{self, CornerRadii, InnerStroke, Path};
+use crate::path::{self, CornerRadii, InnerStroke, Path, Transform2D};
+use crate::pixels::Pixels;
 use crate::{BlurCache, Rect, image, over, over_span, scale_argb, with_row_scratch};
 
 const INLINE_DAMAGE_CAP: usize = 16;
@@ -16,8 +17,126 @@ const EMPTY_RECT: Rect = Rect {
     height: 0,
 };
 
+/// Pixel values a [`GlyphBlend`] tells apart, a power of two.
+const GLYPH_BLEND_PIXELS: usize = 4;
+
+/// Linear-light blending of one text colour, remembering its results: the
+/// edges of a line's glyphs are the same few coverages over the same few
+/// backdrop pixels, and working one out takes a dozen float operations.
+struct GlyphBlend {
+    color: u32,
+    /// Per backdrop pixel and coverage, the backdrop pixel (upper half) and
+    /// the blended one; 0 when unknown.
+    results: Vec<u64>,
+}
+
+thread_local! {
+    static GLYPH_BLEND: std::cell::RefCell<GlyphBlend> = const {
+        std::cell::RefCell::new(GlyphBlend {
+            color: 0,
+            results: Vec::new(),
+        })
+    };
+}
+
+impl GlyphBlend {
+    fn set_color(&mut self, color: u32) {
+        if self.color != color || self.results.is_empty() {
+            self.color = color;
+            self.results.clear();
+            self.results.resize(GLYPH_BLEND_PIXELS * 256, 0);
+        }
+    }
+
+    /// The colour at `coverage` over `under`.
+    #[inline]
+    fn over(&mut self, under: u32, coverage: u8) -> u32 {
+        // Neighbouring gradient rows differ in the low bits of a channel.
+        let slot = (under ^ (under >> 8) ^ (under >> 16)) as usize % GLYPH_BLEND_PIXELS;
+        let entry = &mut self.results[slot * 256 + usize::from(coverage)];
+        if (*entry >> 32) as u32 == under && *entry != 0 {
+            return *entry as u32;
+        }
+        let blended = blend_linear(self.color, under, coverage);
+        *entry = (u64::from(under) << 32) | u64::from(blended);
+        blended
+    }
+}
+
+/// Blends premultiplied `color` at `coverage` over `under` in linear light.
+fn blend_linear(color: u32, under: u32, coverage: u8) -> u32 {
+    let lut = gamma_lut();
+    let sa = color >> 24;
+    if sa == 0 {
+        return under;
+    }
+    let unpremultiply = |pixel: u32, alpha: u32| {
+        [16, 8, 0].map(|shift| {
+            let channel = (pixel >> shift) & 255;
+            if alpha == 255 {
+                channel
+            } else {
+                ((channel * 255 + alpha / 2) / alpha).min(255)
+            }
+        })
+    };
+    let premultiply = |[red, green, blue]: [u32; 3], alpha: u32| {
+        let channel = |value: u32| (value * alpha + 127) / 255;
+        (alpha << 24) | (channel(red) << 16) | (channel(green) << 8) | channel(blue)
+    };
+    let source = unpremultiply(color, sa);
+    let alpha = (f32::from(coverage) / 255.0) * (sa as f32 / 255.0);
+    let da = under >> 24;
+    if da == 0 {
+        return premultiply(source, (alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32);
+    }
+    let linear = |rgb: [u32; 3]| rgb.map(|channel| lut.to_linear[channel as usize]);
+    let (from, to) = (linear(unpremultiply(under, da)), linear(source));
+    let inv = 1.0 - alpha;
+    if da == 255 {
+        let [red, green, blue] =
+            [0, 1, 2].map(|i| u32::from(lut.srgb(to[i] * alpha + from[i] * inv)));
+        return 0xff00_0000 | (red << 16) | (green << 8) | blue;
+    }
+    let da = da as f32 / 255.0;
+    let out_alpha = alpha + da * inv;
+    if out_alpha <= 0.0 {
+        return 0;
+    }
+    let inv_out = 1.0 / out_alpha;
+    let rgb =
+        [0, 1, 2].map(|i| u32::from(lut.srgb((to[i] * alpha + from[i] * da * inv) * inv_out)));
+    premultiply(rgb, (out_alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32)
+}
+
+/// Shapes with fewer rows or columns than this between their corners are
+/// drawn in one piece.
+const MIN_SPLIT_ROWS: u32 = 16;
+/// How far into a shape its 1px inner stroke can reach along a straight side.
+const STROKE_REACH: u32 = 2;
+
+/// Splits `rect` into the rows holding its top corners, the rows between,
+/// which have straight sides, and the rows holding its bottom corners. The
+/// outer bands keep a pixel of margin for the ends of an inner stroke.
+fn corner_bands(rect: Rect, radii: CornerRadii) -> (Rect, Rect, Rect) {
+    let radii = radii.clamp_to(rect.width as f32, rect.height as f32);
+    let rows = |a: f32, b: f32| a.max(b).ceil() as u32 + STROKE_REACH;
+    let top = rows(radii.top_left, radii.top_right).min(rect.height);
+    let bottom = rows(radii.bottom_left, radii.bottom_right).min(rect.height - top);
+    let band = |from: u32, height: u32| Rect {
+        y: rect.y.saturating_add(from as i32),
+        height,
+        ..rect
+    };
+    (
+        band(0, top),
+        band(top, rect.height - top - bottom),
+        band(rect.height - bottom, bottom),
+    )
+}
+
 pub struct Canvas<'a> {
-    pub(crate) pixels: &'a mut [u32],
+    pub(crate) pixels: Pixels<'a>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) clip: Rect,
@@ -62,7 +181,7 @@ impl<'a> Canvas<'a> {
             pixels.len(),
         );
         Self {
-            pixels,
+            pixels: Pixels::new(pixels, width),
             width,
             height,
             clip: Rect {
@@ -149,10 +268,11 @@ impl<'a> Canvas<'a> {
         let source_x = (i64::from(target.x) - i64::from(x)) as usize;
         let source_y = (i64::from(target.y) - i64::from(y)) as usize;
         let span = target.width as usize;
+        let pixels = self.pixels.area(target);
         for row in 0..target.height as usize {
             let src = (source_y + row) * width as usize + source_x;
             let dst = (target.y as usize + row) * self.width as usize + target.x as usize;
-            for (pixel, &source) in self.pixels[dst..dst + span]
+            for (pixel, &source) in pixels[dst..dst + span]
                 .iter_mut()
                 .zip(&source[src..src + span])
             {
@@ -167,7 +287,7 @@ impl<'a> Canvas<'a> {
     }
     /// The pixels, for drawing code that takes a raw buffer (text).
     pub fn pixels_mut(&mut self) -> &mut [u32] {
-        self.pixels
+        self.pixels.area(self.bounds())
     }
     pub(crate) fn bounds(&self) -> Rect {
         Rect {
@@ -177,14 +297,35 @@ impl<'a> Canvas<'a> {
             height: self.height,
         }
     }
+    /// Draws on `pixels`, whose clip is `area` cleared to `color` first.
+    ///
+    /// The clear is not written on its own: flat layers over all or part of
+    /// it are combined first, so a window's background costs one write per
+    /// pixel however many layers it has.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pixels.len() != width as usize * height as usize`.
+    pub fn draw_over(
+        pixels: &'a mut [u32],
+        (width, height): (u32, u32),
+        area: Rect,
+        color: u32,
+        draw: impl FnOnce(&mut Self),
+    ) {
+        let mut canvas = Self::new(pixels, width, height);
+        canvas.set_clip(area);
+        if canvas.clip.width > 0 && canvas.clip.height > 0 {
+            canvas.pixels.set(canvas.clip, color);
+        }
+        draw(&mut canvas);
+        canvas.pixels.finish();
+    }
     pub fn fill(&mut self, rect: Rect, argb: u32) {
         let Some(r) = rect.intersect(self.clip) else {
             return;
         };
-        for y in r.y as usize..(r.y as usize + r.height as usize) {
-            let row = y * self.width as usize;
-            self.pixels[row + r.x as usize..row + r.x as usize + r.width as usize].fill(argb);
-        }
+        self.fill_area(r, argb);
         self.push_damage(r);
     }
     /// Evaluates a built-in procedural wallpaper mapped over `bounds` directly
@@ -194,28 +335,119 @@ impl<'a> Canvas<'a> {
         let Some(target) = self.clipped(bounds.x, bounds.y, bounds.width, bounds.height) else {
             return;
         };
-        preset.fill_rect(self.pixels, self.width, bounds, target);
+        preset.fill_rect(self.pixels.area(target), self.width, bounds, target);
         self.push_damage(target);
+    }
+
+    /// Fills `area` (inside the clip).
+    fn fill_area(&mut self, area: Rect, argb: u32) {
+        if self.pixels.take_pending(area).is_some() {
+            self.pixels.set(area, argb);
+            return;
+        }
+        let stride = self.width as usize;
+        let pixels = self.pixels.area(area);
+        for y in area.y as usize..area.y as usize + area.height as usize {
+            let start = y * stride + area.x as usize;
+            pixels[start..start + area.width as usize].fill(argb);
+        }
     }
     pub fn blend(&mut self, rect: Rect, src: u32) {
         let Some(r) = rect.intersect(self.clip) else {
             return;
         };
-        let alpha = src >> 24;
-        if alpha == 255 {
-            self.fill(r, src);
-            return;
-        }
-        if alpha != 0 {
-            let stride = self.width as usize;
-            for y in r.y as usize..r.y as usize + r.height as usize {
-                let start = y * stride + r.x as usize;
-                for pixel in &mut self.pixels[start..start + r.width as usize] {
-                    *pixel = over(src, *pixel);
+        self.blend_area(r, src);
+        self.push_damage(r);
+    }
+    /// Blends `src` over `area` (inside the clip).
+    fn blend_area(&mut self, area: Rect, src: u32) {
+        match src >> 24 {
+            0 => {}
+            255 => self.fill_area(area, src),
+            _ => {
+                let stride = self.width as usize;
+                for &part in self.pixels.blend_pending(area, src).as_slice() {
+                    let pixels = self.pixels.area(part);
+                    for y in part.y as usize..part.y as usize + part.height as usize {
+                        let start = y * stride + part.x as usize;
+                        for pixel in &mut pixels[start..start + part.width as usize] {
+                            *pixel = over(src, *pixel);
+                        }
+                    }
                 }
             }
         }
-        self.push_damage(r);
+    }
+    /// Runs `draw` with the clip narrowed to `band`, unless they are apart.
+    fn within(&mut self, band: Rect, draw: impl FnOnce(&mut Self)) {
+        let clip = self.clip;
+        if let Some(narrowed) = clip.intersect(band) {
+            self.clip = narrowed;
+            draw(self);
+            self.clip = clip;
+        }
+    }
+    /// Fills a rounded rectangle whose row `y` has the colour `row_color(y)`,
+    /// `None` meaning `color` throughout. Only the rows with a corner need
+    /// coverage; the rows between are plain spans.
+    pub(crate) fn fill_rounded(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        color: u32,
+        row_color: Option<&dyn Fn(i32) -> u32>,
+    ) {
+        let Some(visible) = rect.intersect(self.clip) else {
+            return;
+        };
+        let (top, middle, bottom) = corner_bands(rect, radii);
+        let path_band = |canvas: &mut Self| {
+            path::with_scratch(|path, filler| {
+                path.push_rounded_rect(rect, radii);
+                match row_color {
+                    Some(row_color) => {
+                        filler.fill_canvas_rows(path, Transform2D::IDENTITY, canvas, row_color);
+                    }
+                    None => filler.fill_canvas(path, canvas, color),
+                }
+            });
+        };
+        // One damage entry for the shape, not one per band.
+        let (damage_len, overflow) = (self.damage_len, self.damage_overflow.len());
+        if let Some(middle) = middle.intersect(self.clip) {
+            match row_color {
+                None => self.blend_area(middle, color),
+                Some(row_color) => self.blend_rows(middle, row_color),
+            }
+        }
+        self.within(top, path_band);
+        self.within(bottom, path_band);
+        if overflow == 0 && self.damage_overflow.is_empty() {
+            self.damage_len = damage_len;
+        } else if overflow > 0 {
+            self.damage_overflow.truncate(overflow);
+        }
+        self.push_damage(visible);
+    }
+    /// Blends `row_color(y)` over each row of `area` (inside the clip).
+    fn blend_rows(&mut self, area: Rect, row_color: impl Fn(i32) -> u32) {
+        let stride = self.width as usize;
+        let under = self.pixels.take_pending(area);
+        let pixels = self.pixels.area(area);
+        for y in area.y..area.y + area.height as i32 {
+            let start = y as usize * stride + area.x as usize;
+            let row = &mut pixels[start..start + area.width as usize];
+            let color = row_color(y);
+            if let Some(under) = under {
+                row.fill(over(color, under));
+            } else if color >> 24 == 255 {
+                row.fill(color);
+            } else {
+                for pixel in row {
+                    *pixel = over(color, *pixel);
+                }
+            }
+        }
     }
     /// Blurs `rect` in place. Blur reads its whole source region, so it
     /// runs only when `rect` touches the clip, and then on the full `rect`:
@@ -230,14 +462,15 @@ impl<'a> Canvas<'a> {
         if radius == 0 {
             return;
         }
-        let key = cache.blurred(self.pixels, self.width, target, radius.min(64), 0);
+        let pixels = self.pixels.area(target);
+        let key = cache.blurred(pixels, self.width, target, radius.min(64), 0);
         let BlurCache {
             entries,
             columns,
             lines,
             ..
         } = cache;
-        entries[&key].upsample_into(self.pixels, self.width, target, columns, lines);
+        entries[&key].upsample_into(pixels, self.width, target, columns, lines);
         self.push_damage(target);
     }
     /// Fills `path` using non-zero winding and analytical scanline coverage,
@@ -257,10 +490,7 @@ impl<'a> Canvas<'a> {
             self.blend(rect, color);
             return;
         }
-        path::with_scratch(|path, filler| {
-            path.push_rounded_rect(rect, radii);
-            filler.fill_canvas(path, self, color);
-        });
+        self.fill_rounded(rect, radii, color, None);
     }
     /// Makes the pixels inside the rounded rectangle transparent, with
     /// antialiased corners, so whatever lies under this canvas shows there.
@@ -301,10 +531,38 @@ impl<'a> Canvas<'a> {
     /// Strokes a 1px inner edge (`Top`, `Bottom`, or `Full` ring) inside
     /// `rect` following `radii`.
     pub fn inner_stroke(&mut self, rect: Rect, radii: CornerRadii, edge: InnerStroke, color: u32) {
-        path::with_scratch(|path, filler| {
-            path.push_inner_stroke(rect, radii, edge);
-            filler.fill_canvas(path, self, color);
-        });
+        if rect.intersect(self.clip).is_none() {
+            return;
+        }
+        let stroke = |canvas: &mut Self| {
+            path::with_scratch(|path, filler| {
+                path.push_inner_stroke(rect, radii, edge);
+                filler.fill_canvas(path, canvas, color);
+            });
+        };
+        let (top, middle, bottom) = corner_bands(rect, radii);
+        if middle.height < MIN_SPLIT_ROWS || rect.width < MIN_SPLIT_ROWS {
+            return stroke(self);
+        }
+        // Between the corners the stroke is only the two sides, so the
+        // window inside it is neither scanned nor written.
+        let inside = Rect {
+            x: middle.x + STROKE_REACH as i32,
+            width: middle.width - 2 * STROKE_REACH,
+            ..middle
+        };
+        let side = |x| Rect {
+            x,
+            width: STROKE_REACH,
+            ..middle
+        };
+        self.pixels.settle_ring(rect, inside);
+        self.within(top, stroke);
+        self.within(bottom, stroke);
+        if edge == InnerStroke::Full {
+            self.within(side(middle.x), stroke);
+            self.within(side(inside.x + inside.width as i32), stroke);
+        }
     }
     pub fn shadow(&mut self, rect: Rect, radius: u32, blur: u32, offset: (i32, i32), color: u32) {
         let blur = blur.clamp(1, 64);
@@ -352,6 +610,7 @@ impl<'a> Canvas<'a> {
             _ => scale_argb(color, coverage),
         };
         let count = (target_right - target_left) as usize;
+        let pixels = self.pixels.area(target);
         with_row_scratch(count * 3, |scratch| {
             // Per column: `qx` (as bits), the middle rows' colour, and the
             // colour of the corner row being drawn.
@@ -376,8 +635,7 @@ impl<'a> Canvas<'a> {
             for y in target.y..target.y + target.height as i32 {
                 let qy = axes.qy(y as f32 + 0.5);
                 let row = y as usize * stride;
-                let line =
-                    &mut self.pixels[row + target_left as usize..row + target_right as usize];
+                let line = &mut pixels[row + target_left as usize..row + target_right as usize];
                 let colors: &[u32] = if qy > 0.0 {
                     let edge = coverage_at(rounded_distance(
                         shape,
@@ -537,6 +795,7 @@ impl<'a> Canvas<'a> {
         const UNKNOWN: u32 = u32::MAX;
         let target_left = target.x;
         let target_right = target.x + target.width as i32;
+        let pixels = self.pixels.area(target);
         with_row_scratch(target.width as usize, |by_column| {
             by_column.fill(UNKNOWN);
             for y in target.y..target.y + target.height as i32 {
@@ -562,13 +821,13 @@ impl<'a> Canvas<'a> {
                             let c = coverage_at(x, y);
                             if c != 0 {
                                 let index = row + x as usize;
-                                self.pixels[index] = over(scale_argb(color, c), self.pixels[index]);
+                                pixels[index] = over(scale_argb(color, c), pixels[index]);
                             }
                         }
                         if cov != 0 && band_start < band_end {
                             let src = scale_argb(color, cov);
-                            let line = &mut self.pixels
-                                [row + band_start as usize..row + band_end as usize];
+                            let line =
+                                &mut pixels[row + band_start as usize..row + band_end as usize];
                             for pixel in line {
                                 *pixel = over(src, *pixel);
                             }
@@ -577,7 +836,7 @@ impl<'a> Canvas<'a> {
                             let c = coverage_at(x, y);
                             if c != 0 {
                                 let index = row + x as usize;
-                                self.pixels[index] = over(scale_argb(color, c), self.pixels[index]);
+                                pixels[index] = over(scale_argb(color, c), pixels[index]);
                             }
                         }
                     } else if in_row_band {
@@ -593,8 +852,7 @@ impl<'a> Canvas<'a> {
                             };
                             if coverage != 0 {
                                 let index = row + x as usize;
-                                self.pixels[index] =
-                                    over(scale_argb(color, coverage), self.pixels[index]);
+                                pixels[index] = over(scale_argb(color, coverage), pixels[index]);
                             }
                         }
                     } else {
@@ -602,8 +860,7 @@ impl<'a> Canvas<'a> {
                             let coverage = coverage_at(x, y);
                             if coverage != 0 {
                                 let index = row + x as usize;
-                                self.pixels[index] =
-                                    over(scale_argb(color, coverage), self.pixels[index]);
+                                pixels[index] = over(scale_argb(color, coverage), pixels[index]);
                             }
                         }
                     }
@@ -628,23 +885,21 @@ impl<'a> Canvas<'a> {
         let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
-        let opaque_src = (color >> 24) == 255;
         let src_x = (i64::from(target.x) - i64::from(x)) as usize;
         let src_y = (i64::from(target.y) - i64::from(y)) as usize;
+        let stride = self.width as usize;
+        let span = target.width as usize;
+        let pixels = self.pixels.area(target);
         for row in 0..target.height as usize {
             let m_row = (src_y + row) * width as usize + src_x;
-            let p_row = (target.y as usize + row) * self.width as usize + target.x as usize;
-            for column in 0..target.width as usize {
-                let coverage = mask[m_row + column];
-                if coverage == 0 {
-                    continue;
-                }
-                let idx = p_row + column;
-                self.pixels[idx] = if coverage == 255 && opaque_src {
-                    color
-                } else {
-                    over(scale_argb(color, coverage), self.pixels[idx])
-                };
+            let p_row = (target.y as usize + row) * stride + target.x as usize;
+            // No branches: no coverage leaves the pixel and full coverage of
+            // an opaque colour replaces it, exactly, and the loop vectorizes.
+            for (pixel, &coverage) in pixels[p_row..p_row + span]
+                .iter_mut()
+                .zip(&mask[m_row..m_row + span])
+            {
+                *pixel = over(scale_argb(color, coverage), *pixel);
             }
         }
         self.push_damage(target);
@@ -671,86 +926,29 @@ impl<'a> Canvas<'a> {
         let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
-        let lut = gamma_lut();
-        let (sr, sg, sb) = if sa == 255 {
-            (
-                ((color >> 16) & 255) as u8,
-                ((color >> 8) & 255) as u8,
-                (color & 255) as u8,
-            )
-        } else {
-            let unpremul = |c: u32| ((c * 255 + sa / 2) / sa).min(255) as u8;
-            (
-                unpremul((color >> 16) & 255),
-                unpremul((color >> 8) & 255),
-                unpremul(color & 255),
-            )
-        };
-        let sa_f = sa as f32 / 255.0;
-        let sr_lin = lut.to_linear[sr as usize];
-        let sg_lin = lut.to_linear[sg as usize];
-        let sb_lin = lut.to_linear[sb as usize];
-
         let src_x = (i64::from(target.x) - i64::from(x)) as usize;
         let src_y = (i64::from(target.y) - i64::from(y)) as usize;
-        for row in 0..target.height as usize {
-            let m_row = (src_y + row) * width as usize + src_x;
-            let p_row = (target.y as usize + row) * self.width as usize + target.x as usize;
-            for column in 0..target.width as usize {
-                let coverage = mask[m_row + column];
-                if coverage == 0 {
-                    continue;
-                }
-                let idx = p_row + column;
-                if coverage == 255 && sa == 255 {
-                    self.pixels[idx] = color;
-                    continue;
-                }
-                let alpha = (f32::from(coverage) / 255.0) * sa_f;
-                let dst = self.pixels[idx];
-                let da = dst >> 24;
-                self.pixels[idx] = if da == 255 {
-                    let inv = 1.0 - alpha;
-                    let dr = lut.to_linear[((dst >> 16) & 255) as usize];
-                    let dg = lut.to_linear[((dst >> 8) & 255) as usize];
-                    let db = lut.to_linear[(dst & 255) as usize];
-                    0xff00_0000
-                        | (u32::from(lut.srgb(sr_lin * alpha + dr * inv)) << 16)
-                        | (u32::from(lut.srgb(sg_lin * alpha + dg * inv)) << 8)
-                        | u32::from(lut.srgb(sb_lin * alpha + db * inv))
-                } else if da == 0 {
-                    let out_a = (alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-                    (out_a << 24)
-                        | (((u32::from(sr) * out_a + 127) / 255) << 16)
-                        | (((u32::from(sg) * out_a + 127) / 255) << 8)
-                        | ((u32::from(sb) * out_a + 127) / 255)
-                } else {
-                    let da_f = da as f32 / 255.0;
-                    let inv = 1.0 - alpha;
-                    let out_a_f = alpha + da_f * inv;
-                    if out_a_f <= 0.0 {
-                        0
-                    } else {
-                        let unpremul = |c: u32| ((c * 255 + da / 2) / da).min(255) as usize;
-                        let dr = lut.to_linear[unpremul((dst >> 16) & 255)];
-                        let dg = lut.to_linear[unpremul((dst >> 8) & 255)];
-                        let db = lut.to_linear[unpremul(dst & 255)];
-                        let inv_out_a = 1.0 / out_a_f;
-                        let out_r =
-                            u32::from(lut.srgb((sr_lin * alpha + dr * da_f * inv) * inv_out_a));
-                        let out_g =
-                            u32::from(lut.srgb((sg_lin * alpha + dg * da_f * inv) * inv_out_a));
-                        let out_b =
-                            u32::from(lut.srgb((sb_lin * alpha + db * da_f * inv) * inv_out_a));
-                        let out_a = (out_a_f * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-                        (out_a << 24)
-                            | (((out_r * out_a + 127) / 255) << 16)
-                            | (((out_g * out_a + 127) / 255) << 8)
-                            | ((out_b * out_a + 127) / 255)
+        let stride = self.width as usize;
+        let pixels = self.pixels.area(target);
+        GLYPH_BLEND.with_borrow_mut(|blend| {
+            blend.set_color(color);
+            for row in 0..target.height as usize {
+                let m_row = (src_y + row) * width as usize + src_x;
+                let p_row = (target.y as usize + row) * stride + target.x as usize;
+                let span = target.width as usize;
+                let coverages = &mask[m_row..m_row + span];
+                for (pixel, &coverage) in pixels[p_row..p_row + span].iter_mut().zip(coverages) {
+                    if coverage == 0 {
+                        continue;
                     }
-                };
+                    *pixel = if coverage == 255 && sa == 255 {
+                        color
+                    } else {
+                        blend.over(*pixel, coverage)
+                    };
+                }
             }
-        }
+        });
         self.push_damage(target);
     }
     pub fn blit_xrgb(&mut self, x: i32, y: i32, width: u32, height: u32, source: &[u32]) {
@@ -766,10 +964,11 @@ impl<'a> Canvas<'a> {
         let source_x = (i64::from(target.x) - i64::from(x)) as usize;
         let source_y = (i64::from(target.y) - i64::from(y)) as usize;
         let span = target.width as usize;
+        let pixels = self.pixels.area(target);
         for row in 0..target.height as usize {
             let src = (source_y + row) * width as usize + source_x;
             let dst = (target.y as usize + row) * self.width as usize + target.x as usize;
-            for (pixel, &source) in self.pixels[dst..dst + span]
+            for (pixel, &source) in pixels[dst..dst + span]
                 .iter_mut()
                 .zip(&source[src..src + span])
             {
@@ -831,6 +1030,7 @@ impl<'a> Canvas<'a> {
             i64::from(target.x),
             i64::from(target.x) + i64::from(target.width),
         ) as i32;
+        let pixels = self.pixels.area(target);
         for row in target.y..target.y + target.height as i32 {
             let local_y = (i64::from(row) - i64::from(y)) as u32;
             let destination_row = row as usize * stride;
@@ -846,7 +1046,7 @@ impl<'a> Canvas<'a> {
                         + (i64::from(read_start) - i64::from(x)) as usize;
                     let count = (read_end - read_start) as usize;
                     let start = destination_row + read_start as usize;
-                    let destination = &mut self.pixels[start..start + count];
+                    let destination = &mut pixels[start..start + count];
                     let source = &source[source_start..source_start + count];
                     if opacity < 255 {
                         if argb {
@@ -873,9 +1073,9 @@ impl<'a> Canvas<'a> {
                 let start = destination_row + read_end as usize;
                 let end = destination_row + (target.x + target.width as i32) as usize;
                 if fallback_color >> 24 == 255 {
-                    self.pixels[start..end].fill(fallback_color);
+                    pixels[start..end].fill(fallback_color);
                 } else if fallback_color >> 24 != 0 {
-                    for pixel in &mut self.pixels[start..end] {
+                    for pixel in &mut pixels[start..end] {
                         *pixel = over(fallback_color, *pixel);
                     }
                 }
@@ -906,10 +1106,10 @@ impl<'a> Canvas<'a> {
                     pixel = scale_argb(pixel, coverage);
                 }
                 let index = destination_row + column as usize;
-                self.pixels[index] = if argb && from_buffer {
-                    over_saturating(pixel, self.pixels[index])
+                pixels[index] = if argb && from_buffer {
+                    over_saturating(pixel, pixels[index])
                 } else {
-                    over(pixel, self.pixels[index])
+                    over(pixel, pixels[index])
                 };
             }
         }
@@ -928,10 +1128,11 @@ impl<'a> Canvas<'a> {
         let source_x = (i64::from(target.x) - i64::from(x)) as usize;
         let source_y = (i64::from(target.y) - i64::from(y)) as usize;
         let span = target.width as usize;
+        let pixels = self.pixels.area(target);
         for row in 0..target.height as usize {
             let src = (source_y + row) * width as usize + source_x;
             let dst = (target.y as usize + row) * self.width as usize + target.x as usize;
-            over_span(&mut self.pixels[dst..dst + span], &source[src..src + span]);
+            over_span(&mut pixels[dst..dst + span], &source[src..src + span]);
         }
         self.push_damage(target);
     }
@@ -970,6 +1171,7 @@ impl<'a> Canvas<'a> {
         let Some(target) = self.clipped(x, y, target_width, target_height) else {
             return;
         };
+        let pixels = self.pixels.area(target);
         for destination_y in target.y..target.y + target.height as i32 {
             for destination_x in target.x..target.x + target.width as i32 {
                 let sampled = image::box_sample(
@@ -983,7 +1185,7 @@ impl<'a> Canvas<'a> {
                 );
                 let sampled = scale_argb(sampled, self.opacity);
                 let index = destination_y as usize * self.width as usize + destination_x as usize;
-                self.pixels[index] = over(sampled, self.pixels[index]);
+                pixels[index] = over(sampled, pixels[index]);
             }
         }
         self.push_damage(target);
@@ -1014,6 +1216,7 @@ impl<'a> Canvas<'a> {
         let Some(target) = self.clipped(x, y, target_width, target_height) else {
             return;
         };
+        let pixels = self.pixels.area(target);
         for destination_y in target.y..target.y + target.height as i32 {
             for destination_x in target.x..target.x + target.width as i32 {
                 let local_x = (destination_x - x) as u32;
@@ -1033,7 +1236,7 @@ impl<'a> Canvas<'a> {
                     self.opacity,
                 );
                 let index = destination_y as usize * self.width as usize + destination_x as usize;
-                self.pixels[index] = over(sampled, self.pixels[index]);
+                pixels[index] = over(sampled, pixels[index]);
             }
         }
         self.push_damage(target);
@@ -1103,6 +1306,7 @@ impl<'a> Canvas<'a> {
         let stride = self.width as usize;
         let target_left = target.x;
         let target_right = target.x + target.width as i32;
+        let pixels = self.pixels.area(target);
         for row in target.y..target.y + target.height as i32 {
             let local_y = (i64::from(row) - i64::from(y)) as f32 * step_y;
             let fixed_y = ((local_y * 256.0) as i32).clamp(0, max_y << 8);
@@ -1149,7 +1353,7 @@ impl<'a> Canvas<'a> {
             } else {
                 (target_left, target_right)
             };
-            let dst_row = &mut self.pixels[row as usize * stride..];
+            let dst_row = &mut pixels[row as usize * stride..];
             let draw_corner = |dst_row: &mut [u32], range: std::ops::Range<i32>| {
                 for column in range {
                     let coverage = rounded_coverage(shape, radius as u32, column, row);
@@ -1224,6 +1428,177 @@ fn intersect_i64(x0: i64, y0: i64, x1: i64, y1: i64, clip: Rect) -> Option<Rect>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A remembered blend is the one that would be worked out again, also
+    /// when backdrops and colours alternate.
+    #[test]
+    fn remembered_glyph_blends_match_fresh_ones() {
+        let mut blend = GlyphBlend {
+            color: 0,
+            results: Vec::new(),
+        };
+        let unders = [
+            0,
+            0xff10_2030,
+            0xff10_2031,
+            0x8010_2030,
+            0x0100_0000,
+            0xffff_ffff,
+        ];
+        for color in [0xffff_ffff, 0xff00_0000, 0x8040_2010, 0xffff_ffff] {
+            blend.set_color(color);
+            for round in 0..2u32 {
+                for coverage in 1..=255u8 {
+                    for under in unders {
+                        assert_eq!(
+                            blend.over(under, coverage),
+                            blend_linear(color, under, coverage),
+                            "{color:#x} over {under:#x} at {coverage}, round {round}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every layer of a window drawn over a clear that is put off gives the
+    /// pixels it gives over one written at once.
+    #[test]
+    fn a_deferred_clear_changes_no_pixel() {
+        const SIZE: (u32, u32) = (240, 180);
+        let mut seed = 7u32;
+        let mut next = move |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        let mut deferred_flat = 0;
+        for round in 0..400 {
+            let area = Rect {
+                x: next(30) as i32,
+                y: next(30) as i32,
+                width: 100 + next(110),
+                height: 80 + next(70),
+            };
+            let clear = [0, 0xff20_3040, 0x8010_2030][round % 3];
+            let mut ops = Vec::new();
+            for _ in 0..1 + next(12) {
+                // Often the window's own area, as real layers are.
+                let rect = if next(3) == 0 {
+                    area
+                } else {
+                    Rect {
+                        x: next(160) as i32 - 10,
+                        y: next(120) as i32 - 10,
+                        width: 1 + next(220),
+                        height: 1 + next(180),
+                    }
+                };
+                let alpha = [0, 60, 130, 255][next(4) as usize];
+                let color = crate::rgba(next(1 << 24), alpha);
+                ops.push((next(9), rect, next(14) as f32, color));
+            }
+            let draw = |canvas: &mut Canvas<'_>| {
+                for &(op, rect, radius, color) in &ops {
+                    let radii = CornerRadii::uniform(radius);
+                    match op {
+                        0 => canvas.fill(rect, color),
+                        1 | 2 => canvas.blend(rect, color),
+                        3 | 4 => canvas.rounded_fill_corners(rect, radii, color),
+                        5 => canvas.inner_stroke(rect, radii, InnerStroke::Full, color),
+                        6 => canvas.inner_stroke(rect, radii, InnerStroke::Top, color),
+                        7 => canvas.rounded_erase(rect, radii),
+                        _ => canvas.glass_tint(
+                            rect,
+                            radii,
+                            crate::GlassColors {
+                                glass_hi: color,
+                                glass: crate::rgba(0x40_5060, 90),
+                                rim: 0x4040_4040,
+                                shade: 0x2000_0000,
+                                edge: 0x1010_1010,
+                                shadow: None,
+                            },
+                        ),
+                    }
+                }
+            };
+            let old = 0x1234_5678;
+            let mut written = vec![old; (SIZE.0 * SIZE.1) as usize];
+            let mut canvas = Canvas::new(&mut written, SIZE.0, SIZE.1);
+            canvas.fill(area, clear);
+            canvas.set_clip(area);
+            draw(&mut canvas);
+            let mut deferred = vec![old; (SIZE.0 * SIZE.1) as usize];
+            Canvas::draw_over(&mut deferred, SIZE, area, clear, |canvas| {
+                draw(canvas);
+                deferred_flat += u32::from(canvas.pixels.is_deferred());
+            });
+            assert!(written == deferred, "round {round}: {ops:?} over {area:?}");
+        }
+        assert!(
+            deferred_flat > 40,
+            "layers were combined {deferred_flat} times"
+        );
+    }
+
+    /// Drawing a shape's straight rows as plain spans matches sweeping the
+    /// whole outline.
+    #[test]
+    fn splitting_a_rounded_shape_changes_no_pixel() {
+        let (width, height) = (140u32, 120u32);
+        let rect = Rect {
+            x: 7,
+            y: 5,
+            width: 120,
+            height: 101,
+        };
+        let radii = CornerRadii {
+            top_left: 11.5,
+            top_right: 3.0,
+            bottom_right: 0.0,
+            bottom_left: 24.0,
+        };
+        let color = crate::rgba(0x30_a0f0, 150);
+        let under: Vec<u32> = (0..width * height)
+            .map(|index| crate::rgba(index.wrapping_mul(7919) & 0xff_ffff, index % 256))
+            .collect();
+        for clip in [
+            rect,
+            Rect {
+                x: 20,
+                y: 40,
+                width: 90,
+                height: 30,
+            },
+        ] {
+            for edge in [
+                None,
+                Some(InnerStroke::Top),
+                Some(InnerStroke::Full),
+                Some(InnerStroke::Bottom),
+            ] {
+                let mut split = under.clone();
+                let mut canvas = Canvas::new(&mut split, width, height);
+                canvas.set_clip(clip);
+                let mut path = Path::new();
+                match edge {
+                    None => {
+                        canvas.rounded_fill_corners(rect, radii, color);
+                        path.push_rounded_rect(rect, radii);
+                    }
+                    Some(edge) => {
+                        canvas.inner_stroke(rect, radii, edge, color);
+                        path.push_inner_stroke(rect, radii, edge);
+                    }
+                }
+                let mut whole = under.clone();
+                let mut canvas = Canvas::new(&mut whole, width, height);
+                canvas.set_clip(clip);
+                canvas.fill_path(&path, color);
+                assert!(split == whole, "{edge:?} clipped to {clip:?}");
+            }
+        }
+    }
 
     #[test]
     fn rounded_erase_clears_inside_keeps_outside_and_softens_corners() {

@@ -20,6 +20,7 @@ mod lru;
 pub mod motion;
 mod path;
 mod picture;
+mod pixels;
 mod rect;
 mod shape;
 mod shaper;

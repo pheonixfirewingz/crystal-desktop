@@ -7,7 +7,8 @@
 //! loop only polls the listening sockets. While satellite runs it owns the
 //! sockets (`-listenfd`) and the loop polls its exit instead. A satellite
 //! that dies soon after starting is restarted with backoff, and only once
-//! a client connects again.
+//! a client connects again. One left without clients is stopped (it holds
+//! about 40 MB); the next client starts it again.
 
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::poll::PollFd;
@@ -22,6 +23,10 @@ pub const EXECUTABLE: &str = "xwayland-satellite";
 
 /// A run at least this long resets the restart backoff.
 const STABLE_RUN: Duration = Duration::from_secs(10);
+/// How often a running satellite is checked for clients, at most. Checked
+/// only when the main loop woke anyway (the clock does every minute); two
+/// checks in a row without a client stop it.
+const CLIENT_CHECK: Duration = Duration::from_secs(55);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_mins(1);
 
@@ -29,6 +34,21 @@ struct Running {
     child: Child,
     exited: OwnedFd,
     started: Instant,
+    checked: Instant,
+    /// The last check found no client.
+    unused: bool,
+}
+
+impl Running {
+    /// Whether to stop, given what a due check for clients finds.
+    fn unused_at(&mut self, now: Instant, has_clients: impl FnOnce() -> bool) -> bool {
+        if now.saturating_duration_since(self.checked) < CLIENT_CHECK {
+            return false;
+        }
+        self.checked = now;
+        let unused = !has_clients();
+        std::mem::replace(&mut self.unused, unused) && unused
+    }
 }
 
 impl Drop for Running {
@@ -115,6 +135,15 @@ impl Xwayland {
                 self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
             }
         }
+        // A failed check counts as a client. One that connects while the
+        // satellite stops stays queued on the sockets and starts the next.
+        let sockets = &self.sockets;
+        if let Some(running) = self.running.as_mut()
+            && running.unused_at(now, || sockets.has_clients().unwrap_or(true))
+        {
+            self.running = None;
+            self.backoff = BACKOFF_START;
+        }
         if self.restart_at.is_some_and(|at| now >= at) {
             self.restart_at = None;
         }
@@ -158,11 +187,16 @@ impl Xwayland {
             .collect::<Vec<_>>();
         let mut child = crystal_sys::process::spawn_with_fds(&mut command, &fds)?;
         match crystal_sys::process::exit_notifier(&child) {
-            Ok(exited) => Ok(Running {
-                child,
-                exited,
-                started: Instant::now(),
-            }),
+            Ok(exited) => {
+                let started = Instant::now();
+                Ok(Running {
+                    child,
+                    exited,
+                    started,
+                    checked: started,
+                    unused: false,
+                })
+            }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -196,6 +230,29 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_satellite_stops_after_two_checks_without_clients() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let exited = crystal_sys::process::exit_notifier(&child).unwrap();
+        child.wait().unwrap();
+        let start = Instant::now();
+        let mut running = Running {
+            child,
+            exited,
+            started: start,
+            checked: start,
+            unused: false,
+        };
+        let at = |checks: u32| start + CLIENT_CHECK * checks;
+        // Not due yet: nothing is read.
+        assert!(!running.unused_at(start, || panic!("checked too early")));
+        assert!(!running.unused_at(at(1), || false));
+        // A client in between starts the count again.
+        assert!(!running.unused_at(at(2), || true));
+        assert!(!running.unused_at(at(3), || false));
+        assert!(running.unused_at(at(4), || false));
+    }
 
     #[test]
     fn finds_the_first_executable_on_the_path() {

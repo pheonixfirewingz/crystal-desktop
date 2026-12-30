@@ -13,6 +13,7 @@ impl Canvas<'_> {
         let Some(target) = bounds.intersect(self.clip) else {
             return;
         };
+        let pixels = self.pixels.area(target);
         for y in target.y..target.y + target.height as i32 {
             for x in target.x..target.x + target.width as i32 {
                 let d = distance(x as f32 + 0.5, y as f32 + 0.5);
@@ -22,7 +23,7 @@ impl Canvas<'_> {
                 }
                 let index = y as usize * self.width as usize + x as usize;
                 let source = scale_argb(color, (coverage * 255.0).round() as u8);
-                self.pixels[index] = over(source, self.pixels[index]);
+                pixels[index] = over(source, pixels[index]);
             }
         }
         self.push_damage(target);

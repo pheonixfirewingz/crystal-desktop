@@ -425,7 +425,7 @@ pub(crate) fn get_or_layout_text<'a>(
     );
     let matches = cached
         .as_ref()
-        .is_some_and(|c| c.text == content && c.key == key);
+        .is_some_and(|c| c.text == content && c.fits(key));
     if !matches {
         let layout = engine.layout_text(content, style, max_width_logical, scale);
         *cached = Some(CachedText {

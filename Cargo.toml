@@ -45,12 +45,14 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 all = "warn"
 
-# One codegen unit with LTO, size optimization, and stripped symbols shrinks
-# each binary's resident code; the desktop runs seven of them at once.
+# One codegen unit with LTO and stripped symbols shrinks each binary's
+# resident code; the desktop runs seven of them at once. Not opt-level "s":
+# it saved under 1 MB a process and cost a scrolling terminal a quarter more
+# CPU (energy comes before memory). Level 3 measured no faster than 2.
 # Keep crystal-renderer at opt-level 3 so software pixel blitting and blur
 # loops stay fully vectorized.
 [profile.release]
-opt-level = "s"
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 strip = "symbols"

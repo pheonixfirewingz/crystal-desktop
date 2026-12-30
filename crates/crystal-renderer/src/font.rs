@@ -7,6 +7,7 @@ use crate::color_glyph::{self, ColorGlyphBitmap};
 use crate::path::{AlphaMask, Path, PathFiller, Transform2D};
 use crate::shaper::{self, Script, ShapeInput};
 use crate::{Canvas, Lru, Rect};
+use std::cell::RefCell;
 use std::io;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -14,6 +15,14 @@ use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
 /// Shared glyph cache byte budget across all faces and color glyphs (512 KiB).
 pub const GLYPH_CACHE_BUDGET: usize = 512 * 1024;
+
+/// Byte budget of the laid-out line cache (256 KiB): a full window of text.
+/// Shaping a line costs far more than drawing it, and most lines of a frame
+/// were in the last one.
+const RUN_CACHE_BUDGET: usize = 256 * 1024;
+
+/// Longer lines are laid out afresh, so one cannot empty the cache.
+const RUN_CACHE_MAX_TEXT: usize = 2048;
 
 /// Scaled vertical metrics for a font face at a given pixel size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +98,16 @@ impl CachedGlyph {
 type GlyphKey = (u16, u16, u16, Option<u32>);
 
 type GlyphCache = Lru<GlyphKey, CachedGlyph>;
+
+/// Everything a laid-out line depends on besides the font files.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RunKey {
+    text: Arc<str>,
+    face: FontFace,
+    pixel_size: u16,
+    tabular: bool,
+    direction: BaseDirection,
+}
 
 /// A font file's bytes: owned, or a read-only mapping of the file whose
 /// pages every process using the same font shares (and only the tables
@@ -475,6 +494,7 @@ pub struct SoftwareFont {
     mono: Option<FontBytes>,
     fallbacks: Arc<Vec<FallbackSlot>>,
     cache: GlyphCache,
+    runs: RefCell<Lru<RunKey, TextRun>>,
     raw_path: Path,
     filler: PathFiller,
     mask_scratch: AlphaMask,
@@ -517,6 +537,7 @@ impl SoftwareFont {
             mono,
             fallbacks: Arc::new(Vec::new()),
             cache: GlyphCache::new(GLYPH_CACHE_BUDGET),
+            runs: RefCell::new(Lru::new(RUN_CACHE_BUDGET)),
             raw_path: Path::new(),
             filler: PathFiller::new(),
             mask_scratch: AlphaMask::default(),
@@ -576,6 +597,8 @@ impl SoftwareFont {
             io::Error::new(io::ErrorKind::InvalidData, "invalid fallback TTF/OTF font")
         })?;
         Arc::make_mut(&mut self.fallbacks).push(FallbackSlot::from_bytes(bytes));
+        // Cached lines may lack glyphs the new face has.
+        self.runs = RefCell::new(Lru::new(RUN_CACHE_BUDGET));
         Ok(())
     }
 
@@ -751,6 +774,33 @@ impl SoftwareFont {
 
     /// Full text layout with explicit [`BaseDirection`] control.
     pub fn layout_with_direction(
+        &self,
+        text: &str,
+        face: FontFace,
+        pixel_size: u16,
+        tabular: bool,
+        direction: BaseDirection,
+    ) -> TextRun {
+        if text.len() > RUN_CACHE_MAX_TEXT {
+            return self.shape_line(text, face, pixel_size, tabular, direction);
+        }
+        let key = RunKey {
+            text: text.into(),
+            face,
+            pixel_size,
+            tabular,
+            direction,
+        };
+        if let Some(run) = self.runs.borrow_mut().get(&key) {
+            return run.clone();
+        }
+        let run = self.shape_line(text, face, pixel_size, tabular, direction);
+        let bytes = text.len() + std::mem::size_of_val(run.glyphs.as_slice());
+        self.runs.borrow_mut().insert(key, run.clone(), bytes);
+        run
+    }
+
+    fn shape_line(
         &self,
         text: &str,
         face: FontFace,
@@ -1152,7 +1202,7 @@ impl SoftwareFont {
                             let cx = rect.x as usize + rect.width as usize / 2;
                             let cy = rect.y as usize + rect.height as usize / 2;
                             let background = crate::over(
-                                canvas.pixels[cy * canvas.width as usize + cx],
+                                canvas.pixels.area(rect)[cy * canvas.width as usize + cx],
                                 *backdrop,
                             );
                             let alpha = color >> 24;
@@ -2592,5 +2642,30 @@ mod tests {
             );
         }
         assert!(font.cache_bytes() <= GLYPH_CACHE_BUDGET);
+    }
+
+    #[test]
+    fn repeated_lines_come_from_a_bounded_cache_and_new_fonts_drop_it() {
+        let font = |cmap: &[(u16, u16)]| TestFont::new(cmap, &[500, 600, 700]).build();
+        let mut soft = SoftwareFont::from_bytes(font(&[(0x61, 1)])).unwrap();
+        let first = soft.layout("ab", FontFace::Ui, 10);
+        let held = soft.runs.borrow().bytes();
+        assert!(held > 0);
+        assert_eq!(soft.layout("ab", FontFace::Ui, 10), first);
+        assert_eq!(soft.runs.borrow().len(), 1);
+        // Everything the layout depends on is part of the key.
+        assert_ne!(soft.layout("ab", FontFace::Ui, 20), first);
+        assert_eq!(soft.runs.borrow().len(), 2);
+        soft.layout(&"a".repeat(RUN_CACHE_MAX_TEXT + 1), FontFace::Ui, 10);
+        assert_eq!(soft.runs.borrow().len(), 2);
+        for i in 0..4000 {
+            soft.layout(&format!("{}{i}", "a".repeat(i % 200)), FontFace::Ui, 10);
+            assert!(soft.runs.borrow().bytes() <= RUN_CACHE_BUDGET);
+        }
+        // A fallback that has the missing glyph is used at once.
+        let before = soft.layout("b", FontFace::Ui, 10);
+        soft.add_fallback(FontBytes::from(Arc::<[u8]>::from(font(&[(0x62, 2)]))))
+            .unwrap();
+        assert_ne!(soft.layout("b", FontFace::Ui, 10), before);
     }
 }

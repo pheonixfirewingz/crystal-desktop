@@ -279,6 +279,17 @@ pub mod shm {
         luna_gap!("decommitting pages of a shareable memory object (MADV_REMOVE)")
     }
 
+    pub fn read_pixel_rows(
+        file: &File,
+        offset: u64,
+        stride: usize,
+        pixels: &mut [u32],
+        width: usize,
+        columns: usize,
+    ) -> io::Result<()> {
+        luna_gap!("positioned scatter reads from a shareable memory object")
+    }
+
     pub fn memfd(name: &str) -> io::Result<File> {
         luna_gap!("an anonymous resizable memory object that MEMORY_MAP can map shared")
     }
@@ -1391,6 +1402,10 @@ pub mod gpu {
         }
 
         pub fn release_completed(&self) {
+            luna_gap!("GPU completion fences")
+        }
+
+        pub fn trim_uploads(&self, _now: std::time::Instant) -> Option<std::time::Instant> {
             luna_gap!("GPU completion fences")
         }
 

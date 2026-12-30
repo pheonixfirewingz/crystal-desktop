@@ -195,6 +195,8 @@ enum ScriptStep {
     Move(f64, f64),
     Click(u32),
     Button(u32, bool),
+    /// Touchpad scrolling down by this many pixels (negative: up).
+    Scroll(f64),
     /// An evdev key code going down or up.
     Key(u32, bool),
     Capture(PathBuf),
@@ -221,6 +223,7 @@ impl InputScript {
                 ["press", "right"] => ScriptStep::Button(0x111, true),
                 ["release"] | ["release", "left"] => ScriptStep::Button(0x110, false),
                 ["release", "right"] => ScriptStep::Button(0x111, false),
+                ["scroll", pixels] => ScriptStep::Scroll(pixels.parse()?),
                 ["key", code, "down"] => ScriptStep::Key(code.parse()?, true),
                 ["key", code, "up"] => ScriptStep::Key(code.parse()?, false),
                 ["capture", file] => ScriptStep::Capture(PathBuf::from(file)),
@@ -266,6 +269,13 @@ impl InputScript {
                 ScriptStep::Button(button, pressed) => {
                     send(InputEvent::PointerButton { button, pressed });
                 }
+                ScriptStep::Scroll(value) => send(InputEvent::PointerAxis {
+                    axis: 0,
+                    value,
+                    source: crystal_sys::input::ScrollSource::Finger,
+                    v120: 0,
+                    inverted: false,
+                }),
                 ScriptStep::Key(key, pressed) => {
                     send(InputEvent::Key { key, pressed });
                     // A seat reports the modifiers after the key.

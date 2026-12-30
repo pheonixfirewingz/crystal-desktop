@@ -877,6 +877,9 @@ pub struct SurfaceState<Msg> {
     pub configured: bool,
     pub view_dirty: bool,
     pub frame_pending: bool,
+    /// When the next frame may be drawn ([`anim::frame_interval`] after the
+    /// last one).
+    next_frame: Option<Instant>,
     /// Whole-surface opacity applied when pixels are sent (popover fades).
     pub opacity: f32,
     /// Content-fitted placement (see [`UpdateCx::fit_surface`]).
@@ -942,6 +945,7 @@ impl<Msg> SurfaceState<Msg> {
             configured: false,
             view_dirty: true,
             frame_pending: false,
+            next_frame: None,
             opacity: 1.0,
             fit: None,
             fit_dirty: false,
@@ -1046,6 +1050,11 @@ impl<Msg> SurfaceState<Msg> {
         self.view_dirty = false;
     }
 
+    /// When this surface may draw again, if that is still ahead.
+    fn frame_wait(&self, now: Instant) -> Option<Instant> {
+        self.next_frame.filter(|&at| at > now)
+    }
+
     pub fn has_pending_work(&self) -> bool {
         self.view_dirty
             || self.tree.has_layout_dirty()
@@ -1124,21 +1133,24 @@ impl<Msg> SurfaceState<Msg> {
             // make its untouched pages resident.
             let clear = !(zeroed && bg == 0);
             for &dmg in self.damage.as_slice() {
-                if clear {
-                    clear_rect(pixels, w, dmg, bg, self.direct_shm);
+                let mut paint = |canvas: &mut Canvas<'_>| {
+                    paint_tree(
+                        &mut self.tree,
+                        canvas,
+                        dmg,
+                        &self.theme,
+                        text,
+                        icons,
+                        self.scale,
+                        bp,
+                        now,
+                    );
+                };
+                if !clear || (self.direct_shm && bg == 0 && release_clear(pixels, w, dmg)) {
+                    paint(&mut Canvas::new(pixels, w, h));
+                } else {
+                    Canvas::draw_over(pixels, (w, h), dmg, bg, paint);
                 }
-                let mut canvas = Canvas::new(pixels, w, h);
-                paint_tree(
-                    &mut self.tree,
-                    &mut canvas,
-                    dmg,
-                    &self.theme,
-                    text,
-                    icons,
-                    self.scale,
-                    bp,
-                    now,
-                );
             }
             if self.direct_shm && self.opacity < 1.0 {
                 let alpha = (self.opacity * 255.0).round() as u32;
@@ -1174,34 +1186,73 @@ impl<Msg> SurfaceState<Msg> {
 /// contiguous bytes on, instead of writing zeros.
 const RELEASE_CLEAR_BYTES: usize = 64 << 10;
 
-fn clear_rect(
-    pixels: &mut [u32],
-    stride: u32,
-    rect: crystal_renderer::Rect,
-    fill: u32,
-    shared: bool,
-) {
-    let x0 = rect.x.max(0) as usize;
-    let y0 = rect.y.max(0) as usize;
-    let x1 = (x0 + rect.width as usize).min(stride as usize);
-    let max_rows = pixels.len() / stride.max(1) as usize;
-    let y1 = (y0 + rect.height as usize).min(max_rows);
-    // Full-width rows are one contiguous span: a large transparent one
-    // gives its pages back (a desktop-sized, mostly empty surface then
-    // holds memory only where something is drawn).
-    if shared
-        && fill == 0
-        && x0 == 0
-        && x1 == stride as usize
-        && (y1.saturating_sub(y0)) * stride as usize * 4 >= RELEASE_CLEAR_BYTES
+/// Clears `rect` (inside the buffer) by giving its pages back, if it is a
+/// large area with little drawn in it: a desktop-sized, mostly empty surface
+/// then holds memory only where something is drawn. Returns whether it did.
+fn release_clear(pixels: &mut [u32], stride: u32, rect: crystal_renderer::Rect) -> bool {
+    // Only full-width rows are one contiguous span.
+    if rect.x != 0
+        || rect.width != stride
+        || rect.width as usize * rect.height as usize * 4 < RELEASE_CLEAR_BYTES
     {
-        crystal_sys::shm::zero_pixels(&mut pixels[y0 * x1..y1 * x1]);
-        return;
+        return false;
     }
-    for row in y0..y1 {
-        let start = row * stride as usize + x0;
-        let end = row * stride as usize + x1;
-        pixels[start..end].fill(fill);
+    let start = rect.y as usize * stride as usize;
+    let area = &mut pixels[start..start + rect.width as usize * rect.height as usize];
+    if mostly_drawn(area) {
+        return false;
+    }
+    crystal_sys::shm::zero_pixels(area);
+    true
+}
+
+/// Whether most of `area` held something last frame, judged by a few evenly
+/// spread pixels. Such an area is about to be drawn again, so its pages are
+/// written, not released: faulting every page of a window back in costs
+/// more than drawing it.
+fn mostly_drawn(area: &[u32]) -> bool {
+    const SAMPLES: usize = 64;
+    // An odd step does not line up with rows or pages.
+    let step = (area.len() / SAMPLES).max(1) | 1;
+    let (drawn, seen) = area
+        .iter()
+        .step_by(step)
+        .fold((0, 0), |(drawn, seen), &pixel| {
+            (drawn + usize::from(pixel != 0), seen + 1)
+        });
+    drawn * 2 > seen
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::{mostly_drawn, release_clear};
+
+    #[test]
+    fn a_clear_tells_a_drawn_window_from_a_nearly_empty_layer() {
+        let (width, height) = (400u32, 300u32);
+        let row = width as usize;
+        let mut pixels = vec![0u32; row * height as usize];
+        assert!(!mostly_drawn(&pixels));
+        // A few icons along one edge.
+        for y in 0..height as usize {
+            pixels[y * row..y * row + 60].fill(0xffff_ffff);
+        }
+        assert!(!mostly_drawn(&pixels));
+        pixels.fill(0x8020_2020);
+        assert!(mostly_drawn(&pixels));
+        let all = crystal_renderer::Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        assert!(!release_clear(&mut pixels, width, all));
+        pixels[row..].fill(0);
+        assert!(release_clear(&mut pixels, width, all));
+        assert!(pixels.iter().all(|&pixel| pixel == 0));
+        // Rows that are not contiguous have no pages of their own.
+        let part = crystal_renderer::Rect { x: 1, ..all };
+        assert!(!release_clear(&mut pixels, width, part));
     }
 }
 

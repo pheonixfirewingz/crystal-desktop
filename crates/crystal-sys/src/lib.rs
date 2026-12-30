@@ -687,6 +687,22 @@ pub mod shm {
         Ok(bytes)
     }
 
+    /// Reads rows of `columns` pixels, `stride` bytes apart from `offset` in
+    /// `file`, to the start of each `width`-pixel row of `pixels`, whose other
+    /// pixels stay as they are. Positioned reads straight into `pixels`, many
+    /// rows per call: a peer's memory is never mapped. Fails if the file is
+    /// too short, with some rows possibly read.
+    pub fn read_pixel_rows(
+        file: &File,
+        offset: u64,
+        stride: usize,
+        pixels: &mut [u32],
+        width: usize,
+        columns: usize,
+    ) -> io::Result<()> {
+        crate::platform::shm::read_pixel_rows(file, offset, stride, pixels, width, columns)
+    }
+
     /// Zeroes `pixels`. Where they lie in a shared mapping (a memfd), whole
     /// pages are released instead of written: a transparent area that is
     /// cleared again takes no memory until something is drawn in it.
@@ -1170,6 +1186,15 @@ pub mod poll {
             }
         }
 
+        /// Ready only when the other end hung up or failed, for an owner that
+        /// leaves its input waiting for now.
+        pub fn hung_up(fd: BorrowedFd<'a>) -> Self {
+            Self {
+                readable: false,
+                ..Self::readable(fd)
+            }
+        }
+
         /// Also ready when a write would not block. Only for while output is
         /// queued: an idle descriptor is almost always writable.
         pub fn readable_or_writable(fd: BorrowedFd<'a>) -> Self {
@@ -1465,6 +1490,8 @@ pub mod x11 {
     /// - `display(&self) -> u32` is `N`.
     /// - `listeners(&self) -> &[UnixListener]` are readable once a client
     ///   connects; nothing accepts on them here.
+    /// - `has_clients(&self) -> io::Result<bool>`: whether any client is
+    ///   connected, or waiting to be accepted.
     pub use crate::platform::x11::X11Sockets;
 }
 
@@ -4016,6 +4043,8 @@ mod parity {
             let _: fn(crate::fd::RawFd) -> io::Result<crate::net::UnixStream> =
                 b::net::take_inherited_stream;
             let _: fn(&mut [u32]) = b::shm::zero_pixels;
+            let _: fn(&std::fs::File, u64, usize, &mut [u32], usize, usize) -> io::Result<()> =
+                b::shm::read_pixel_rows;
             let _: fn(&mut [crate::poll::PollFd<'_>], Option<std::time::Duration>) -> io::Result<usize> =
                 b::poll::wait;
             let _: fn() -> io::Result<b::poll::Waker> = b::poll::Waker::new;
@@ -4097,6 +4126,8 @@ mod parity {
             let _: fn(Option<u64>) -> io::Result<b::gpu::Device> = b::gpu::Device::open_hardware;
             let _: fn(&b::gpu::Device) -> &str = b::gpu::Device::name;
             let _: fn(&b::gpu::Device) = b::gpu::Device::release_completed;
+            let _: fn(&b::gpu::Device, std::time::Instant) -> Option<std::time::Instant> =
+                b::gpu::Device::trim_uploads;
             let _: fn(&b::gpu::Device) -> Option<u64> = b::gpu::Device::primary_node;
             let _: fn(&b::gpu::Device) -> Option<u64> = b::gpu::Device::render_node;
             let _: fn(&b::gpu::Device, crate::gpu::Format) -> Vec<u64> = b::gpu::Device::texture_modifiers;
@@ -4222,6 +4253,7 @@ mod parity {
         let _: fn() -> io::Result<b::x11::X11Sockets> = b::x11::X11Sockets::bind;
         let _: fn(&b::x11::X11Sockets) -> u32 = b::x11::X11Sockets::display;
         let _: fn(&b::x11::X11Sockets) -> &[b::net::UnixListener] = b::x11::X11Sockets::listeners;
+        let _: fn(&b::x11::X11Sockets) -> io::Result<bool> = b::x11::X11Sockets::has_clients;
     }
 }
 

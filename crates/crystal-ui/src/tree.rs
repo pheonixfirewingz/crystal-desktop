@@ -632,6 +632,25 @@ pub(crate) struct CachedText {
     pub layout: TextLayout,
 }
 
+impl CachedText {
+    /// Whether laying the same text out for `key` would give this layout.
+    /// Measuring offers a label its column's width and painting only the
+    /// width it took, which breaks and ellipsizes lines at the same places.
+    pub(crate) fn fits(&self, key: TextCacheKey) -> bool {
+        let (style, scale, width) = self.key;
+        if (style, scale) != (key.0, key.1) {
+            return false;
+        }
+        if width == key.2 {
+            return true;
+        }
+        let (from, to) = (width.unwrap_or(i32::MAX), key.2.unwrap_or(i32::MAX));
+        // A clamped line without a width bound gets its ellipsis differently.
+        let bounded = from != i32::MAX && to != i32::MAX;
+        (bounded || !self.layout.truncated) && (self.layout.width_px..=from).contains(&to)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CachedMeasure {
     pub constraints: Constraints,

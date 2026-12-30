@@ -3,7 +3,6 @@
 use super::Buffer;
 use crate::desktop::DamageHistory;
 use crystal_renderer::Rect;
-use crystal_sys::fs::FileExt;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -25,11 +24,9 @@ pub(super) fn union_damage(a: Rect, b: Rect) -> Rect {
     }
 }
 
-/// Reads rows `rows` of `buffer` (columns `columns`) from the client's pool
-/// into `pixels` (`buffer.width` wide). Positioned reads only: peer memory is
-/// never mapped.
 /// Reads `rows` × `columns` of the `width`-wide crop of `buffer` that
-/// starts at `origin` into `pixels`.
+/// starts at `origin` into `pixels`, straight from the client's pool.
+/// Positioned reads only: peer memory is never mapped.
 pub(super) fn read_buffer_rows(
     buffer: &Buffer,
     pixels: &mut [u32],
@@ -37,32 +34,28 @@ pub(super) fn read_buffer_rows(
     rows: std::ops::Range<usize>,
     columns: std::ops::Range<usize>,
 ) -> io::Result<()> {
-    let mut row = vec![0u8; columns.len() * 4];
-    for y in rows {
-        buffer.file.read_exact_at(
-            &mut row,
-            (buffer.offset + (y + origin.1) * buffer.stride + (columns.start + origin.0) * 4)
-                as u64,
-        )?;
-        let destination = &mut pixels[y * width + columns.start..y * width + columns.end];
-        for (pixel, bytes) in destination.iter_mut().zip(row.as_chunks::<4>().0) {
-            *pixel = u32::from_ne_bytes(*bytes);
-        }
+    if rows.is_empty() || columns.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let offset =
+        buffer.offset + (rows.start + origin.1) * buffer.stride + (columns.start + origin.0) * 4;
+    crystal_sys::shm::read_pixel_rows(
+        &buffer.file,
+        offset as u64,
+        buffer.stride,
+        &mut pixels[rows.start * width + columns.start..(rows.end - 1) * width + columns.end],
+        width,
+        columns.len(),
+    )
 }
 
 /// A committed SHM pixel buffer paired with its damage history.
 pub(super) type PixelFrame = (Arc<[u32]>, DamageHistory);
 
 /// How long after a commit a surface still counts as drawing steadily: longer
-/// than a blinking cursor or a seconds clock pauses.
-const SPARE_LIFETIME: Duration = Duration::from_secs(3);
-
-/// Largest SHM pixel buffer (in bytes) kept in the recycled spare cache.
-/// Covers normal floating/tiled windows without hoarding 8–32 MiB maximized
-/// or 4K spares while idle.
-pub(super) const MAX_SPARE_BYTES: usize = 4 << 20;
+/// than a blinking cursor pauses, but not a seconds clock, which would then
+/// wake its thread once more every second to free what it kept.
+const SPARE_LIFETIME: Duration = Duration::from_millis(750);
 
 /// A surface's recycled pixels, kept only while it draws steadily: that saves
 /// an allocation and a full copy per frame, but is a second full-size buffer
@@ -96,10 +89,19 @@ impl SparePixels {
     }
 }
 
-/// Frees the spare pixels of surfaces that stopped drawing. Runs whenever the
-/// client's thread is awake anyway: an idle desktop gets no wakeup for it.
+/// Frees the spare pixels of surfaces that stopped drawing.
 pub(super) fn drop_unused_spares(spares: &mut HashMap<u32, SparePixels>, now: Instant) {
-    spares.retain(|_, spare| now.duration_since(spare.last_commit) <= SPARE_LIFETIME);
+    spares.retain(|_, spare| now.duration_since(spare.last_commit) < SPARE_LIFETIME);
+}
+
+/// When [`drop_unused_spares`] next frees pixels: one wakeup after a surface
+/// stops drawing, and none while there is nothing to free.
+pub(super) fn spares_deadline(spares: &HashMap<u32, SparePixels>) -> Option<Instant> {
+    spares
+        .values()
+        .filter(|spare| spare.has_frame())
+        .map(|spare| spare.last_commit + SPARE_LIFETIME)
+        .min()
 }
 
 /// Pixels, damage history, and optional recycled spare buffer of a committed
@@ -121,7 +123,6 @@ pub(super) fn read_whole(
     let prior = previous.as_ref().map(|(_, history)| history.clone());
     // A dma-buf commit left no pixels to copy from.
     let previous = previous.filter(|(pixels, _)| shm.is_none() || pixels.len() == len);
-    let keep_spare = len.saturating_mul(4) <= MAX_SPARE_BYTES;
     Ok(match (shm, previous, damaged) {
         // The GPU renderer reads a dma-buf itself; only the damage is kept.
         (None, previous, damaged) => {
@@ -150,14 +151,11 @@ pub(super) fn read_whole(
                 spare.take().filter(|(b, _)| b.len() == len)
                 && let Some(target) = Arc::get_mut(&mut reused)
             {
-                if rect != full {
-                    match history.since(&spare_history) {
-                        Some(missed) => {
-                            if let Some(sync_rect) = missed.intersect(full) {
-                                copy_rect(&old, full, target, full, sync_rect);
-                            }
-                        }
-                        None => target.copy_from_slice(&old),
+                // What the spare missed, but not what is read next anyway.
+                let missed = history.since(&spare_history).unwrap_or(full);
+                if let Some(missed) = missed.intersect(full) {
+                    for part in missed.around(rect) {
+                        copy_rect(&old, full, target, full, part);
                     }
                 }
                 reused
@@ -175,11 +173,10 @@ pub(super) fn read_whole(
                 rect.x as usize..(rect.x as usize + rect.width as usize),
             )?;
             let next_history = history.after(rect);
-            let next_spare = keep_spare.then_some((old, history));
-            (pixels, next_history, next_spare)
+            (pixels, next_history, Some((old, history)))
         }
         // A commit without damage changes nothing visible.
-        (Some(_), Some((old, history)), None) => (old, history, spare.filter(|_| keep_spare)),
+        (Some(_), Some((old, history)), None) => (old, history, spare),
         (Some(buffer), _, _) => {
             let mut pixels = if let Some((mut reused, _)) =
                 spare.take().filter(|(b, _)| b.len() == len)
@@ -316,6 +313,9 @@ fn crop_to_drawn(pixels: &[u32], bounds: Rect) -> (Arc<[u32]>, Rect) {
 /// (covering `to_rect`); all three are in the same coordinates.
 fn copy_rect(from: &[u32], from_rect: Rect, to: &mut [u32], to_rect: Rect, area: Rect) {
     let width = area.width as usize;
+    if width == 0 {
+        return;
+    }
     for row in 0..area.height as usize {
         let y = area.y as usize + row;
         let source =
@@ -482,4 +482,81 @@ pub(super) fn read_viewport_shm(
         }
     }
     Ok(Arc::from(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crystal_sys::fs::FileExt;
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A surface whose last frames are still shown alternates two copies;
+    /// each must catch up on exactly what it missed.
+    #[test]
+    fn a_recycled_copy_catches_up_with_the_client() {
+        let (width, height) = (16u32, 12u32);
+        let full = rect(0, 0, width, height);
+        let len = (width * height) as usize;
+        let file = crystal_sys::shm::memfd("recycled").unwrap();
+        file.set_len(len as u64 * 4).unwrap();
+        let buffer = Buffer {
+            file: Arc::new(file),
+            offset: 0,
+            width,
+            height,
+            stride: width as usize * 4,
+            size: len * 4,
+            argb: true,
+        };
+        let shape = (width as usize, (0, 0));
+        let mut client = vec![1u32; len];
+        let write = |client: &[u32]| {
+            let bytes: Vec<u8> = client.iter().flat_map(|p| p.to_ne_bytes()).collect();
+            buffer.file.write_all_at(&bytes, 0).unwrap();
+        };
+        write(&client);
+        let (mut pixels, mut history, mut spare) =
+            read_whole(Some(&buffer), shape, full, Some(full), None, None).unwrap();
+        let areas = [
+            rect(0, 0, 16, 4),
+            rect(3, 2, 6, 6),
+            rect(3, 2, 6, 6),
+            rect(5, 5, 11, 7),
+            rect(0, 0, 1, 1),
+            full,
+            rect(2, 9, 4, 3),
+        ];
+        let mut reused = 0;
+        for (step, area) in areas.into_iter().cycle().take(21).enumerate() {
+            for y in area.y..area.y + area.height as i32 {
+                for x in area.x..area.x + area.width as i32 {
+                    client[(y * width as i32 + x) as usize] = step as u32 + 2;
+                }
+            }
+            write(&client);
+            // What the screen still shows, so it cannot be updated in place.
+            let shown = Arc::clone(&pixels);
+            reused += usize::from(spare.is_some());
+            (pixels, history, spare) = read_whole(
+                Some(&buffer),
+                shape,
+                full,
+                Some(area),
+                Some((pixels, history)),
+                spare,
+            )
+            .unwrap();
+            assert!(pixels[..] == client[..], "step {step}");
+            drop(shown);
+        }
+        assert!(reused > 10);
+    }
 }

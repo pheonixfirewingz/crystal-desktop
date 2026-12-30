@@ -5,6 +5,17 @@
 
 use super::*;
 
+/// What woke a turn, by how soon it wants an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Seen {
+    Nothing,
+    /// The pointer moved or scrolled, which it does far more often than the
+    /// surface draws: more of it can wait for the next frame.
+    Movement,
+    /// Anything else, such as a key or an app's own source.
+    Other,
+}
+
 /// The state one run of an app keeps between turns.
 pub(crate) struct Runner<A: App> {
     app: A,
@@ -33,6 +44,8 @@ pub(crate) struct Runner<A: App> {
     key_repeat: KeyRepeat<SurfaceId>,
     text_input_key: Option<(widgets::FieldInput, SurfaceId)>,
     text_input_wanted: Option<client::TextInputState>,
+    /// What this turn has seen besides timers.
+    seen: Seen,
     /// What this turn's app callbacks asked to redraw everywhere.
     app_redraw: Redraw,
     /// Surface requests made during this turn.
@@ -96,6 +109,7 @@ impl<A: App> Runner<A> {
             key_repeat: KeyRepeat::new(),
             text_input_key: None,
             text_input_wanted: None,
+            seen: Seen::Nothing,
             app_redraw: Redraw::None,
             pending_actions: Vec::new(),
         };
@@ -164,6 +178,7 @@ impl<A: App> Runner<A> {
 
     /// One pass of the loop, ending in the wait for what comes next.
     fn turn(&mut self) -> io::Result<()> {
+        self.seen = Seen::Nothing;
         self.app_redraw = Redraw::None;
         self.pending_actions = Vec::new();
 
@@ -204,7 +219,11 @@ impl<A: App> Runner<A> {
 
         // 6.–7. Block until the next real event or deadline.
         let timeout = self.next_timeout();
-        self.wait(timeout)
+        let rest = self.rest();
+        let timeout = rest.map_or(timeout, |rest| {
+            Some(timeout.map_or(rest, |timeout| timeout.min(rest)))
+        });
+        self.wait(timeout, rest.is_none())
     }
 
     // --- Shared plumbing -------------------------------------------------
@@ -299,6 +318,11 @@ impl<A: App> Runner<A> {
     }
 
     fn handle_event(&mut self, ev: RuntimeEvent) -> io::Result<()> {
+        self.seen = self.seen.max(match &ev {
+            RuntimeEvent::BufferReleased { .. } | RuntimeEvent::Frame { .. } => Seen::Nothing,
+            RuntimeEvent::PointerMotion { .. } | RuntimeEvent::PointerAxis { .. } => Seen::Movement,
+            _ => Seen::Other,
+        });
         match ev {
             // Widget surfaces draw on the CPU into SHM; only apps
             // driving a `gpu::GpuSurface` share GPU buffers.
@@ -875,6 +899,7 @@ impl<A: App> Runner<A> {
         }
         for i in 0..self.extra_source_ids.len() {
             if self.last_wait.is_extra_ready(first_app_source + i) {
+                self.seen = Seen::Other;
                 let source_id = self.extra_source_ids[i];
                 let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                 let redraw = self.app.on_source(source_id, &mut cx);
@@ -1011,8 +1036,12 @@ impl<A: App> Runner<A> {
 
     fn rebuild_views(&mut self) {
         let _scale = SurfaceTextScale::save();
+        let now = Instant::now();
         for (&sid, st) in &mut self.surfaces {
-            if st.configured && st.view_dirty {
+            // A key may be meant for what the new view adds, so only then is
+            // it built before it can be drawn.
+            let early = self.seen == Seen::Other;
+            if st.configured && st.view_dirty && (early || st.frame_wait(now).is_none()) {
                 SurfaceTextScale::enter(&st.theme);
                 let mut cx = ViewCx {
                     surface: sid,
@@ -1078,7 +1107,11 @@ impl<A: App> Runner<A> {
         let now = Instant::now();
         let _scale = SurfaceTextScale::save();
         for (&sid, st) in &mut self.surfaces {
-            if !st.configured || st.frame_pending || !st.has_pending_work() {
+            if !st.configured
+                || st.frame_pending
+                || !st.has_pending_work()
+                || st.frame_wait(now).is_some()
+            {
                 continue;
             }
             SurfaceTextScale::enter(&st.theme);
@@ -1104,6 +1137,7 @@ impl<A: App> Runner<A> {
             if !frame.damage.is_empty() {
                 self.runtime.present_shm(sid, slot, &frame.damage)?;
                 st.frame_pending = true;
+                st.next_frame = Some(now + anim::frame_interval());
                 if let Some(stats) = &self.stats {
                     stats.frames_committed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1170,10 +1204,20 @@ impl<A: App> Runner<A> {
                 deadline = Some(deadline.map_or(lp, |d| d.min(lp)));
             }
             if !st.frame_pending {
-                if let Some(anim) = st.animator.next_deadline(now, st.motion_policy) {
+                // Nothing moves on screen before the next frame may be drawn.
+                let next_frame = st.frame_wait(now);
+                let shown = |at: Instant| next_frame.map_or(at, |next| at.max(next));
+                if let Some(next) = next_frame.filter(|_| st.configured && st.has_pending_work()) {
+                    deadline = Some(deadline.map_or(next, |d| d.min(next)));
+                }
+                if let Some(anim) = st.animator.next_deadline(now, st.motion_policy).map(shown) {
                     deadline = Some(deadline.map_or(anim, |d| d.min(anim)));
                 }
-                if let Some(sb) = st.tree.next_scrollbar_deadline(now, st.motion_policy) {
+                if let Some(sb) = st
+                    .tree
+                    .next_scrollbar_deadline(now, st.motion_policy)
+                    .map(shown)
+                {
                     deadline = Some(deadline.map_or(sb, |d| d.min(sb)));
                 }
             }
@@ -1181,10 +1225,27 @@ impl<A: App> Runner<A> {
         deadline.map(|d| d.saturating_duration_since(now))
     }
 
-    /// Blocks in `crystal_sys::poll::wait` until the next real event or
+    /// How long to leave the compositor's events unread. A pointer reports
+    /// its movement several times per frame drawn, so after a turn that saw
+    /// only movement the rest is taken together, once per frame.
+    fn rest(&self) -> Option<Duration> {
+        if self.seen != Seen::Movement {
+            return None;
+        }
+        let now = Instant::now();
+        let next = self
+            .surfaces
+            .values()
+            .filter_map(|st| st.frame_wait(now))
+            .min();
+        Some(next.map_or(anim::frame_interval(), |at| at - now))
+    }
+
+    /// Blocks in `crystal_sys::poll::wait` until the next real event (of the
+    /// compositor's only if `events`) or
     /// `timeout`: the Wayland socket, the configuration watch, then the
     /// app's sources.
-    fn wait(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+    fn wait(&mut self, timeout: Option<Duration>, events: bool) -> io::Result<()> {
         self.extra_source_ids.clear();
         {
             let app_sources = self.app.sources();
@@ -1199,9 +1260,9 @@ impl<A: App> Runner<A> {
                     for source in app_sources.iter() {
                         sources.push(*source);
                     }
-                    self.runtime.wait(&sources, timeout)?
+                    self.runtime.wait_for(&sources, timeout, events)?
                 }
-                None => self.runtime.wait(&app_sources, timeout)?,
+                None => self.runtime.wait_for(&app_sources, timeout, events)?,
             };
         }
         if let Some(stats) = &self.stats {

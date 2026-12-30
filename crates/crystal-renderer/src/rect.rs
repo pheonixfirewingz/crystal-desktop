@@ -43,11 +43,79 @@ impl Rect {
             height: extent(y0, y1),
         }
     }
+
+    /// The parts of this rectangle outside `hole`: above, left, right, and
+    /// below it, without overlaps. Some may be empty.
+    #[must_use]
+    pub fn around(self, hole: Self) -> [Self; 4] {
+        let empty = Self {
+            width: 0,
+            height: 0,
+            ..self
+        };
+        let Some(hole) = self.intersect(hole) else {
+            return [self, empty, empty, empty];
+        };
+        let above = (hole.y - self.y) as u32;
+        let left = (hole.x - self.x) as u32;
+        let below = self.height - above - hole.height;
+        let right = self.width - left - hole.width;
+        [
+            Self {
+                height: above,
+                ..self
+            },
+            Self {
+                x: self.x,
+                width: left,
+                ..hole
+            },
+            Self {
+                x: hole.x + hole.width as i32,
+                width: right,
+                ..hole
+            },
+            Self {
+                y: hole.y + hole.height as i32,
+                height: below,
+                ..self
+            },
+        ]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_parts_around_a_hole_cover_the_rest_once() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let area = rect(2, 3, 9, 8);
+        for hole in [
+            rect(4, 5, 3, 2),
+            rect(0, 0, 6, 20),
+            rect(0, 0, 30, 30),
+            rect(2, 3, 9, 1),
+            rect(20, 20, 4, 4),
+        ] {
+            let parts = area.around(hole);
+            for y in 0..30 {
+                for x in 0..30 {
+                    let at = rect(x, y, 1, 1);
+                    let holds = |outer: Rect| usize::from(outer.intersect(at).is_some());
+                    let expected = holds(area) * (1 - holds(hole));
+                    let covered: usize = parts.iter().map(|&part| holds(part)).sum();
+                    assert_eq!(covered, expected, "{hole:?} at {x},{y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn rect_intersection_survives_extreme_client_values() {

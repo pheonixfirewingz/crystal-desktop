@@ -2217,6 +2217,9 @@ impl crate::desktop::Backend for OffscreenBackend {
     fn read_uploaded_surface(&mut self, client: u64, surface: u32) -> Option<Vec<u32>> {
         self.gpu.read_surface((client, surface))
     }
+    fn trim_uploads(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.gpu.device().trim_uploads(now)
+    }
     fn present(&mut self, _: &[Rect], _: std::time::Duration) -> io::Result<()> {
         self.last_wait = std::time::Duration::ZERO;
         if let Some(fence) = self.painter_mut().finish()? {

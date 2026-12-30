@@ -8,7 +8,7 @@
 //! reused while the pixels beneath are unchanged, so a static desktop
 //! never re-blurs.
 
-use crate::path::{self, CornerRadii, InnerStroke};
+use crate::path::{CornerRadii, InnerStroke};
 use crate::theme::rgb_luma;
 use crate::{
     BlurCache, Canvas, Divider, HARD_BLUR_CACHE_ENTRIES, LANES, Rect, interpolate_argb, mix,
@@ -439,21 +439,23 @@ impl Canvas<'_> {
             return;
         }
         let gradient_max = ((rect.height as f32 * 0.46).round() as u32).max(1);
-        path::with_scratch(|path, filler| {
-            path.push_rounded_rect(rect, radii);
-            filler.fill_canvas_rows(path, path::Transform2D::IDENTITY, self, |y| {
-                if colors.glass_hi == colors.glass || rect.height <= 1 {
-                    colors.glass_hi
-                } else {
+        if colors.glass_hi == colors.glass || rect.height <= 1 {
+            self.fill_rounded(rect, radii, colors.glass_hi, None);
+        } else {
+            self.fill_rounded(
+                rect,
+                radii,
+                colors.glass,
+                Some(&|y| {
                     let dy = (i64::from(y) - i64::from(rect.y)).max(0) as u32;
                     if dy >= gradient_max {
                         colors.glass
                     } else {
                         interpolate_argb(colors.glass_hi, colors.glass, dy, gradient_max)
                     }
-                }
-            });
-        });
+                }),
+            );
+        }
         self.inner_stroke(rect, radii, InnerStroke::Bottom, colors.shade);
         self.inner_stroke(rect, radii, InnerStroke::Full, colors.edge);
         self.inner_stroke(rect, radii, InnerStroke::Top, colors.rim);
@@ -500,6 +502,7 @@ impl Canvas<'_> {
         };
 
         let stride = self.width as usize;
+        let pixels = self.pixels.area(target);
         for y in target.y..target.y + target.height as i32 {
             let v = 1.0 - (y - rect.y) as f32 * inv_h;
             let s_min = 0.72 * v;
@@ -507,7 +510,7 @@ impl Canvas<'_> {
             if s_max < center - band_extent || s_min > center + band_extent {
                 continue;
             }
-            let row = &mut self.pixels[y as usize * stride..];
+            let row = &mut pixels[y as usize * stride..];
             for x in target.x..target.x + target.width as i32 {
                 let u = (x - rect.x) as f32 * inv_w;
                 let d = s_min + 0.28 * u - center;
@@ -576,11 +579,12 @@ impl Canvas<'_> {
         // the caller grew by the blur's reach (see `BlurCache::live_grid`);
         // otherwise the whole region is blurred and drawn.
         let mut area = target.intersect(self.clip).unwrap_or(target);
+        let pixels = self.pixels.area(target);
         let key = if area != target && cache.holds_glass(target, radius) {
-            cache.partial_update(self.pixels, self.width, target, area, radius)
+            cache.partial_update(pixels, self.width, target, area, radius)
         } else {
             area = target;
-            cache.blurred(self.pixels, self.width, target, radius, GLASS_TAG)
+            cache.blurred(pixels, self.width, target, radius, GLASS_TAG)
         };
         let mask = PreparedMask::new(rect, mask);
         let BlurCache {
@@ -607,8 +611,7 @@ impl Canvas<'_> {
             let (full_start, full_end) = mask.full_span(y);
             let row = tap(y - target.y, small.factor, small.height);
             let (upper, lower) = lines.pair(small.image(), x_mode, row);
-            let line =
-                &mut self.pixels[y as usize * stride + area.x as usize..][..area.width as usize];
+            let line = &mut pixels[y as usize * stride + area.x as usize..][..area.width as usize];
             mask.compose_row(
                 line,
                 area.x,
@@ -679,12 +682,13 @@ impl Canvas<'_> {
         lines.reset();
         let stride = self.width as usize;
         let side = self.glass_side;
+        let pixels = self.pixels.area(target);
         for y in target.y..target.y + target.height as i32 {
             let (full_start, full_end) = mask.full_span(y);
             let row = tap(y, 4, small.height);
             let (upper, lower) = lines.pair(small, x_mode, row);
-            let line = &mut self.pixels[y as usize * stride + target.x as usize..]
-                [..target.width as usize];
+            let line =
+                &mut pixels[y as usize * stride + target.x as usize..][..target.width as usize];
             mask.compose_row(
                 line,
                 target.x,

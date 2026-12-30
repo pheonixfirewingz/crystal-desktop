@@ -22,6 +22,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// Frames that may be in flight at once.
 const SLOTS: usize = 2;
@@ -33,10 +34,12 @@ pub const PUSH_BYTES: usize = 128;
 /// frames that keep uploading that much, even every few frames (a video
 /// slower than the output), keep their buffer and allocate nothing.
 const STAGING_KEEP: usize = 256 << 10;
-/// Staging buffers larger than this (e.g. a 1080p/4K wallpaper upload) are
-/// queued for release as soon as the frame's fence signals, so an idle
-/// desktop never keeps 8–32 MiB of host-visible GPU memory pinned.
-const STAGING_ONESHOT: usize = 4 << 20;
+/// Large uploads at most this far apart are steady drawing and keep their
+/// buffer: a window that redraws whole would otherwise allocate and clear one
+/// every frame. It is released this long after the last of them (see
+/// [`Device::trim_uploads`]). A lone upload keeps nothing, so something drawn
+/// once a second causes no extra wakeup.
+const STAGING_LIFETIME: Duration = Duration::from_millis(750);
 /// Consecutive small-upload frames that end a large upload.
 const STAGING_SMALL_FRAMES: u32 = 4;
 
@@ -153,6 +156,8 @@ struct Inner {
     recording: Cell<bool>,
     /// Frames in a row that uploaded no more than [`STAGING_KEEP`].
     small_frames: Cell<u32>,
+    /// When a frame last uploaded more than [`STAGING_KEEP`].
+    last_upload: Cell<Option<Instant>>,
     /// Tests: the next `vkQueueSubmit` fails as if out of device memory.
     #[cfg(test)]
     fail_next_submit: Cell<bool>,
@@ -195,6 +200,22 @@ impl Inner {
             .map(|slot| slot.serial.saturating_sub(1))
             .min()
             .unwrap_or_else(|| self.serial.get().saturating_sub(1))
+    }
+
+    /// Queues every slot's upload buffer above [`STAGING_KEEP`] for
+    /// destruction once that slot's last frame completes.
+    fn release_staging(&self) {
+        for slot in self.slots.borrow_mut().iter_mut() {
+            if let Some(staging) = slot.staging.take_if(|staging| staging.size > STAGING_KEEP) {
+                self.garbage.borrow_mut().push((
+                    slot.serial,
+                    Garbage::Buffer {
+                        buffer: staging.buffer,
+                        memory: staging.memory,
+                    },
+                ));
+            }
+        }
     }
 
     fn collect_garbage(&self) {
@@ -404,6 +425,28 @@ impl Device {
     pub fn release_completed(&self) {
         self.inner.collect_garbage();
     }
+
+    /// Releases the buffers of large uploads once none has happened for a
+    /// few seconds, so an idle desktop keeps none. Returns when to call it
+    /// again, or `None` when nothing is held. Call it between frames.
+    pub fn trim_uploads(&self, now: Instant) -> Option<Instant> {
+        let held = |slot: &Slot| {
+            let staging = slot.staging.as_ref();
+            staging.is_some_and(|staging| staging.size > STAGING_KEEP)
+        };
+        if !self.inner.slots.borrow().iter().any(held) {
+            return None;
+        }
+        let at = self.inner.last_upload.get()? + STAGING_LIFETIME;
+        if now < at {
+            return Some(at);
+        }
+        self.inner.last_upload.set(None);
+        self.inner.release_staging();
+        self.inner.collect_garbage();
+        None
+    }
+
     /// Opens the GPU whose DRM primary or render node is `node` (a
     /// `dev_t`), or the best hardware GPU when `node` is `None`. Software
     /// rasterizers (llvmpipe) are only used when `allow_software` is set.
@@ -657,6 +700,7 @@ impl Device {
             serial: Cell::new(1),
             recording: Cell::new(false),
             small_frames: Cell::new(0),
+            last_upload: Cell::new(None),
             #[cfg(test)]
             fail_next_submit: Cell::new(false),
             garbage: RefCell::new(Vec::new()),
@@ -2766,26 +2810,6 @@ impl Frame {
             )?;
             (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
         };
-        // Huge one-shot uploads (1080p/4K wallpapers) are released as soon as
-        // this slot's fence signals, even if the desktop immediately goes idle.
-        {
-            let mut slots = inner.slots.borrow_mut();
-            let slot = &mut slots[self.slot];
-            if slot
-                .staging
-                .as_ref()
-                .is_some_and(|staging| staging.size > STAGING_ONESHOT)
-                && let Some(staging) = slot.staging.take()
-            {
-                inner.garbage.borrow_mut().push((
-                    slot.serial,
-                    Garbage::Buffer {
-                        buffer: staging.buffer,
-                        memory: staging.memory,
-                    },
-                ));
-            }
-        }
         // A run of frames that uploaded little ends a large upload: every
         // slot's oversized buffer goes once that slot's last frame
         // completes. One small frame is not enough, or uploads arriving
@@ -2793,27 +2817,20 @@ impl Frame {
         let small = if self.staging_used <= STAGING_KEEP {
             inner.small_frames.get().saturating_add(1)
         } else {
+            let now = Instant::now();
+            let steady = inner
+                .last_upload
+                .replace(Some(now))
+                .is_some_and(|last| now.duration_since(last) <= STAGING_LIFETIME);
+            if !steady {
+                inner.release_staging();
+            }
             0
         };
         inner.small_frames.set(small);
         if small >= STAGING_SMALL_FRAMES {
-            let mut slots = inner.slots.borrow_mut();
-            for slot in slots.iter_mut() {
-                if slot
-                    .staging
-                    .as_ref()
-                    .is_some_and(|staging| staging.size > STAGING_KEEP)
-                    && let Some(staging) = slot.staging.take()
-                {
-                    inner.garbage.borrow_mut().push((
-                        slot.serial,
-                        Garbage::Buffer {
-                            buffer: staging.buffer,
-                            memory: staging.memory,
-                        },
-                    ));
-                }
-            }
+            inner.last_upload.set(None);
+            inner.release_staging();
         }
         Ok(fd)
     }
@@ -3022,17 +3039,32 @@ mod tests {
         let image = device
             .create_image(width, height, Format::Argb8888)
             .unwrap();
-        let mut frame = device.begin_frame().unwrap();
-        frame
-            .upload(&image, 0, 0, width, height, &pixels, width as usize)
-            .unwrap();
-        wait(frame.submit().unwrap());
+        let upload = |image: &Image, size: (u32, u32), pixels: &[u32]| {
+            let mut frame = device.begin_frame().unwrap();
+            frame
+                .upload(image, 0, 0, size.0, size.1, pixels, size.0 as usize)
+                .unwrap();
+            wait(frame.submit().unwrap());
+            device.release_completed();
+        };
+        // A lone large upload keeps nothing and needs no deadline.
+        upload(&image, (width, height), &pixels);
+        assert!(
+            device
+                .inner
+                .slots
+                .borrow()
+                .iter()
+                .all(|slot| slot.staging.is_none())
+        );
+        assert_eq!(device.trim_uploads(Instant::now()), None);
+        upload(&image, (width, height), &pixels);
         assert!(device.inner.slots.borrow().iter().any(|slot| {
             slot.staging
                 .as_ref()
                 .is_some_and(|staging| staging.size > STAGING_KEEP)
         }));
-        // Alternating small frames keep the buffer.
+        // Alternating small frames keep the buffer of steady uploads.
         wait(device.begin_frame().unwrap().submit().unwrap());
         device.release_completed();
         assert!(
@@ -3056,6 +3088,26 @@ mod tests {
                 .iter()
                 .all(|slot| slot.staging.is_none())
         );
+        // Without more frames, the deadline ends it; until then the buffer
+        // is kept, however large, so steady uploads allocate nothing.
+        let (width, height) = (2048, 1024);
+        let pixels = vec![0xff11_2233u32; width as usize * height as usize];
+        let large = device
+            .create_image(width, height, Format::Argb8888)
+            .unwrap();
+        upload(&large, (width, height), &pixels);
+        upload(&large, (width, height), &pixels);
+        let held = || {
+            let slots = device.inner.slots.borrow();
+            slots.iter().any(|slot| slot.staging.is_some())
+        };
+        let due = device.trim_uploads(Instant::now()).unwrap();
+        assert!(held());
+        assert_eq!(device.trim_uploads(due), None);
+        assert!(!held());
+        assert_eq!(device.trim_uploads(due), None);
+        drop(large);
+        device.release_completed();
         // An image dropped between frames goes once submitted frames are done.
         drop(image);
         device.release_completed();

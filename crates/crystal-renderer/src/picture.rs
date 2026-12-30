@@ -577,9 +577,10 @@ impl Canvas<'_> {
         let at = |x: u32, y: u32| source[y as usize * stride + x as usize];
         let opacity = self.opacity;
         let canvas_width = self.width as usize;
+        let pixels = self.pixels.area(target);
         for (row, row_span) in rows.iter().enumerate() {
             let line = (target.y as usize + row) * canvas_width + target.x as usize;
-            let out = &mut self.pixels[line..line + target.width as usize];
+            let out = &mut pixels[line..line + target.width as usize];
             for (pixel, column_span) in out.iter_mut().zip(&columns) {
                 let (xs, ys) = if swap {
                     (row_span, column_span)

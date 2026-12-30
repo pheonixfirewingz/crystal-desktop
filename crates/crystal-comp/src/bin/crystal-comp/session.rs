@@ -44,6 +44,8 @@ struct Deadlines {
     transition_tick_at: Option<Instant>,
     /// When frame callbacks of commits that showed nothing go out.
     frame_tick_at: Option<Instant>,
+    /// When buffers of large uploads go, once, after drawing stopped.
+    trim_uploads_at: Option<Instant>,
 }
 
 pub(super) struct Session<'a, B: Backend> {
@@ -621,6 +623,7 @@ impl<'a, B: Backend> Session<'a, B> {
             return Ok(Flow::Break(()));
         };
         deadlines.frame_tick_at = self.release_frame_callbacks(frame_interval);
+        deadlines.trim_uploads_at = self.backend.trim_uploads(Instant::now());
         self.publish_output()?;
         if self.write_capture()?.is_break() {
             return Ok(Flow::Break(()));
@@ -1908,6 +1911,7 @@ impl<'a, B: Backend> Session<'a, B> {
             deadlines.render_pace_at.map(remaining),
             deadlines.transition_tick_at.map(remaining),
             deadlines.frame_tick_at.map(remaining),
+            deadlines.trim_uploads_at.map(remaining),
             self.color.timeout(),
             self.bell_flash_until.map(remaining),
             self.agent_drag

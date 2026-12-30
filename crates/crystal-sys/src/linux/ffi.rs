@@ -170,6 +170,7 @@ const SYS_SIGNALFD4: usize = 289;
 const SYS_EVENTFD2: usize = 290;
 const SYS_PIPE2: usize = 293;
 const SYS_INOTIFY_INIT1: usize = 294;
+const SYS_PREADV: usize = 295;
 const SYS_SYNCFS: usize = 306;
 const SYS_RENAMEAT2: usize = 316;
 const SYS_GETRANDOM: usize = 318;
@@ -556,6 +557,21 @@ pub unsafe fn mmap(
 pub unsafe fn munmap(address: *mut u8, length: usize) -> io::Result<()> {
     // SAFETY: forwarded to `SYS_munmap`.
     cvt_syscall(unsafe { syscall2(SYS_MUNMAP, address as usize, length) }).map(|_| ())
+}
+
+pub unsafe fn preadv(fd: i32, iov: &[Iovec], offset: u64) -> io::Result<usize> {
+    // SAFETY: forwarded to `SYS_preadv`; the high half of the offset is
+    // ignored where a register holds it whole.
+    cvt_syscall(unsafe {
+        syscall5(
+            SYS_PREADV,
+            fd as usize,
+            iov.as_ptr() as usize,
+            iov.len(),
+            offset as usize,
+            0,
+        )
+    })
 }
 
 pub unsafe fn madvise(address: *mut u8, length: usize, advice: i32) -> io::Result<()> {

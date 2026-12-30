@@ -32,7 +32,12 @@
 
 ## Run loop & `App` trait
 
-The runner blocks in `crystal_sys::poll::wait` on the Wayland socket, `App::sources()` (PTY, inotify, netlink, etc.), theme updates, and the earliest deadline (animations, banner/long-press timers, focused caret blink, app deadlines; `None` when idle). Painting waits for the compositor's frame callback, so hidden or unchanged windows draw nothing. Both `run_with_options` and `run_without_surface` (for on-demand daemons such as `crystal-ime`) call `crystal_sys::process::return_large_allocations`.
+The runner blocks in `crystal_sys::poll::wait` on the Wayland socket, `App::sources()` (PTY, inotify, netlink, etc.), theme updates, and the earliest deadline (animations, banner/long-press timers, focused caret blink, app deadlines; `None` when idle). Painting waits for the compositor's frame callback, so hidden or unchanged windows draw nothing.
+
+- **24 frames per second:** every surface draws at most 24 times a second and the process sleeps in between, whatever drives it (animation, scrolling, typing, client data). The first change after a pause draws at once. Animations keep their real duration and skip frames. While only pointer movement or scrolling arrives, the Wayland socket is left unread until the next frame slot, so a fast mouse costs one wakeup per frame. `CRYSTAL_APP_FPS=1..1000` lifts the limit for measuring only. The compositor (pointer, window motion) keeps the display's rate.
+- **Flat areas are written once:** a frame's clear and large flat fills stay pending until something draws over them (`crystal_renderer::Canvas::draw_over`), so stacked layers cost one write per pixel.
+
+Both `run_with_options` and `run_without_surface` (for on-demand daemons such as `crystal-ime`) call `crystal_sys::process::return_large_allocations`.
 
 ```rust
 pub trait App {

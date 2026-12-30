@@ -43,6 +43,28 @@ impl X11Sockets {
     pub fn listeners(&self) -> &[UnixListener] {
         &self.listeners
     }
+
+    pub fn has_clients(&self) -> io::Result<bool> {
+        let table = std::fs::read("/proc/net/unix")?;
+        Ok(has_connection(
+            &String::from_utf8_lossy(&table),
+            &self.socket.to_string_lossy(),
+        ))
+    }
+}
+
+/// Whether `/proc/net/unix` lists a connection to `socket`, by path or
+/// abstract name. A connection has the name of the socket it was made to,
+/// from before it is accepted; a listener is unconnected.
+fn has_connection(table: &str, socket: &str) -> bool {
+    /// `SS_UNCONNECTED` in the state column.
+    const UNCONNECTED: &str = "01";
+    table.lines().skip(1).any(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let state = fields.nth(5);
+        let name = fields.nth(1).unwrap_or_default();
+        name.strip_prefix('@').unwrap_or(name) == socket && state != Some(UNCONNECTED)
+    })
 }
 
 impl Drop for X11Sockets {
@@ -164,6 +186,40 @@ fn take_lock(lock: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connections_are_told_from_listeners_and_other_displays() {
+        const HEADER: &str = "Num RefCount Protocol Flags Type St Inode Path\n";
+        let table = |rows: &str| format!("{HEADER}{rows}");
+        let listening = "0: 00000002 00000000 00010000 0001 01 11 /tmp/.X11-unix/X0\n\
+                         0: 00000002 00000000 00010000 0001 01 12 @/tmp/.X11-unix/X0\n\
+                         0: 00000003 00000000 00000000 0001 03 13\n\
+                         0: 00000003 00000000 00000000 0001 03 14 @/tmp/.X11-unix/X01\n";
+        let socket = "/tmp/.X11-unix/X0";
+        assert!(!has_connection(&table(listening), socket));
+        for name in [socket, "@/tmp/.X11-unix/X0"] {
+            let connected = format!("{listening}0: 00000003 00000000 00000000 0001 03 15 {name}\n");
+            assert!(has_connection(&table(&connected), socket));
+        }
+    }
+
+    #[test]
+    fn the_kernel_lists_a_connection_before_it_is_accepted() {
+        let path = std::env::temp_dir().join(format!("crystal-x11-conn-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let connected = || {
+            let table = std::fs::read("/proc/net/unix").unwrap();
+            has_connection(&String::from_utf8_lossy(&table), &path.to_string_lossy())
+        };
+        assert!(!connected());
+        let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        assert!(connected());
+        // Not checked once closed: a process another test forks meanwhile
+        // holds a copy of both sockets until it execs.
+        drop((client, listener));
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn stale_lock_is_replaced_and_live_lock_kept() {

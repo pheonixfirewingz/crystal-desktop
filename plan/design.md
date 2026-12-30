@@ -287,7 +287,7 @@ One shared menu model (header, optional quick-action strip, items; strip actions
 | Sandboxes & private | `wp_security_context_manager_v1` (non-sandboxed only, ≤30 sockets, ≤4/conn); public `crystal_theme_v1`, `crystal_glass_v1`, `crystal_a11y_provider_v1`; non-sandboxed `crystal_capture_launcher_v1`, `crystal_agent_launcher_v1`; private `crystal_shell_v1` (shell), `crystal_capture_v1` (`crystal-capture`), `zwp_input_method_manager_v2` & `zwp_virtual_keyboard_manager_v1` (`crystal-ime`), `crystal_a11y_consumer_v1` (a11y consumers), `crystal_a11y_bridge_v1` (`crystal-atspi`) |
 | Not offered | `ext_session_lock_v1`, `ext_idle_notify_v1`, `ext_foreign_toplevel_list_v1`, `ext_data_control_v1`, `zwp_xwayland_keyboard_grab_manager_v1`, `wp_drm_lease_device_v1`, third-party capture |
 
-- **X11 apps:** On-demand `xwayland-satellite` on `DISPLAY` (Refract › Desktop & Windows › X11 apps); windows arrive as standard `xdg_toplevel`s.
+- **X11 apps:** On-demand `xwayland-satellite` on `DISPLAY` (Refract › Desktop & Windows › X11 apps); windows arrive as standard `xdg_toplevel`s. Without a client for about a minute it is stopped (~40 MB); the next client restarts it.
 
 ## Efficiency Budget
 
@@ -301,7 +301,7 @@ Verified by `crystal-acceptance` (10s idle wakeups & memory with all apps open; 
 | Clock / Banner / Level OSD | 1/min on the minute / 1 deadline timer / 1 deadline timer |
 | Notification centre open / Pointer move | Redraw on change only / cursor plane only (no frame) |
 | Window drag (60 Hz, 1080p) | Damage limited to old + new window rects |
-| Frame-paced SHM client | 1 wakeup/frame (`wl_buffer.release` paired with frame callback) |
+| Frame-paced SHM client | ≤24 frames/s, 1 wakeup/frame (`wl_buffer.release` paired with frame callback) |
 | Power saver | Blur off, motion off, 30 Hz cap |
 
 - **Vulkan (DRM default):** Composes directly into two tiled scan-out images with buffer age; partial SHM row uploads; ¼-res GPU live blur; cached software title/icon/text textures; <1ms CPU record; GPU completion fence polled, never blocked. Imports single-plane `zwp_linux_dmabuf_v1` buffers once and waits on client fences.

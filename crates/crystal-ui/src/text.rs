@@ -640,7 +640,18 @@ impl TextEngine {
             candidate.push('…');
             self.measure_line(&candidate, face, pixel_size, tabular) <= max_w
         };
-        match last_fitting(&bounds, 0, &mut fits) {
+        // Where the whole line's glyphs say the cut falls: usually right, and
+        // then two measurements settle it instead of a full search.
+        let ellipsis = self.measure_line("…", face, pixel_size, tabular);
+        let run = self
+            .font
+            .layout_with_options(line, face, pixel_size, tabular);
+        let guess = run
+            .glyphs
+            .iter()
+            .take_while(|glyph| glyph.x + glyph.advance + ellipsis <= max_w)
+            .count();
+        match last_fitting_near(&bounds, guess, &mut fits) {
             Some(i) => {
                 let mut out = line[..bounds[i]].trim_end().to_owned();
                 out.push('…');
@@ -725,10 +736,52 @@ fn last_fitting(bounds: &[usize], lo: usize, mut fits: impl FnMut(usize) -> bool
     Some(good)
 }
 
+/// [`last_fitting`] from the first index on, trying `guess` and the index
+/// after it before searching the side the answer is on.
+fn last_fitting_near(
+    bounds: &[usize],
+    guess: usize,
+    mut fits: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if guess >= bounds.len() {
+        return last_fitting(bounds, 0, fits);
+    }
+    if !fits(bounds[guess]) {
+        return last_fitting(&bounds[..guess], 0, fits);
+    }
+    if guess + 1 == bounds.len() || !fits(bounds[guess + 1]) {
+        return Some(guess);
+    }
+    last_fitting(bounds, guess + 1, fits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crystal_renderer::test_font::{TestFont, single_substitution_gsub};
+
+    #[test]
+    fn a_guess_never_changes_the_last_fitting_index() {
+        let bounds: Vec<usize> = (0..12).map(|index| index * 3).collect();
+        for limit in -1i32..=40 {
+            let fits = |bound: usize| bound as i32 <= limit;
+            for guess in 0..15 {
+                let mut probes = 0;
+                let found = last_fitting_near(&bounds, guess, |bound| {
+                    probes += 1;
+                    fits(bound)
+                });
+                assert_eq!(
+                    found,
+                    last_fitting(&bounds, 0, fits),
+                    "{limit} from {guess}"
+                );
+                if found == Some(guess) {
+                    assert!(probes <= 2);
+                }
+            }
+        }
+    }
 
     fn test_ttf_with_tnum() -> Vec<u8> {
         // Glyphs: ' ' 1, '0' 2, '1' 3, 'a' 4, 'b' 5, 'w' 6, '…' 7,
@@ -855,5 +908,52 @@ mod tests {
             whitespace_words(" a  b ").collect::<Vec<_>>(),
             [(" ", "a"), ("  ", "b"), (" ", "")]
         );
+    }
+
+    #[test]
+    fn a_layout_is_reused_only_at_widths_that_give_the_same_one() {
+        let font = SoftwareFont::from_bytes(test_ttf_with_tnum()).unwrap();
+        let engine = TextEngine::from_font(font);
+        let styles = [
+            TextStyle::body(),
+            TextStyle {
+                ellipsis: true,
+                ..TextStyle::body()
+            },
+            TextStyle {
+                wrap: TextWrap::Word,
+                max_lines: Some(2),
+                ellipsis: true,
+                ..TextStyle::body()
+            },
+        ];
+        let widths: Vec<Option<f32>> = (1..120)
+            .map(|w| Some(w as f32))
+            .chain([None, Some(f32::INFINITY)])
+            .collect();
+        let key = |style: TextStyle, width: Option<f32>| {
+            let px = width.map(|w| if w.is_finite() { w as i32 } else { i32::MAX });
+            (style.cache_key_bits(), 120, px)
+        };
+        let mut reused = 0;
+        for style in styles {
+            for text in ["ab wa bb", "a", "", "wwwwwwwwwwww ab", "ab\nba wb ab"] {
+                for &from in &widths {
+                    let cached = crate::tree::CachedText {
+                        text: text.to_owned(),
+                        key: key(style, from),
+                        layout: engine.layout_text(text, style, from, Scale::ONE),
+                    };
+                    for &to in &widths {
+                        if cached.fits(key(style, to)) {
+                            reused += usize::from(from != to);
+                            let fresh = engine.layout_text(text, style, to, Scale::ONE);
+                            assert_eq!(cached.layout, fresh, "{text:?} {from:?} {to:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(reused > 1000);
     }
 }

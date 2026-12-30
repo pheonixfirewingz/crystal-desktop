@@ -1909,6 +1909,17 @@ impl WaylandRuntime {
         extra: &[crate::Source<'_>],
         timeout: Option<Duration>,
     ) -> io::Result<WaitResult> {
+        self.wait_for(extra, timeout, true)
+    }
+
+    /// [`WaylandRuntime::wait`], leaving Wayland events unread until the
+    /// next wait if not `events`: only a lost compositor then wakes it.
+    pub(crate) fn wait_for(
+        &mut self,
+        extra: &[crate::Source<'_>],
+        timeout: Option<Duration>,
+        events: bool,
+    ) -> io::Result<WaitResult> {
         use crystal_sys::poll::PollFd;
         if !self.pending_messages.is_empty() || self.connection.has_buffered_message() {
             return Ok(WaitResult {
@@ -1931,6 +1942,9 @@ impl WaylandRuntime {
         let wayland = self.connection.as_fd();
         let mut slots: [PollFd<'_>; crystal_sys::poll::MAX_FDS] =
             std::array::from_fn(|_| PollFd::readable(wayland));
+        if !events {
+            slots[0] = PollFd::hung_up(wayland);
+        }
         let mut len = 1;
         fn push<'a>(slots: &mut [PollFd<'a>], len: &mut usize, fd: PollFd<'a>) -> usize {
             slots[*len] = fd;

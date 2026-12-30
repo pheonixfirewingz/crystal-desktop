@@ -1201,13 +1201,6 @@ enum MatchedPositions {
 }
 
 impl MatchedPositions {
-    fn empty() -> Self {
-        Self::Inline {
-            buf: [0; 16],
-            len: 0,
-        }
-    }
-
     fn with_first(first: usize) -> Self {
         let mut buf = [0; 16];
         buf[0] = first;
@@ -1285,11 +1278,12 @@ fn match_context<'a>(
             })
         }
         ContextLookup::Format3 {
-            coverage: _,
+            coverage,
             coverages,
             lookups,
         } => {
-            let (matched, _) = match_input_coverages(skip, buf, pos, *coverages)?;
+            coverage.get(buf[pos].glyph_id)?;
+            let (matched, _) = match_input(skip, buf, pos, *coverages, covers)?;
             Some((matched, *lookups))
         }
     }
@@ -1334,13 +1328,15 @@ fn match_chained_context<'a>(
             })
         }
         ChainedContextLookup::Format3 {
-            coverage: _,
+            coverage,
             backtrack_coverages,
             input_coverages,
             lookahead_coverages,
             lookups,
         } => {
-            let (matched, cursor) = match_input_coverages(skip, buf, pos, *input_coverages)?;
+            // `coverage` is the first input glyph; `input_coverages` the rest.
+            coverage.get(buf[pos].glyph_id)?;
+            let (matched, cursor) = match_input(skip, buf, pos, *input_coverages, covers)?;
             (match_backtrack(skip, buf, pos, *backtrack_coverages, covers)
                 && match_lookahead(skip, buf, cursor, *lookahead_coverages, covers))
             .then_some((matched, *lookups))
@@ -1379,31 +1375,6 @@ fn match_input<T>(
         }
         matched.push(next_pos);
         cursor = next_pos + 1;
-    }
-    Some((matched, cursor))
-}
-
-/// Format 3 input: the first coverage at `pos` itself, the rest at the
-/// following glyphs the lookup does not skip.
-fn match_input_coverages<'a>(
-    (face, flags, filter_set): Skip<'_, '_>,
-    buf: &[GlyphInfo],
-    pos: usize,
-    coverages: impl IntoIterator<Item = Coverage<'a>>,
-) -> Option<(MatchedPositions, usize)> {
-    let mut matched = MatchedPositions::empty();
-    let mut cursor = pos;
-    for (k, cov) in coverages.into_iter().enumerate() {
-        let target = if k == 0 {
-            cursor
-        } else {
-            next_non_skipped(face, buf, cursor, flags, filter_set)?
-        };
-        if !covers(buf[target].glyph_id, cov) {
-            return None;
-        }
-        matched.push(target);
-        cursor = target + 1;
     }
     Some((matched, cursor))
 }
@@ -1860,6 +1831,7 @@ pub(crate) fn is_default_ignorable(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_font::{Bytes, TestFont};
 
     #[test]
     fn arabic_joining_assigns_init_medi_fina_and_isol_around_right_joiners() {
@@ -1932,5 +1904,73 @@ mod tests {
             "Matra I should reorder before Ka"
         );
         assert_eq!(buf[1].codepoint, '\u{0915}');
+    }
+
+    /// A `calt` GSUB of one coverage-based contextual rule: glyph 1 before
+    /// glyph 2 becomes glyph 4 (`chained`: only when glyph 3 follows).
+    fn contextual_gsub(chained: bool) -> Vec<u8> {
+        let mut coverages = Vec::new();
+        for glyph in [1, 2, 3] {
+            coverages.push(1u16); // Format 1, one glyph.
+            coverages.extend([1, glyph]);
+        }
+        let mut rule: Vec<u16> = if chained {
+            // Format, no backtrack, two inputs, one lookahead, one record.
+            let at = 2 * 10;
+            vec![3, 0, 2, at, at + 6, 1, at + 12, 1, 0, 1]
+        } else {
+            let at = 2 * 7;
+            vec![3, 2, 1, at, at + 6, 0, 1]
+        };
+        rule.extend(coverages);
+        let kind = if chained { 6 } else { 5 };
+        let second = 6 + 8 + 2 * rule.len() as u16;
+        let mut table = Bytes::new();
+        table.u16(1).u16(0).u16(10).u16(30).u16(44);
+        // Scripts: DFLT, with one feature.
+        table.u16(1).bytes(b"DFLT").u16(8);
+        table.u16(4).u16(0).u16(0).u16(0xffff).u16(1).u16(0);
+        // Features: calt, with lookup 0.
+        table.u16(1).bytes(b"calt").u16(8).u16(0).u16(1).u16(0);
+        // Lookups: the rule, and the substitution it applies.
+        table.u16(2).u16(6).u16(second);
+        table.u16(kind).u16(0).u16(1).u16(8);
+        for value in rule {
+            table.u16(value);
+        }
+        table.u16(1).u16(0).u16(1).u16(8);
+        // Adds 3 to glyphs 1 and 2, so a rule applied at the wrong one shows.
+        table.u16(1).u16(6).u16(3).u16(1).u16(2).u16(1).u16(2);
+        table.0
+    }
+
+    #[test]
+    fn coverage_rules_match_their_first_glyph_and_what_follows() {
+        for chained in [false, true] {
+            let font = TestFont::new(&[(0x61, 1), (0x62, 2), (0x63, 3)], &[500; 6])
+                .with_table(*b"GSUB", contextual_gsub(chained))
+                .build();
+            let face = Face::parse(&font, 0).unwrap();
+            let shape = |text: &str| -> Vec<u16> {
+                let inputs: Vec<ShapeInput> = text
+                    .char_indices()
+                    .map(|(i, ch)| ShapeInput {
+                        ch,
+                        glyph_id: face.glyph_index(ch).unwrap(),
+                        cluster: i as u32,
+                    })
+                    .collect();
+                shape_run(&face, &inputs, Script::Common, false, false)
+                    .iter()
+                    .map(|glyph| glyph.glyph_id.0)
+                    .collect()
+            };
+            assert_eq!(shape("abc"), [4, 2, 3], "chained {chained}");
+            assert_eq!(shape("cabc"), [3, 4, 2, 3], "chained {chained}");
+            // The second glyph matches but the first does not.
+            assert_eq!(shape("bbc"), [2, 2, 3], "chained {chained}");
+            let without = if chained { [1, 2, 2] } else { [4, 2, 2] };
+            assert_eq!(shape("abb"), without, "chained {chained}");
+        }
     }
 }

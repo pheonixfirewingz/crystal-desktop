@@ -6074,6 +6074,8 @@ impl ClientSlot {
             .into_iter()
             .chain(secret_deadline)
             .chain(self.context.fifo.deadline())
+            // The recycled pixels of a surface that stopped drawing.
+            .chain(buffer::spares_deadline(&self.context.spare_pixels))
             .min()
     }
 

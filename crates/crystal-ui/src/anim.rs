@@ -25,6 +25,29 @@ pub const SCROLLBAR_FADE_DURATION: Duration = Duration::from_millis(160);
 /// Maximum simultaneous animated widget properties stored in [`Animator`].
 pub const MAX_ACTIVE_ANIMATIONS: usize = 256;
 
+/// Frames an app draws per second at most.
+const FRAMES_PER_SECOND: u32 = 24;
+
+/// The least time between two frames of a surface: apps draw at most 24
+/// frames a second and sleep in between. The first frame after a pause is
+/// drawn at once. `CRYSTAL_APP_FPS` sets another limit, to measure frames
+/// faster than they are ever shown.
+pub fn frame_interval() -> Duration {
+    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let wanted = std::env::var("CRYSTAL_APP_FPS").ok();
+        interval_for(wanted.as_deref())
+    })
+}
+
+fn interval_for(frames_per_second: Option<&str>) -> Duration {
+    let rate = frames_per_second
+        .and_then(|rate| rate.parse().ok())
+        .filter(|rate| (1..=1000).contains(rate))
+        .unwrap_or(FRAMES_PER_SECOND);
+    Duration::from_secs(1) / rate
+}
+
 /// Runtime policy controlling whether motions run or complete instantaneously.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MotionPolicy {
@@ -56,14 +79,9 @@ impl MotionPolicy {
         }
     }
 
-    /// Target frame pacing interval while an animation is actively advancing
-    /// (`30 Hz` in power saver, `60 Hz` otherwise).
-    pub const fn frame_interval(self) -> Duration {
-        if self.power_saver {
-            Duration::from_nanos(33_333_333)
-        } else {
-            Duration::from_nanos(16_666_667)
-        }
+    /// The time between the steps of an advancing animation: one per frame.
+    pub fn frame_interval(self) -> Duration {
+        frame_interval()
     }
 }
 
@@ -236,6 +254,14 @@ impl Animator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_draw_24_frames_a_second_unless_measured() {
+        assert_eq!(interval_for(None), Duration::from_secs(1) / 24);
+        assert_eq!(interval_for(Some("0")), Duration::from_secs(1) / 24);
+        assert_eq!(interval_for(Some("fast")), Duration::from_secs(1) / 24);
+        assert_eq!(interval_for(Some("250")), Duration::from_millis(4));
+    }
 
     #[test]
     fn motion_policy_collapses_durations_to_zero_when_disabled() {

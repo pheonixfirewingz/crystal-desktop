@@ -7165,7 +7165,7 @@ fn the_newest_copy_is_recorded_though_every_capture_slot_is_busy() {
 
 #[test]
 fn only_steadily_drawing_surfaces_keep_spare_pixels() {
-    use super::buffer::{SparePixels, drop_unused_spares};
+    use super::buffer::{SparePixels, drop_unused_spares, spares_deadline};
     let frame = || Some((Arc::from([1u32, 2]), DamageHistory::default()));
     let start = Instant::now();
     // One commit, or one long after the last, leaves nothing behind.
@@ -7184,8 +7184,15 @@ fn only_steadily_drawing_surfaces_keep_spare_pixels() {
             .is_some_and(|s| s.into_parts().1.is_some())
     );
     let mut spares = HashMap::from([(1, SparePixels::after_commit(Some(start), frame(), blink))]);
-    drop_unused_spares(&mut spares, later);
+    // Once it stops, one deadline frees them and no other follows.
+    let due = spares_deadline(&spares).unwrap();
+    assert!(due > blink);
+    drop_unused_spares(&mut spares, due);
     assert!(spares.is_empty());
+    assert_eq!(spares_deadline(&spares), None);
+    // A lone commit holds nothing, so it needs no wakeup.
+    let lone = HashMap::from([(1, SparePixels::after_commit(None, frame(), start))]);
+    assert_eq!(spares_deadline(&lone), None);
 }
 
 #[test]

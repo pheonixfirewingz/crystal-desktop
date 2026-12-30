@@ -688,6 +688,96 @@ pub mod shm {
         pixels.fill(0);
     }
 
+    /// Rows read per call, two buffers each.
+    const ROWS_PER_READ: usize = 64;
+    /// Between rows, bytes up to this many are read and thrown away: cheaper
+    /// than another call.
+    const MAX_ROW_GAP: usize = 4096;
+
+    pub fn read_pixel_rows(
+        file: &File,
+        offset: u64,
+        stride: usize,
+        pixels: &mut [u32],
+        width: usize,
+        columns: usize,
+    ) -> io::Result<()> {
+        if pixels.is_empty() || columns == 0 || width == 0 {
+            return Ok(());
+        }
+        let row_bytes = columns * 4;
+        if columns > width || stride < row_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pixel rows wider than their stride",
+            ));
+        }
+        let gap = stride - row_bytes;
+        let mut rest = pixels;
+        let mut offset = offset;
+        let mut discarded = [0u8; MAX_ROW_GAP];
+        let batch = match gap {
+            0 if columns == width => usize::MAX,
+            0..=MAX_ROW_GAP => ROWS_PER_READ,
+            _ => 1,
+        };
+        while !rest.is_empty() {
+            let rows = rest.len().div_ceil(width).min(batch);
+            let (now, later) = rest.split_at_mut(rest.len().min(rows.saturating_mul(width)));
+            if batch == usize::MAX {
+                read_exact(file, now, offset)?;
+                return Ok(());
+            }
+            let mut buffers = [const {
+                ffi::Iovec {
+                    base: std::ptr::null_mut(),
+                    len: 0,
+                }
+            }; 2 * ROWS_PER_READ];
+            let mut count = 0;
+            for row in now.chunks_mut(width) {
+                let row = row.get_mut(..columns).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "last pixel row is cut short")
+                })?;
+                buffers[count].base = row.as_mut_ptr().cast();
+                buffers[count].len = row_bytes;
+                buffers[count + 1].base = discarded.as_mut_ptr().cast();
+                buffers[count + 1].len = gap.min(MAX_ROW_GAP);
+                count += 2;
+            }
+            // Nothing need follow the last row in the file.
+            let buffers = &buffers[..count - 1];
+            let wanted: usize = buffers.iter().map(|buffer| buffer.len).sum();
+            // SAFETY: every buffer is a row of `now` or `discarded`, both
+            // borrowed uniquely here; any bytes are valid pixels.
+            let read = unsafe { ffi::preadv(file.as_raw_fd(), buffers, offset) };
+            if !matches!(read, Ok(read) if read == wanted) {
+                // Interrupted, or the file is shorter: row by row, which
+                // retries the one and reports the other.
+                for (index, row) in now.chunks_mut(width).enumerate() {
+                    read_exact(file, &mut row[..columns], offset + (index * stride) as u64)?;
+                }
+            }
+            offset += (rows * stride) as u64;
+            rest = later;
+        }
+        Ok(())
+    }
+
+    /// Fills `pixels` from `file` at `offset`.
+    fn read_exact(file: &File, pixels: &mut [u32], offset: u64) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        // SAFETY: the same memory as bytes, borrowed uniquely through
+        // `pixels`; every bit pattern is a valid u32.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                pixels.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of_val(pixels),
+            )
+        };
+        file.read_exact_at(bytes, offset)
+    }
+
     pub fn memfd(name: &str) -> io::Result<File> {
         let name = CString::new(name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "memfd name contains NUL"))?;
@@ -2227,6 +2317,41 @@ mod tests {
         let mut heap = vec![7u32; 8192];
         shm::zero_pixels(&mut heap[3..]);
         assert!(heap[3..].iter().all(|&pixel| pixel == 0) && heap[2] == 7);
+    }
+
+    #[test]
+    fn pixel_rows_are_read_around_any_gap() {
+        use fs::FileExt;
+        // A tight buffer, one with a small gap, and one with a gap too wide
+        // to read through; more rows than one call takes.
+        for (width, stride, columns) in [(20, 80, 20), (24, 100, 20), (20, 80, 13), (5, 9000, 5)] {
+            let rows = 150;
+            let file = shm::memfd("rows").unwrap();
+            let bytes: Vec<u8> = (0..stride * rows)
+                .map(|index| (index * 31 % 251) as u8)
+                .collect();
+            // The file ends with the last row's last pixel.
+            let end = 8 + stride * (rows - 1) + columns * 4;
+            file.write_all_at(&bytes[..end - 8], 8).unwrap();
+            let mut pixels = vec![7u32; width * rows];
+            shm::read_pixel_rows(&file, 8, stride, &mut pixels, width, columns).unwrap();
+            for (y, row) in pixels.chunks(width).enumerate() {
+                for (x, &pixel) in row.iter().enumerate() {
+                    let at = y * stride + x * 4;
+                    let expected = if x < columns {
+                        u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+                    } else {
+                        7
+                    };
+                    assert_eq!(pixel, expected, "stride {stride}, pixel {x},{y}");
+                }
+            }
+            file.set_len(end as u64 - 1).unwrap();
+            let short = shm::read_pixel_rows(&file, 8, stride, &mut pixels, width, columns);
+            assert_eq!(short.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+        let file = shm::memfd("rows").unwrap();
+        assert!(shm::read_pixel_rows(&file, 0, 16, &mut [0; 8], 8, 8).is_err());
     }
 
     #[test]

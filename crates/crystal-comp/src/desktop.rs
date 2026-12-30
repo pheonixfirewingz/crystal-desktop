@@ -775,6 +775,10 @@ pub struct DesktopState {
     previous_side: Option<Side>,
     tokens: Tokens,
     surface_lumas: HashMap<(u64, u32), f32>,
+    /// The blurred wallpaper's brightness under each such surface, and the
+    /// wallpaper build and area it was measured for: averaging it again for
+    /// every window that draws would cost more than showing the frame.
+    measured_lumas: HashMap<(u64, u32), (u64, Rect, f32)>,
     surface_sides: HashMap<(u64, u32), Side>,
     surface_tokens: HashMap<(u64, u32), Tokens>,
     surface_wires: HashMap<(u64, u32), ThemeWire>,
@@ -940,6 +944,7 @@ impl DesktopState {
             previous_side: None,
             tokens,
             surface_lumas: HashMap::new(),
+            measured_lumas: HashMap::new(),
             surface_sides: HashMap::new(),
             surface_tokens: HashMap::new(),
             surface_wires: HashMap::new(),
@@ -1430,7 +1435,15 @@ impl DesktopState {
                 layer_rect(layer)
             };
             let measured = if self.glass_cache.is_valid() {
-                self.glass_cache.mean_luma(backdrop)
+                let build = self.glass_cache.rebuilds();
+                match self.measured_lumas.get(&key) {
+                    Some(&(at, area, luma)) if (at, area) == (build, backdrop) => luma,
+                    _ => {
+                        let luma = self.glass_cache.mean_luma(backdrop);
+                        self.measured_lumas.insert(key, (build, backdrop, luma));
+                        luma
+                    }
+                }
             } else {
                 self.overall_luma
             };
@@ -1453,6 +1466,7 @@ impl DesktopState {
             }
         }
         self.surface_lumas.retain(|key, _| present.contains(key));
+        self.measured_lumas.retain(|key, _| present.contains(key));
         self.surface_sides.retain(|key, _| present.contains(key));
         self.surface_tokens.retain(|key, _| present.contains(key));
         self.surface_wires.retain(|key, _| present.contains(key));
@@ -4771,6 +4785,11 @@ pub trait Backend {
     fn read_uploaded_surface(&mut self, _client: u64, _surface: u32) -> Option<Vec<u32>> {
         None
     }
+    /// Releases upload buffers a GPU backend no longer needs, and returns
+    /// when to call this again (`None`: nothing is held).
+    fn trim_uploads(&mut self, _now: Instant) -> Option<Instant> {
+        None
+    }
     /// The painter could not start a frame. A GPU backend falls back to
     /// software rendering and returns `Ok`; the frame is then redrawn.
     fn renderer_failed(&mut self, error: io::Error) -> io::Result<()> {
@@ -6023,6 +6042,58 @@ mod tests {
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(backend.framebuffer()[0], 0xff00_0000);
         assert_ne!(backend.framebuffer()[40], crate::paint::MISSING_PURPLE);
+    }
+
+    /// The brightness behind a panel is measured again when the wallpaper or
+    /// the panel's place changes, and not when a window merely draws.
+    #[test]
+    fn panel_brightness_is_measured_only_when_it_can_change() {
+        let layer = |surface_id: u32, kind: LayerKind, area: Rect, color: u32| SurfaceLayer {
+            client_id: 1,
+            surface_id,
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+            pixels: vec![color; (area.width * area.height) as usize].into(),
+            kind,
+            argb: true,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            buffer_transform: BufferTransform::NORMAL,
+            buffer_size: None,
+            scale_buffer: false,
+            color: None,
+            alpha_multiplier: u32::MAX,
+            hints: Default::default(),
+        };
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let mut desktop = DesktopState::new(100, 100);
+        let mut show = |wallpaper: &SurfaceLayer, panel: Rect, window: u32| {
+            desktop.set_layers(vec![
+                wallpaper.clone(),
+                layer(2, LayerKind::Application, rect(10, 10, 20, 20), window),
+                layer(3, LayerKind::Panel, panel, 0),
+            ]);
+            desktop.measured_lumas[&(1, 3)]
+        };
+        let light = layer(1, LayerKind::Wallpaper, rect(0, 0, 100, 100), 0xfff0_f0f0);
+        let bottom = rect(0, 80, 100, 20);
+        let bright = show(&light, bottom, 0xff11_1111);
+        assert_eq!(show(&light, bottom, 0xff22_2222), bright);
+        let top = rect(0, 0, 100, 20);
+        assert_eq!(show(&light, top, 0xff22_2222).1, top);
+        let dark = layer(1, LayerKind::Wallpaper, rect(0, 0, 100, 100), 0xff10_1010);
+        let dark = show(&dark, top, 0xff22_2222);
+        assert!(dark.2 < 0.2 && bright.2 > 0.8, "{dark:?} {bright:?}");
     }
 
     #[test]

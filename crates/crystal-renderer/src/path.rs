@@ -716,7 +716,13 @@ impl PathFiller {
         let stride = canvas.width as usize;
         let sweep_cols = (x_end - clip.x) as usize;
         let write_start = (x_start - clip.x) as usize;
-        let pixels = &mut *canvas.pixels;
+        let bounds = Rect {
+            x: x_start,
+            y: y_start,
+            width: (x_end - x_start) as u32,
+            height: (y_end - y_start) as u32,
+        };
+        let pixels = canvas.pixels.area(bounds);
         self.sweep(clip, y_start, y_end, sweep_cols, |y, accum| {
             let color = row_color(y);
             let opaque_src = (color >> 24) == 255;
@@ -738,12 +744,7 @@ impl PathFiller {
                 }
             });
         });
-        canvas.push_damage(Rect {
-            x: x_start,
-            y: y_start,
-            width: (x_end - x_start) as u32,
-            height: (y_end - y_start) as u32,
-        });
+        canvas.push_damage(bounds);
     }
 
     /// Makes the pixels inside `path` transparent (`destination-out`):
@@ -761,7 +762,13 @@ impl PathFiller {
         let stride = canvas.width as usize;
         let sweep_cols = (x_end - clip.x) as usize;
         let write_start = (x_start - clip.x) as usize;
-        let pixels = &mut *canvas.pixels;
+        let bounds = Rect {
+            x: x_start,
+            y: y_start,
+            width: (x_end - x_start) as u32,
+            height: (y_end - y_start) as u32,
+        };
+        let pixels = canvas.pixels.area(bounds);
         self.sweep(clip, y_start, y_end, sweep_cols, |y, accum| {
             let row = y as usize * stride + clip.x as usize;
             drain_row(accum, sweep_cols, |start, end, acc| {
@@ -780,12 +787,7 @@ impl PathFiller {
                 }
             });
         });
-        canvas.push_damage(Rect {
-            x: x_start,
-            y: y_start,
-            width: (x_end - x_start) as u32,
-            height: (y_end - y_start) as u32,
-        });
+        canvas.push_damage(bounds);
     }
 
     fn prepare(

@@ -73,6 +73,10 @@ struct MockWaylandServer {
     toplevel_to_wl: HashMap<u32, u32>,
     total_commits: u64,
     next_serial: u32,
+    /// Offers a seat with a pointer.
+    has_seat: bool,
+    seat_id: u32,
+    pointer_id: u32,
 }
 
 impl MockWaylandServer {
@@ -97,6 +101,9 @@ impl MockWaylandServer {
             toplevel_to_wl: HashMap::new(),
             total_commits: 0,
             next_serial: 1,
+            has_seat: false,
+            seat_id: 0,
+            pointer_id: 0,
         })
     }
 
@@ -164,6 +171,19 @@ impl MockWaylandServer {
                     Arguments::new().uint(name).string(iface).uint(ver),
                 )?;
             }
+            if self.has_seat {
+                conn.send(
+                    reg_id,
+                    0,
+                    Arguments::new().uint(6).string("wl_seat").uint(5),
+                )?;
+            }
+            return Ok(());
+        }
+
+        if sender == self.seat_id && op == 0 {
+            // wl_seat.get_pointer(new_id)
+            self.pointer_id = Reader::new(&msg.body).uint()?;
             return Ok(());
         }
 
@@ -196,6 +216,14 @@ impl MockWaylandServer {
                     self.send_theme(&Tokens::default())?;
                 }
                 "crystal_glass_v1" => self.glass_id = id,
+                "wl_seat" => {
+                    self.seat_id = id;
+                    // capabilities(pointer)
+                    self.conn
+                        .as_mut()
+                        .unwrap()
+                        .send(id, 0, Arguments::new().uint(1))?;
+                }
                 _ => {}
             }
             return Ok(());
@@ -854,4 +882,129 @@ fn layout_event_overrides_surface_width_breakpoint() {
         .join()
         .expect("join client thread")
         .expect("run_with_options clean exit");
+}
+
+/// Redraws whenever its source or the pointer asks.
+struct BusyApp {
+    quit: Arc<Waker>,
+    redraw: Arc<Waker>,
+    updates: u32,
+}
+
+impl App for BusyApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: (), _cx: &mut UpdateCx) -> Redraw {
+        self.updates += 1;
+        Redraw::View
+    }
+
+    fn view(&self, _cx: &mut ViewCx<'_, ()>) -> Node<()> {
+        Node::panel_box(PanelBox::new(Node::label(Label::new(format!(
+            "Update {}",
+            self.updates
+        )))))
+        .on_pointer_down(|_| ())
+        .on_pointer_drag(|_| ())
+        .fill_width()
+        .height_px(300.0)
+    }
+
+    fn sources(&self) -> SourceSet<'_> {
+        let mut sources = SourceSet::single(Source::new(1, self.quit.as_fd()));
+        sources.push(Source::new(2, self.redraw.as_fd()));
+        sources
+    }
+
+    fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+        if id == 1 {
+            self.quit.drain();
+            cx.quit();
+            return Redraw::None;
+        }
+        self.redraw.drain();
+        self.updates += 1;
+        Redraw::View
+    }
+}
+
+#[test]
+fn apps_draw_at_most_24_frames_a_second_and_sleep_between_them() {
+    let mut server = MockWaylandServer::bind("pace").expect("bind mock Wayland socket");
+    server.has_seat = true;
+    let quit = Arc::new(Waker::new().unwrap());
+    let redraw = Arc::new(Waker::new().unwrap());
+    let stats = Arc::new(RunStats::default());
+    let options = RunOptions {
+        wayland_socket: Some(server.path().to_path_buf()),
+        stats: Some(Arc::clone(&stats)),
+        ..RunOptions::default()
+    };
+    let app = BusyApp {
+        quit: Arc::clone(&quit),
+        redraw: Arc::clone(&redraw),
+        updates: 0,
+    };
+    let client = std::thread::spawn(move || {
+        crystal_ui::run_with_options(
+            SurfaceSpec::toplevel("Busy", "crystal.test.busy", (480, 320)),
+            options,
+            app,
+        )
+    });
+    let start = Instant::now();
+    while server.total_commits < 1 || server.pointer_id == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "no first frame");
+        server.pump(Duration::from_millis(20)).unwrap();
+    }
+    let run = |server: &mut MockWaylandServer, mut step: Box<dyn FnMut(&mut MockWaylandServer)>| {
+        std::thread::sleep(Duration::from_millis(100));
+        server.pump(Duration::from_millis(1)).unwrap();
+        let (frames, wakeups) = (server.total_commits, stats.poll_wakeups());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            step(server);
+            server.pump(Duration::from_millis(4)).unwrap();
+        }
+        // The last change is drawn too, once its turn comes.
+        std::thread::sleep(Duration::from_millis(60));
+        server.pump(Duration::from_millis(1)).unwrap();
+        (
+            server.total_commits - frames,
+            stats.poll_wakeups() - wakeups,
+        )
+    };
+
+    let source = Arc::clone(&redraw);
+    let (frames, _) = run(&mut server, Box::new(move |_| source.wake()));
+    assert!((10..=27).contains(&frames), "{frames} frames from a source");
+
+    // A dragged pointer reports far more often than the app draws; the app
+    // wakes about once per frame for it, not once per report.
+    let surface = *server.surfaces.keys().next().unwrap();
+    let pointer = server.pointer_id;
+    let conn = server.conn.as_mut().unwrap();
+    let at = |x: i32| Arguments::new().uint(0).int(x << 8).int(100 << 8);
+    let enter = Arguments::new()
+        .uint(1)
+        .object(surface)
+        .int(50 << 8)
+        .int(100 << 8);
+    conn.send(pointer, 0, enter).unwrap();
+    let press = Arguments::new().uint(2).uint(0).uint(0x110).uint(1);
+    conn.send(pointer, 3, press).unwrap();
+    let mut x = 0;
+    let (frames, wakeups) = run(
+        &mut server,
+        Box::new(move |server| {
+            x = (x + 1) % 200;
+            let conn = server.conn.as_mut().unwrap();
+            conn.send(pointer, 2, at(100 + x)).unwrap();
+        }),
+    );
+    assert!((10..=27).contains(&frames), "{frames} frames from a drag");
+    assert!(wakeups <= 2 * 27, "{wakeups} wakeups for {frames} frames");
+
+    quit.wake();
+    client.join().unwrap().unwrap();
 }
