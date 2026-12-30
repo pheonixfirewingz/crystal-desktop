@@ -77,6 +77,24 @@ pub trait CustomWidget: Send + Sync + fmt::Debug {
     fn describe(&self) -> Option<String> {
         None
     }
+
+    /// Text content a screen reader or agent may review line by line, with
+    /// the caret as a byte offset into it: a terminal's screen. Exported as
+    /// a read-only `TextArea` (typing goes through keys, never `set_value`)
+    /// and preferred over [`Self::describe`]. At most
+    /// `crystal_wayland::a11y::MAX_STRING_BYTES` are exported; keep the
+    /// part that matters at the end. Same secrecy rule as `describe`.
+    fn text_content(&self) -> Option<CustomText> {
+        None
+    }
+}
+
+/// [`CustomWidget::text_content`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomText {
+    pub text: String,
+    /// Byte offset of the caret in `text`, on a character boundary.
+    pub caret: Option<usize>,
 }
 
 /// Shared handle stored inside [`crate::widgets::LeafWidget::Custom`].

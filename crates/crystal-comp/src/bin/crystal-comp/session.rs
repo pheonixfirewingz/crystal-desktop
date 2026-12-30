@@ -111,6 +111,10 @@ pub(super) struct Session<'a, B: Backend> {
     /// buttons.
     lock_pointer: (f64, f64),
     touch_input: touch::TouchInput,
+    /// The touchscreen while the screen reader listens.
+    reader_touch: crate::reader_touch::ReaderGestures,
+    /// The AI connection's `drag`, while it runs.
+    agent_drag: Option<crate::agent_drag::DragRun>,
     lock_keys: LockKeys,
     bell_flash_started: Option<Instant>,
     bell_flash_until: Option<Instant>,
@@ -118,9 +122,15 @@ pub(super) struct Session<'a, B: Backend> {
     capture_frames: HashMap<u64, u64>,
     /// Next-change captures held until a new frame is drawn.
     capture_held: HeldCaptures,
-    consumers: [ConsumerSupervisor; 2],
+    /// The screen reader, switched on in Settings. The agent is not
+    /// supervised: it runs only for AI connection sessions (`agents`).
+    consumers: [ConsumerSupervisor; 1],
+    agents: crystal_comp::agent::AgentSessions,
     /// Composed input and the emoji picker (`crystal-ime`).
     ime: crystal_comp::ime::ImeSupervisor,
+    /// The AT-SPI bridge (`crystal-atspi`): other toolkits' apps for the
+    /// screen reader and the AI connection.
+    atspi: crystal_comp::atspi::AtspiSupervisor,
     captures: crystal_comp::capture::Captures,
     transition: ScreenTransition,
     startup_surfaces_ready: bool,
@@ -212,7 +222,8 @@ fn consumer_wanted(config: &crystal_config::Config, kind: ConsumerKind, options:
     !options.deterministic
         && match kind {
             ConsumerKind::ScreenReader => config.accessibility.screen_reader,
-            ConsumerKind::Agent => config.assistant.enabled,
+            // Started per AI connection session, never kept running.
+            ConsumerKind::Agent => false,
         }
 }
 
@@ -293,8 +304,8 @@ fn set_x11_environment(
 
 fn warn_insecure_consumers() {
     eprintln!(
-        "WARNING: --insecure-dev-consumers: accessibility consumers and Crystal apps are \
-         trusted from {} whoever owns it. Any process of this user can replace them and \
+        "WARNING: --insecure-dev-consumers: accessibility consumers are trusted from {} \
+         whoever owns it. Any process of this user can replace them and \
          read every window. Never use this outside development.",
         std::env::current_exe()
             .ok()
@@ -391,6 +402,12 @@ impl<'a, B: Backend> Session<'a, B> {
         let xwayland = start_xwayland(options, config.current());
         #[cfg(target_os = "linux")]
         set_x11_environment(xwayland.as_ref(), config.current());
+        // Before the shell: every app it starts gets the private bus.
+        let atspi = crystal_comp::atspi::AtspiSupervisor::new(
+            &inner,
+            options.insecure_dev_consumers,
+            options.deterministic,
+        );
         let shell = if options.kiosk.is_some() {
             ShellSupervisor::disabled()
         } else {
@@ -431,10 +448,11 @@ impl<'a, B: Backend> Session<'a, B> {
         set_keyboard_config(&mut lock_screen, &inner, config.current());
         if options.insecure_dev_consumers {
             warn_insecure_consumers();
-            inner.trust_insecure_a11y_install();
         }
-        let mut consumers = ConsumerKind::ALL
-            .map(|kind| ConsumerSupervisor::new(kind, options.insecure_dev_consumers));
+        let mut consumers = [ConsumerSupervisor::new(
+            ConsumerKind::ScreenReader,
+            options.insecure_dev_consumers,
+        )];
         for consumer in &mut consumers {
             let wanted = consumer_wanted(config.current(), consumer.kind, options);
             consumer.set_wanted(&inner, wanted);
@@ -495,13 +513,17 @@ impl<'a, B: Backend> Session<'a, B> {
             lock_shown: crystal_comp::lock::LockShown::default(),
             lock_pointer: (0.0, 0.0),
             touch_input: touch::TouchInput::default(),
+            reader_touch: crate::reader_touch::ReaderGestures::default(),
+            agent_drag: None,
             lock_keys: LockKeys::default(),
             bell_flash_started: None,
             bell_flash_until: None,
             capture_frames: HashMap::new(),
             capture_held: HeldCaptures::default(),
             consumers,
+            agents: crystal_comp::agent::AgentSessions::new(options.insecure_dev_consumers),
             ime,
+            atspi,
             captures,
             transition,
             startup_surfaces_ready,
@@ -529,7 +551,7 @@ impl<'a, B: Backend> Session<'a, B> {
         self.follow_lock();
         self.launch_requested();
         self.sync_pointer();
-        if !self.route_input()? {
+        if !self.route_input()? || !self.run_agent_drag()? {
             exit_requested = true;
         }
         if exit_requested && self.begin_exit(animations_enabled).is_break() {
@@ -693,6 +715,10 @@ impl<'a, B: Backend> Session<'a, B> {
                 let wanted = consumer_wanted(config, consumer.kind, options);
                 consumer.set_wanted(&self.inner, wanted);
             }
+            if !config.assistant.enabled {
+                self.agents
+                    .end_all(&self.inner, crystal_comp::a11y::wire::ENDED_DISABLED);
+            }
             self.ime
                 .set_engine(&self.inner, ime_engine(config, options));
             self.power_saver = config.quick.power_saver && !options.deterministic;
@@ -728,6 +754,7 @@ impl<'a, B: Backend> Session<'a, B> {
             consumer.supervise(&self.inner);
         }
         self.ime.supervise(&self.inner, Instant::now());
+        self.atspi.supervise(&self.inner, Instant::now());
         // The engine serves X11 apps once their display runs (starting it
         // earlier would start Xwayland for nothing).
         #[cfg(target_os = "linux")]
@@ -814,6 +841,13 @@ impl<'a, B: Backend> Session<'a, B> {
         // compositor's own connection, the only one offered pixels.
         self.captures.reap();
         self.captures.launch_requested(&self.inner);
+        // AI connection sessions: each asks the person before it sees
+        // anything (crystal_comp::agent).
+        self.agents.supervise(&self.inner);
+        self.agents.launch_requested(
+            &self.inner,
+            config.assistant.enabled && !self.options.deterministic,
+        );
         if self.inner.take_files_request() {
             let mut command = Command::new(sibling_executable("crystal-lattice"));
             command.envs(client_env(&self.inner));
@@ -893,6 +927,34 @@ impl<'a, B: Backend> Session<'a, B> {
             }
             if self.options.deterministic {
                 running &= event != InputEvent::Close;
+                continue;
+            }
+            // With the screen reader on, the touchscreen explores and takes
+            // its gestures; apps get no touches until the fingers lift.
+            let touch = matches!(
+                event,
+                InputEvent::TouchDown { .. }
+                    | InputEvent::TouchMotion { .. }
+                    | InputEvent::TouchUp { .. }
+                    | InputEvent::TouchFrame
+                    | InputEvent::TouchCancel
+            );
+            if touch
+                && (self.reader_touch.active()
+                    || (self.inner.reader_listening() && !self.touch_input.busy()))
+            {
+                let inv = 120.0 / f64::from(self.active_scale_120.max(1));
+                let actions = self.reader_touch.handle(&event, Instant::now(), inv);
+                for action in actions {
+                    match action {
+                        crate::reader_touch::ReaderTouch::Explore(x, y) => {
+                            self.inner.reader_explore(x, y);
+                        }
+                        crate::reader_touch::ReaderTouch::Command(command) => {
+                            self.inner.reader_command(command);
+                        }
+                    }
+                }
                 continue;
             }
             let contact = matches!(
@@ -984,6 +1046,62 @@ impl<'a, B: Backend> Session<'a, B> {
             _ => {}
         }
         true
+    }
+
+    /// Starts, steps, and ends the AI connection's `drag`
+    /// ([`crate::agent_drag`]). False when an event closed the session.
+    fn run_agent_drag(&mut self) -> Result<bool> {
+        use crate::agent_drag::{DragRun, Step};
+        let now = Instant::now();
+        let mut outcome = None;
+        let events = match self.agent_drag.as_mut() {
+            None => {
+                let Some(drag) = self.inner.take_agent_drag() else {
+                    return Ok(true);
+                };
+                let Some(to) = self.inner.agent_drop_point(&drag, false) else {
+                    self.inner
+                        .agent_drag_done(crystal_comp::a11y::wire::OUTCOME_REFUSED);
+                    return Ok(true);
+                };
+                let (run, start) = DragRun::start(drag, to, now);
+                self.agent_drag = Some(run);
+                start
+            }
+            Some(run) => {
+                let inner = &self.inner;
+                let locked = self.lock_screen.is_active() || !self.backend.output_active();
+                let drag = run.drag().clone();
+                match run.advance(now, || inner.agent_drop_point(&drag, true), locked) {
+                    None => return Ok(true),
+                    Some(Step::Input(step)) => step,
+                    Some(Step::Done(step, done)) => {
+                        outcome = Some(done);
+                        step
+                    }
+                }
+            }
+        };
+        let scale = f64::from(self.active_scale_120) / 120.0;
+        let mut running = true;
+        for event in events {
+            // The router takes logical pixels after the host's scale; the
+            // input path starts from output pixels.
+            let event = match event {
+                InputEvent::PointerMotion { x, y } => InputEvent::PointerMotion {
+                    x: x * scale,
+                    y: y * scale,
+                },
+                event => event,
+            };
+            self.surfaces_changed = true;
+            running &= self.route_unlocked_input(event)?;
+        }
+        if let Some(outcome) = outcome {
+            self.agent_drag = None;
+            self.inner.agent_drag_done(outcome);
+        }
+        Ok(running)
     }
 
     /// Routes `event` to the host window, the clients, and the desktop.
@@ -1669,6 +1787,13 @@ impl<'a, B: Backend> Session<'a, B> {
         // (typing a password) cost a comparison and send nothing.
         self.inner
             .set_a11y_lock_screen(self.lock_screen.a11y_tree());
+        // The screen reader's cursor ring and curtain; unchanged ones
+        // damage nothing.
+        let overlay = self.inner.reader_overlay();
+        let ring = overlay
+            .highlight
+            .map(|(x, y, w, h)| super::to_phys_rect(x, y, w, h, self.active_scale_120));
+        self.desktop.set_reader_overlay(ring, overlay.curtain);
         if let Some(shown) = self.lock_shown.take(
             self.lock_screen.is_active(),
             self.backend.output_active(),
@@ -1695,6 +1820,7 @@ impl<'a, B: Backend> Session<'a, B> {
                 .min()
                 .map(remaining),
             self.ime.timeout(Instant::now()),
+            self.atspi.timeout(Instant::now()),
             self.scenario.timeout(),
             self.capture_quiet_until
                 .filter(|_| self.scenario.capture == Capture::Ready)
@@ -1707,6 +1833,9 @@ impl<'a, B: Backend> Session<'a, B> {
             deadlines.frame_tick_at.map(remaining),
             self.color.timeout(),
             self.bell_flash_until.map(remaining),
+            self.agent_drag
+                .as_ref()
+                .map(|run| remaining(run.deadline())),
         ]
         .into_iter()
         .flatten()
@@ -1729,6 +1858,7 @@ impl<'a, B: Backend> Session<'a, B> {
         fds.push(PollFd::readable(self.lock_screen.wakeup_fd()));
         fds.push(PollFd::readable(self.config_watcher.as_fd()));
         fds.extend(self.ime.wait_fd().map(PollFd::readable));
+        fds.extend(self.atspi.wait_fd().map(PollFd::readable));
         #[cfg(target_os = "linux")]
         fds.extend(
             self.xwayland
@@ -1763,6 +1893,7 @@ impl<'a, B: Backend> Session<'a, B> {
                 .map(|exited| PollFd::readable(exited.as_fd())),
         );
         fds.extend(self.captures.exit_fds().map(PollFd::readable));
+        fds.extend(self.agents.exit_fds().map(PollFd::readable));
         crystal_sys::poll::wait(&mut fds, timeout)?;
         Ok(())
     }

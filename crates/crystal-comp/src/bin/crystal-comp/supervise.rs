@@ -369,6 +369,11 @@ impl ConsumerSupervisor {
 /// Mesa's GL renders on the CPU into shared memory instead of failing.
 pub(crate) fn client_env(inner: &InnerServer) -> Vec<(&'static str, String)> {
     let mut env = vec![("WAYLAND_DISPLAY", inner.display_name().to_owned())];
+    // The private accessibility bus, when the bridge runs: apps never
+    // register on a bus another program could read.
+    if let Some(address) = inner.atspi_bus_address() {
+        env.push(("AT_SPI_BUS_ADDRESS", address));
+    }
     if !inner.dmabuf_enabled() {
         env.push(("LIBGL_ALWAYS_SOFTWARE", "1".to_owned()));
     }

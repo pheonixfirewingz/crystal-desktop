@@ -294,8 +294,8 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
         let xml = std::fs::read_to_string(root.join("crystal_a11y_v1.xml")).unwrap();
         let interfaces = parse(&xml).unwrap();
-        let [provider, consumer] = &interfaces[..] else {
-            panic!("expected two interfaces");
+        let [provider, consumer, launcher, bridge] = &interfaces[..] else {
+            panic!("expected four interfaces");
         };
         assert_eq!(provider.name, "crystal_a11y_provider_v1");
         assert_eq!(provider.version, 1);
@@ -321,7 +321,20 @@ mod tests {
                 ("hello", 0),
                 ("subscribe", 0),
                 ("snapshot", 0),
-                ("perform", 0)
+                ("perform", 0),
+                ("request_access", 0),
+                ("activate_window", 0),
+                ("launch", 0),
+                ("highlight", 0),
+                ("curtain", 0),
+                ("capture_keys", 0),
+                ("press_key", 0),
+                ("type_text", 0),
+                ("pointer", 0),
+                ("scroll", 0),
+                ("drag", 0),
+                ("manage_window", 0),
+                ("switch_workspace", 0),
             ]
         );
         assert_eq!(
@@ -335,6 +348,39 @@ mod tests {
                 ("result", 0),
                 ("denied", 0),
                 ("command", 0),
+                ("transport", 2),
+                ("access", 0),
+                ("explore", 0),
+                ("key", 0),
+                ("keys_ended", 0),
+            ]
+        );
+        assert_eq!(launcher.name, "crystal_agent_launcher_v1");
+        assert_eq!(launcher.version, 1);
+        assert_eq!(list(&launcher.requests), [("destroy", 0), ("start", 2)]);
+        assert_eq!(list(&launcher.events), [("ended", 0)]);
+        assert_eq!(bridge.name, "crystal_a11y_bridge_v1");
+        assert_eq!(bridge.version, 1);
+        assert_eq!(
+            list(&bridge.requests),
+            [
+                ("destroy", 0),
+                ("snapshot", 1),
+                ("changed", 0),
+                ("performed", 0),
+                ("no_tree", 0)
+            ]
+        );
+        assert_eq!(
+            list(&bridge.events),
+            [
+                ("bus_socket", 1),
+                ("enabled", 0),
+                ("window", 0),
+                ("window_removed", 0),
+                ("subscribe", 0),
+                ("snapshot_request", 0),
+                ("perform", 0)
             ]
         );
     }

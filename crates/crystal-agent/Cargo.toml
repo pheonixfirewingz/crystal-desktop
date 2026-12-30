@@ -1,0 +1,15 @@
+[package]
+name = "crystal-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crystal-config = { path = "../crystal-config" }
+crystal-sys = { path = "../crystal-sys" }
+crystal-wayland = { path = "../crystal-wayland" }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

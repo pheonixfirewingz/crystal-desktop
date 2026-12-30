@@ -12,7 +12,7 @@ use crystal_ui::{
     layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack},
     text::TextStyle,
     theme::{ColorToken as C, WidgetGlass},
-    tree::Node,
+    tree::{Node, WidgetId},
     widgets::{
         Breadcrumb, Button, Dialog, GridView, Icon, IconButton, Label, ListView, Prompt, SubGroup,
         TabItem, Tabs, empty_state, folder_icon, progress_bar,
@@ -205,49 +205,40 @@ impl Lattice {
         None
     }
 
-    pub(crate) fn hit_drop_target(&self, point: Point) -> DropTarget {
-        let compact = self.breakpoint.is_compact();
-        let tab_h = Tabs::<Msg>::bar_height(self.breakpoint);
-        if point.y < tab_h {
-            // Estimate tab pill spans along the top strip (left padding 8, gap 6).
-            let mut x = 8.0_f32;
-            let close_extra = if self.tabs.len() > 1 { 24.0 } else { 0.0 };
-            for (i, tab) in self.tabs.iter().enumerate() {
-                let name = self.place_name(&tab.path);
-                let approx_w = (name.chars().count() as f32 * 7.2).min(SIDEBAR_WIDTH)
-                    + 14.0
-                    + 6.0
-                    + 24.0
-                    + close_extra;
-                if point.x >= x && point.x <= x + approx_w {
-                    return DropTarget::Tab(i);
-                }
-                x += approx_w + 6.0;
+    /// What a drop at `point` lands on, from `path`, the widgets there
+    /// innermost first ([`crystal_ui::UpdateCx::drag_path`]): a tab, a
+    /// place, a folder in the list, else the open folder.
+    pub(crate) fn hit_drop_target(&self, point: Point, path: &[WidgetId]) -> DropTarget {
+        let mut places = None;
+        for &id in path {
+            if let Some(i) = (0..self.tabs.len()).find(|i| WidgetId::from(tab_key(*i)) == id) {
+                return DropTarget::Tab(i);
             }
-            return DropTarget::CurrentDir;
-        }
-        if !compact && point.x < sidebar_width() {
-            let places = self.place_entries();
-            // Places column: 12px top padding + the "Places" caption
-            // (~18px, growing with the text), then the rows.
-            let y_places = tab_h + 12.0 + 18.0 * crystal_ui::text::control_scale();
-            if point.y >= y_places {
-                let idx = ((point.y - y_places) / place_row_height()).floor() as usize;
-                if let Some((path, _)) = places.get(idx) {
-                    return DropTarget::Place(path.clone());
-                }
+            let places = places.get_or_insert_with(|| self.place_entries());
+            if let Some((place, _)) = places
+                .iter()
+                .enumerate()
+                .find(|(i, _)| WidgetId::from(place_key(*i)) == id)
+                .map(|(_, place)| place)
+            {
+                return DropTarget::Place(place.clone());
             }
-            return DropTarget::CurrentDir;
-        }
-        // The folder being dragged is no target: it cannot go into itself.
-        if let Some(entry) = self.entry_at(point)
-            && entry.directory
-            && self
-                .drag_origin
-                .as_ref()
-                .is_none_or(|drag| drag.path != entry.path)
-        {
-            return DropTarget::Folder(entry.path.clone());
+            if id == WidgetId::from(FILES_KEY) {
+                // The folder being dragged is no target: it cannot go into
+                // itself.
+                return match self.entry_at(point) {
+                    Some(entry)
+                        if entry.directory
+                            && self
+                                .drag_origin
+                                .as_ref()
+                                .is_none_or(|drag| drag.path != entry.path) =>
+                    {
+                        DropTarget::Folder(entry.path.clone())
+                    }
+                    _ => DropTarget::CurrentDir,
+                };
+            }
         }
         DropTarget::CurrentDir
     }
@@ -293,7 +284,8 @@ impl Lattice {
                 .height_px(if compact { 44.0 } else { place_row_height() })
                 .on_click(Msg::Go(path.clone()))
                 .on_middle(Msg::NewTab(Some(path)))
-                .on_secondary(msg.clone());
+                .on_secondary(msg.clone())
+                .key(place_key(index));
             if compact {
                 row = row.on_long_press(msg);
             }
@@ -728,7 +720,7 @@ impl Lattice {
             )
             .fill_width();
             Node::scroll(Scroll::vertical(items).with_offset(offset))
-                .key("files")
+                .key(FILES_KEY)
                 .on_scroll_position(Msg::Scroll)
         }
         .grow(1.0)
@@ -775,7 +767,7 @@ impl Lattice {
                 .enumerate()
                 .map(|(i, tab)| {
                     let mut item =
-                        TabItem::new(format!("tab-{i}"), self.place_name(&tab.path), Msg::Tab(i))
+                        TabItem::new(tab_key(i), self.place_name(&tab.path), Msg::Tab(i))
                             .with_icon(self.tab_glyph(&tab.path))
                             .on_hover(Msg::HoverTab(Some(i)), Msg::HoverTab(None));
                     if can_close {
@@ -1349,4 +1341,17 @@ pub(crate) fn properties(path: &Path, trashed: bool) -> io::Result<Dialog> {
         icon: Some(glyph(path, directory)),
         fields,
     })
+}
+
+/// The key of the file list's scroll view, a drop target.
+const FILES_KEY: &str = "files";
+
+/// The key of tab `index`, a drop target.
+fn tab_key(index: usize) -> String {
+    format!("tab-{index}")
+}
+
+/// The key of place row `index` (Home, the user folders, Trash, pins).
+fn place_key(index: usize) -> String {
+    format!("place-{index}")
 }

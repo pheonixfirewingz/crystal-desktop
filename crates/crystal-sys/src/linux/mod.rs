@@ -1500,6 +1500,15 @@ pub mod process {
         (ppid != 0).then_some(ppid)
     }
 
+    pub fn name(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let comm = comm.trim_end_matches('\n');
+        (!comm.is_empty()).then(|| comm.to_owned())
+    }
+
     pub fn launch_origin(pid: u32) -> crate::process::ProcessOrigin {
         let mut origin = crate::process::ProcessOrigin::default();
         if pid == 0 {

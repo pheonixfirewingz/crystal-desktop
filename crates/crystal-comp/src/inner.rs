@@ -25,6 +25,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod a11y_dispatch;
+pub mod agent_input;
+mod agent_launcher;
 mod alpha_modifier;
 mod background_effect;
 mod buffer;
@@ -176,7 +178,12 @@ const GLOBAL_COLOR_REPRESENTATION: u32 = 54;
 const GLOBAL_POINTER_GESTURES: u32 = 55;
 const GLOBAL_TABLET_MANAGER: u32 = 56;
 const GLOBAL_CAPTURE_LAUNCHER: u32 = 57;
-const GLOBAL_FROG_COLOR_MANAGEMENT: u32 = 58;
+/// `crystal_a11y_bridge_v1`: only on the `crystal-atspi` connection.
+const GLOBAL_A11Y_BRIDGE: u32 = 58;
+/// `crystal_agent_launcher_v1`: an AI client's `crystal-agent` asks for an
+/// AI connection session; the compositor starts its own.
+const GLOBAL_AGENT_LAUNCHER: u32 = 58;
+const GLOBAL_FROG_COLOR_MANAGEMENT: u32 = 59;
 /// `wl_output` globals of displays beyond the primary are named this plus
 /// their [`HeadState::id`].
 const GLOBAL_EXTRA_OUTPUT: u32 = 1000;
@@ -293,6 +300,18 @@ impl CaptureLaunch {
             Self::Portal => Some("--portal"),
         }
     }
+}
+
+/// An AI connection session a `crystal_agent_launcher_v1` asked for: the AI
+/// client's pipes and the name its program gave itself.
+pub struct AgentLaunch {
+    /// The launcher's client and object, told `ended` when it is over.
+    pub client: u64,
+    pub object: u32,
+    pub input: crystal_sys::fd::OwnedFd,
+    pub output: crystal_sys::fd::OwnedFd,
+    /// For the prompt; chosen by the AI client's program (untrusted).
+    pub requester: String,
 }
 
 /// A frame `crystal-capture` asked for: written to `fd` from offset 0 as
@@ -831,6 +850,20 @@ struct InputHub {
     /// Completed frames `(client, id, width, height, status)` to tell
     /// `crystal-capture` about.
     capture_results: VecDeque<(u64, u32, u32, u32, u32)>,
+    /// AI connection sessions asked for, until the main loop takes them.
+    agent_launches: VecDeque<AgentLaunch>,
+    /// The agent's `drag`, from its request until the main loop finished it
+    /// (taken out of the `Option` only by [`InnerServer::agent_drag_done`]).
+    agent_drag: Option<agent_input::AgentDrag>,
+    /// The main loop took [`Self::agent_drag`] and runs it.
+    agent_drag_taken: bool,
+    /// `crystal_agent_launcher_v1.ended` to send: `(client, object, reason)`.
+    agent_ended: VecDeque<(u64, u32, u32)>,
+    /// Launchers that went away: `(client, object)`, the object
+    /// `u32::MAX` when the whole client disconnected.
+    agent_launchers_gone: Vec<(u64, u32)>,
+    /// The shell asked to end every AI connection session.
+    end_agent_sessions: bool,
     /// Registered XDG portal `GlobalShortcuts`: `(id, mods, evdev_key)`.
     portal_shortcuts: Vec<(u32, u32, u32)>,
     /// Portal shortcut IDs currently held down.
@@ -1142,6 +1175,8 @@ pub struct InnerServer {
     gpu: GpuShared,
     a11y: SharedHub,
     sandbox: Arc<SandboxListeners>,
+    /// The private AT-SPI bus socket's path, once opened.
+    atspi_bus: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1170,11 +1205,7 @@ impl InnerServer {
         let theme = Arc::new(Mutex::new(ThemeHub::default()));
         let protocol_errors = Arc::new(AtomicU64::new(0));
         let gpu = GpuShared::default();
-        // H1: only a root-owned install has Crystal apps at all.
-        let a11y_hub: SharedHub = Arc::new(Mutex::new(A11yHub::new(
-            a11y::trusted_directory(false),
-            SHELL_CLIENT,
-        )));
+        let a11y_hub: SharedHub = Arc::new(Mutex::new(A11yHub::new(SHELL_CLIENT)));
         let bell = Arc::new(Bell::with_compositor()?);
         let stop_waker = Arc::new(Waker::new()?);
         let sandbox = Arc::new(SandboxListeners::new()?);
@@ -1226,7 +1257,56 @@ impl InnerServer {
             gpu,
             a11y: a11y_hub,
             sandbox,
+            atspi_bus: Mutex::new(None),
         })
+    }
+
+    /// Opens the session's private AT-SPI bus socket beside the Wayland
+    /// socket. Nothing answers on it until `crystal-atspi` connects (it is
+    /// handed the socket as `bus_socket`), so call it only when the bridge
+    /// will run, and before any app starts: apps find the bus through
+    /// [`Self::atspi_bus_address`] (`AT_SPI_BUS_ADDRESS`).
+    pub fn open_atspi_bus(&self) -> io::Result<()> {
+        let mut bus = self.atspi_bus.locked();
+        if bus.is_some() {
+            return Ok(());
+        }
+        let mut name = self.path.clone().into_os_string();
+        name.push("-atspi");
+        let path = PathBuf::from(name);
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)?;
+        self.a11y
+            .locked()
+            .set_bus_socket(crystal_sys::fd::OwnedFd::from(listener));
+        *bus = Some(path);
+        Ok(())
+    }
+
+    /// `AT_SPI_BUS_ADDRESS` for apps, once [`Self::open_atspi_bus`] ran.
+    pub fn atspi_bus_address(&self) -> Option<String> {
+        self.atspi_bus
+            .locked()
+            .as_ref()
+            .map(|path| format!("unix:path={}", path.display()))
+    }
+
+    /// Attaches the connection the compositor made for `crystal-atspi`, the
+    /// only one offered `crystal_a11y_bridge_v1`. It replaces an earlier
+    /// bridge.
+    pub fn attach_atspi_bridge(&self, stream: UnixStream) {
+        let client_id = a11y::next_bridge_client_id();
+        self.a11y.locked().bridge_attached(client_id);
+        let shared = self.client_shared();
+        let protocol_errors = Arc::clone(&self.protocol_errors);
+        std::thread::spawn(move || {
+            if let Err(error) = serve_client(stream, client_id, false, shared)
+                && !peer_shutdown(&error)
+            {
+                protocol_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!("crystal-inner: AT-SPI bridge failure: {error}");
+            }
+        });
     }
 
     /// Offers `zwp_linux_dmabuf_v1` to clients that bind from now on:
@@ -1332,6 +1412,43 @@ impl InnerServer {
     /// `hello` must repeat it.
     pub fn attach_a11y_consumer(&self, stream: UnixStream, kind: ConsumerKind) {
         let client_id = self.a11y.locked().register_consumer(kind);
+        self.serve_consumer(stream, client_id, kind);
+    }
+
+    /// Attaches the connection made for the `crystal-agent` of one AI
+    /// connection session. It sees nothing until the person answers its
+    /// `request_access`, and gets the AI client's pipes as `transport`.
+    /// Returns its client id, for [`Self::close_a11y_consumer`].
+    pub fn attach_agent_session(
+        &self,
+        stream: UnixStream,
+        session: u32,
+        requester: String,
+        transport: (crystal_sys::fd::OwnedFd, crystal_sys::fd::OwnedFd),
+    ) -> u64 {
+        let client_id = {
+            let mut hub = self.a11y.locked();
+            let id = hub.register_consumer(ConsumerKind::Agent);
+            hub.set_session(id, session, requester, transport);
+            id
+        };
+        self.serve_consumer(stream, client_id, ConsumerKind::Agent);
+        client_id
+    }
+
+    /// Disconnects one consumer now (its session ended).
+    pub fn close_a11y_consumer(&self, client: u64) {
+        let wake = {
+            let mut hub = self.a11y.locked();
+            hub.close_consumer(client);
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
+    fn serve_consumer(&self, stream: UnixStream, client_id: u64, kind: ConsumerKind) {
         let shared = self.client_shared();
         let protocol_errors = Arc::clone(&self.protocol_errors);
         std::thread::spawn(move || {
@@ -1387,12 +1504,6 @@ impl InnerServer {
         for client in wake {
             self.bell.ring(client);
         }
-    }
-
-    /// `--insecure-dev-consumers`: executables next to the compositor count
-    /// as Crystal apps whoever owns them. Development only.
-    pub fn trust_insecure_a11y_install(&self) {
-        self.a11y.locked().trust_insecure_install();
     }
 
     /// Applies `accessibility.screen_reader` and `assistant` live: pending
@@ -2563,6 +2674,44 @@ impl InnerServer {
         }
     }
 
+    fn reader_key(&self, key: u32, pressed: bool) {
+        let wake = {
+            let mut hub = self.a11y.locked();
+            hub.reader_key(key, pressed);
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
+    /// A finger explores at `(x, y)`, output logical pixels: the screen
+    /// reader hears which window is under it and where.
+    pub fn reader_explore(&self, x: f64, y: f64) {
+        let target = {
+            let surfaces = self.surfaces.locked();
+            let input = self.input.locked();
+            hit_window(&surfaces, &input.wm, input.active_workspace, x, y)
+                .map(|(client, surface, x, y)| ((client, surface), x as i32, y as i32))
+        };
+        let wake = {
+            let mut hub = self.a11y.locked();
+            hub.reader_explore(target, (x as i32, y as i32));
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
+    /// The screen reader's cursor outline and curtain, in output logical
+    /// pixels.
+    pub fn reader_overlay(&self) -> a11y::ReaderOverlay {
+        let surfaces = self.surfaces.locked();
+        let workspace = self.input.locked().active_workspace;
+        self.a11y.locked().reader_overlay(&surfaces, workspace)
+    }
+
     /// The screen reader shortcut was pressed where the inner server does
     /// not route keys (the lock screen).
     pub fn request_screen_reader_toggle(&self) {
@@ -2582,6 +2731,92 @@ impl InnerServer {
     /// The `crystal-capture` launches asked for since the last call.
     pub fn take_capture_launches(&self) -> [bool; 3] {
         std::mem::take(&mut self.input.locked().capture_launches)
+    }
+
+    /// The agent `drag` to run, once: the main loop plays it and calls
+    /// [`Self::agent_drag_done`].
+    pub fn take_agent_drag(&self) -> Option<agent_input::AgentDrag> {
+        let mut input = self.input.locked();
+        if input.agent_drag_taken {
+            return None;
+        }
+        let drag = input.agent_drag.clone()?;
+        input.agent_drag_taken = true;
+        Some(drag)
+    }
+
+    /// Where the agent's drop lands, in output logical pixels, when the drop
+    /// window (or its own popup) takes the pointer there: else `None`.
+    /// With `checked` false, where the drop window's point is, covered or
+    /// not.
+    pub fn agent_drop_point(
+        &self,
+        drag: &agent_input::AgentDrag,
+        checked: bool,
+    ) -> Option<(f64, f64)> {
+        let surfaces = self.surfaces.locked();
+        let input = self.input.locked();
+        let (x, y) = drag.to_point;
+        if checked {
+            return agent_input::own_point(&input, &surfaces, drag.to, x, y)
+                .map(|(point, _)| point);
+        }
+        let window = surfaces
+            .iter()
+            .find(|s| (s.client_id, s.surface_id) == drag.to)?;
+        (x >= 0 && y >= 0 && (x as u32) < window.width && (y as u32) < window.height).then(|| {
+            (
+                f64::from(window.x) + f64::from(x) + 0.5,
+                f64::from(window.y) + f64::from(y) + 0.5,
+            )
+        })
+    }
+
+    /// The agent's `drag` ended with `outcome`: it is answered, and the next
+    /// may begin.
+    pub fn agent_drag_done(&self, outcome: u32) {
+        let drag = {
+            let mut input = self.input.locked();
+            input.agent_drag_taken = false;
+            input.agent_drag.take()
+        };
+        let Some(drag) = drag else {
+            return;
+        };
+        let wake = {
+            let mut hub = self.a11y.locked();
+            hub.consumer_result(drag.consumer, drag.serial, outcome);
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
+    /// AI connection sessions asked for since the last call.
+    pub fn take_agent_launches(&self) -> Vec<AgentLaunch> {
+        self.input.locked().agent_launches.drain(..).collect()
+    }
+
+    /// Launchers destroyed, or whose client disconnected (object
+    /// `u32::MAX`), since the last call: their sessions end.
+    pub fn take_agent_launchers_gone(&self) -> Vec<(u64, u32)> {
+        std::mem::take(&mut self.input.locked().agent_launchers_gone)
+    }
+
+    /// The shell asked to end every AI connection session since the last
+    /// call.
+    pub fn take_end_agent_sessions(&self) -> bool {
+        std::mem::take(&mut self.input.locked().end_agent_sessions)
+    }
+
+    /// Tells a launcher its session ended (`crystal_agent_launcher_v1.reason`).
+    pub fn agent_ended(&self, client: u64, object: u32, reason: u32) {
+        self.input
+            .locked()
+            .agent_ended
+            .push_back((client, object, reason));
+        self.bell.ring(client);
     }
     pub fn take_files_request(&self) -> bool {
         std::mem::take(&mut self.input.locked().files_requested)
@@ -2610,10 +2845,30 @@ impl InnerServer {
         self.input.locked().shell_ready
     }
     pub fn forward_input(&self, event: InputEvent) {
-        if let InputEvent::Key { .. } = event {
+        if let InputEvent::Key { key, pressed } = event {
             // Lock order is input before a11y, so read this first.
-            let listening = self.a11y.locked().reader_listening();
-            self.input.locked().reader_listening = listening;
+            let (listening, capturing) = {
+                let hub = self.a11y.locked();
+                (hub.reader_listening(), hub.reader_capturing())
+            };
+            let mut input = self.input.locked();
+            input.reader_listening = listening;
+            if capturing {
+                // A reader mode (the item chooser) takes the keys. Apps
+                // still see modifiers, so none sticks; Super+Ctrl keys and
+                // the release of the key that opened the mode go on as
+                // usual.
+                let modifier = matches!(key, 29 | 97 | 42 | 54 | 56 | 100 | 125 | 126);
+                let shortcut = input.super_down && input.ctrl_down;
+                let opened = !pressed && input.reader_keys.contains(&key);
+                drop(input);
+                if !shortcut && !opened {
+                    self.reader_key(key, pressed);
+                    if !modifier {
+                        return;
+                    }
+                }
+            }
         }
         if !matches!(event, InputEvent::PointerMotion { .. }) {
             self.route_input(event);
@@ -3345,6 +3600,10 @@ impl InnerServer {
                         && !drag.dropped
                     {
                         drag.dropped = true;
+                        // The drop takes the release: the source, which
+                        // pressed it, no longer holds the button (it would
+                        // stay "held" for window moves and the agent's input).
+                        hub.client_buttons.retain(|&(_, held)| held != button);
                         let target = drag.target;
                         let source = drag.source.clone();
                         if let Some((client, _)) = target {
@@ -4355,6 +4614,9 @@ impl Drop for InnerServer {
             let _ = thread.join();
         }
         let _ = std::fs::remove_file(&self.path);
+        if let Some(bus) = self.atspi_bus.locked().take() {
+            let _ = std::fs::remove_file(bus);
+        }
     }
 }
 
@@ -4543,6 +4805,10 @@ enum Object {
     CrystalCapture,
     /// `crystal_capture_launcher_v1`.
     CaptureLauncher,
+    /// `crystal_agent_launcher_v1`; `started` once `start` came.
+    AgentLauncher {
+        started: bool,
+    },
     LinuxDmabuf {
         version: u32,
     },
@@ -4776,6 +5042,8 @@ enum Object {
     SyncobjTimeline(Arc<crystal_sys::drm::SyncobjTimeline>),
     A11yProvider,
     A11yConsumer,
+    /// `crystal_a11y_bridge_v1`, on the `crystal-atspi` connection only.
+    A11yBridge,
     ContentTypeManager,
     ContentType {
         surface: u32,
@@ -4861,6 +5129,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::CrystalGlass => "crystal_glass_v1",
         Object::CrystalCapture => "crystal_capture_v1",
         Object::CaptureLauncher => "crystal_capture_launcher_v1",
+        Object::AgentLauncher { .. } => "crystal_agent_launcher_v1",
         Object::LinuxDmabuf { .. } => "zwp_linux_dmabuf_v1",
         Object::DmabufParams { .. } => "zwp_linux_buffer_params_v1",
         Object::DmabufFeedback { .. } => "zwp_linux_dmabuf_feedback_v1",
@@ -4949,6 +5218,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::SyncobjTimeline(_) => "wp_linux_drm_syncobj_timeline_v1",
         Object::A11yProvider => "crystal_a11y_provider_v1",
         Object::A11yConsumer => "crystal_a11y_consumer_v1",
+        Object::A11yBridge => "crystal_a11y_bridge_v1",
         Object::SecurityContextManager => "wp_security_context_manager_v1",
         Object::SecurityContext { .. } => "wp_security_context_v1",
     }
@@ -5437,16 +5707,9 @@ fn serve_client_with_security(
     // (`LD_PRELOAD`).
     let capture_client = !trusted_shell && crystal_capture::is_capture_client(client_id);
     {
-        let (crystal_dir, insecure) = a11y_hub.locked().install_trust();
-        let executable = (!trusted_shell && crystal_dir.is_some())
-            .then(|| crystal_sys::net::peer_executable(&stream))
-            .flatten();
-        let sibling =
-            a11y::is_crystal_executable(crystal_dir.as_deref(), insecure, executable.as_deref());
-        let crystal_app = trusted_shell || sibling;
-        let agent_sensitive = sibling && a11y::agent_sensitive(executable.as_deref());
         let mut hub = a11y_hub.locked();
-        hub.register_client(client_id, trusted_shell, crystal_app, agent_sensitive);
+        hub.register_client(client_id, trusted_shell, capture_client);
+        hub.set_client_pid(client_id, client_pid);
         a11y_conn.kind = hub.consumer_kind(client_id);
     }
     stream.set_nonblocking(true)?;
@@ -5892,6 +6155,16 @@ fn forget_input(hub: &mut InputHub, client_id: u64) {
         .retain(|request| request.client != client_id);
     hub.capture_results
         .retain(|&(client, ..)| client != client_id);
+    hub.agent_ended.retain(|&(client, ..)| client != client_id);
+    if hub
+        .agent_launches
+        .iter()
+        .any(|launch| launch.client == client_id)
+    {
+        hub.agent_launches
+            .retain(|launch| launch.client != client_id);
+    }
+    hub.agent_launchers_gone.push((client_id, u32::MAX));
 }
 
 /// The client holds frame callbacks, presentation feedback, or dma-bufs the
@@ -6020,6 +6293,7 @@ fn send_pending_state(
     send_pending_clipboard(connection, objects, context)?;
     send_shell_state(connection, objects, context)?;
     send_capture_results(connection, objects, context)?;
+    agent_launcher::send_pending(connection, objects, context)?;
     input_method::send_pending(connection, objects, context, keymap)?;
     send_theme_state(connection, objects, context)?;
     send_a11y_state(connection, objects, context)?;

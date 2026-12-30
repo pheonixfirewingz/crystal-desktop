@@ -13,7 +13,7 @@ use crystal_ui::icon::IconCache;
 use crystal_ui::text::TextEngine;
 use crystal_ui::theme::{Theme, with_alpha_factor};
 use crystal_ui::tree::WidgetState;
-use crystal_ui::widgets::{CustomDiff, CustomWidget};
+use crystal_ui::widgets::{CustomDiff, CustomText, CustomWidget};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -63,6 +63,55 @@ impl TerminalGrid {
             active_match,
         }
     }
+}
+
+/// [`CustomWidget::text_content`] for `rows`: each row's text with
+/// trailing blanks cut (but kept up to the cursor), blank rows at the end
+/// dropped (except the cursor's).
+fn screen_text(rows: &[VisibleRow], columns: usize, cursor: Option<(usize, usize)>) -> CustomText {
+    let mut lines: Vec<(String, Option<usize>)> = rows
+        .iter()
+        .enumerate()
+        .map(|(row_index, row)| {
+            let cursor_col = cursor
+                .filter(|&(_, row)| row == row_index)
+                .map(|(col, _)| col);
+            let mut line = String::new();
+            let mut caret = None;
+            for col in 0..columns {
+                if cursor_col == Some(col) {
+                    caret = Some(line.len());
+                }
+                let cell = row.cells.cell_at(col);
+                match cell.character {
+                    WIDE_SPACER => {}
+                    _ if cell.attrs & ATTR_HIDDEN != 0 => line.push(' '),
+                    c if c.is_control() => line.push(' '),
+                    c => line.push(c),
+                }
+            }
+            let end = line.trim_end().len().max(caret.unwrap_or(0));
+            line.truncate(end);
+            (line, caret)
+        })
+        .collect();
+    let keep = lines
+        .iter()
+        .rposition(|(line, caret)| !line.is_empty() || caret.is_some())
+        .map_or(0, |last| last + 1);
+    lines.truncate(keep);
+    let mut text = String::new();
+    let mut caret = None;
+    for (index, (line, line_caret)) in lines.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        if let Some(offset) = line_caret {
+            caret = Some(text.len() + offset);
+        }
+        text.push_str(line);
+    }
+    CustomText { text, caret }
 }
 
 impl CustomWidget for TerminalGrid {
@@ -157,6 +206,13 @@ impl CustomWidget for TerminalGrid {
             bands.push(Rect::new(0.0, y0, rect.width.max(1.0), h));
         }
         CustomDiff::Damage(bands)
+    }
+
+    /// The visible screen, lines without trailing blanks, for the screen
+    /// reader and the AI connection; the caret where the cursor is. Hidden
+    /// cells read as spaces.
+    fn text_content(&self) -> Option<CustomText> {
+        Some(screen_text(&self.visible_rows, self.columns, self.cursor))
     }
 
     fn measure(
@@ -549,5 +605,22 @@ mod tests {
             hit_test_cell(Point::new(10.0, f32::INFINITY), cell, 80, 24),
             None
         );
+    }
+
+    #[test]
+    fn the_screen_reads_as_text_with_the_caret_at_the_cursor() {
+        let mut terminal = Terminal::new(20, 4);
+        terminal.feed(b"$ echo hi\r\nhi\r\n$ ");
+        let grid =
+            TerminalGrid::from_terminal(1, &terminal, Size::new(8.0, 16.0), None, None, None);
+        let content = grid.text_content().unwrap();
+        assert_eq!(content.text, "$ echo hi\nhi\n$ ");
+        assert_eq!(content.caret, Some(content.text.len()));
+        // Hidden text reads as blanks.
+        let mut terminal = Terminal::new(20, 2);
+        terminal.feed(b"a\x1b[8msecret\x1b[0mb");
+        let grid =
+            TerminalGrid::from_terminal(1, &terminal, Size::new(8.0, 16.0), None, None, None);
+        assert_eq!(grid.text_content().unwrap().text, "a      b");
     }
 }

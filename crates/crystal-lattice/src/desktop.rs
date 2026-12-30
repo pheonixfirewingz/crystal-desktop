@@ -474,6 +474,7 @@ pub(super) fn run(app: Lattice) -> io::Result<()> {
             role: SurfaceRoleSpec::Shell {
                 role: ROLE_DESKTOP,
                 position: (0, 0),
+                title: "Desktop",
             },
             initial_size: (1, 1),
             min_size: None,

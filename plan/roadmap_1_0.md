@@ -16,10 +16,6 @@ history lives in git.
 - [ ] **Compositor: one poll set for inner Wayland clients** (`crates/crystal-comp/src/inner/`)
   - Serve all inner Wayland clients (including sandboxed ones) from the
     compositor's single poll set instead of one thread per client (`CLAUDE.md`).
-- [ ] **Accessibility: private AT-SPI2 bridge for third-party apps**
-  - `crystal-reader` remains the sole screen reader (no Orca/other AT clients).
-    Export GTK, Qt, Firefox, Chromium, and Electron apps to a private AT-SPI2
-    bus reachable only by Crystal's bridge and translate into `crystal_a11y_v1`.
 - [ ] **Crystal Linux: image updates & recovery key in UI**
   - Refract › Updates: on image-based systems
     (`/usr/lib/crystal-linux/crystal-update-run`), show installed/pending image
@@ -94,6 +90,29 @@ live devices to verify:
   subdirectories, Lattice thumbnail sandbox (with and without `bwrap`), Lattice
   SFTP with custom `UserKnownHostsFile`, JPEG/BMP wallpapers in Refract and the
   greeter.
+- [ ] **Screen reader, VoiceOver-style:** on a touchscreen, every gesture in
+  [accessibility.md](accessibility.md) "VoiceOver-Style Navigation" (explore,
+  double-tap, swipes, two-finger rotor turn, three-finger curtain); the cursor
+  ring at 125%/150% scale and following a moved window; the item chooser on a
+  non-US layout; the curtain over the lock screen.
+- [ ] **AI connection & AT-SPI bridge:** from a root-owned install (`--greeter`),
+  add `crystal-agent` to an MCP client (Claude Code, Claude Desktop): the consent
+  prompt names the client; Don't Allow, Reading Only, and Control behave as
+  [accessibility.md](accessibility.md) I12 says; `list_apps` + `launch_app`,
+  `manage_window` (close/minimize/maximize/restore/move workspace),
+  `switch_workspace`, reading/acting on open popup menus, typing into Onyx/Beryl
+  fields, filling a website password field with `type_text` (never read back),
+  `press_keys`/`click`/`scroll` in a tree-less app and a click refused over a
+  polkit or power prompt, `drag` of a file from Lattice into a GTK or Qt app and
+  from a browser onto the desktop, the taskbar eye ending the session, and a new
+  session asking again. No wakeups while no AI client is connected. Also verify
+  Qt6 and Firefox apps through `crystal-atspi` alongside GTK4/Chromium (already
+  verified live).
+- [ ] **Lattice drag and drop with a real mouse:** at 125%/150% text scale,
+  drop files on tabs, Places rows (sidebar and the compact drawer), and
+  folders; drag between two Lattice windows, from Lattice into Firefox and a
+  GTK app, and from those into Lattice; a window move by its title bar right
+  after a drop.
 - [ ] **Crystal Linux & Flatpak:** A/B rollback after 3 failed boots; Bazaar +
   Flathub smoke suite (GTK4, Qt6, Electron, X11 Flatpaks: file chooser, URLs,
   screen sharing, Polkit, keyring persistence, theme sync).

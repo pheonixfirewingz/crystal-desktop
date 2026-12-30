@@ -1520,10 +1520,15 @@ fn buffer_layout(
     .unwrap_or(logical_rect);
     let origin = (crop.x, crop.y);
     let (width, height) = (crop.width, crop.height);
-    let same_origin = context
-        .surface_offsets
-        .insert(surface_id, origin)
-        .is_none_or(|previous| previous == origin);
+    let previous_origin = context.surface_offsets.insert(surface_id, origin);
+    let same_origin = previous_origin.is_none_or(|previous| previous == origin);
+    // The AT-SPI bridge maps toolkits' window coordinates (which may count
+    // the shadow) to the cropped window.
+    if previous_origin.unwrap_or((0, 0)) != origin {
+        super::a11y_dispatch::with_a11y(context, |hub, client| {
+            hub.set_window_origin(client, surface_id, origin);
+        });
+    }
     // Map logical window-geometry crop into native buffer pixels so HiDPI and
     // fractional-scale buffers keep their full physical resolution. SHM and
     // single-pixel buffers with `wp_viewport.set_source` are resampled on the

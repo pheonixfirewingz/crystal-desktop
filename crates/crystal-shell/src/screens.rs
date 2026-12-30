@@ -82,7 +82,7 @@ impl Shell {
             let size = (screen.width.max(1), height);
             let place = (screen.x, screen.y + screen.height as i32 - height as i32);
             if index >= mapped {
-                cx.open_surface(id, Self::shell_spec(protocol::ROLE_PANEL, size, place));
+                cx.open_surface(id, Self::shell_spec(id, protocol::ROLE_PANEL, size, place));
             } else if self.screens.get(index) != Some(&screen) {
                 cx.resize_surface(id, size.0, size.1);
                 cx.place_surface(id, place.0, place.1);

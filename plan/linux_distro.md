@@ -85,7 +85,7 @@ session/debug_install.sh            # debug build with session logging (~/.local
 
 `session/install.sh --greeter` (and `distro/stage-crystal.sh` at vendor paths)
 installs:
-- `/usr/lib/crystal/` (root-owned binaries), `/usr/bin/crystal-session`, `/usr/share/wayland-sessions/crystal.desktop`
+- `/usr/lib/crystal/` (root-owned binaries), `/usr/bin/crystal-session`, `/usr/bin/crystal-greeter`, `/usr/bin/crystal-agent`, `/usr/share/wayland-sessions/crystal.desktop`
 - PAM services: `crystal-greeter`, `crystal-greeter-greeter`, `crystal-greeter-autologin`, `crystal-lock`, `crystal-fingerprint`
 - `crystal-greeter` sysusers, tmpfiles, systemd unit, and `/var/lib/crystal-greeter/setup-done` (written after first-run setup)
 - Portals: `/usr/share/xdg-desktop-portal/{portals/crystal.portal,portals/crystal-capture.portal,crystal-portals.conf}` and `org.freedesktop.impl.portal.desktop.crystal.capture.service`
@@ -93,9 +93,9 @@ installs:
 - `/etc/udev/rules.d/90-crystal-power.rules` (`video` group writes backlight, charge limit, suspend, `platform_profile`, EPP) and `/var/lib/AccountsService/icons/` (avatars written by `crystal-admin avatar`)
 
 **Security & CPU notes:**
-- **Root-owned binaries:** `crystal-admin`, `crystal-capture`, and a11y consumers
-  run only from a root-owned path with non-group/world-writable parents
-  (`/usr/lib/crystal`). Personal installs (`~/.local/lib/crystal`) override
+- **Root-owned binaries:** `crystal-admin`, `crystal-capture`, `crystal-atspi`,
+  and a11y consumers (`crystal-reader`, `crystal-agent`) run only from a
+  root-owned path with non-group/world-writable parents (`/usr/lib/crystal`). Personal installs (`~/.local/lib/crystal`) override
   binaries for dev but disable consumers/Crystal-app trust unless
   `--insecure-dev-consumers` is passed.
 - **Input isolation:** Under `crystal-greeter`, the root worker passes

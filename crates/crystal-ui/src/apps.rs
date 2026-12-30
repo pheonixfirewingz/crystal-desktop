@@ -120,6 +120,67 @@ pub fn launch(app: &AppEntry, extra: &[&std::ffi::OsStr]) -> std::io::Result<std
     crystal_sys::process::spawn(&mut command)
 }
 
+/// Chromium-based browsers, by executable name and by Flatpak id. Their
+/// pages reach the accessibility bus only when started with
+/// [`WEB_ACCESSIBILITY_ARG`]: Chromium otherwise exposes web content only
+/// to a process named Orca, which Crystal does not run.
+const CHROMIUM_PROGRAMS: &[&str] = &[
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+    "brave",
+    "brave-browser",
+    "brave-browser-stable",
+    "brave-browser-beta",
+    "brave-browser-nightly",
+    "brave-origin",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "microsoft-edge-beta",
+    "microsoft-edge-dev",
+    "vivaldi",
+    "vivaldi-stable",
+    "opera",
+    "thorium-browser",
+    "ungoogled-chromium",
+];
+const CHROMIUM_FLATPAKS: &[&str] = &[
+    "org.chromium.Chromium",
+    "com.google.Chrome",
+    "com.brave.Browser",
+    "com.microsoft.Edge",
+    "com.vivaldi.Vivaldi",
+    "com.opera.Opera",
+    "io.github.ungoogled_software.ungoogled_chromium",
+];
+
+/// Makes a Chromium-based browser expose its pages, not just its frame.
+pub const WEB_ACCESSIBILITY_ARG: &str = "--force-renderer-accessibility";
+
+/// Whether `command` (an `Exec` split into words) starts a Chromium-based
+/// browser, directly or through `flatpak run`.
+pub fn is_chromium_command(command: &[String]) -> bool {
+    let Some(program) = command.first() else {
+        return false;
+    };
+    let name = std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    if CHROMIUM_PROGRAMS.contains(&name) {
+        return true;
+    }
+    name == "flatpak" && command[1..].iter().any(|word| is_chromium_flatpak(word))
+}
+
+/// Whether `app_id` is a Chromium-based browser's Flatpak id.
+pub fn is_chromium_flatpak(app_id: &str) -> bool {
+    CHROMIUM_FLATPAKS.contains(&app_id)
+}
+
 /// Indices of the apps whose name, kind, desktop id, or binary matches
 /// `query` (case-insensitive), ordered with name-prefix matches first.
 pub fn matching_apps(apps: &[AppEntry], query: &str) -> Vec<usize> {
@@ -361,6 +422,22 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_browsers_are_found_directly_and_through_flatpak() {
+        let words = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(is_chromium_command(&words("/usr/bin/brave %U")));
+        assert!(is_chromium_command(&words("google-chrome-stable")));
+        assert!(is_chromium_command(&words(
+            "/usr/bin/flatpak run --branch=stable --command=brave com.brave.Browser"
+        )));
+        assert!(!is_chromium_command(&words("firefox")));
+        assert!(!is_chromium_command(&words(
+            "flatpak run org.mozilla.firefox"
+        )));
+        assert!(!is_chromium_command(&[]));
+        assert!(is_chromium_flatpak("org.chromium.Chromium"));
+    }
 
     #[test]
     fn parses_visible_desktop_entries_and_exec_quoting() {

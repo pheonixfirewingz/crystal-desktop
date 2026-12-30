@@ -45,6 +45,7 @@ fn test_shell(name: &str) -> Shell {
         polkit: None,
         polkit_modal: None,
         portal_dialog: None,
+        agent_prompts: std::collections::VecDeque::new(),
         modal_mapped: false,
         portal_notif_ids: HashMap::new(),
         next_portal_notif_id: 0x8000_0000,
@@ -2006,13 +2007,11 @@ fn reading_indicator_follows_the_compositor() {
     assert!(labels(&shell).is_empty());
     shell.a11y_reading = taskbar::READING_SCREEN_READER;
     assert_eq!(labels(&shell), ["Screen reader is reading windows"]);
+    let agent = "AI connection is reading windows. End the session";
     shell.a11y_reading = taskbar::READING_AGENT;
-    assert_eq!(labels(&shell), ["Assistant is reading windows"]);
+    assert_eq!(labels(&shell), [agent]);
     shell.a11y_reading = taskbar::READING_SCREEN_READER | taskbar::READING_AGENT;
-    assert_eq!(
-        labels(&shell),
-        ["Screen reader is reading windows, Assistant is reading windows"]
-    );
+    assert_eq!(labels(&shell), ["Screen reader is reading windows", agent]);
 }
 
 fn rich_show(
@@ -2658,4 +2657,93 @@ fn other_displays_show_only_the_apps_open_there() {
     });
     // A minimized window still counts as open.
     assert_eq!(keys(taskbar::screen_items(&shell, 1)), ["crystal.lattice"]);
+}
+
+/// Wayland `string` argument bytes: length with the NUL, then padding.
+fn wire_string(bytes: &mut Vec<u8>, text: &str) {
+    bytes.extend_from_slice(&(text.len() as u32 + 1).to_ne_bytes());
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(0);
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
+    }
+}
+
+fn agent_consent_event(shell: &mut Shell, session: u32, requester: &str, control: bool) {
+    let mut body = session.to_ne_bytes().to_vec();
+    wire_string(&mut body, requester);
+    body.extend_from_slice(&u32::from(control).to_ne_bytes());
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_protocol(protocol::SHELL_EVT_AGENT_CONSENT, &body, &mut cx);
+}
+
+/// I12: each AI connection session gets its own prompt; Escape answers
+/// "Don't Allow", a button answers with its grant, a cancelled session's
+/// prompt goes away unanswered, and the taskbar eye ends every session.
+#[test]
+fn agent_consent_prompts_answer_once_per_session() {
+    let mut shell = test_shell("agent-consent");
+    agent_consent_event(&mut shell, 3, "claude", true);
+    agent_consent_event(&mut shell, 3, "claude", true);
+    agent_consent_event(&mut shell, 4, "other", false);
+    agent_consent_event(&mut shell, 5, "third", true);
+    assert_eq!(shell.agent_prompts.len(), 3, "one prompt per session");
+    // The prompt is the person's alone: its window is private, so no agent
+    // ever reads or answers it.
+    let mut tree = crystal_ui::tree::Tree::new();
+    tree.reconcile(shell.modal_view());
+    assert!(crystal_ui::a11y::root_private(&tree));
+
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_protocol(
+        protocol::SHELL_EVT_AGENT_CONSENT_CANCEL,
+        &4u32.to_ne_bytes(),
+        &mut cx,
+    );
+    assert_eq!(shell.agent_prompts.len(), 2);
+    assert!(
+        cx.shell_requests().is_empty(),
+        "a cancelled prompt is not answered"
+    );
+
+    let mut cx = UpdateCx::detached(MODAL);
+    shell.on_key(
+        MODAL,
+        &KeyEvent::new(1, true, crystal_ui::event::Modifiers::default()),
+        &mut cx,
+    );
+    let answer = |cx: &UpdateCx| -> Vec<(u16, Vec<WireArg>)> {
+        cx.shell_requests()
+            .into_iter()
+            .filter(|(op, _)| *op == protocol::SHELL_REQ_AGENT_CONSENT_ANSWER)
+            .collect()
+    };
+    assert_eq!(
+        answer(&cx),
+        [(
+            protocol::SHELL_REQ_AGENT_CONSENT_ANSWER,
+            vec![WireArg::Uint(3), WireArg::Uint(0)]
+        )]
+    );
+
+    let mut cx = UpdateCx::detached(MODAL);
+    shell.update(
+        Msg::AgentConsent(crate::agent_consent::ConsentMsg::Control),
+        &mut cx,
+    );
+    assert_eq!(
+        answer(&cx),
+        [(
+            protocol::SHELL_REQ_AGENT_CONSENT_ANSWER,
+            vec![WireArg::Uint(5), WireArg::Uint(2)]
+        )]
+    );
+    assert!(shell.agent_prompts.is_empty());
+
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::EndAgentSessions, &mut cx);
+    assert_eq!(
+        cx.shell_requests(),
+        [(protocol::SHELL_REQ_END_AGENT_SESSIONS, Vec::new())]
+    );
 }

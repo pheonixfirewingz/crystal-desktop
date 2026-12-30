@@ -15,6 +15,7 @@
 
 use crate::inner::{SurfaceKind, SurfaceSnapshot};
 use crystal_config::AssistantSettings;
+use crystal_sys::fd::OwnedFd;
 use crystal_wayland::a11y::{
     self as codec, Action, ActionFlags, MAX_SNAPSHOT_BYTES, MAX_STRING_BYTES, SanitizePolicy,
     StateFlags,
@@ -55,13 +56,23 @@ pub const READING_LATCH: Duration = Duration::from_secs(5);
 /// Client ids of consumer connections start here, far from the public
 /// socket's counter and the trusted peers' ids at the top of the range.
 const CONSUMER_ID_BASE: u64 = 1 << 62;
-/// Crystal's own executables the agent never reads or drives unless their
-/// app id is listed in `assistant.allow_apps`: Settings (Refract) changes
-/// security, network, and account settings, and the task manager (Quartz)
-/// ends processes. The lock screen and every shell surface are denied
-/// outright elsewhere.
-pub const AGENT_SENSITIVE_EXECUTABLES: &[&str] = &["crystal-refract", "crystal-quartz"];
+/// Client ids of `crystal-atspi` connections (public clients count up
+/// from 1, sandboxed ones from 1 << 48, `crystal-capture` from 1 << 58,
+/// `crystal-ime` from 1 << 60).
+const BRIDGE_ID_BASE: u64 = 1 << 59;
+static NEXT_BRIDGE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(BRIDGE_ID_BASE);
 
+/// A client id for a new `crystal-atspi` connection.
+pub(crate) fn next_bridge_client_id() -> u64 {
+    NEXT_BRIDGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `client` is a connection the compositor made for
+/// `crystal-atspi`, the only one offered `crystal_a11y_bridge_v1`.
+pub(crate) fn is_bridge_client(client: u64) -> bool {
+    (BRIDGE_ID_BASE..BRIDGE_ID_BASE << 1).contains(&client)
+}
 /// A compositor-assigned window id: 64 bits on the wire (`window_lo`,
 /// `window_hi`), never reused while the compositor runs.
 pub type WindowId = u64;
@@ -129,58 +140,12 @@ pub struct A11yPolicy {
     pub assistant: AssistantSettings,
 }
 
-/// Whether `executable` (the peer's resolved executable path) sits in
-/// `dir`, the directory of the compositor's own executable. This is the
-/// compositor's notion of "one of Crystal's own apps"; it never looks at a
-/// client's `app_id`. A secure install also needs [`install_is_trusted`].
-pub fn is_sibling(dir: &Path, executable: Option<&str>) -> bool {
-    executable
-        .map(Path::new)
-        .is_some_and(|path| path.is_absolute() && path.parent() == Some(dir))
-}
-
 /// Whether `executable` and every directory above it belong to root and are
 /// not writable by group or others (`crystal_sys::fs::root_owned_file`), so
 /// no process of the session's user can replace it or add a file next to
 /// it (H1). `--insecure-dev-consumers` (and `cfg(test)`) skip this check.
 pub fn install_is_trusted(executable: &Path) -> bool {
     crystal_sys::fs::root_owned_file(executable).is_ok()
-}
-
-/// Whether a peer running `executable` counts as one of Crystal's own apps:
-/// it sits in `dir` (see [`trusted_directory`]) and, unless `insecure`, is
-/// itself a root-owned install (H1).
-pub fn is_crystal_executable(dir: Option<&Path>, insecure: bool, executable: Option<&str>) -> bool {
-    dir.is_some_and(|dir| {
-        is_sibling(dir, executable)
-            && (insecure || executable.is_some_and(|path| install_is_trusted(Path::new(path))))
-    })
-}
-
-/// Whether the agent needs an explicit `allow_apps` entry for a Crystal app
-/// running `executable` ([`AGENT_SENSITIVE_EXECUTABLES`]).
-pub fn agent_sensitive(executable: Option<&str>) -> bool {
-    executable
-        .and_then(|path| Path::new(path).file_name())
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| AGENT_SENSITIVE_EXECUTABLES.contains(&name))
-}
-
-/// The directory of the running compositor executable.
-pub fn own_directory() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-}
-
-/// The directory whose executables count as Crystal's own apps: the
-/// compositor's own, but only when the compositor itself is installed
-/// root-owned ([`install_is_trusted`]) or `insecure` is set. A user-writable
-/// install (`~/.local/lib/crystal`) has none, so the agent's default
-/// allow-list of Crystal apps is empty there.
-pub fn trusted_directory(insecure: bool) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    (insecure || install_is_trusted(&exe)).then(|| exe.parent().map(Path::to_path_buf))?
 }
 
 /// The consumer executable for `kind` next to `own_executable`, refused
@@ -308,11 +273,11 @@ pub fn clean_text(text: &str) -> String {
     codec::clean_line(text, MAX_STRING_BYTES)
 }
 
-/// Surfaces consumers can see as windows: every client's toplevels, and the
-/// trusted peers' shell surfaces (taskbar, panels, notifications, desktop).
-/// Popups and subsurfaces are not windows in this stage.
+/// Surfaces consumers can see as windows: every client's toplevels and popups
+/// (menus, dropdowns, popovers), and the trusted peers' shell surfaces
+/// (taskbar, panels, notifications, desktop). Subsurfaces are not windows.
 fn exposed(kind: SurfaceKind, trusted: bool) -> bool {
-    kind == SurfaceKind::Application
+    matches!(kind, SurfaceKind::Application | SurfaceKind::Popup)
         || (trusted
             && matches!(
                 kind,
@@ -336,7 +301,11 @@ pub(crate) struct Pending {
     consumer: u64,
     pub(crate) kind: ConsumerKind,
     consumer_serial: u32,
+    /// The app whose window was asked about.
     provider: u64,
+    /// Who answers: the app's provider, or the AT-SPI bridge for an app
+    /// without one. Pending requests are keyed by this and its serial.
+    answerer: u64,
     surface: u32,
     window: WindowId,
     op: Op,
@@ -383,6 +352,58 @@ impl ProviderEvent {
     }
 }
 
+/// Events for the AT-SPI bridge (`crystal_a11y_bridge_v1`), about windows
+/// of apps with no provider of their own. Serials come from the bridge's
+/// own counter.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BridgeEvent {
+    SnapshotRequest {
+        serial: u32,
+        window: WindowId,
+    },
+    Perform {
+        serial: u32,
+        window: WindowId,
+        node: u64,
+        generation: u64,
+        action: u32,
+        value: String,
+    },
+}
+
+impl BridgeEvent {
+    fn serial(&self) -> u32 {
+        match self {
+            Self::SnapshotRequest { serial, .. } | Self::Perform { serial, .. } => *serial,
+        }
+    }
+}
+
+/// A window the bridge may describe: one of an app with no provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BridgeWindow {
+    pub(crate) id: WindowId,
+    /// The app's process as the compositor's socket saw it (0: unknown).
+    pub(crate) pid: u32,
+    pub(crate) app_id: String,
+    pub(crate) title: String,
+    pub(crate) focused: bool,
+    /// Where the window starts in its surface (the client's shadow).
+    pub(crate) origin: (i32, i32),
+    /// The window's size in logical pixels.
+    pub(crate) size: (u32, u32),
+}
+
+/// The one `crystal-atspi` connection.
+struct Bridge {
+    client: u64,
+    events: VecDeque<BridgeEvent>,
+    last_serial: u32,
+    expired: VecDeque<u32>,
+    /// Windows the bridge was told `subscribe(window, 1)` for.
+    sent: HashSet<WindowId>,
+}
+
 /// Queued events for a consumer. Window lists are not queued: the
 /// consumer's thread compares [`A11yHub::consumer_windows`] with what it
 /// sent.
@@ -408,6 +429,34 @@ pub(crate) enum ConsumerEvent {
     Removed(WindowId),
     /// A screen reader key (`crystal_a11y_consumer_v1.command`).
     Command(u32),
+    /// The person's answer to `request_access` (a grant value).
+    Access(u32),
+    /// A finger rests on `window` at surface-local `(x, y)` (screen
+    /// reader only, `explore`).
+    Explore {
+        window: WindowId,
+        x: i32,
+        y: i32,
+    },
+    /// A captured key (`key`).
+    Key {
+        key: u32,
+        pressed: bool,
+    },
+    /// The compositor ended `capture_keys`.
+    KeysEnded,
+}
+
+/// Captured keys one reader may have queued; more are dropped.
+pub const MAX_QUEUED_KEYS: usize = 64;
+
+/// What the screen reader shows over everything (`highlight`, `curtain`),
+/// for the compositor's loop to draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReaderOverlay {
+    /// The reader's cursor, in output logical pixels: x, y, width, height.
+    pub highlight: Option<(i32, i32, u32, u32)>,
+    pub curtain: bool,
 }
 
 /// A consumer `perform` request.
@@ -482,20 +531,14 @@ pub(crate) fn rebuild(file: &File, size: u32, kind: ConsumerKind) -> Result<Rebu
         },
     );
     for node in &mut snapshot.nodes {
-        // A second layer over sanitize: nothing secret carries a value.
+        // A second layer over sanitize: nothing secret carries a value, and
+        // only a secret text field takes one (written, never read).
         if node.states.contains(StateFlags::SECRET) {
             node.value = None;
-            node.actions.remove(ActionFlags::SET_VALUE);
-            // Whether a secret field has focus tells the agent when the
-            // user types a password (M4).
-            if agent {
-                node.states.remove(StateFlags::FOCUSED);
+            node.selection = None;
+            if !matches!(node.role, codec::Role::TextField | codec::Role::TextArea) {
+                node.actions.remove(ActionFlags::SET_VALUE);
             }
-        }
-        // The agent cannot move keyboard focus in this stage (M4): it could
-        // steal focus from a password field mid-typing.
-        if agent {
-            node.actions.remove(ActionFlags::FOCUS);
         }
     }
     let root_private = snapshot.nodes.first().is_some_and(|root| {
@@ -515,11 +558,7 @@ pub(crate) fn rebuild(file: &File, size: u32, kind: ConsumerKind) -> Result<Rebu
         .nodes
         .iter()
         .filter(|node| node.actions != ActionFlags::NONE)
-        .filter(|node| {
-            !agent
-                || !(node.states.contains(StateFlags::SECRET)
-                    || node.states.contains(StateFlags::PRIVATE))
-        })
+        .filter(|node| !agent || !node.states.contains(StateFlags::PRIVATE))
         .map(|node| (node.id, node.actions))
         .collect();
     table.sort_unstable_by_key(|&(id, _)| id);
@@ -546,9 +585,13 @@ struct ChangeGate {
 #[derive(Default)]
 struct ClientRecord {
     trusted: bool,
-    crystal_app: bool,
-    /// One of [`AGENT_SENSITIVE_EXECUTABLES`], from the executable.
-    agent_sensitive: bool,
+    /// The peer's process id (0: unknown), for the AT-SPI bridge to match
+    /// the app's accessibility connection to its windows.
+    pid: u32,
+    /// A connection the compositor made for a program whose windows only
+    /// the person may answer (`crystal-capture`'s prompts): never the
+    /// agent's.
+    person_only: bool,
     /// The client bound `crystal_a11y_provider_v1`.
     provider: bool,
     events: VecDeque<ProviderEvent>,
@@ -564,6 +607,12 @@ struct ClientRecord {
     private_surfaces: HashSet<u32>,
     /// Per subscribed surface, when a `changed` was last forwarded.
     changes: HashMap<u32, ChangeGate>,
+    /// Where each surface's window geometry starts in the surface, when
+    /// not at its corner (client-drawn shadows), ≤ [`MAX_SURFACE_TITLES`].
+    origins: HashMap<u32, (i32, i32)>,
+    /// Names a trusted client gave its shell surfaces
+    /// (`crystal_shell_v1.set_title`), ≤ [`MAX_SURFACE_TITLES`].
+    surface_titles: HashMap<u32, String>,
 }
 
 impl ClientRecord {
@@ -591,6 +640,24 @@ struct Consumer {
     /// Windows with a `changed` already queued (coalescing).
     queued_changes: HashSet<WindowId>,
     tables: VecDeque<ActionTable>,
+    /// What the person allowed this AI connection session. The screen
+    /// reader is switched on in Settings and needs none.
+    grant: Grant,
+    /// `request_access` came; a second one is a protocol error.
+    access_asked: bool,
+    /// The AI connection session (0 for the screen reader).
+    session: u32,
+    /// The AI client's program name, for the prompt (untrusted).
+    requester: String,
+    /// The AI client's pipes, until they go out as `transport` after hello.
+    transport: Option<(OwnedFd, OwnedFd)>,
+    /// Screen reader only: the cursor outline, in the window's
+    /// surface-local logical pixels.
+    highlight: Option<(WindowId, (i32, i32, u32, u32))>,
+    /// Screen reader only: the screen curtain is asked for.
+    curtain: bool,
+    /// Screen reader only: keys go to it, not to apps.
+    capture_keys: bool,
 }
 
 impl Consumer {
@@ -630,11 +697,70 @@ enum Denial {
     Action,
 }
 
+/// What the person allowed one AI connection session
+/// (`crystal_a11y_consumer_v1.grant`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Grant {
+    #[default]
+    None,
+    Read,
+    Control,
+}
+
+impl Grant {
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::None => GRANT_NONE,
+            Self::Read => GRANT_READ,
+            Self::Control => GRANT_CONTROL,
+        }
+    }
+
+    /// Unknown values grant nothing.
+    pub const fn from_wire(value: u32) -> Self {
+        match value {
+            GRANT_READ => Self::Read,
+            GRANT_CONTROL => Self::Control,
+            _ => Self::None,
+        }
+    }
+}
+
+/// One AI connection session waiting for the person's answer.
+struct Consent {
+    session: u32,
+    client: u64,
+    /// Asked to act as well, and Settings allow it.
+    control: bool,
+    requester: String,
+    /// The shell was told.
+    sent: bool,
+}
+
+/// One `launch` waiting for the shell.
+struct Launch {
+    shell_serial: u32,
+    client: u64,
+    serial: u32,
+    app: String,
+    sent: bool,
+}
+
+/// Prompts waiting at once; more sessions are answered [`Grant::None`].
+const MAX_CONSENTS: usize = 4;
+/// `launch` requests waiting for the shell; more are answered `busy`.
+const MAX_LAUNCHES: usize = 8;
+
 /// The lock screen as a window for the screen reader.
 struct LockWindow {
     id: WindowId,
     tree: codec::A11ySnapshot,
 }
+
+/// The `app_id` listed for the shell's and the desktop's own surfaces.
+pub(crate) const SHELL_APP_ID: &str = "crystal.shell";
+/// Most shell surface names kept per trusted client.
+const MAX_SURFACE_TITLES: usize = 32;
 
 /// The lock screen window's `app_id` and title.
 pub const LOCK_APP_ID: &str = "crystal-lock";
@@ -652,12 +778,6 @@ pub(crate) struct A11yHub {
     /// (`lock::LockScreen::a11y_tree`). Served to screen readers only, and
     /// only while [`Self::lock_showing`].
     lock: Option<LockWindow>,
-    /// Executables in this directory count as Crystal's own apps. `None`
-    /// unless the install is root-owned (or the install check is off).
-    crystal_dir: Option<PathBuf>,
-    /// `--insecure-dev-consumers` (and `cfg(test)`): sibling executables
-    /// need not be root-owned to count as Crystal's own apps.
-    insecure_install: bool,
     timeout: Duration,
     latch: Duration,
     clients: HashMap<u64, ClientRecord>,
@@ -675,6 +795,18 @@ pub(crate) struct A11yHub {
     reading: u32,
     shell_client: u64,
     wake: HashSet<u64>,
+    /// AI connection prompts: asked, shown or about to be, not answered.
+    consents: Vec<Consent>,
+    /// Sessions whose shown prompt the shell must close.
+    consent_cancels: Vec<u32>,
+    /// `launch` requests the shell has not answered.
+    launches: Vec<Launch>,
+    last_launch: u32,
+    /// The AT-SPI bridge, while connected.
+    bridge: Option<Bridge>,
+    /// The listening socket of the session's private AT-SPI bus, handed to
+    /// each bridge connection (`bus_socket`).
+    bus_socket: Option<OwnedFd>,
 }
 
 impl Default for A11yHub {
@@ -684,8 +816,6 @@ impl Default for A11yHub {
             gate_closed: false,
             lock_showing: false,
             lock: None,
-            crystal_dir: None,
-            insecure_install: cfg!(test),
             timeout: REQUEST_TIMEOUT,
             latch: READING_LATCH,
             clients: HashMap::new(),
@@ -700,6 +830,12 @@ impl Default for A11yHub {
             reading: 0,
             shell_client: u64::MAX,
             wake: HashSet::new(),
+            consents: Vec::new(),
+            consent_cancels: Vec::new(),
+            launches: Vec::new(),
+            last_launch: 0,
+            bridge: None,
+            bus_socket: None,
         }
     }
 }
@@ -707,44 +843,11 @@ impl Default for A11yHub {
 pub(crate) type SharedHub = Arc<Mutex<A11yHub>>;
 
 impl A11yHub {
-    pub(crate) fn new(crystal_dir: Option<PathBuf>, shell_client: u64) -> Self {
+    pub(crate) fn new(shell_client: u64) -> Self {
         Self {
-            crystal_dir,
             shell_client,
             ..Self::default()
         }
-    }
-
-    /// Whether a peer running `executable` counts as one of Crystal's own
-    /// apps: it sits in [`Self::crystal_dir`] and, unless the install check
-    /// is off, is itself root-owned (H1).
-    #[cfg(test)]
-    pub(crate) fn is_crystal_executable(&self, executable: Option<&str>) -> bool {
-        let (dir, insecure) = self.install_trust();
-        is_crystal_executable(dir.as_deref(), insecure, executable)
-    }
-
-    /// The Crystal directory and whether the install check is off, for
-    /// [`is_crystal_executable`] outside the lock.
-    pub(crate) fn install_trust(&self) -> (Option<PathBuf>, bool) {
-        (self.crystal_dir.clone(), self.insecure_install)
-    }
-
-    /// `--insecure-dev-consumers`: trust the compositor's own directory
-    /// whoever owns it.
-    pub(crate) fn trust_insecure_install(&mut self) {
-        self.insecure_install = true;
-        self.crystal_dir = own_directory();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_crystal_dir(&mut self, dir: Option<PathBuf>) {
-        self.crystal_dir = dir;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_insecure_install(&mut self, insecure: bool) {
-        self.insecure_install = insecure;
     }
 
     #[cfg(test)]
@@ -774,32 +877,58 @@ impl A11yHub {
         self.reading_until.iter().flatten().min().copied()
     }
 
-    pub(crate) fn register_client(
-        &mut self,
-        client: u64,
-        trusted: bool,
-        crystal_app: bool,
-        agent_sensitive: bool,
-    ) {
+    pub(crate) fn register_client(&mut self, client: u64, trusted: bool, person_only: bool) {
         self.clients.insert(
             client,
             ClientRecord {
                 trusted,
-                crystal_app,
-                agent_sensitive,
+                person_only,
                 ..ClientRecord::default()
             },
         );
     }
 
-    #[cfg(test)]
-    pub(crate) fn consumers_for_test(&self) -> Vec<u64> {
-        self.consumers.keys().copied().collect()
+    /// Where `surface`'s window geometry starts (its shadow's size).
+    pub(crate) fn set_window_origin(&mut self, client: u64, surface: u32, origin: (i32, i32)) {
+        let Some(record) = self.clients.get_mut(&client) else {
+            return;
+        };
+        if origin == (0, 0) {
+            record.origins.remove(&surface);
+        } else if record.origins.len() < MAX_SURFACE_TITLES || record.origins.contains_key(&surface)
+        {
+            record.origins.insert(surface, origin);
+        }
+        if let Some(bridge) = &self.bridge {
+            self.wake.insert(bridge.client);
+        }
+    }
+
+    pub(crate) fn set_client_pid(&mut self, client: u64, pid: u32) {
+        if let Some(record) = self.clients.get_mut(&client) {
+            record.pid = pid;
+        }
+    }
+
+    /// Wakes every thread that lists windows: consumers and the bridge.
+    fn wake_watchers(&mut self) {
+        self.wake.extend(self.consumers.keys().copied());
+        if let Some(bridge) = &self.bridge {
+            self.wake.insert(bridge.client);
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn crystal_app(&self, client: u64) -> Option<bool> {
-        self.clients.get(&client).map(|record| record.crystal_app)
+    pub(crate) fn grant_for_test(&mut self, client: u64, grant: Grant) {
+        if let Some(consumer) = self.consumers.get_mut(&client) {
+            consumer.grant = grant;
+            consumer.access_asked = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consumers_for_test(&self) -> Vec<u64> {
+        self.consumers.keys().copied().collect()
     }
 
     /// Records a consumer connection the compositor is about to serve and
@@ -816,9 +945,279 @@ impl A11yHub {
                 events: VecDeque::new(),
                 queued_changes: HashSet::new(),
                 tables: VecDeque::new(),
+                grant: Grant::None,
+                access_asked: false,
+                session: 0,
+                requester: String::new(),
+                transport: None,
+                highlight: None,
+                curtain: false,
+                capture_keys: false,
             },
         );
         id
+    }
+
+    /// Marks an agent connection as the one of AI connection `session`.
+    pub(crate) fn set_session(
+        &mut self,
+        client: u64,
+        session: u32,
+        requester: String,
+        transport: (OwnedFd, OwnedFd),
+    ) {
+        if let Some(consumer) = self.consumers.get_mut(&client) {
+            consumer.session = session;
+            consumer.requester = requester;
+            consumer.transport = Some(transport);
+        }
+    }
+
+    /// The AI client's pipes, once: sent as `transport` right after hello.
+    pub(crate) fn take_transport(&mut self, client: u64) -> Option<(OwnedFd, OwnedFd)> {
+        self.consumers
+            .get_mut(&client)
+            .filter(|consumer| consumer.hello)
+            .and_then(|consumer| consumer.transport.take())
+    }
+
+    /// `request_access`: queues the prompt for the shell, or answers
+    /// [`Grant::None`] at once when the AI connection is off. `Err` is the
+    /// protocol error to send.
+    pub(crate) fn consumer_request_access(
+        &mut self,
+        client: u64,
+        control: bool,
+    ) -> Result<(), u32> {
+        let enabled = self.policy.assistant.enabled;
+        let allow_control = self.policy.assistant.act;
+        let Some(consumer) = self.consumers.get_mut(&client) else {
+            return Ok(());
+        };
+        if consumer.kind != ConsumerKind::Agent {
+            return Err(CONSUMER_ERROR_NOT_AGENT);
+        }
+        if consumer.access_asked {
+            return Err(CONSUMER_ERROR_ACCESS_REQUESTED);
+        }
+        consumer.access_asked = true;
+        if !enabled || self.consents.len() >= MAX_CONSENTS {
+            self.queue(client, ConsumerEvent::Access(Grant::None.wire()));
+            return Ok(());
+        }
+        let control = control && allow_control;
+        self.consents.push(Consent {
+            session: consumer.session,
+            client,
+            control,
+            requester: consumer.requester.clone(),
+            sent: false,
+        });
+        self.wake.insert(self.shell_client);
+        Ok(())
+    }
+
+    /// The shell's prompts to open and to close, each once.
+    pub(crate) fn take_consent_events(&mut self) -> (Vec<(u32, String, bool)>, Vec<u32>) {
+        let open = self
+            .consents
+            .iter_mut()
+            .filter(|consent| !consent.sent)
+            .map(|consent| {
+                consent.sent = true;
+                (consent.session, consent.requester.clone(), consent.control)
+            })
+            .collect();
+        (open, std::mem::take(&mut self.consent_cancels))
+    }
+
+    /// The person answered the prompt for `session` (from the shell only).
+    /// The grant never exceeds what was asked for and what Settings allow.
+    pub(crate) fn answer_consent(&mut self, session: u32, grant: u32) {
+        let Some(index) = self
+            .consents
+            .iter()
+            .position(|consent| consent.session == session && consent.sent)
+        else {
+            return;
+        };
+        let consent = self.consents.remove(index);
+        let mut grant = Grant::from_wire(grant);
+        if grant == Grant::Control && !consent.control {
+            grant = Grant::Read;
+        }
+        if !self.policy.assistant.enabled {
+            grant = Grant::None;
+        }
+        if let Some(consumer) = self.consumers.get_mut(&consent.client) {
+            consumer.grant = grant;
+            self.queue(consent.client, ConsumerEvent::Access(grant.wire()));
+        }
+        self.refresh_reading();
+    }
+
+    /// Whether the agent `client` may control apps (`activate_window`,
+    /// `launch`): the person allowed control and Settings still do. The
+    /// screen reader always may.
+    fn may_control(&self, client: u64) -> bool {
+        self.consumers.get(&client).is_some_and(|consumer| {
+            consumer.kind == ConsumerKind::ScreenReader
+                || (consumer.grant == Grant::Control
+                    && self.policy.assistant.enabled
+                    && self.policy.assistant.act)
+        })
+    }
+
+    /// `switch_workspace`: whether the agent `client` may switch workspaces
+    /// now (control grant and unlocked), else the outcome to answer.
+    pub(crate) fn consumer_workspace_control(
+        &mut self,
+        client: u64,
+        now: Instant,
+    ) -> Result<(), u32> {
+        let Some(kind) = self.live_consumer(client) else {
+            return Err(OUTCOME_UNKNOWN);
+        };
+        self.note_reading(kind, now);
+        self.refresh_reading();
+        if self.gate_closed || !self.may_control(client) {
+            return Err(OUTCOME_DENIED);
+        }
+        Ok(())
+    }
+
+    /// `activate_window` / `manage_window`: the application window's key
+    /// when the consumer may see it and control apps, else the outcome to
+    /// answer.
+    pub(crate) fn consumer_activate(
+        &mut self,
+        client: u64,
+        window: WindowId,
+        surfaces: &[SurfaceSnapshot],
+        now: Instant,
+    ) -> Result<(u64, u32), u32> {
+        self.consumer_target(client, window, surfaces, now, false)
+    }
+
+    /// The window of synthetic input (keys, text, pointer, scroll, either
+    /// end of a drag): as [`Self::consumer_activate`], plus the desktop and
+    /// open popups.
+    pub(crate) fn consumer_input_target(
+        &mut self,
+        client: u64,
+        window: WindowId,
+        surfaces: &[SurfaceSnapshot],
+        now: Instant,
+    ) -> Result<(u64, u32), u32> {
+        self.consumer_target(client, window, surfaces, now, true)
+    }
+
+    fn consumer_target(
+        &mut self,
+        client: u64,
+        window: WindowId,
+        surfaces: &[SurfaceSnapshot],
+        now: Instant,
+        desktop_or_popup: bool,
+    ) -> Result<(u64, u32), u32> {
+        let Some(kind) = self.live_consumer(client) else {
+            return Err(OUTCOME_UNKNOWN);
+        };
+        self.note_reading(kind, now);
+        self.refresh_reading();
+        let visible = self
+            .surface(window, surfaces)
+            .filter(|&(key, surface)| {
+                (surface.kind == SurfaceKind::Application
+                    || (desktop_or_popup
+                        && matches!(surface.kind, SurfaceKind::Desktop | SurfaceKind::Popup)))
+                    && self
+                        .check(client, key, window, surface, surfaces, false)
+                        .is_ok()
+            })
+            .map(|(key, _)| key);
+        let Some(key) = visible else {
+            return Err(OUTCOME_UNKNOWN);
+        };
+        if !self.may_control(client) {
+            return Err(OUTCOME_DENIED);
+        }
+        Ok(key)
+    }
+
+    /// `launch`: queued for the shell, which answers with the outcome.
+    pub(crate) fn consumer_launch(&mut self, client: u64, serial: u32, app: &str, now: Instant) {
+        let Some(kind) = self.live_consumer(client) else {
+            return;
+        };
+        self.note_reading(kind, now);
+        let outcome = if !self.may_control(client) || self.gate_closed {
+            Some(OUTCOME_DENIED)
+        } else if self.launches.len() >= MAX_LAUNCHES {
+            Some(OUTCOME_BUSY)
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            self.queue(client, ConsumerEvent::Result { serial, outcome });
+            self.refresh_reading();
+            return;
+        }
+        self.last_launch = self.last_launch.wrapping_add(1).max(1);
+        self.launches.push(Launch {
+            shell_serial: self.last_launch,
+            client,
+            serial,
+            app: clean_text(app),
+            sent: false,
+        });
+        self.wake.insert(self.shell_client);
+        self.refresh_reading();
+    }
+
+    /// Launches for the shell to start, each once.
+    pub(crate) fn take_launches(&mut self) -> Vec<(u32, String)> {
+        self.launches
+            .iter_mut()
+            .filter(|launch| !launch.sent)
+            .map(|launch| {
+                launch.sent = true;
+                (launch.shell_serial, launch.app.clone())
+            })
+            .collect()
+    }
+
+    /// The shell answered a launch.
+    pub(crate) fn launch_answered(&mut self, shell_serial: u32, launched: bool) {
+        let Some(index) = self
+            .launches
+            .iter()
+            .position(|launch| launch.shell_serial == shell_serial && launch.sent)
+        else {
+            return;
+        };
+        let launch = self.launches.remove(index);
+        let outcome = if launched {
+            OUTCOME_OK
+        } else {
+            OUTCOME_UNKNOWN
+        };
+        self.queue(
+            launch.client,
+            ConsumerEvent::Result {
+                serial: launch.serial,
+                outcome,
+            },
+        );
+    }
+
+    /// Disconnects one consumer at once (its AI connection session ended).
+    pub(crate) fn close_consumer(&mut self, client: u64) {
+        if self.consumers.contains_key(&client) {
+            self.remove_consumer(client);
+            self.wake.insert(client);
+            self.refresh_reading();
+        }
     }
 
     pub(crate) fn consumer_kind(&self, client: u64) -> Option<ConsumerKind> {
@@ -902,13 +1301,12 @@ impl A11yHub {
         }
         let ids: Vec<u64> = self.consumers.keys().copied().collect();
         for id in ids {
-            let kind = self.consumers[&id].kind;
             let mut blocked: HashMap<WindowId, Option<u32>> = HashMap::new();
             for (&window, &key) in &self.window_keys {
                 let surface = surfaces.iter().find(|s| (s.client_id, s.surface_id) == key);
                 let denial = match surface {
                     None => Some(None),
-                    Some(surface) => match self.check(kind, key, window, surface, true) {
+                    Some(surface) => match self.check(id, key, window, surface, surfaces, true) {
                         Ok(()) => None,
                         Err(Denial::Window(reason)) => Some(Some(reason)),
                         Err(Denial::Action) => Some(None),
@@ -932,7 +1330,7 @@ impl A11yHub {
             }
         }
         // Each consumer re-checks its window list.
-        self.wake.extend(self.consumers.keys().copied());
+        self.wake_watchers();
         self.refresh_reading();
     }
 
@@ -969,6 +1367,12 @@ impl A11yHub {
                 if let Some(consumer) = self.consumers.get_mut(&id) {
                     consumer.purge(|_| true, OUTCOME_DENIED);
                     consumer.tables.clear();
+                    consumer
+                        .events
+                        .retain(|event| !matches!(event, ConsumerEvent::Key { .. }));
+                    if std::mem::take(&mut consumer.capture_keys) {
+                        consumer.events.push_back(ConsumerEvent::KeysEnded);
+                    }
                 }
             }
             let keys: Vec<(u64, u32)> = self.pending.keys().copied().collect();
@@ -976,7 +1380,7 @@ impl A11yHub {
                 self.cancel(key, OUTCOME_DENIED);
             }
         }
-        self.wake.extend(self.consumers.keys().copied());
+        self.wake_watchers();
         self.refresh_reading();
     }
 
@@ -1040,6 +1444,173 @@ impl A11yHub {
         }
     }
 
+    /// The screen reader's `highlight`: `None` (window 0) removes it. A
+    /// window the reader cannot see is ignored.
+    pub(crate) fn reader_highlight(
+        &mut self,
+        client: u64,
+        highlight: Option<(WindowId, (i32, i32, u32, u32))>,
+    ) {
+        let known = highlight.is_none_or(|(window, _)| {
+            self.window_keys.contains_key(&window) || Some(window) == self.lock_window()
+        });
+        if let Some(consumer) = self.consumers.get_mut(&client)
+            && consumer.kind == ConsumerKind::ScreenReader
+            && known
+        {
+            consumer.highlight = highlight;
+        }
+    }
+
+    /// The screen reader's `curtain`.
+    pub(crate) fn reader_curtain(&mut self, client: u64, on: bool) {
+        if let Some(consumer) = self.consumers.get_mut(&client)
+            && consumer.kind == ConsumerKind::ScreenReader
+        {
+            consumer.curtain = on;
+        }
+    }
+
+    /// The screen reader's `capture_keys`. Refused behind the lock: the
+    /// reader is told `keys_ended` at once.
+    pub(crate) fn reader_capture_keys(&mut self, client: u64, on: bool) {
+        let open = !self.gate_closed && self.policy.screen_reader;
+        let Some(consumer) = self
+            .consumers
+            .get_mut(&client)
+            .filter(|consumer| consumer.kind == ConsumerKind::ScreenReader)
+        else {
+            return;
+        };
+        consumer.capture_keys = on && open;
+        if on && !open {
+            consumer.events.push_back(ConsumerEvent::KeysEnded);
+            self.wake.insert(client);
+        }
+    }
+
+    /// A listening screen reader took the keyboard (`capture_keys`).
+    pub(crate) fn reader_capturing(&self) -> bool {
+        !self.gate_closed
+            && self.policy.screen_reader
+            && self.consumers.values().any(|consumer| {
+                consumer.kind == ConsumerKind::ScreenReader
+                    && consumer.hello
+                    && consumer.capture_keys
+            })
+    }
+
+    /// A captured key for every reader that took the keyboard, at most
+    /// [`MAX_QUEUED_KEYS`] queued each.
+    pub(crate) fn reader_key(&mut self, key: u32, pressed: bool) {
+        if !self.reader_capturing() {
+            return;
+        }
+        for (&id, consumer) in &mut self.consumers {
+            if consumer.kind != ConsumerKind::ScreenReader || !consumer.capture_keys {
+                continue;
+            }
+            let queued = consumer
+                .events
+                .iter()
+                .filter(|event| matches!(event, ConsumerEvent::Key { .. }))
+                .count();
+            if queued < MAX_QUEUED_KEYS {
+                consumer
+                    .events
+                    .push_back(ConsumerEvent::Key { key, pressed });
+                self.wake.insert(id);
+            }
+        }
+    }
+
+    /// A finger explores: `target` is the window under it as
+    /// `(client, surface)` with surface-local logical coordinates, or
+    /// `None` for no window. On the lock screen the lock window is under
+    /// every finger, at output coordinates `output`. Only the latest point
+    /// waits for each reader.
+    pub(crate) fn reader_explore(
+        &mut self,
+        target: Option<((u64, u32), i32, i32)>,
+        output: (i32, i32),
+    ) {
+        if !self.reader_listening() {
+            return;
+        }
+        let (window, x, y) = if self.lock_served() {
+            let Some(window) = self.lock_window() else {
+                return;
+            };
+            (window, output.0, output.1)
+        } else {
+            target
+                .and_then(|(key, x, y)| Some((*self.windows.get(&key)?, x, y)))
+                .unwrap_or((0, 0, 0))
+        };
+        for (&id, consumer) in &mut self.consumers {
+            if consumer.kind != ConsumerKind::ScreenReader || !consumer.hello {
+                continue;
+            }
+            consumer
+                .events
+                .retain(|queued| !matches!(queued, ConsumerEvent::Explore { .. }));
+            consumer
+                .events
+                .push_back(ConsumerEvent::Explore { window, x, y });
+            self.wake.insert(id);
+        }
+    }
+
+    /// What the screen readers show over everything. The highlight follows
+    /// its window and goes when the window is not shown to the reader; all
+    /// of it goes when the screen reader is off, so a curtain never
+    /// outlives the voice.
+    pub fn reader_overlay(&self, surfaces: &[SurfaceSnapshot], workspace: u8) -> ReaderOverlay {
+        let mut overlay = ReaderOverlay::default();
+        if !self.policy.screen_reader {
+            return overlay;
+        }
+        for consumer in self
+            .consumers
+            .values()
+            .filter(|consumer| consumer.kind == ConsumerKind::ScreenReader && consumer.hello)
+        {
+            overlay.curtain |= consumer.curtain;
+            let Some((window, (x, y, width, height))) = consumer.highlight else {
+                continue;
+            };
+            if overlay.highlight.is_some() {
+                continue;
+            }
+            if self.lock_served() {
+                if Some(window) == self.lock_window() {
+                    overlay.highlight = Some((x, y, width, height));
+                }
+                continue;
+            }
+            if self.gate_closed {
+                continue;
+            }
+            let Some(&(client, surface_id)) = self.window_keys.get(&window) else {
+                continue;
+            };
+            if let Some(surface) = surfaces.iter().find(|surface| {
+                surface.client_id == client
+                    && surface.surface_id == surface_id
+                    && !surface.minimized
+                    && (surface.kind != SurfaceKind::Application || surface.workspace == workspace)
+            }) {
+                overlay.highlight = Some((
+                    surface.x.saturating_add(x),
+                    surface.y.saturating_add(y),
+                    width,
+                    height,
+                ));
+            }
+        }
+        overlay
+    }
+
     fn wake_screen_readers(&mut self) {
         self.wake.extend(
             self.consumers
@@ -1082,6 +1653,21 @@ impl A11yHub {
     }
 
     /// A surface entered the shared surface list (first commit of a map).
+    /// `crystal_shell_v1.set_title` from a trusted client: how its shell
+    /// surface is listed. Ignored past [`MAX_SURFACE_TITLES`] per client.
+    pub(crate) fn name_surface(&mut self, client: u64, surface: u32, title: &str) {
+        let Some(record) = self.clients.get_mut(&client).filter(|r| r.trusted) else {
+            return;
+        };
+        if record.surface_titles.len() >= MAX_SURFACE_TITLES
+            && !record.surface_titles.contains_key(&surface)
+        {
+            return;
+        }
+        record.surface_titles.insert(surface, clean_text(title));
+        self.wake_watchers();
+    }
+
     pub(crate) fn window_mapped(&mut self, client: u64, surface: u32, kind: SurfaceKind) {
         let trusted = self.clients.get(&client).is_some_and(|r| r.trusted);
         if !exposed(kind, trusted) {
@@ -1095,7 +1681,7 @@ impl A11yHub {
         self.last_window = id;
         self.windows.insert((client, surface), id);
         self.window_keys.insert(id, (client, surface));
-        self.wake.extend(self.consumers.keys().copied());
+        self.wake_watchers();
     }
 
     /// A window left the surface list. `alive`: the `wl_surface` still
@@ -1106,10 +1692,12 @@ impl A11yHub {
                 record.sent.remove(&surface);
                 record.events.retain(|event| event.surface() != surface);
                 record.private_surfaces.remove(&surface);
+                record.surface_titles.remove(&surface);
+                record.origins.remove(&surface);
             }
             record.changes.remove(&surface);
             if record.subscribed.remove(&surface).is_some() {
-                self.wake.insert(client);
+                self.wake_answerer(client);
             }
         }
         let Some(id) = self.windows.remove(&(client, surface)) else {
@@ -1140,6 +1728,9 @@ impl A11yHub {
         if self.consumers.contains_key(&client) {
             self.remove_consumer(client);
         }
+        if self.bridge.as_ref().is_some_and(|b| b.client == client) {
+            self.bridge_gone();
+        }
         let surfaces: Vec<u32> = self
             .windows
             .keys()
@@ -1159,6 +1750,7 @@ impl A11yHub {
             record.provider = true;
             record.sent.clear();
             self.wake.insert(client);
+            self.wake_watchers();
         }
     }
 
@@ -1168,6 +1760,7 @@ impl A11yHub {
             record.provider = false;
             record.sent.clear();
             record.events.clear();
+            self.wake_watchers();
         }
         let keys: Vec<(u64, u32)> = self
             .pending
@@ -1189,7 +1782,7 @@ impl A11yHub {
         };
         if record.private_surfaces.insert(surface) && self.windows.contains_key(&(client, surface))
         {
-            self.wake.extend(self.consumers.keys().copied());
+            self.wake_watchers();
         }
     }
 
@@ -1246,14 +1839,77 @@ impl A11yHub {
     }
 
     /// I6, for one consumer and one window.
-    fn check(
+    /// Effective app_id of `surface`: popups carry no xdg_toplevel app_id
+    /// of their own, so they inherit from their client's application window
+    /// (or `crystal.shell` for trusted peers).
+    fn effective_app_id<'a>(
         &self,
-        kind: ConsumerKind,
+        key: (u64, u32),
+        surface: &'a SurfaceSnapshot,
+        surfaces: &'a [SurfaceSnapshot],
+    ) -> &'a str {
+        if !surface.app_id.is_empty() {
+            return &surface.app_id;
+        }
+        if surface.kind == SurfaceKind::Popup
+            && let Some(parent) = surfaces
+                .iter()
+                .find(|s| s.client_id == key.0 && !s.app_id.is_empty())
+        {
+            return &parent.app_id;
+        }
+        if self.clients.get(&key.0).is_some_and(|r| r.trusted) {
+            return SHELL_APP_ID;
+        }
+        ""
+    }
+
+    /// Whether `surface` is private (directly, or as a popup of a private
+    /// surface on the same client).
+    fn is_private_surface(
+        &self,
         key: (u64, u32),
         window: WindowId,
         surface: &SurfaceSnapshot,
+    ) -> bool {
+        let record = self.clients.get(&key.0);
+        if self.private_windows.contains(&window)
+            || record.is_some_and(|r| r.private_surfaces.contains(&key.1))
+        {
+            return true;
+        }
+        if surface.kind != SurfaceKind::Popup {
+            return false;
+        }
+        if let Some(anchor) = surface.anchor {
+            if record.is_some_and(|r| r.private_surfaces.contains(&anchor.root)) {
+                return true;
+            }
+            if let Some(&parent_window) = self.windows.get(&(key.0, anchor.root))
+                && self.private_windows.contains(&parent_window)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn check(
+        &self,
+        consumer: u64,
+        key: (u64, u32),
+        window: WindowId,
+        surface: &SurfaceSnapshot,
+        surfaces: &[SurfaceSnapshot],
         act: bool,
     ) -> Result<(), Denial> {
+        let Some((kind, grant)) = self
+            .consumers
+            .get(&consumer)
+            .map(|consumer| (consumer.kind, consumer.grant))
+        else {
+            return Err(Denial::Window(REASON_DISABLED));
+        };
         if self.gate_closed {
             return Err(Denial::Window(REASON_LOCKED));
         }
@@ -1272,24 +1928,24 @@ impl A11yHub {
                 if !assistant.enabled {
                     return Err(Denial::Window(REASON_DISABLED));
                 }
-                // Shell surfaces show other apps' content (clipboard
-                // history, notifications): never the agent's in this stage.
-                if flag(|r| r.trusted) {
+                // Nothing at all until the person allows this session.
+                if grant == Grant::None {
+                    return Err(Denial::Window(REASON_CONSENT));
+                }
+                // Everything else is open to a session the person allowed,
+                // the shell included, except what only the person may
+                // answer: prompts that grant access (the shell marks its
+                // dialogs private) and the capture prompts.
+                if flag(|r| r.person_only) {
                     return Err(Denial::Window(REASON_PRIVATE));
                 }
-                if self.private_windows.contains(&window)
-                    || record.is_some_and(|r| r.private_surfaces.contains(&key.1))
-                {
+                if self.is_private_surface(key, window, surface) {
                     return Err(Denial::Window(REASON_PRIVATE));
                 }
-                if !assistant.app_allowed(&surface.app_id, flag(|r| r.crystal_app)) {
+                if !assistant.app_allowed(self.effective_app_id(key, surface, surfaces)) {
                     return Err(Denial::Window(REASON_POLICY));
                 }
-                // Settings and the task manager only by explicit opt-in.
-                if flag(|r| r.agent_sensitive) && !assistant.allow_apps.contains(&surface.app_id) {
-                    return Err(Denial::Window(REASON_POLICY));
-                }
-                if act && !assistant.act {
+                if act && (!assistant.act || grant != Grant::Control) {
                     return Err(Denial::Action);
                 }
                 Ok(())
@@ -1334,7 +1990,7 @@ impl A11yHub {
             let Some(surface) = by_key.get(&key) else {
                 continue;
             };
-            match self.check(kind, key, id, surface, false) {
+            match self.check(client, key, id, surface, surfaces, false) {
                 Err(Denial::Window(reason)) => {
                     blocked.insert(id, reason);
                 }
@@ -1343,11 +1999,24 @@ impl A11yHub {
                     if is_focused {
                         focused = id;
                     }
+                    let record = self.clients.get(&key.0);
+                    let trusted = record.is_some_and(|r| r.trusted);
+                    // Shell surfaces carry no xdg title or app id: they are
+                    // named by the shell itself. Popups have no xdg title
+                    // either and inherit their client's app_id.
+                    let title = match record.and_then(|r| r.surface_titles.get(&key.1)) {
+                        Some(name) if surface.title.is_empty() => name.clone(),
+                        _ if surface.kind == SurfaceKind::Popup && surface.title.is_empty() => {
+                            "Popup".to_owned()
+                        }
+                        _ => clean_text(&surface.title),
+                    };
+                    let app_id = clean_text(self.effective_app_id(key, surface, surfaces));
                     views.push(WindowView {
                         id,
-                        app_id: clean_text(&surface.app_id),
-                        title: clean_text(&surface.title),
-                        trusted: self.clients.get(&key.0).is_some_and(|r| r.trusted),
+                        app_id,
+                        title,
+                        trusted,
                         focused: is_focused,
                     });
                 }
@@ -1417,9 +2086,10 @@ impl A11yHub {
         }
         // A window this consumer cannot see answers like one that does not
         // exist (L3).
-        let visible = self
-            .surface(window, surfaces)
-            .filter(|&(key, surface)| self.check(kind, key, window, surface, false).is_ok());
+        let visible = self.surface(window, surfaces).filter(|&(key, surface)| {
+            self.check(client, key, window, surface, surfaces, false)
+                .is_ok()
+        });
         let Some((key, _)) = visible else {
             self.queue(client, ConsumerEvent::Removed(window));
             return;
@@ -1431,7 +2101,7 @@ impl A11yHub {
             && let Some(record) = self.clients.get_mut(&key.0)
         {
             *record.subscribed.entry(key.1).or_insert(0) += 1;
-            self.wake.insert(key.0);
+            self.wake_answerer(key.0);
         }
         self.refresh_reading();
     }
@@ -1490,10 +2160,17 @@ impl A11yHub {
         // A window outside this consumer's list is `unknown`, exactly like
         // one that does not exist (L3); `denied` is only for windows it can
         // see but not act on.
-        if self.check(kind, key, window, surface, false).is_err() {
+        if self
+            .check(client, key, window, surface, surfaces, false)
+            .is_err()
+        {
             return reply(self, OUTCOME_UNKNOWN);
         }
-        if perform.is_some() && self.check(kind, key, window, surface, true).is_err() {
+        if perform.is_some()
+            && self
+                .check(client, key, window, surface, surfaces, true)
+                .is_err()
+        {
             return reply(self, OUTCOME_DENIED);
         }
         if let Some(request) = &perform {
@@ -1519,9 +2196,17 @@ impl A11yHub {
                 return reply(self, OUTCOME_DENIED);
             }
         }
-        if !self.clients.get(&key.0).is_some_and(|r| r.provider) {
-            return reply(self, OUTCOME_UNKNOWN);
-        }
+        // An app with no provider of its own is described by the AT-SPI
+        // bridge, if it runs; otherwise there is nothing to read.
+        let answerer = match self.clients.get(&key.0) {
+            Some(record) if record.provider => key.0,
+            Some(record) if !record.trusted && !record.person_only => match &self.bridge {
+                Some(bridge) => bridge.client,
+                None => return reply(self, OUTCOME_NO_TREE),
+            },
+            Some(_) => return reply(self, OUTCOME_NO_TREE),
+            None => return reply(self, OUTCOME_UNKNOWN),
+        };
         let (waiting, waiting_here) = self
             .pending
             .values()
@@ -1532,25 +2217,47 @@ impl A11yHub {
         if waiting >= MAX_PENDING || waiting_here >= MAX_PENDING_PER_APP {
             return reply(self, OUTCOME_BUSY);
         }
-        let provider_serial = self.next_serial(key.0);
+        let provider_serial = self.next_serial(answerer);
         let op = if perform.is_some() {
             Op::Perform
         } else {
             Op::Snapshot
         };
         self.pending.insert(
-            (key.0, provider_serial),
+            (answerer, provider_serial),
             Pending {
                 consumer: client,
                 kind,
                 consumer_serial: serial,
                 provider: key.0,
+                answerer,
                 surface: key.1,
                 window,
                 op,
                 deadline: now + self.timeout,
             },
         );
+        if answerer != key.0 {
+            let event = match perform {
+                None => BridgeEvent::SnapshotRequest {
+                    serial: provider_serial,
+                    window,
+                },
+                Some(request) => BridgeEvent::Perform {
+                    serial: provider_serial,
+                    window,
+                    node: request.node,
+                    generation: request.generation,
+                    action: request.action.to_wire(),
+                    value: request.value,
+                },
+            };
+            if let Some(bridge) = &mut self.bridge {
+                bridge.events.push_back(event);
+            }
+            self.wake.insert(answerer);
+            return self.refresh_reading();
+        }
         let event = match perform {
             None => ProviderEvent::SnapshotRequest {
                 serial: provider_serial,
@@ -1572,19 +2279,31 @@ impl A11yHub {
         self.refresh_reading();
     }
 
-    fn next_serial(&mut self, provider: u64) -> u32 {
-        let Some(record) = self.clients.get_mut(&provider) else {
-            return 1;
+    fn next_serial(&mut self, answerer: u64) -> u32 {
+        let (last, expired) = match &mut self.bridge {
+            Some(bridge) if bridge.client == answerer => (&mut bridge.last_serial, &bridge.expired),
+            _ => match self.clients.get_mut(&answerer) {
+                Some(record) => (&mut record.last_serial, &record.expired),
+                None => return 1,
+            },
         };
         loop {
-            record.last_serial = record.last_serial.wrapping_add(1);
-            let serial = record.last_serial;
+            *last = last.wrapping_add(1);
+            let serial = *last;
             if serial != 0
-                && !self.pending.contains_key(&(provider, serial))
-                && !record.expired.contains(&serial)
+                && !self.pending.contains_key(&(answerer, serial))
+                && !expired.contains(&serial)
             {
                 return serial;
             }
+        }
+    }
+
+    /// The serials `answerer` (an app or the bridge) may still answer late.
+    fn expired_serials(&mut self, answerer: u64) -> Option<&mut VecDeque<u32>> {
+        match &mut self.bridge {
+            Some(bridge) if bridge.client == answerer => Some(&mut bridge.expired),
+            _ => self.clients.get_mut(&answerer).map(|r| &mut r.expired),
         }
     }
 
@@ -1596,10 +2315,10 @@ impl A11yHub {
             self.refresh_reading();
             return Answer::Pending(pending);
         }
-        if let Some(record) = self.clients.get_mut(&provider)
-            && let Some(index) = record.expired.iter().position(|&s| s == serial)
+        if let Some(expired) = self.expired_serials(provider)
+            && let Some(index) = expired.iter().position(|&s| s == serial)
         {
-            record.expired.remove(index);
+            expired.remove(index);
             return Answer::Expired;
         }
         Answer::Bad
@@ -1626,10 +2345,11 @@ impl A11yHub {
             return false;
         };
         match self.check(
-            pending.kind,
+            pending.consumer,
             key,
             pending.window,
             surface,
+            surfaces,
             pending.op == Op::Perform,
         ) {
             Ok(()) => true,
@@ -1672,7 +2392,7 @@ impl A11yHub {
             && self.window_keys.contains_key(&pending.window)
             && self.private_windows.insert(pending.window)
         {
-            self.wake.extend(self.consumers.keys().copied());
+            self.wake_watchers();
         }
         if !self.recheck(pending, surfaces) {
             self.refresh_reading();
@@ -1862,9 +2582,20 @@ impl A11yHub {
         let Some(pending) = self.pending.remove(&key) else {
             return;
         };
-        if let Some(record) = self.clients.get_mut(&pending.provider) {
-            record.events.retain(|event| event.serial() != key.1);
-            record.expire(key.1);
+        match &mut self.bridge {
+            Some(bridge) if bridge.client == key.0 => {
+                bridge.events.retain(|event| event.serial() != key.1);
+                if bridge.expired.len() == MAX_EXPIRED {
+                    bridge.expired.pop_front();
+                }
+                bridge.expired.push_back(key.1);
+            }
+            _ => {
+                if let Some(record) = self.clients.get_mut(&key.0) {
+                    record.events.retain(|event| event.serial() != key.1);
+                    record.expire(key.1);
+                }
+            }
         }
         self.queue(
             pending.consumer,
@@ -1873,6 +2604,11 @@ impl A11yHub {
                 outcome,
             },
         );
+    }
+
+    /// Answers a consumer request the broker does not forward to an app.
+    pub(crate) fn consumer_result(&mut self, client: u64, serial: u32, outcome: u32) {
+        self.queue(client, ConsumerEvent::Result { serial, outcome });
     }
 
     fn queue(&mut self, client: u64, event: ConsumerEvent) {
@@ -1905,7 +2641,7 @@ impl A11yHub {
                 record.subscribed.remove(&surface);
                 record.changes.remove(&surface);
             }
-            self.wake.insert(owner);
+            self.wake_answerer(owner);
         }
     }
 
@@ -1929,7 +2665,242 @@ impl A11yHub {
             // consumer's action never runs.
             self.cancel(key, OUTCOME_DENIED);
         }
+        let shell = self.shell_client;
+        let cancels = &mut self.consent_cancels;
+        self.consents.retain(|consent| {
+            if consent.client != client {
+                return true;
+            }
+            if consent.sent {
+                cancels.push(consent.session);
+            }
+            false
+        });
+        if !self.consent_cancels.is_empty() {
+            self.wake.insert(shell);
+        }
+        self.launches.retain(|launch| launch.client != client);
         self.consumers.remove(&client);
+    }
+
+    /// Wakes whoever answers for `owner`'s windows: the app itself, or the
+    /// bridge for an app with no provider.
+    fn wake_answerer(&mut self, owner: u64) {
+        self.wake.insert(owner);
+        if let Some(bridge) = &self.bridge
+            && self.clients.get(&owner).is_some_and(|r| !r.provider)
+        {
+            self.wake.insert(bridge.client);
+        }
+    }
+
+    /// The compositor connected `crystal-atspi` as `client`. A second
+    /// bridge replaces the first.
+    pub(crate) fn bridge_attached(&mut self, client: u64) {
+        self.bridge_gone();
+        self.bridge = Some(Bridge {
+            client,
+            events: VecDeque::new(),
+            last_serial: 0,
+            expired: VecDeque::new(),
+            sent: HashSet::new(),
+        });
+        self.wake.insert(client);
+    }
+
+    /// The private AT-SPI bus's listening socket.
+    pub(crate) fn set_bus_socket(&mut self, socket: OwnedFd) {
+        self.bus_socket = Some(socket);
+    }
+
+    /// A copy of the bus socket for the bridge (`None` without one).
+    pub(crate) fn bridge_bus_socket(&self) -> Option<OwnedFd> {
+        self.bus_socket.as_ref()?.try_clone().ok()
+    }
+
+    /// The bridge destroyed its `crystal_a11y_bridge_v1`.
+    pub(crate) fn bridge_detached(&mut self, client: u64) {
+        if self.is_bridge(client) {
+            self.bridge_gone();
+        }
+    }
+
+    /// The bridge went away: what waits on it is answered `unknown`.
+    fn bridge_gone(&mut self) {
+        let Some(client) = self.bridge.as_ref().map(|bridge| bridge.client) else {
+            return;
+        };
+        let keys: Vec<(u64, u32)> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.answerer == client)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in keys {
+            self.cancel(key, OUTCOME_UNKNOWN);
+        }
+        self.bridge = None;
+        self.refresh_reading();
+    }
+
+    pub(crate) fn is_bridge(&self, client: u64) -> bool {
+        self.bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.client == client)
+    }
+
+    /// Whether apps are to expose AT-SPI trees: a consumer is switched on
+    /// in Settings (`org.a11y.Status.IsEnabled`).
+    pub(crate) fn bridge_enabled(&self) -> bool {
+        self.policy.screen_reader || self.policy.assistant.enabled
+    }
+
+    /// The windows the bridge describes: those of apps with no provider of
+    /// their own, never the trusted peers' or person-only ones. Empty while
+    /// no consumer is switched on.
+    pub(crate) fn bridge_windows(
+        &self,
+        surfaces: &[SurfaceSnapshot],
+        focus: Option<(u64, u32)>,
+    ) -> Vec<BridgeWindow> {
+        if !self.bridge_enabled() {
+            return Vec::new();
+        }
+        let by_key: HashMap<(u64, u32), &SurfaceSnapshot> = surfaces
+            .iter()
+            .map(|surface| ((surface.client_id, surface.surface_id), surface))
+            .collect();
+        let mut windows: Vec<BridgeWindow> = self
+            .windows
+            .iter()
+            .filter_map(|(&key, &id)| {
+                let record = self.clients.get(&key.0)?;
+                if record.provider || record.trusted || record.person_only {
+                    return None;
+                }
+                let surface = by_key.get(&key)?;
+                let title = if surface.kind == SurfaceKind::Popup && surface.title.is_empty() {
+                    "Popup".to_owned()
+                } else {
+                    clean_text(&surface.title)
+                };
+                Some(BridgeWindow {
+                    id,
+                    pid: record.pid,
+                    app_id: clean_text(self.effective_app_id(key, surface, surfaces)),
+                    title,
+                    focused: focus == Some(key),
+                    origin: record.origins.get(&key.1).copied().unwrap_or((0, 0)),
+                    size: (surface.width, surface.height),
+                })
+            })
+            .collect();
+        windows.sort_unstable_by_key(|window| window.id);
+        windows
+    }
+
+    /// Subscribe changes, then requests, for the bridge.
+    pub(crate) fn take_bridge_events(
+        &mut self,
+        client: u64,
+    ) -> (Vec<(WindowId, bool)>, Vec<BridgeEvent>) {
+        if !self.is_bridge(client) {
+            return (Vec::new(), Vec::new());
+        }
+        let wanted: HashSet<WindowId> = if self.gate_closed {
+            HashSet::new()
+        } else {
+            self.windows
+                .iter()
+                .filter(|(key, _)| {
+                    self.clients
+                        .get(&key.0)
+                        .is_some_and(|r| !r.provider && r.subscribed.contains_key(&key.1))
+                })
+                .map(|(_, &id)| id)
+                .collect()
+        };
+        let window_keys = &self.window_keys;
+        let Some(bridge) = self.bridge.as_mut() else {
+            return (Vec::new(), Vec::new());
+        };
+        // A window that is gone was already removed from the bridge's list.
+        bridge
+            .sent
+            .retain(|window| window_keys.contains_key(window));
+        let mut changes: Vec<(WindowId, bool)> = bridge
+            .sent
+            .iter()
+            .filter(|window| !wanted.contains(window))
+            .map(|&window| (window, false))
+            .chain(
+                wanted
+                    .iter()
+                    .filter(|window| !bridge.sent.contains(window))
+                    .map(|&window| (window, true)),
+            )
+            .collect();
+        changes.sort_unstable();
+        for &(window, on) in &changes {
+            if on {
+                bridge.sent.insert(window);
+            } else {
+                bridge.sent.remove(&window);
+            }
+        }
+        (changes, bridge.events.drain(..).collect())
+    }
+
+    /// The bridge saw a subscribed window's tree change. The bridge limits
+    /// itself to one per [`CHANGE_INTERVAL`]; consumers coalesce.
+    pub(crate) fn bridge_changed(&mut self, client: u64, window: WindowId) {
+        if self.gate_closed || !self.is_bridge(client) {
+            return;
+        }
+        let Some(&(owner, surface)) = self.window_keys.get(&window) else {
+            return;
+        };
+        if self
+            .clients
+            .get(&owner)
+            .is_some_and(|r| !r.provider && r.subscribed.contains_key(&surface))
+        {
+            self.forward_change(window);
+        }
+    }
+
+    /// The bridge has no tree for the window a request named: the consumer
+    /// is answered `no_tree`. `false` for a serial never pending.
+    pub(crate) fn bridge_no_tree(
+        &mut self,
+        client: u64,
+        serial: u32,
+        surfaces: &[SurfaceSnapshot],
+    ) -> bool {
+        if !self.is_bridge(client) {
+            return false;
+        }
+        let answer = match self.take_answer(client, serial, Op::Snapshot) {
+            Answer::Bad => self.take_answer(client, serial, Op::Perform),
+            answer => answer,
+        };
+        match answer {
+            Answer::Pending(pending) => {
+                if self.recheck(&pending, surfaces) {
+                    self.queue(
+                        pending.consumer,
+                        ConsumerEvent::Result {
+                            serial: pending.consumer_serial,
+                            outcome: OUTCOME_NO_TREE,
+                        },
+                    );
+                }
+                self.refresh_reading();
+                true
+            }
+            Answer::Expired => true,
+            Answer::Bad => false,
+        }
     }
 
     fn note_reading(&mut self, kind: ConsumerKind, now: Instant) {
@@ -1961,7 +2932,10 @@ impl A11yHub {
         }
         for (id, consumer) in &self.consumers {
             if !consumer.subscriptions.is_empty()
-                || (consumer.kind == ConsumerKind::Agent && consumer.hello && !self.gate_closed)
+                || (consumer.kind == ConsumerKind::Agent
+                    && consumer.hello
+                    && consumer.grant != Grant::None
+                    && !self.gate_closed)
                 || self.pending.values().any(|p| p.consumer == *id)
             {
                 kinds |= consumer.kind.reading_bit();
@@ -1989,6 +2963,12 @@ pub(crate) struct A11yConn {
     pub(crate) changed: HashMap<u32, u32>,
     /// The broker holds a rate-limited `changed` of this app (M6).
     pub(crate) changes_held: bool,
+    /// Bridge connections only: the bus socket went out.
+    pub(crate) bridge_bus_sent: bool,
+    /// Bridge connections only: the last `enabled` sent.
+    pub(crate) bridge_enabled_sent: Option<bool>,
+    /// Bridge connections only: the windows last listed.
+    pub(crate) bridge_windows_sent: HashMap<WindowId, BridgeWindow>,
 }
 
 impl A11yConn {
@@ -2002,6 +2982,9 @@ impl A11yConn {
             reading_sent: 0,
             changed: HashMap::new(),
             changes_held: false,
+            bridge_bus_sent: false,
+            bridge_enabled_sent: None,
+            bridge_windows_sent: HashMap::new(),
         }
     }
 }
@@ -2087,11 +3070,11 @@ mod tests {
     const APP: u64 = 5;
     const SHELL: u64 = u64::MAX;
 
-    fn hub_with_window(policy: A11yPolicy, crystal_app: bool) -> (A11yHub, Vec<SurfaceSnapshot>) {
-        let mut hub = A11yHub::new(None, SHELL);
+    fn hub_with_window(policy: A11yPolicy) -> (A11yHub, Vec<SurfaceSnapshot>) {
+        let mut hub = A11yHub::new(SHELL);
         hub.set_policy(policy, &[]);
-        hub.register_client(APP, false, crystal_app, false);
-        hub.register_client(SHELL, true, true, false);
+        hub.register_client(APP, false, false);
+        hub.register_client(SHELL, true, false);
         hub.provider_bound(APP);
         hub.provider_bound(SHELL);
         hub.window_mapped(APP, 3, SurfaceKind::Application);
@@ -2119,8 +3102,12 @@ mod tests {
         }
     }
 
+    /// A consumer that said hello; an agent the person allowed control.
     fn consumer(hub: &mut A11yHub, kind: ConsumerKind) -> u64 {
         let id = hub.register_consumer(kind);
+        if kind == ConsumerKind::Agent {
+            hub.grant_for_test(id, Grant::Control);
+        }
         hub.consumer_hello(id);
         id
     }
@@ -2184,26 +3171,15 @@ mod tests {
     }
 
     /// H1: a user-writable install (the test binary lives in the user's
-    /// target directory) makes no Crystal apps and spawns no consumer,
-    /// unless the install check is explicitly off.
+    /// target directory) spawns no consumer, unless the install check is
+    /// explicitly off.
     #[test]
-    fn crystal_apps_and_consumers_need_a_root_owned_install() {
+    fn consumers_need_a_root_owned_install() {
         if crystal_sys::process::user_id() == 0 {
             return; // root owns the build tree too
         }
         let exe = std::env::current_exe().unwrap();
-        let exe_str = exe.to_str().unwrap();
         assert!(!install_is_trusted(&exe), "test binary is not root-owned");
-        assert_eq!(trusted_directory(false), None);
-        assert_eq!(trusted_directory(true), own_directory());
-
-        let mut hub = A11yHub::new(own_directory(), SHELL);
-        hub.set_insecure_install(false);
-        assert!(!hub.is_crystal_executable(Some(exe_str)));
-        hub.set_insecure_install(true);
-        assert!(hub.is_crystal_executable(Some(exe_str)));
-        hub.set_crystal_dir(None);
-        assert!(!hub.is_crystal_executable(Some(exe_str)));
 
         // A consumer binary dropped next to a user-owned compositor.
         let dir = std::env::temp_dir().join(format!("crystal-h1-{}", std::process::id()));
@@ -2275,11 +3251,208 @@ mod tests {
         assert_eq!(clean_text(&"é".repeat(4000)).len(), MAX_STRING_BYTES);
     }
 
+    /// An agent connection of AI connection session 7 that said hello and
+    /// has not been allowed anything.
+    fn session(hub: &mut A11yHub) -> u64 {
+        let id = hub.register_consumer(ConsumerKind::Agent);
+        let pipe = || OwnedFd::from(File::open("/dev/null").unwrap());
+        hub.set_session(id, 7, "claude".into(), (pipe(), pipe()));
+        hub.consumer_hello(id);
+        id
+    }
+
+    #[test]
+    fn an_agent_sees_nothing_until_the_person_allows_its_session() {
+        let now = Instant::now();
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
+        let agent = session(&mut hub);
+        assert!(hub.take_transport(agent).is_some());
+        assert!(hub.take_transport(agent).is_none(), "the pipes go once");
+        // Before the answer: no window, no indicator, every window missing.
+        let (views, _) = hub.consumer_windows(agent, &surfaces, None).unwrap();
+        assert!(views.is_empty());
+        assert_eq!(hub.reading_kinds_at(now), 0);
+        hub.consumer_snapshot(agent, 1, 1, &surfaces, now);
+        assert_eq!(results(&mut hub, agent), [(1, OUTCOME_UNKNOWN)]);
+        // One prompt per session, shown by the shell alone.
+        assert_eq!(hub.consumer_request_access(agent, true), Ok(()));
+        assert_eq!(
+            hub.consumer_request_access(agent, true),
+            Err(CONSUMER_ERROR_ACCESS_REQUESTED)
+        );
+        let (open, cancels) = hub.take_consent_events();
+        assert_eq!(open, [(7, "claude".to_owned(), true)]);
+        assert!(cancels.is_empty());
+        assert!(hub.take_consent_events().0.is_empty(), "shown once");
+        // Answers for other sessions change nothing.
+        hub.answer_consent(8, GRANT_CONTROL);
+        assert!(hub.take_consumer_events(agent).is_empty());
+        hub.answer_consent(7, GRANT_CONTROL);
+        assert!(matches!(
+            hub.take_consumer_events(agent)[..],
+            [ConsumerEvent::Access(GRANT_CONTROL)]
+        ));
+        let (views, _) = hub.consumer_windows(agent, &surfaces, None).unwrap();
+        assert_eq!(views.iter().map(|v| v.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(hub.reading_kinds_at(now), ConsumerKind::Agent.reading_bit());
+        // A second answer to the same prompt is ignored.
+        hub.answer_consent(7, GRANT_NONE);
+        assert!(hub.take_consumer_events(agent).is_empty());
+        // The screen reader never asks.
+        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
+        assert_eq!(
+            hub.consumer_request_access(reader, false),
+            Err(CONSUMER_ERROR_NOT_AGENT)
+        );
+    }
+
+    #[test]
+    fn a_grant_never_exceeds_the_request_or_settings() {
+        let now = Instant::now();
+        // Settings forbid acting: the prompt asks for reading only, and a
+        // control answer counts as read.
+        let (mut hub, surfaces) = hub_with_window(agent_policy(false));
+        let agent = session(&mut hub);
+        hub.consumer_request_access(agent, true).unwrap();
+        assert_eq!(
+            hub.take_consent_events().0,
+            [(7, "claude".to_owned(), false)]
+        );
+        hub.answer_consent(7, GRANT_CONTROL);
+        assert!(matches!(
+            hub.take_consumer_events(agent)[..],
+            [ConsumerEvent::Access(GRANT_READ)]
+        ));
+        hub.consumer_perform(
+            agent,
+            2,
+            1,
+            perform_request(7, 0, Action::Activate),
+            &surfaces,
+            now,
+        );
+        assert_eq!(results(&mut hub, agent), [(2, OUTCOME_DENIED)]);
+        assert_eq!(
+            hub.consumer_activate(agent, 1, &surfaces, now),
+            Err(OUTCOME_DENIED)
+        );
+        hub.consumer_launch(agent, 3, "Files", now);
+        assert_eq!(results(&mut hub, agent), [(3, OUTCOME_DENIED)]);
+        assert!(hub.take_launches().is_empty());
+
+        // The AI connection is off: answered at once, no prompt.
+        let (mut hub, _) = hub_with_window(A11yPolicy::default());
+        let agent = session(&mut hub);
+        hub.consumer_request_access(agent, true).unwrap();
+        assert!(hub.take_consent_events().0.is_empty());
+        assert!(matches!(
+            hub.take_consumer_events(agent)[..],
+            [ConsumerEvent::Access(GRANT_NONE)]
+        ));
+
+        // Declined: still nothing.
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
+        let agent = session(&mut hub);
+        hub.consumer_request_access(agent, false).unwrap();
+        hub.take_consent_events();
+        hub.answer_consent(7, GRANT_NONE);
+        hub.take_consumer_events(agent);
+        assert!(
+            hub.consumer_windows(agent, &surfaces, None)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_session_that_ends_closes_its_prompt() {
+        let (mut hub, _) = hub_with_window(agent_policy(true));
+        let agent = session(&mut hub);
+        hub.consumer_request_access(agent, true).unwrap();
+        // Not shown yet: nothing to close.
+        hub.close_consumer(agent);
+        assert_eq!(hub.take_consent_events(), (Vec::new(), Vec::new()));
+
+        let agent = session(&mut hub);
+        hub.consumer_request_access(agent, true).unwrap();
+        assert_eq!(hub.take_consent_events().0.len(), 1);
+        hub.close_consumer(agent);
+        assert_eq!(hub.take_consent_events(), (Vec::new(), vec![7]));
+        // A late answer reaches no one.
+        hub.answer_consent(7, GRANT_CONTROL);
+        assert!(hub.consumer_closed(agent));
+    }
+
+    #[test]
+    fn control_activates_windows_and_launches_apps_through_the_shell() {
+        let now = Instant::now();
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
+        let agent = consumer(&mut hub, ConsumerKind::Agent);
+        assert_eq!(
+            hub.consumer_activate(agent, 1, &surfaces, now),
+            Ok((APP, 3))
+        );
+        // The shell (window 2) answers like a missing window.
+        assert_eq!(
+            hub.consumer_activate(agent, 2, &surfaces, now),
+            Err(OUTCOME_UNKNOWN)
+        );
+        hub.consumer_launch(agent, 4, "Files\u{202e}", now);
+        let launches = hub.take_launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].1, "Files", "launch text is cleaned");
+        assert!(hub.take_launches().is_empty(), "sent once");
+        hub.launch_answered(launches[0].0, true);
+        assert_eq!(results(&mut hub, agent), [(4, OUTCOME_OK)]);
+        hub.consumer_launch(agent, 5, "nothing", now);
+        let serial = hub.take_launches()[0].0;
+        hub.launch_answered(serial, false);
+        assert_eq!(results(&mut hub, agent), [(5, OUTCOME_UNKNOWN)]);
+        // The screen reader may switch windows without a grant.
+        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
+        assert_eq!(
+            hub.consumer_activate(reader, 1, &surfaces, now),
+            Ok((APP, 3))
+        );
+    }
+
+    #[test]
+    fn input_and_drags_reach_the_desktop_but_activation_does_not() {
+        let now = Instant::now();
+        let (mut hub, mut surfaces) = hub_with_window(agent_policy(true));
+        surfaces[1].kind = SurfaceKind::Desktop;
+        // Mapped again as the desktop: a new window id, 3.
+        hub.window_mapped(SHELL, 4, SurfaceKind::Desktop);
+        let agent = consumer(&mut hub, ConsumerKind::Agent);
+        assert_eq!(
+            hub.consumer_input_target(agent, 3, &surfaces, now),
+            Ok((SHELL, 4))
+        );
+        assert_eq!(
+            hub.consumer_input_target(agent, 1, &surfaces, now),
+            Ok((APP, 3))
+        );
+        assert_eq!(
+            hub.consumer_activate(agent, 3, &surfaces, now),
+            Err(OUTCOME_UNKNOWN)
+        );
+        // Without act, no input anywhere.
+        let (mut hub, mut surfaces) = hub_with_window(agent_policy(false));
+        surfaces[1].kind = SurfaceKind::Desktop;
+        hub.window_mapped(SHELL, 4, SurfaceKind::Desktop);
+        let agent = consumer(&mut hub, ConsumerKind::Agent);
+        assert_eq!(
+            hub.consumer_input_target(agent, 3, &surfaces, now),
+            Err(OUTCOME_DENIED)
+        );
+    }
+
     #[test]
     fn agent_policy_matrix() {
         let now = Instant::now();
         // Disabled assistant: nothing visible, every window unknown.
-        let (mut hub, surfaces) = hub_with_window(A11yPolicy::default(), true);
+        let (mut hub, surfaces) = hub_with_window(A11yPolicy::default());
         let agent = consumer(&mut hub, ConsumerKind::Agent);
         let (views, _) = hub.consumer_windows(agent, &surfaces, None).unwrap();
         assert!(views.is_empty());
@@ -2292,28 +3465,11 @@ mod tests {
             }]
         ));
 
-        // Enabled, but the app is not one of Crystal's (whatever its app_id).
-        let (mut hub, surfaces) = hub_with_window(agent_policy(true), false);
-        let agent = consumer(&mut hub, ConsumerKind::Agent);
-        assert!(
-            hub.consumer_windows(agent, &surfaces, None)
-                .unwrap()
-                .0
-                .is_empty()
-        );
-        hub.consumer_subscribe(agent, 1, true, &surfaces, now);
-        assert!(matches!(
-            hub.take_consumer_events(agent)[..],
-            [ConsumerEvent::Removed(1)]
-        ));
-
-        // A Crystal app is readable; the shell never is.
-        let (mut hub, surfaces) = hub_with_window(agent_policy(false), true);
+        // Enabled: every window is readable, the shell's included.
+        let (mut hub, surfaces) = hub_with_window(agent_policy(false));
         let agent = consumer(&mut hub, ConsumerKind::Agent);
         let (views, _) = hub.consumer_windows(agent, &surfaces, None).unwrap();
-        assert_eq!(views.iter().map(|v| v.id).collect::<Vec<_>>(), [1]);
-        hub.consumer_snapshot(agent, 2, 2, &surfaces, now);
-        assert_eq!(results(&mut hub, agent), [(2, OUTCOME_UNKNOWN)]);
+        assert_eq!(views.iter().map(|v| v.id).collect::<Vec<_>>(), [1, 2]);
         // act = false: no perform, even on a readable window.
         hub.consumer_perform(
             agent,
@@ -2325,38 +3481,28 @@ mod tests {
         );
         assert_eq!(results(&mut hub, agent), [(3, OUTCOME_DENIED)]);
 
-        // deny_apps wins over Crystal's own apps.
+        // deny_apps hides an app, whatever the case of its id.
         let mut policy = agent_policy(true);
         policy.assistant.deny_apps = vec!["CRYSTAL.ONYX".into()];
-        let (mut hub, surfaces) = hub_with_window(policy, true);
+        let (mut hub, surfaces) = hub_with_window(policy);
         let agent = consumer(&mut hub, ConsumerKind::Agent);
-        assert!(
-            hub.consumer_windows(agent, &surfaces, None)
-                .unwrap()
-                .0
-                .is_empty()
-        );
+        let (views, _) = hub.consumer_windows(agent, &surfaces, None).unwrap();
+        assert_eq!(views.iter().map(|v| v.id).collect::<Vec<_>>(), [2]);
+        hub.consumer_subscribe(agent, 1, true, &surfaces, now);
+        assert!(matches!(
+            hub.take_consumer_events(agent)[..],
+            [ConsumerEvent::Removed(1)]
+        ));
 
-        // L7: Settings and the task manager need an explicit allow even as Crystal apps.
-        let (mut hub, mut surfaces) = hub_with_window(agent_policy(true), true);
-        hub.register_client(11, false, true, true);
+        // A client the person alone may answer (the capture prompt) is never
+        // the agent's; the screen reader still reads it.
+        let (mut hub, mut surfaces) = hub_with_window(agent_policy(true));
+        hub.register_client(11, false, true);
         hub.window_mapped(11, 1, SurfaceKind::Application);
-        surfaces.push(surface(11, 1, "crystal.refract"));
+        surfaces.push(surface(11, 1, "crystal.capture"));
         let agent = consumer(&mut hub, ConsumerKind::Agent);
-        let ids = |hub: &mut A11yHub, surfaces: &[SurfaceSnapshot]| -> Vec<WindowId> {
-            hub.consumer_windows(agent, surfaces, None)
-                .unwrap()
-                .0
-                .iter()
-                .map(|v| v.id)
-                .collect()
-        };
-        assert_eq!(ids(&mut hub, &surfaces), [1]);
-        let mut policy = agent_policy(true);
-        policy.assistant.allow_apps = vec!["crystal.refract".into()];
-        hub.set_policy(policy, &surfaces);
-        assert_eq!(ids(&mut hub, &surfaces), [1, 3]);
-        // The screen reader always reads it.
+        let (views, _) = hub.consumer_windows(agent, &surfaces, None).unwrap();
+        assert_eq!(views.iter().map(|v| v.id).collect::<Vec<_>>(), [1, 2]);
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
         assert_eq!(
             hub.consumer_windows(reader, &surfaces, None)
@@ -2371,9 +3517,11 @@ mod tests {
     #[test]
     fn hidden_windows_are_indistinguishable_from_missing_ones() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(agent_policy(true), false);
+        let mut policy = agent_policy(true);
+        policy.assistant.deny_apps = vec!["crystal.onyx".into()];
+        let (mut hub, surfaces) = hub_with_window(policy);
         let agent = consumer(&mut hub, ConsumerKind::Agent);
-        for window in [1, 2, 999] {
+        for window in [1, 999] {
             hub.consumer_snapshot(agent, 7, window, &surfaces, now);
             hub.consumer_perform(
                 agent,
@@ -2404,7 +3552,7 @@ mod tests {
     #[test]
     fn perform_needs_an_action_the_latest_snapshot_offered() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(agent_policy(true), true);
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
         let agent = consumer(&mut hub, ConsumerKind::Agent);
         // No snapshot yet: denied.
         hub.consumer_perform(
@@ -2441,16 +3589,11 @@ mod tests {
             &crystal_sys::shm::read_sealed(file, size as usize, MAX_SNAPSHOT_BYTES).unwrap(),
         )
         .unwrap();
-        // M4: the agent can never move focus, and never learns whether a
-        // secret field has it.
-        assert!(
-            delivered
-                .nodes
-                .iter()
-                .all(|n| !n.actions.contains(ActionFlags::FOCUS))
-        );
+        // M4: the agent may move focus, and learns that a secret field has
+        // it, but never what it holds.
         let secret = delivered.nodes.iter().find(|n| n.id == 3).unwrap();
-        assert!(!secret.states.contains(StateFlags::FOCUSED));
+        assert!(secret.states.contains(StateFlags::FOCUSED));
+        assert!(secret.actions.contains(ActionFlags::FOCUS));
         assert_eq!(secret.value, None);
 
         let perform = |hub: &mut A11yHub, serial, node, generation, action| {
@@ -2476,8 +3619,7 @@ mod tests {
                 ..
             }]
         ));
-        // Not offered, unknown, focus, and secret nodes are denied for the
-        // agent.
+        // Not offered and unknown nodes are denied.
         assert_eq!(
             perform(&mut hub, 4, 2, 1, Action::LongPress),
             [(4, OUTCOME_DENIED)]
@@ -2486,14 +3628,11 @@ mod tests {
             perform(&mut hub, 5, 9, 1, Action::Activate),
             [(5, OUTCOME_DENIED)]
         );
-        assert_eq!(
-            perform(&mut hub, 6, 3, 1, Action::Activate),
-            [(6, OUTCOME_DENIED)]
-        );
-        assert_eq!(
-            perform(&mut hub, 7, 2, 1, Action::Focus),
-            [(7, OUTCOME_DENIED)]
-        );
+        // Focus goes through, and so do a secret node's offered actions:
+        // acting on a field never reads it.
+        assert!(perform(&mut hub, 6, 3, 1, Action::Activate).is_empty());
+        assert!(perform(&mut hub, 7, 2, 1, Action::Focus).is_empty());
+        assert_eq!(hub.take_provider_events(APP).1.len(), 2);
         // M1: a perform against another snapshot's generation is refused
         // before it reaches the app.
         assert_eq!(
@@ -2563,7 +3702,7 @@ mod tests {
     #[test]
     fn deadlines_exist_only_while_requests_are_pending() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(reader_policy(), false);
+        let (mut hub, surfaces) = hub_with_window(reader_policy());
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
         assert_eq!(hub.next_deadline(reader), None);
         hub.consumer_snapshot(reader, 9, 1, &surfaces, now);
@@ -2624,7 +3763,7 @@ mod tests {
     #[test]
     fn the_lock_screen_is_read_only_by_the_screen_reader() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(agent_policy(true), true);
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
         let agent = consumer(&mut hub, ConsumerKind::Agent);
         hub.set_gate(true, true);
@@ -2718,7 +3857,7 @@ mod tests {
     /// switched on and unlocked, and at most MAX_QUEUED_COMMANDS deep.
     #[test]
     fn reader_commands_reach_only_listening_screen_readers() {
-        let (mut hub, _) = hub_with_window(agent_policy(true), true);
+        let (mut hub, _) = hub_with_window(agent_policy(true));
         let commands = |hub: &mut A11yHub, id| {
             hub.take_consumer_events(id)
                 .into_iter()
@@ -2755,7 +3894,7 @@ mod tests {
     #[test]
     fn the_reading_indicator_latches_and_counts_actions_and_the_agent() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(agent_policy(true), true);
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
         assert_eq!(hub.reading_kinds_at(now), 0);
         assert_eq!(hub.reading_deadline(), None);
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
@@ -2799,7 +3938,7 @@ mod tests {
     #[test]
     fn closing_the_gate_ends_subscriptions_and_pending_requests() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(reader_policy(), false);
+        let (mut hub, surfaces) = hub_with_window(reader_policy());
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
         hub.consumer_subscribe(reader, 1, true, &surfaces, now);
         hub.consumer_snapshot(reader, 4, 1, &surfaces, now);
@@ -2883,7 +4022,7 @@ mod tests {
             }),
         ];
         for (name, cancel) in cancels {
-            let (mut hub, surfaces) = hub_with_window(agent_policy(true), true);
+            let (mut hub, surfaces) = hub_with_window(agent_policy(true));
             let agent = consumer(&mut hub, ConsumerKind::Agent);
             deliver(
                 &mut hub,
@@ -2901,7 +4040,7 @@ mod tests {
         }
 
         // A snapshot rebuilt but not yet sent is answered denied instead.
-        let (mut hub, surfaces) = hub_with_window(agent_policy(true), true);
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
         hub.consumer_snapshot(reader, 5, 1, &surfaces, now);
         let (_, events) = hub.take_provider_events(APP);
@@ -2939,7 +4078,7 @@ mod tests {
     #[test]
     fn policy_changes_drop_tables_and_subscriptions_of_blocked_windows() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(agent_policy(true), true);
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
         let agent = consumer(&mut hub, ConsumerKind::Agent);
         deliver(
             &mut hub,
@@ -3000,7 +4139,7 @@ mod tests {
     #[test]
     fn pending_requests_are_bounded_per_consumer_and_per_app() {
         let now = Instant::now();
-        let (mut hub, mut surfaces) = hub_with_window(reader_policy(), false);
+        let (mut hub, mut surfaces) = hub_with_window(reader_policy());
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
         // M6: one app that never answers holds at most MAX_PENDING_PER_APP.
         for serial in 0..MAX_PENDING_PER_APP as u32 {
@@ -3014,7 +4153,7 @@ mod tests {
         let mut sent = MAX_PENDING_PER_APP;
         for app in 0..8u64 {
             let client = 100 + app;
-            hub.register_client(client, false, false, false);
+            hub.register_client(client, false, false);
             hub.provider_bound(client);
             hub.window_mapped(client, 1, SurfaceKind::Application);
             surfaces.push(surface(client, 1, "org.example.app"));
@@ -3054,7 +4193,7 @@ mod tests {
     #[test]
     fn changes_are_rate_limited_per_window() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(reader_policy(), false);
+        let (mut hub, surfaces) = hub_with_window(reader_policy());
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
         hub.consumer_subscribe(reader, 1, true, &surfaces, now);
         assert!(!hub.provider_changed(APP, 3, now));
@@ -3088,7 +4227,7 @@ mod tests {
     #[test]
     fn private_windows_are_hidden_from_the_agent() {
         let now = Instant::now();
-        let (mut hub, surfaces) = hub_with_window(agent_policy(true), true);
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true));
         let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
         let agent = consumer(&mut hub, ConsumerKind::Agent);
         assert_eq!(
@@ -3096,7 +4235,7 @@ mod tests {
                 .unwrap()
                 .0
                 .len(),
-            1
+            2
         );
         let mut root = node(1, StateFlags::NONE, ActionFlags::NONE, None);
         root.children = vec![1];
@@ -3116,11 +4255,14 @@ mod tests {
             now,
         );
         assert!(matches!(events[..], [ConsumerEvent::Snapshot { .. }]));
-        assert!(
+        assert_eq!(
             hub.consumer_windows(agent, &surfaces, None)
                 .unwrap()
                 .0
-                .is_empty()
+                .iter()
+                .map(|v| v.id)
+                .collect::<Vec<_>>(),
+            [2]
         );
         assert_eq!(
             hub.consumer_windows(reader, &surfaces, None)
@@ -3139,15 +4281,18 @@ mod tests {
             &surfaces,
             now,
         );
-        assert!(
+        assert_eq!(
             hub.consumer_windows(agent, &surfaces, None)
                 .unwrap()
                 .0
-                .is_empty()
+                .iter()
+                .map(|v| v.id)
+                .collect::<Vec<_>>(),
+            [2]
         );
 
         // Declared private by the app before its first commit.
-        let (mut hub, mut surfaces) = hub_with_window(agent_policy(true), true);
+        let (mut hub, mut surfaces) = hub_with_window(agent_policy(true));
         hub.provider_set_private(APP, 8);
         hub.window_mapped(APP, 8, SurfaceKind::Application);
         surfaces.push(surface(APP, 8, "crystal.onyx"));
@@ -3159,6 +4304,6 @@ mod tests {
             .iter()
             .map(|v| v.id)
             .collect();
-        assert_eq!(ids, [1]);
+        assert_eq!(ids, [1, 2]);
     }
 }

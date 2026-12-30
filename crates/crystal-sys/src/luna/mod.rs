@@ -409,6 +409,11 @@ pub mod process {
     pub fn parent_pid(_pid: u32) -> Option<u32> {
         None
     }
+
+    /// Gap: no task-name query; every process is unnamed.
+    pub fn name(_pid: u32) -> Option<String> {
+        None
+    }
 }
 
 pub mod pty {

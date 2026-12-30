@@ -756,4 +756,30 @@ mod tests {
         assert_eq!((restored.len(), restored.active()), (3, 2));
         assert!(TabSet::<u8>::from_vec(Vec::new(), 0, 3).is_none());
     }
+
+    #[test]
+    fn a_drop_finds_the_tab_under_it_by_its_key() {
+        let font = SoftwareFont::from_bytes(minimal_ttf()).unwrap();
+        let mut s: HeadlessSurface<Msg> = HeadlessSurface::new(720, 60, Scale::ONE, font);
+        let bp = s.surface.breakpoint();
+        s.render_node(Tabs::pills(make_items(2), 0).build(bp).unwrap());
+        let tab_0 = WidgetId::from_str("tab_0");
+        let tab_1 = WidgetId::from_str("tab_1");
+        let r1 = s.surface.tree.rect_of(tab_1).unwrap();
+        let path = s
+            .surface
+            .tree
+            .path_at(Point::new(r1.x + 2.0, r1.y + r1.height * 0.5));
+        assert!(path.contains(&tab_1) && !path.contains(&tab_0));
+        // The close button is inside its tab: innermost first.
+        let close_0 = WidgetId::structural(tab_0, 99, 0x7a01);
+        let rc = s.surface.tree.rect_of(close_0).unwrap();
+        let path = s
+            .surface
+            .tree
+            .path_at(Point::new(rc.x + rc.width * 0.5, rc.y + rc.height * 0.5));
+        let at = |id| path.iter().position(|&p| p == id).unwrap();
+        assert!(at(close_0) < at(tab_0));
+        assert!(s.surface.tree.path_at(Point::new(-5.0, -5.0)).is_empty());
+    }
 }

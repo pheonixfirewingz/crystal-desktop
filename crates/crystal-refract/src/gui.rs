@@ -1635,6 +1635,8 @@ fn apply(c: &mut Config, key: &str, value: String) {
         }
         "motion" => c.animations = on,
         "screen_reader" => c.accessibility.screen_reader = on,
+        "assistant" => c.assistant.enabled = on,
+        "assistant_act" => c.assistant.act = on,
         "jelly_windows" => c.jelly_windows = on,
         "desktop_snap" => c.desktop_snap_to_grid = on,
         "session_restore" => c.session_restore = on,

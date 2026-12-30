@@ -43,11 +43,11 @@ pub use controls::{
     AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,
     SearchField, Slider,
 };
-pub use custom::{Custom, CustomDiff, CustomWidget};
+pub use custom::{Custom, CustomDiff, CustomText, CustomWidget};
 pub use divider::Divider;
 pub use editor::{EditResult, EditorPointer, TextArea, TextField, TextStats};
 pub(crate) use editor::{FieldInput, input_field, set_steady_caret};
-pub(crate) use editor::{editor_masked, editor_semantics};
+pub(crate) use editor::{editor_masked, editor_semantics, is_input_field};
 pub use file_chooser::{FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, Thumbnail};
 pub use find_bar::{FindBar, FindField, FindKey, FindMsgs, FindView, ReplaceMsgs};
 pub use graph::LineGraph;

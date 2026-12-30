@@ -6,12 +6,14 @@
 //! event loop in `main.rs` carries them out. Keeping this pure lets the
 //! tests drive every announcement without a compositor or a synthesizer.
 
+use crate::rotor::{self, Rotor};
 use crate::speech::Priority;
 use crystal_wayland::a11y::wire::{
-    COMMAND_ACTIVATE, COMMAND_FIRST, COMMAND_FOCUS, COMMAND_LAST, COMMAND_NEXT,
-    COMMAND_NEXT_HEADING, COMMAND_NEXT_WINDOW, COMMAND_PREVIOUS, COMMAND_PREVIOUS_HEADING,
-    COMMAND_PREVIOUS_WINDOW, COMMAND_REPEAT, COMMAND_SAY_ALL, COMMAND_STOP, COMMAND_WHERE_AM_I,
-    OUTCOME_BUSY, OUTCOME_OK, OUTCOME_TIMEOUT,
+    COMMAND_ACTIVATE, COMMAND_CHOOSER, COMMAND_CURTAIN, COMMAND_FIRST, COMMAND_FOCUS, COMMAND_LAST,
+    COMMAND_NEXT, COMMAND_NEXT_HEADING, COMMAND_NEXT_WINDOW, COMMAND_PREVIOUS,
+    COMMAND_PREVIOUS_HEADING, COMMAND_PREVIOUS_WINDOW, COMMAND_REPEAT, COMMAND_ROTOR_DOWN,
+    COMMAND_ROTOR_NEXT, COMMAND_ROTOR_PREVIOUS, COMMAND_ROTOR_UP, COMMAND_SAY_ALL, COMMAND_STOP,
+    COMMAND_WHERE_AM_I, OUTCOME_BUSY, OUTCOME_OK, OUTCOME_TIMEOUT,
 };
 use crystal_wayland::a11y::{
     A11yNode, A11ySnapshot, Action, ActionFlags, Role, StateFlags, TextSelection,
@@ -28,6 +30,8 @@ pub const MAX_SAY_ALL_BYTES: usize = 32 * 1024;
 pub const MAX_LIVE_NODES: usize = 256;
 /// Selected text longer than this is announced by its length instead.
 pub const MAX_SPOKEN_SELECTION: usize = 200;
+/// Characters the item chooser's filter holds.
+pub const MAX_FILTER_CHARS: usize = 64;
 
 /// What is said while typing into an editor (`reader_echo`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +88,29 @@ pub enum Output {
         generation: u64,
         action: Action,
     },
+    /// Show only black (the screen curtain), or lift it.
+    Curtain(bool),
+    /// Take the keyboard for the item chooser, or give it back.
+    CaptureKeys(bool),
+}
+
+/// A key typed into the item chooser, already turned into text by the
+/// event loop's keymap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChooserKey {
+    Text(String),
+    Up,
+    Down,
+    Enter,
+    Escape,
+    Backspace,
+}
+
+/// The item chooser: the window's items whose description holds `filter`.
+struct Chooser {
+    filter: String,
+    /// The match being offered, among the current matches.
+    at: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +145,11 @@ struct Reading {
     /// The next snapshot introduces the window (focus moved to it, or the
     /// user switched to it).
     introduce: bool,
+    /// The rotor's place in the cursor item's text: the node and the
+    /// unit's index.
+    text_at: Option<(u64, usize)>,
+    /// A finger rested here before the tree arrived.
+    explore: Option<(i32, i32)>,
 }
 
 impl Reading {
@@ -130,6 +162,8 @@ impl Reading {
             focus: None,
             live: HashMap::new(),
             introduce: true,
+            text_at: None,
+            explore: None,
         }
     }
 }
@@ -146,6 +180,13 @@ pub struct Reader {
     /// Perform requests in flight, to report refusals.
     performs: Vec<u32>,
     echo: Echo,
+    rotor: Rotor,
+    /// Say what an item does, queued after it (`reader_hints`).
+    hints: bool,
+    /// The person is using the touchscreen: hints say "double-tap".
+    touch: bool,
+    curtain: bool,
+    chooser: Option<Chooser>,
 }
 
 impl Default for Reader {
@@ -165,11 +206,208 @@ impl Reader {
             stale: false,
             performs: Vec::new(),
             echo: Echo::default(),
+            rotor: Rotor::default(),
+            hints: false,
+            touch: false,
+            curtain: false,
+            chooser: None,
         }
     }
 
     pub fn set_echo(&mut self, echo: Echo) {
         self.echo = echo;
+    }
+
+    pub fn set_hints(&mut self, hints: bool) {
+        self.hints = hints;
+    }
+
+    /// Where the cursor ring goes: the cursor item's window and its
+    /// surface-local rectangle.
+    pub fn highlight(&self) -> Option<(u64, (i32, i32, u32, u32))> {
+        let (reading, _, node) = self.cursor_node()?;
+        let rect = node.rect;
+        (rect.width > 0 && rect.height > 0)
+            .then_some((reading.window, (rect.x, rect.y, rect.width, rect.height)))
+    }
+
+    /// Says `node` and, after it, what it does.
+    fn announce(&self, snapshot: &A11ySnapshot, node: &A11yNode) -> Vec<Output> {
+        let mut out = vec![say(&describe(snapshot, node))];
+        if self.hints
+            && let Some(hint) = hint(node, self.touch)
+        {
+            out.push(queue(&hint));
+        }
+        out
+    }
+
+    /// A finger rests on `window` at `(x, y)`: the item under it becomes
+    /// the cursor and is spoken, once per item while the finger slides.
+    pub fn explore(&mut self, window: u64, x: i32, y: i32) -> Vec<Output> {
+        self.touch = true;
+        if window == 0 || !self.windows.contains_key(&window) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.reading.as_ref().is_none_or(|r| r.window != window) {
+            out.extend(self.close_chooser(false));
+            out.extend(self.read_window(window));
+        }
+        let Some(reading) = self.reading.as_mut() else {
+            return out;
+        };
+        if reading.snapshot.is_none() {
+            reading.explore = Some((x, y));
+            return out;
+        }
+        let Some(id) = item_at(reading, x, y) else {
+            return out;
+        };
+        if reading.cursor == Some(id) {
+            return out;
+        }
+        reading.cursor = Some(id);
+        reading.text_at = None;
+        if let Some((_, snapshot, node)) = self.cursor_node() {
+            out.extend(self.announce(snapshot, node));
+        }
+        out
+    }
+
+    /// A key typed while the item chooser has the keyboard.
+    pub fn chooser_key(&mut self, key: ChooserKey) -> Vec<Output> {
+        let Some(chooser) = self.chooser.as_mut() else {
+            return Vec::new();
+        };
+        match key {
+            ChooserKey::Escape => return self.close_chooser(true),
+            ChooserKey::Enter => {
+                let chosen = self.chooser_matches().get(self.chooser_at()).copied();
+                let mut out = self.close_chooser(false);
+                if let Some(id) = chosen
+                    && let Some(reading) = self.reading.as_mut()
+                {
+                    reading.cursor = Some(id);
+                    reading.text_at = None;
+                    if let Some((_, snapshot, node)) = self.cursor_node() {
+                        out.extend(self.announce(snapshot, node));
+                    }
+                }
+                return out;
+            }
+            ChooserKey::Text(text) => {
+                for c in text.chars().filter(|c| !c.is_control()) {
+                    if chooser.filter.chars().count() < MAX_FILTER_CHARS {
+                        chooser.filter.push(c);
+                    }
+                }
+                chooser.at = 0;
+            }
+            ChooserKey::Backspace => {
+                if chooser.filter.pop().is_none() {
+                    return vec![say("Empty")];
+                }
+                chooser.at = 0;
+            }
+            ChooserKey::Down => chooser.at = chooser.at.saturating_add(1),
+            ChooserKey::Up => chooser.at = chooser.at.saturating_sub(1),
+        }
+        self.offer_match()
+    }
+
+    /// The compositor took the keyboard back (a lock): the chooser closes.
+    pub fn keys_ended(&mut self) -> Vec<Output> {
+        self.chooser = None;
+        Vec::new()
+    }
+
+    /// Node ids of the items the chooser's filter matches, in reading order.
+    fn chooser_matches(&self) -> Vec<u64> {
+        let (Some(chooser), Some(reading)) = (self.chooser.as_ref(), self.reading.as_ref()) else {
+            return Vec::new();
+        };
+        let Some(snapshot) = reading.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let filter = chooser.filter.to_lowercase();
+        reading
+            .items
+            .iter()
+            .map(|&index| &snapshot.nodes[index])
+            .filter(|node| describe(snapshot, node).to_lowercase().contains(&filter))
+            .map(|node| node.id)
+            .collect()
+    }
+
+    fn chooser_at(&self) -> usize {
+        self.chooser.as_ref().map_or(0, |c| c.at)
+    }
+
+    /// Says the match the chooser offers, and where it is among them.
+    fn offer_match(&mut self) -> Vec<Output> {
+        let matches = self.chooser_matches();
+        let Some(chooser) = self.chooser.as_mut() else {
+            return Vec::new();
+        };
+        if matches.is_empty() {
+            return vec![say(&format!(
+                "No match for {}",
+                spoken_text(&chooser.filter)
+            ))];
+        }
+        chooser.at = chooser.at.min(matches.len() - 1);
+        let at = chooser.at;
+        let Some(reading) = self.reading.as_ref() else {
+            return Vec::new();
+        };
+        let Some(snapshot) = reading.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let Some(node) = snapshot.nodes.iter().find(|node| node.id == matches[at]) else {
+            return Vec::new();
+        };
+        vec![say(&format!(
+            "{}, {} of {}",
+            describe(snapshot, node),
+            at + 1,
+            matches.len()
+        ))]
+    }
+
+    fn open_chooser(&mut self) -> Vec<Output> {
+        let Some(reading) = self.reading.as_ref() else {
+            return vec![say("No window")];
+        };
+        if reading.snapshot.is_none() {
+            return vec![say("Loading")];
+        }
+        if reading.items.is_empty() {
+            return vec![say("Empty")];
+        }
+        let count = reading.items.len();
+        self.chooser = Some(Chooser {
+            filter: String::new(),
+            at: 0,
+        });
+        vec![
+            Output::CaptureKeys(true),
+            say(&format!(
+                "Item chooser, {count} {}. Type to filter, Up and Down to move, Enter to go, Escape to leave",
+                if count == 1 { "item" } else { "items" }
+            )),
+        ]
+    }
+
+    fn close_chooser(&mut self, speak: bool) -> Vec<Output> {
+        if self.chooser.take().is_none() {
+            return Vec::new();
+        }
+        let mut out = vec![Output::CaptureKeys(false)];
+        if speak {
+            out.push(say("Closed"));
+        }
+        out
     }
 
     /// What to say when the reader starts.
@@ -211,6 +449,7 @@ impl Reader {
         }
         if self.reading.as_ref().is_some_and(|r| r.window == id) {
             // Its subscription ended with it.
+            self.chooser = None;
             self.reading = None;
             self.snapshot_pending = None;
             self.stale = false;
@@ -220,12 +459,14 @@ impl Reader {
 
     /// A blocked window behaves like a removed one, but stays listed.
     pub fn denied(&mut self, id: u64) -> Vec<Output> {
+        let mut out = Vec::new();
         if self.reading.as_ref().is_some_and(|r| r.window == id) {
+            out = self.close_chooser(false);
             self.reading = None;
             self.snapshot_pending = None;
             self.stale = false;
         }
-        Vec::new()
+        out
     }
 
     pub fn focus(&mut self, id: u64) -> Vec<Output> {
@@ -242,7 +483,7 @@ impl Reader {
     /// Starts reading `window`: follows it and asks for its tree. Its title
     /// is spoken when the tree arrives, with the focused item.
     fn read_window(&mut self, window: u64) -> Vec<Output> {
-        let mut out = Vec::new();
+        let mut out = self.close_chooser(false);
         if let Some(previous) = self.reading.take() {
             out.push(Output::Subscribe {
                 window: previous.window,
@@ -315,6 +556,21 @@ impl Reader {
         {
             let info = self.windows.get(&window);
             out = absorb(reading, snapshot, info, self.echo);
+            // A finger that rested here before the tree came.
+            if let Some((x, y)) = reading.explore.take()
+                && let Some(id) = item_at(reading, x, y)
+            {
+                reading.cursor = Some(id);
+                reading.text_at = None;
+                if let Some((_, snapshot, node)) = self.cursor_node() {
+                    out.extend(self.announce(snapshot, node).into_iter().map(
+                        |output| match output {
+                            Output::Speak { text, .. } => queue(&text),
+                            other => other,
+                        },
+                    ));
+                }
+            }
         }
         if std::mem::take(&mut self.stale) {
             out.extend(self.request_snapshot());
@@ -323,6 +579,13 @@ impl Reader {
     }
 
     pub fn command(&mut self, command: u32) -> Vec<Output> {
+        // Commands only keys send: hints go back to naming keys.
+        if matches!(
+            command,
+            COMMAND_REPEAT | COMMAND_WHERE_AM_I | COMMAND_FOCUS | COMMAND_LAST | COMMAND_CHOOSER
+        ) {
+            self.touch = false;
+        }
         match command {
             COMMAND_STOP => vec![Output::Stop],
             COMMAND_NEXT => self.step(Step::Next),
@@ -338,8 +601,99 @@ impl Reader {
             COMMAND_FOCUS => self.act(Action::Focus),
             COMMAND_NEXT_WINDOW => self.cycle_window(true),
             COMMAND_PREVIOUS_WINDOW => self.cycle_window(false),
+            COMMAND_ROTOR_NEXT | COMMAND_ROTOR_PREVIOUS => {
+                self.rotor = self.rotor.turned(command == COMMAND_ROTOR_NEXT);
+                // A new text unit starts from the item's beginning again.
+                if let Some(reading) = self.reading.as_mut() {
+                    reading.text_at = None;
+                }
+                vec![say(self.rotor.name())]
+            }
+            COMMAND_ROTOR_DOWN => self.rotor_step(true),
+            COMMAND_ROTOR_UP => self.rotor_step(false),
+            COMMAND_CURTAIN => {
+                self.curtain = !self.curtain;
+                vec![
+                    Output::Curtain(self.curtain),
+                    say(if self.curtain {
+                        "Screen curtain on"
+                    } else {
+                        "Screen curtain off"
+                    }),
+                ]
+            }
+            COMMAND_CHOOSER => {
+                if self.chooser.is_some() {
+                    self.close_chooser(true)
+                } else {
+                    self.open_chooser()
+                }
+            }
             _ => Vec::new(),
         }
+    }
+
+    /// Moves by the rotor's setting: to the next or previous item of its
+    /// kind, the next window, or the next piece of the cursor item's text.
+    fn rotor_step(&mut self, forward: bool) -> Vec<Output> {
+        let rotor = self.rotor;
+        if rotor == Rotor::Windows {
+            return self.cycle_window(forward);
+        }
+        let Some(reading) = self.reading.as_mut() else {
+            return vec![say("No window")];
+        };
+        let Some(snapshot) = reading.snapshot.as_ref() else {
+            return vec![say("Loading")];
+        };
+        if let Some(unit) = rotor.text_unit() {
+            let Some(node) = reading
+                .cursor
+                .and_then(|id| snapshot.nodes.iter().find(|node| node.id == id))
+            else {
+                return vec![say("Nothing selected")];
+            };
+            let text = rotor::item_text(node);
+            let pieces = rotor::units(text, unit);
+            if pieces.is_empty() {
+                return vec![say("Blank")];
+            }
+            let at = match reading.text_at.filter(|&(id, _)| id == node.id) {
+                None if forward => Some(0),
+                None => Some(pieces.len() - 1),
+                Some((_, at)) if forward => (at + 1 < pieces.len()).then_some(at + 1),
+                Some((_, at)) => at.checked_sub(1),
+            };
+            let Some(at) = at else {
+                return vec![say(if forward { "End" } else { "Start" })];
+            };
+            reading.text_at = Some((node.id, at));
+            let piece = &text[pieces[at].clone()];
+            return vec![say(&match unit {
+                rotor::TextUnit::Characters => character_name(piece.chars().next().unwrap_or(' ')),
+                _ => piece.trim().to_owned(),
+            })];
+        }
+        let current = reading
+            .cursor
+            .and_then(|id| item_position(snapshot, &reading.items, id));
+        let stops = |at: usize| rotor.stops_on(&snapshot.nodes[reading.items[at]]);
+        let target = if forward {
+            let from = current.map_or(0, |at| at + 1);
+            (from..reading.items.len()).find(|&at| stops(at))
+        } else {
+            (0..current.unwrap_or(0)).rev().find(|&at| stops(at))
+        };
+        let Some(target) = target else {
+            return vec![say(rotor.none_left())];
+        };
+        let id = snapshot.nodes[reading.items[target]].id;
+        reading.cursor = Some(id);
+        reading.text_at = None;
+        let Some((_, snapshot, node)) = self.cursor_node() else {
+            return Vec::new();
+        };
+        self.announce(snapshot, node)
     }
 
     fn step(&mut self, step: Step) -> Vec<Output> {
@@ -386,9 +740,13 @@ impl Reader {
                 Step::NextHeading | Step::PreviousHeading => "No more headings",
             })];
         };
-        let node = &snapshot.nodes[reading.items[target]];
-        reading.cursor = Some(node.id);
-        vec![say(&describe(snapshot, node))]
+        let id = snapshot.nodes[reading.items[target]].id;
+        reading.cursor = Some(id);
+        reading.text_at = None;
+        let Some((_, snapshot, node)) = self.cursor_node() else {
+            return Vec::new();
+        };
+        self.announce(snapshot, node)
     }
 
     fn cursor_node(&self) -> Option<(&Reading, &A11ySnapshot, &A11yNode)> {
@@ -900,6 +1258,53 @@ fn focused_node(snapshot: &A11ySnapshot) -> Option<&A11yNode> {
         }
     });
     found
+}
+
+/// The item under `(x, y)` (surface-local): the smallest one holding the
+/// point, the later in reading order on a tie.
+fn item_at(reading: &Reading, x: i32, y: i32) -> Option<u64> {
+    let snapshot = reading.snapshot.as_ref()?;
+    reading
+        .items
+        .iter()
+        .map(|&index| &snapshot.nodes[index])
+        .filter(|node| {
+            let r = node.rect;
+            x >= r.x
+                && y >= r.y
+                && i64::from(x) < i64::from(r.x) + i64::from(r.width)
+                && i64::from(y) < i64::from(r.y) + i64::from(r.height)
+        })
+        .min_by_key(|node| u64::from(node.rect.width) * u64::from(node.rect.height))
+        .map(|node| node.id)
+}
+
+/// What an item does, said after it when hints are on: by touch
+/// ("Double-tap") or by key (Super+Alt+Enter, or Space to focus).
+fn hint(node: &A11yNode, touch: bool) -> Option<String> {
+    if node.states.contains(StateFlags::DISABLED) || node.states.contains(StateFlags::FOCUSED) {
+        return None;
+    }
+    let activate = if touch {
+        "Double-tap"
+    } else {
+        "Super+Alt+Enter"
+    };
+    let can = |flag| node.actions.contains(flag);
+    let what = match node.role {
+        Role::Toggle if can(ActionFlags::ACTIVATE) => "to toggle",
+        Role::TextField | Role::TextArea
+            if can(ActionFlags::ACTIVATE) || can(ActionFlags::FOCUS) =>
+        {
+            "to edit"
+        }
+        Role::Link if can(ActionFlags::ACTIVATE) => "to open",
+        Role::Tab | Role::ListItem | Role::Cell if can(ActionFlags::ACTIVATE) => "to select",
+        _ if can(ActionFlags::ACTIVATE) => "to activate",
+        _ if can(ActionFlags::FOCUS) => "to focus",
+        _ => return None,
+    };
+    Some(format!("{activate} {what}"))
 }
 
 fn item_position(snapshot: &A11ySnapshot, items: &[usize], id: u64) -> Option<usize> {

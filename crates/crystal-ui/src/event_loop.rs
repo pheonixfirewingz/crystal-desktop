@@ -275,6 +275,9 @@ impl<A: App> Runner<A> {
         cx.pointer = point;
         cx.modifiers = self.modifiers;
         cx.breakpoint = self.surfaces.get(&surface).map(|st| st.breakpoint());
+        if let (Some(point), Some(st)) = (point, self.surfaces.get(&surface)) {
+            cx.drag_path = st.tree.path_at(point);
+        }
         cx
     }
 
@@ -701,6 +704,23 @@ impl<A: App> Runner<A> {
                 };
                 self.runtime.a11y_performed(serial, code)?;
                 if let (Ok((action, msg)), Some(surface)) = (outcome, surface) {
+                    if action == a11y::Action::SetValue && msg.is_none() {
+                        // The field with the keyboard: everything around the
+                        // caret goes, then the value is typed, as the input
+                        // method's text would be (a secret field too: it is
+                        // written, never read back).
+                        apply_text_input(
+                            &mut self.app,
+                            surface,
+                            (u32::MAX, u32::MAX),
+                            Some(value),
+                            None,
+                            &mut self.surfaces,
+                            &mut self.pending_actions,
+                            &mut self.running,
+                        );
+                        return Ok(());
+                    }
                     if action == a11y::Action::Focus
                         && let Some(st) = self.surfaces.get_mut(&surface)
                     {

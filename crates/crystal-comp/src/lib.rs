@@ -2,6 +2,8 @@
 //! server that Crystal clients connect to, and the session backends.
 
 pub mod a11y;
+pub mod agent;
+pub mod atspi;
 pub mod capture;
 pub mod color;
 pub mod desktop;

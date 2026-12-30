@@ -299,6 +299,8 @@ pub struct UpdateCx {
     pointer: Option<crate::geom::Point>,
     modifiers: Modifiers,
     breakpoint: Option<Breakpoint>,
+    /// During drag and drop: the widgets under the pointer, innermost first.
+    drag_path: Vec<tree::WidgetId>,
     quit: bool,
     actions: Vec<SurfaceAction>,
     frame_unseen: bool,
@@ -324,10 +326,25 @@ impl UpdateCx {
             pointer: None,
             modifiers: Modifiers::default(),
             breakpoint: None,
+            drag_path: Vec::new(),
             quit: false,
             actions: Vec::new(),
             frame_unseen: false,
         }
+    }
+
+    /// During drag and drop (`on_drag_enter`, `on_drag_motion`,
+    /// `on_drop`): the widgets under the pointer, innermost first. A keyed
+    /// node ([`tree::Node::key`]) is found by its key, so a drop target is the
+    /// real layout, not an estimate.
+    pub fn drag_path(&self) -> &[tree::WidgetId] {
+        &self.drag_path
+    }
+
+    /// Sets [`Self::drag_path`] (tests).
+    pub fn with_drag_path(mut self, path: Vec<tree::WidgetId>) -> Self {
+        self.drag_path = path;
+        self
     }
 
     /// Whether the surface's last committed frame has not reached the

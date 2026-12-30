@@ -17,7 +17,7 @@
 use crate::layout::ContainerKind;
 use crate::theme::WidgetGlass;
 use crate::tree::{NodeKind, RetainedNode, Tree};
-use crate::widgets::{LeafWidget, editor_semantics};
+use crate::widgets::{LeafWidget, editor_semantics, is_input_field};
 use crystal_wayland::a11y::{
     self as wire, MAX_DEPTH, MAX_NODES, MAX_SNAPSHOT_BYTES, MAX_STRING_BYTES, Rect, SanitizePolicy,
 };
@@ -44,7 +44,8 @@ pub enum Sensitivity {
     #[default]
     Public,
     /// The screen reader may read it; the agent never sees it (the
-    /// compositor enforces that).
+    /// compositor enforces that). For what the person alone must answer:
+    /// access and sign-in prompts, and their own private content.
     Private,
     /// Exported as role, explicit label, and flags only. Its text is never
     /// read, and no action may set its value.
@@ -126,7 +127,8 @@ pub enum Refusal {
     Disabled,
     /// The node does not offer the action.
     Unsupported,
-    /// `SetValue` on a secret node or inside a secret subtree.
+    /// `SetValue` on a secret node or inside a secret subtree that is not a
+    /// text field (secret fields take typed values but never show them).
     Secret,
     /// The value is too long or does not parse for the node.
     InvalidValue,
@@ -251,7 +253,9 @@ pub fn perform_at<Msg: Clone>(
 /// Looks up `node_id` and returns the `Msg` the node itself would send for
 /// `action`: its click for `Activate`, its long press for `LongPress`, its
 /// value-change message for `SetValue`. `Focus` returns `Ok(None)`: the
-/// caller moves keyboard focus to `WidgetId(node_id)`. Nothing synthesises
+/// caller moves keyboard focus to `WidgetId(node_id)`. `SetValue` on the
+/// text field that has the keyboard returns `Ok(None)` too: the caller
+/// replaces its text by typing `value`, so the app's own edit handling runs. Nothing synthesises
 /// input; the caller delivers the message through the normal update path.
 pub fn perform<Msg: Clone>(
     tree: &Tree<Msg>,
@@ -265,7 +269,11 @@ pub fn perform<Msg: Clone>(
     let (index, inherited) = find(tree, node_id).ok_or(Refusal::Unknown)?;
     let node = tree.node(index).ok_or(Refusal::Unknown)?;
     let info = classify(node, inherited);
-    if action == Action::SetValue && info.states.contains(StateFlags::SECRET) {
+    let writable_field = matches!(
+        &node.kind,
+        NodeKind::Leaf(LeafWidget::Custom(custom)) if is_input_field(custom.0.as_ref())
+    );
+    if action == Action::SetValue && info.states.contains(StateFlags::SECRET) && !writable_field {
         return Err(Refusal::Secret);
     }
     if info.states.contains(StateFlags::DISABLED) {
@@ -292,6 +300,12 @@ pub fn perform<Msg: Clone>(
                     .and_then(parse_fraction)
                     .ok_or(Refusal::InvalidValue)?;
                 Ok(Some(change(fraction)))
+            }
+            // The caller types the value into the field with the keyboard
+            // (it was offered only on that one). A secret field takes it
+            // too: it is written, never read back.
+            NodeKind::Leaf(LeafWidget::Custom(custom)) if is_input_field(custom.0.as_ref()) => {
+                Ok(None)
             }
             _ => Err(Refusal::Unsupported),
         },
@@ -422,6 +436,8 @@ fn classify<Msg: Clone>(node: &RetainedNode<Msg>, inherited: Inherited) -> Info 
     };
     let mut disabled = false;
     let mut editor = false;
+    // A text field that takes typed values, even when secret (write-only).
+    let mut writable = false;
     match &node.kind {
         NodeKind::Leaf(leaf) => match leaf {
             LeafWidget::Label(label) => {
@@ -522,12 +538,33 @@ fn classify<Msg: Clone>(node: &RetainedNode<Msg>, inherited: Inherited) -> Info 
                     if field.focused {
                         info.states.insert(StateFlags::FOCUSED);
                     }
+                    // Typing replaces the text of the field that has the
+                    // keyboard, as keys would. Masked and secret fields take
+                    // it too, write-only.
+                    if is_input_field(custom.0.as_ref()) {
+                        info.actions.insert(ActionFlags::SET_VALUE);
+                        writable = true;
+                    }
                     info.value = field.value;
                     info.selection = field.selection.map(|(anchor, caret)| TextSelection {
                         anchor: anchor as u32,
                         caret: caret as u32,
                     });
                     info.cut |= field.cut;
+                } else if !secret && let Some(content) = custom.0.text_content() {
+                    // Read-only text (a terminal screen): the tail is kept,
+                    // where the prompt and the caret are.
+                    info.role = Role::TextArea;
+                    let mut start = content.text.len().saturating_sub(MAX_STRING_BYTES);
+                    while !content.text.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    info.value = Some(content.text[start..].to_owned());
+                    info.selection = content
+                        .caret
+                        .filter(|&caret| caret >= start && caret <= content.text.len())
+                        .filter(|&caret| content.text.is_char_boundary(caret))
+                        .map(|caret| TextSelection::caret((caret - start) as u32));
                 } else {
                     info.role = Role::Custom;
                     if !secret && let Some(text) = custom.0.describe() {
@@ -624,7 +661,9 @@ fn classify<Msg: Clone>(node: &RetainedNode<Msg>, inherited: Inherited) -> Info 
         info.states.insert(StateFlags::SECRET);
         info.value = None;
         info.selection = None;
-        info.actions.remove(ActionFlags::SET_VALUE);
+        if !writable {
+            info.actions.remove(ActionFlags::SET_VALUE);
+        }
     }
     if own.private {
         info.states.insert(StateFlags::PRIVATE);
@@ -1138,6 +1177,62 @@ mod tests {
             assert_eq!(child.value, None);
             assert!(child.label.is_empty(), "widget text is not read: {child:?}");
         }
+    }
+
+    /// The text field with the keyboard takes `set_value` (the runner types
+    /// it); a masked one takes it too but never shows its value.
+    #[test]
+    fn text_fields_take_typed_values_and_secret_ones_stay_write_only() {
+        let view = |notes: &TextArea, pin: &TextField| {
+            Node::column(vec![
+                notes
+                    .node(Msg::Press, Msg::Drag, Msg::Up, Msg::Down)
+                    .key("notes"),
+                pin.node(Msg::Press, Msg::Drag, Msg::Up, Msg::Down)
+                    .key("pin"),
+            ])
+        };
+        let field = |tree: &Tree<Msg>, role: Role| {
+            wire::decode(&encode(tree))
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find(|n| n.role == role)
+                .unwrap()
+        };
+        let notes = TextArea::new("draft".into(), 64);
+        let pin = TextField::password();
+        let _ = pin.insert_text("1234");
+        let tree = tree_of(view(&notes, &pin));
+        let node = field(&tree, Role::TextArea);
+        assert!(
+            !node.actions.contains(ActionFlags::SET_VALUE),
+            "not focused"
+        );
+        assert_eq!(
+            perform(&tree, node.id, Action::SetValue, Some("typed")),
+            Err(Refusal::Unsupported)
+        );
+        notes.set_focus(true);
+        let tree = tree_of(view(&notes, &pin));
+        let node = field(&tree, Role::TextArea);
+        assert_eq!(
+            perform(&tree, node.id, Action::SetValue, Some("typed")),
+            Ok(None)
+        );
+        notes.set_focus(false);
+        pin.set_focus(true);
+        let tree = tree_of(view(&notes, &pin));
+        let node = field(&tree, Role::TextField);
+        assert!(node.states.contains(StateFlags::SECRET));
+        assert_eq!(node.value, None, "never read back");
+        assert!(!contains(&encode(&tree), "1234"));
+        assert!(node.actions.contains(ActionFlags::SET_VALUE));
+        assert_eq!(
+            perform(&tree, node.id, Action::SetValue, Some("4321")),
+            Ok(None)
+        );
+        pin.set_focus(false);
     }
 
     /// Editors export their caret and selection, which move the revision

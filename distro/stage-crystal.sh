@@ -24,6 +24,7 @@ done
 
 install -Dm 755 session/crystal-session "$dest/usr/bin/crystal-session"
 ln -sf ../lib/crystal/crystal-greeter "$dest/usr/bin/crystal-greeter"
+ln -sf ../lib/crystal/crystal-agent "$dest/usr/bin/crystal-agent"
 install -d -m 755 "$dest/usr/share/applications"
 sed "s|@LIB@|/usr/lib/crystal|g" session/crystal.opal.desktop >"$dest/usr/share/applications/crystal.opal.desktop"
 sed "s|@LIB@|/usr/lib/crystal|g" session/crystal.lattice.desktop >"$dest/usr/share/applications/crystal.lattice.desktop"

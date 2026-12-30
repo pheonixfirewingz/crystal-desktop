@@ -41,6 +41,11 @@ pub(super) fn dispatch(
         Some(Object::A11yConsumer) => {
             return dispatch_a11y_consumer(&message, context);
         }
+        Some(Object::A11yBridge) => {
+            return super::a11y_dispatch::dispatch_a11y_bridge(
+                connection, objects, message, context,
+            );
+        }
         _ => {}
     }
     let sender_id = message.sender_id;
@@ -52,7 +57,7 @@ pub(super) fn dispatch(
             super::registry::dispatch(connection, objects, message, context)?;
         }
         // Handled before the object was looked up mutably.
-        Object::A11yProvider | Object::A11yConsumer => {
+        Object::A11yProvider | Object::A11yConsumer | Object::A11yBridge => {
             return Err(protocol_error("unexpected a11y dispatch"));
         }
         Object::Compositor { .. } | Object::Surface { .. } | Object::Region { .. } => {
@@ -603,6 +608,9 @@ pub(super) fn dispatch(
         }
         Object::CaptureLauncher => {
             super::crystal_capture::dispatch_launcher(connection, objects, &message, context)?;
+        }
+        Object::AgentLauncher { .. } => {
+            super::agent_launcher::dispatch(connection, objects, message, context)?;
         }
         Object::CrystalGlass => match message.opcode {
             protocol::GLASS_REQ_SET_REGIONS => {

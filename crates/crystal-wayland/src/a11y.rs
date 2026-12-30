@@ -821,7 +821,8 @@ fn clean_text(text: &mut String, offsets: &mut [usize], lines: bool) {
 /// Redacts a snapshot in place. `SECRET` and `PRIVATE` spread to every
 /// descendant; secret nodes lose their value; with `drop_private`, private
 /// nodes keep only their role, id, rect, the `PRIVATE` (and `SECRET`) flag,
-/// and [`PRIVATE_LABEL`]. Secret nodes also lose `SET_VALUE`. Text loses
+/// and [`PRIVATE_LABEL`]. Secret nodes also lose `SET_VALUE`, except text
+/// fields, which stay writable but never readable. Text loses
 /// [`is_spoofing_char`] characters. Nodes not reachable
 /// from the root are dropped and the rest re-indexed in their original
 /// order, so the result is valid even when the input was not.
@@ -851,7 +852,11 @@ pub fn sanitize(snapshot: &mut A11ySnapshot, policy: SanitizePolicy) {
         if node.states.contains(StateFlags::SECRET) {
             node.value = None;
             node.selection = None;
-            node.actions.remove(ActionFlags::SET_VALUE);
+            // A password field takes typed text, write-only; nothing else
+            // secret changes value.
+            if !matches!(node.role, Role::TextField | Role::TextArea) {
+                node.actions.remove(ActionFlags::SET_VALUE);
+            }
         }
         let private = node.states.contains(StateFlags::PRIVATE);
         if policy.drop_private && private {
@@ -965,6 +970,26 @@ pub mod wire {
     pub const CONSUMER_REQ_SUBSCRIBE: u16 = 1;
     pub const CONSUMER_REQ_SNAPSHOT: u16 = 2;
     pub const CONSUMER_REQ_PERFORM: u16 = 3;
+    pub const CONSUMER_REQ_REQUEST_ACCESS: u16 = 4;
+    pub const CONSUMER_REQ_ACTIVATE_WINDOW: u16 = 5;
+    pub const CONSUMER_REQ_LAUNCH: u16 = 6;
+    pub const CONSUMER_REQ_HIGHLIGHT: u16 = 7;
+    pub const CONSUMER_REQ_CURTAIN: u16 = 8;
+    pub const CONSUMER_REQ_CAPTURE_KEYS: u16 = 9;
+    pub const CONSUMER_REQ_PRESS_KEY: u16 = 10;
+    pub const CONSUMER_REQ_TYPE_TEXT: u16 = 11;
+    pub const CONSUMER_REQ_POINTER: u16 = 12;
+    pub const CONSUMER_REQ_SCROLL: u16 = 13;
+    pub const CONSUMER_REQ_DRAG: u16 = 14;
+    pub const CONSUMER_REQ_MANAGE_WINDOW: u16 = 15;
+    pub const CONSUMER_REQ_SWITCH_WORKSPACE: u16 = 16;
+    pub const WINDOW_OP_CLOSE: u32 = 0;
+    pub const WINDOW_OP_MINIMIZE: u32 = 1;
+    pub const WINDOW_OP_MAXIMIZE: u32 = 2;
+    pub const WINDOW_OP_RESTORE: u32 = 3;
+    pub const WINDOW_OP_FULLSCREEN: u32 = 4;
+    pub const WINDOW_OP_MOVE_TO_WORKSPACE: u32 = 5;
+    pub const MAX_WORKSPACES: u32 = 9;
     pub const CONSUMER_EVT_WINDOW: u16 = 0;
     pub const CONSUMER_EVT_WINDOW_REMOVED: u16 = 1;
     pub const CONSUMER_EVT_FOCUS: u16 = 2;
@@ -973,11 +998,29 @@ pub mod wire {
     pub const CONSUMER_EVT_RESULT: u16 = 5;
     pub const CONSUMER_EVT_DENIED: u16 = 6;
     pub const CONSUMER_EVT_COMMAND: u16 = 7;
+    pub const CONSUMER_EVT_TRANSPORT: u16 = 8;
+    pub const CONSUMER_EVT_ACCESS: u16 = 9;
+    pub const CONSUMER_EVT_EXPLORE: u16 = 10;
+    pub const CONSUMER_EVT_KEY: u16 = 11;
+    pub const CONSUMER_EVT_KEYS_ENDED: u16 = 12;
     pub const CONSUMER_REQUESTS: &[(u16, &str)] = &[
         (CONSUMER_REQ_HELLO, "hello"),
         (CONSUMER_REQ_SUBSCRIBE, "subscribe"),
         (CONSUMER_REQ_SNAPSHOT, "snapshot"),
         (CONSUMER_REQ_PERFORM, "perform"),
+        (CONSUMER_REQ_REQUEST_ACCESS, "request_access"),
+        (CONSUMER_REQ_ACTIVATE_WINDOW, "activate_window"),
+        (CONSUMER_REQ_LAUNCH, "launch"),
+        (CONSUMER_REQ_HIGHLIGHT, "highlight"),
+        (CONSUMER_REQ_CURTAIN, "curtain"),
+        (CONSUMER_REQ_CAPTURE_KEYS, "capture_keys"),
+        (CONSUMER_REQ_PRESS_KEY, "press_key"),
+        (CONSUMER_REQ_TYPE_TEXT, "type_text"),
+        (CONSUMER_REQ_POINTER, "pointer"),
+        (CONSUMER_REQ_SCROLL, "scroll"),
+        (CONSUMER_REQ_DRAG, "drag"),
+        (CONSUMER_REQ_MANAGE_WINDOW, "manage_window"),
+        (CONSUMER_REQ_SWITCH_WORKSPACE, "switch_workspace"),
     ];
     pub const CONSUMER_EVENTS: &[(u16, &str)] = &[
         (CONSUMER_EVT_WINDOW, "window"),
@@ -988,7 +1031,65 @@ pub mod wire {
         (CONSUMER_EVT_RESULT, "result"),
         (CONSUMER_EVT_DENIED, "denied"),
         (CONSUMER_EVT_COMMAND, "command"),
+        (CONSUMER_EVT_TRANSPORT, "transport"),
+        (CONSUMER_EVT_ACCESS, "access"),
+        (CONSUMER_EVT_EXPLORE, "explore"),
+        (CONSUMER_EVT_KEY, "key"),
+        (CONSUMER_EVT_KEYS_ENDED, "keys_ended"),
     ];
+
+    /// `crystal_a11y_bridge_v1`, offered only to `crystal-atspi`.
+    pub const BRIDGE_VERSION: u32 = 1;
+    pub const BRIDGE_REQ_DESTROY: u16 = 0;
+    pub const BRIDGE_REQ_SNAPSHOT: u16 = 1;
+    pub const BRIDGE_REQ_CHANGED: u16 = 2;
+    pub const BRIDGE_REQ_PERFORMED: u16 = 3;
+    pub const BRIDGE_REQ_NO_TREE: u16 = 4;
+    pub const BRIDGE_EVT_BUS_SOCKET: u16 = 0;
+    pub const BRIDGE_EVT_ENABLED: u16 = 1;
+    pub const BRIDGE_EVT_WINDOW: u16 = 2;
+    pub const BRIDGE_EVT_WINDOW_REMOVED: u16 = 3;
+    pub const BRIDGE_EVT_SUBSCRIBE: u16 = 4;
+    pub const BRIDGE_EVT_SNAPSHOT_REQUEST: u16 = 5;
+    pub const BRIDGE_EVT_PERFORM: u16 = 6;
+    pub const BRIDGE_REQUESTS: &[(u16, &str)] = &[
+        (BRIDGE_REQ_DESTROY, "destroy"),
+        (BRIDGE_REQ_SNAPSHOT, "snapshot"),
+        (BRIDGE_REQ_CHANGED, "changed"),
+        (BRIDGE_REQ_PERFORMED, "performed"),
+        (BRIDGE_REQ_NO_TREE, "no_tree"),
+    ];
+    pub const BRIDGE_EVENTS: &[(u16, &str)] = &[
+        (BRIDGE_EVT_BUS_SOCKET, "bus_socket"),
+        (BRIDGE_EVT_ENABLED, "enabled"),
+        (BRIDGE_EVT_WINDOW, "window"),
+        (BRIDGE_EVT_WINDOW_REMOVED, "window_removed"),
+        (BRIDGE_EVT_SUBSCRIBE, "subscribe"),
+        (BRIDGE_EVT_SNAPSHOT_REQUEST, "snapshot_request"),
+        (BRIDGE_EVT_PERFORM, "perform"),
+    ];
+    /// `crystal_a11y_bridge_v1.error`.
+    pub const BRIDGE_ERROR_UNSEALED: u32 = 0;
+    pub const BRIDGE_ERROR_TOO_LARGE: u32 = 1;
+    pub const BRIDGE_ERROR_BAD_SERIAL: u32 = 2;
+
+    pub const LAUNCHER_VERSION: u32 = 1;
+    pub const LAUNCHER_REQ_DESTROY: u16 = 0;
+    pub const LAUNCHER_REQ_START: u16 = 1;
+    pub const LAUNCHER_EVT_ENDED: u16 = 0;
+    pub const LAUNCHER_REQUESTS: &[(u16, &str)] = &[
+        (LAUNCHER_REQ_DESTROY, "destroy"),
+        (LAUNCHER_REQ_START, "start"),
+    ];
+    pub const LAUNCHER_EVENTS: &[(u16, &str)] = &[(LAUNCHER_EVT_ENDED, "ended")];
+    /// `crystal_agent_launcher_v1.error`.
+    pub const LAUNCHER_ERROR_ALREADY_STARTED: u32 = 0;
+    /// `crystal_agent_launcher_v1.reason`.
+    pub const ENDED_FINISHED: u32 = 0;
+    pub const ENDED_DISABLED: u32 = 1;
+    pub const ENDED_BUSY: u32 = 2;
+    pub const ENDED_UNAVAILABLE: u32 = 3;
+    pub const ENDED_REVOKED: u32 = 4;
 
     /// `crystal_a11y_provider_v1.error`.
     pub const PROVIDER_ERROR_UNSEALED: u32 = 0;
@@ -1005,6 +1106,9 @@ pub mod wire {
     pub const CONSUMER_ERROR_KIND_MISMATCH: u32 = 1;
     pub const CONSUMER_ERROR_BAD_ACTION: u32 = 2;
     pub const CONSUMER_ERROR_BAD_VALUE: u32 = 3;
+    pub const CONSUMER_ERROR_ACCESS_REQUESTED: u32 = 4;
+    pub const CONSUMER_ERROR_NOT_AGENT: u32 = 5;
+    pub const CONSUMER_ERROR_NOT_READER: u32 = 6;
     /// `crystal_a11y_consumer_v1.outcome`.
     pub const OUTCOME_OK: u32 = 0;
     pub const OUTCOME_REFUSED: u32 = 1;
@@ -1013,11 +1117,29 @@ pub mod wire {
     pub const OUTCOME_TIMEOUT: u32 = 4;
     pub const OUTCOME_INVALID: u32 = 5;
     pub const OUTCOME_BUSY: u32 = 6;
+    pub const OUTCOME_NO_TREE: u32 = 7;
+    /// `crystal_a11y_consumer_v1.modifier_mask`.
+    pub const MOD_SHIFT: u32 = 1;
+    pub const MOD_CTRL: u32 = 2;
+    pub const MOD_ALT: u32 = 4;
+    pub const MOD_SUPER: u32 = 8;
+    pub const MOD_ALTGR: u32 = 16;
+    /// The highest evdev key `press_key` takes (`KEY_MAX`).
+    pub const MAX_INPUT_KEY: u32 = 767;
+    /// The longest `type_text`, in bytes.
+    pub const MAX_TYPED_TEXT: usize = 4096;
+    /// The most wheel clicks one `scroll` turns on each axis.
+    pub const MAX_SCROLL_CLICKS: i32 = 50;
     /// `crystal_a11y_consumer_v1.reason`.
     pub const REASON_LOCKED: u32 = 0;
     pub const REASON_DISABLED: u32 = 1;
     pub const REASON_POLICY: u32 = 2;
     pub const REASON_PRIVATE: u32 = 3;
+    pub const REASON_CONSENT: u32 = 4;
+    /// `crystal_a11y_consumer_v1.grant`.
+    pub const GRANT_NONE: u32 = 0;
+    pub const GRANT_READ: u32 = 1;
+    pub const GRANT_CONTROL: u32 = 2;
     /// `crystal_a11y_consumer_v1.kind`.
     pub const KIND_SCREEN_READER: u32 = 0;
     pub const KIND_AGENT: u32 = 1;
@@ -1036,6 +1158,12 @@ pub mod wire {
     pub const COMMAND_PREVIOUS_HEADING: u32 = 11;
     pub const COMMAND_NEXT_WINDOW: u32 = 12;
     pub const COMMAND_PREVIOUS_WINDOW: u32 = 13;
+    pub const COMMAND_ROTOR_NEXT: u32 = 14;
+    pub const COMMAND_ROTOR_PREVIOUS: u32 = 15;
+    pub const COMMAND_ROTOR_DOWN: u32 = 16;
+    pub const COMMAND_ROTOR_UP: u32 = 17;
+    pub const COMMAND_CURTAIN: u32 = 18;
+    pub const COMMAND_CHOOSER: u32 = 19;
 
     /// The screen reader command for a key pressed with Super+Alt held
     /// (`shift` also held), by evdev key code.
@@ -1055,6 +1183,12 @@ pub mod wire {
             (35, true) => COMMAND_PREVIOUS_HEADING,
             (109, false) => COMMAND_NEXT_WINDOW,
             (104, false) => COMMAND_PREVIOUS_WINDOW,
+            (106, true) => COMMAND_ROTOR_NEXT,
+            (105, true) => COMMAND_ROTOR_PREVIOUS,
+            (108, true) => COMMAND_ROTOR_DOWN,
+            (103, true) => COMMAND_ROTOR_UP,
+            (46, false) => COMMAND_CURTAIN,
+            (23, false) => COMMAND_CHOOSER,
             _ => return None,
         })
     }
@@ -1366,8 +1500,12 @@ mod tests {
             for index in [1, 2] {
                 assert!(copy.nodes[index].states.contains(StateFlags::SECRET));
                 assert_eq!(copy.nodes[index].value, None);
-                assert!(!copy.nodes[index].actions.contains(ActionFlags::SET_VALUE));
             }
+            assert!(
+                copy.nodes[1].actions.contains(ActionFlags::SET_VALUE),
+                "a password field stays writable"
+            );
+            assert!(!copy.nodes[2].actions.contains(ActionFlags::SET_VALUE));
             assert!(copy.nodes[1].actions.contains(ActionFlags::FOCUS));
             assert_eq!(copy.nodes[3].value.as_deref(), Some("world"));
             let encoded = encode(&copy).unwrap();

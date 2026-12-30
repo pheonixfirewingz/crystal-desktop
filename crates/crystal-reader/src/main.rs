@@ -5,23 +5,28 @@
 //! descriptor 3 (`plan/accessibility.md`). It follows the focused
 //! window over `crystal_a11y_consumer_v1`, speaks focus moves, edits, state
 //! changes, and live regions, and answers the Super+Alt commands the
-//! compositor forwards. It blocks in one poll on the compositor connection
+//! compositor forwards: the review cursor (drawn as a ring by the
+//! compositor), the rotor, the item chooser, touch exploration, hints, and
+//! the screen curtain. It blocks in one poll on the compositor connection
 //! and the speech backend, with no timeout: an idle desktop wakes it never.
 
 mod review;
+mod rotor;
 mod speech;
 
 use crystal_sys::fd::AsFd;
 use crystal_sys::poll::PollFd;
 use crystal_wayland::a11y::wire::{
-    CONSUMER_EVT_CHANGED, CONSUMER_EVT_COMMAND, CONSUMER_EVT_DENIED, CONSUMER_EVT_FOCUS,
-    CONSUMER_EVT_RESULT, CONSUMER_EVT_SNAPSHOT, CONSUMER_EVT_WINDOW, CONSUMER_EVT_WINDOW_REMOVED,
-    CONSUMER_REQ_HELLO, CONSUMER_REQ_PERFORM, CONSUMER_REQ_SNAPSHOT, CONSUMER_REQ_SUBSCRIBE,
-    CONSUMER_VERSION, KIND_SCREEN_READER, join, split,
+    CONSUMER_EVT_CHANGED, CONSUMER_EVT_COMMAND, CONSUMER_EVT_DENIED, CONSUMER_EVT_EXPLORE,
+    CONSUMER_EVT_FOCUS, CONSUMER_EVT_KEY, CONSUMER_EVT_KEYS_ENDED, CONSUMER_EVT_RESULT,
+    CONSUMER_EVT_SNAPSHOT, CONSUMER_EVT_WINDOW, CONSUMER_EVT_WINDOW_REMOVED,
+    CONSUMER_REQ_CAPTURE_KEYS, CONSUMER_REQ_CURTAIN, CONSUMER_REQ_HELLO, CONSUMER_REQ_HIGHLIGHT,
+    CONSUMER_REQ_PERFORM, CONSUMER_REQ_SNAPSHOT, CONSUMER_REQ_SUBSCRIBE, CONSUMER_VERSION,
+    KIND_SCREEN_READER, join, split,
 };
 use crystal_wayland::a11y::{self, MAX_SNAPSHOT_BYTES};
 use crystal_wayland::{Arguments, Connection, Message, Reader as Args};
-use review::{Echo, Output, Reader};
+use review::{ChooserKey, Echo, Output, Reader};
 use speech::{Speaker, Voice, VoiceKind};
 use std::fs::File;
 use std::io;
@@ -85,14 +90,21 @@ fn run(mut connection: Connection) -> io::Result<()> {
     let mut speaker = Speaker::new(user.as_deref(), voice_language(), settings.voice);
     let mut reader = Reader::new();
     reader.set_echo(settings.echo);
+    reader.set_hints(settings.hints);
     let mut applied = settings;
+    let mut io = Io {
+        highlight: None,
+        keys: None,
+        config_path: config_path.clone(),
+    };
     let start = reader.start();
-    carry_out(&mut connection, &mut speaker, start)?;
+    carry_out(&mut connection, &mut speaker, &mut io, start)?;
     loop {
         while connection.has_buffered_message() {
             let message = connection.receive()?;
-            let outputs = dispatch(&mut reader, message)?;
-            carry_out(&mut connection, &mut speaker, outputs)?;
+            let outputs = dispatch(&mut reader, &mut io, message)?;
+            carry_out(&mut connection, &mut speaker, &mut io, outputs)?;
+            sync_highlight(&mut connection, &reader, &mut io)?;
         }
         let (connection_ready, config_ready, speech_ready) = {
             let mut fds = vec![PollFd::readable(connection.as_fd())];
@@ -120,22 +132,103 @@ fn run(mut connection: Connection) -> io::Result<()> {
             if settings != applied {
                 speaker.set_voice(settings.voice);
                 reader.set_echo(settings.echo);
+                reader.set_hints(settings.hints);
                 applied = settings;
             }
         }
         if connection_ready {
             let message = connection.receive()?;
-            let outputs = dispatch(&mut reader, message)?;
-            carry_out(&mut connection, &mut speaker, outputs)?;
+            let outputs = dispatch(&mut reader, &mut io, message)?;
+            carry_out(&mut connection, &mut speaker, &mut io, outputs)?;
+            sync_highlight(&mut connection, &reader, &mut io)?;
         }
     }
 }
 
+/// What the event loop keeps besides the reader: the ring last drawn, and
+/// the keymap while the item chooser has the keyboard.
+struct Io {
+    highlight: Option<(u64, (i32, i32, u32, u32))>,
+    /// Built when the chooser opens and dropped when it closes, so the
+    /// keymap costs nothing the rest of the time.
+    keys: Option<crystal_sys::xkb::State>,
+    config_path: Option<std::path::PathBuf>,
+}
+
+/// Moves the cursor ring when the cursor (or its item) moved.
+fn sync_highlight(connection: &mut Connection, reader: &Reader, io: &mut Io) -> io::Result<()> {
+    let highlight = reader.highlight();
+    if highlight == io.highlight {
+        return Ok(());
+    }
+    io.highlight = highlight;
+    let (window, (x, y, width, height)) = highlight.unwrap_or((0, (0, 0, 0, 0)));
+    let (lo, hi) = split(window);
+    connection.send(
+        CONSUMER,
+        CONSUMER_REQ_HIGHLIGHT,
+        Arguments::new()
+            .uint(lo)
+            .uint(hi)
+            .int(x)
+            .int(y)
+            .uint(width)
+            .uint(height),
+    )
+}
+
+/// The keyboard layout Settings chose, for typing into the item chooser.
+fn chooser_keymap(path: Option<&std::path::Path>) -> Option<crystal_sys::xkb::State> {
+    let config = path
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
+        .unwrap_or_default();
+    let names = crystal_sys::xkb::RuleNames {
+        rules: None,
+        model: None,
+        layout: (!config.keyboard_layout.is_empty()).then_some(config.keyboard_layout.as_str()),
+        variant: (!config.keyboard_variant.is_empty()).then_some(config.keyboard_variant.as_str()),
+        options: (!config.keyboard_options.is_empty()).then_some(config.keyboard_options.as_str()),
+    };
+    crystal_sys::xkb::Keymap::from_names(&names)
+        .and_then(|keymap| keymap.new_state())
+        .ok()
+}
+
+/// A captured key as the chooser sees it: editing keys by code, anything
+/// else as the text the layout gives it.
+fn chooser_key(keys: &mut crystal_sys::xkb::State, key: u32, pressed: bool) -> Option<ChooserKey> {
+    let text = pressed.then(|| keys.key_utf8(key)).flatten();
+    keys.update_key(key, pressed);
+    if !pressed {
+        return None;
+    }
+    Some(match key {
+        1 => ChooserKey::Escape,
+        28 | 96 => ChooserKey::Enter,
+        14 => ChooserKey::Backspace,
+        103 => ChooserKey::Up,
+        108 => ChooserKey::Down,
+        _ => ChooserKey::Text(text.filter(|text| text.chars().all(|c| !c.is_control()))?),
+    })
+}
+
 /// The reader's preferences (Refract › Accessibility).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Settings {
     voice: Voice,
     echo: Echo,
+    hints: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            voice: Voice::default(),
+            echo: Echo::default(),
+            hints: true,
+        }
+    }
 }
 
 /// Reads the preferences; an unreadable or invalid file means defaults.
@@ -156,6 +249,7 @@ fn settings_from(config: &crystal_config::Config) -> Settings {
             kind: VoiceKind::from_choice(config.preference("reader_voice", "Default")),
         },
         echo: Echo::from_choice(config.preference("reader_echo", "Characters")),
+        hints: config.preference("reader_hints", "on") == "on",
     }
 }
 
@@ -221,7 +315,7 @@ fn display_error(message: &Message) -> io::Error {
 }
 
 /// Turns one compositor event into the reader's outputs.
-fn dispatch(reader: &mut Reader, message: Message) -> io::Result<Vec<Output>> {
+fn dispatch(reader: &mut Reader, io: &mut Io, message: Message) -> io::Result<Vec<Output>> {
     if message.sender_id == DISPLAY {
         if message.opcode == DISPLAY_EVT_ERROR {
             return Err(display_error(&message));
@@ -261,6 +355,27 @@ fn dispatch(reader: &mut Reader, message: Message) -> io::Result<Vec<Output>> {
         }
         CONSUMER_EVT_DENIED => reader.denied(window(&mut args)?),
         CONSUMER_EVT_COMMAND => reader.command(args.uint()?),
+        CONSUMER_EVT_EXPLORE => {
+            let id = window(&mut args)?;
+            let x = args.int()?;
+            reader.explore(id, x, args.int()?)
+        }
+        CONSUMER_EVT_KEY => {
+            let key = args.uint()?;
+            let pressed = args.uint()? != 0;
+            match io
+                .keys
+                .as_mut()
+                .and_then(|keys| chooser_key(keys, key, pressed))
+            {
+                Some(key) => reader.chooser_key(key),
+                None => Vec::new(),
+            }
+        }
+        CONSUMER_EVT_KEYS_ENDED => {
+            io.keys = None;
+            reader.keys_ended()
+        }
         _ => Vec::new(),
     })
 }
@@ -275,10 +390,30 @@ fn read_snapshot(file: &File, size: usize) -> Option<a11y::A11ySnapshot> {
 fn carry_out(
     connection: &mut Connection,
     speaker: &mut Speaker,
+    io: &mut Io,
     outputs: Vec<Output>,
 ) -> io::Result<()> {
     for output in outputs {
         match output {
+            Output::Curtain(on) => {
+                connection.send(
+                    CONSUMER,
+                    CONSUMER_REQ_CURTAIN,
+                    Arguments::new().uint(u32::from(on)),
+                )?;
+            }
+            Output::CaptureKeys(on) => {
+                io.keys = if on {
+                    chooser_keymap(io.config_path.as_deref())
+                } else {
+                    None
+                };
+                connection.send(
+                    CONSUMER,
+                    CONSUMER_REQ_CAPTURE_KEYS,
+                    Arguments::new().uint(u32::from(on)),
+                )?;
+            }
             Output::Speak { text, priority } => speaker.speak(&text, priority),
             Output::Stop => speaker.stop(),
             Output::Subscribe { window, on } => {
@@ -370,6 +505,7 @@ mod tests {
                     kind: VoiceKind::Female
                 },
                 echo: Echo::Words,
+                hints: true,
             }
         );
     }
