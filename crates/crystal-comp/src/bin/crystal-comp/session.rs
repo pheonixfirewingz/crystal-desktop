@@ -142,8 +142,14 @@ fn apply_config(
     let now = (!options.deterministic)
         .then(crystal_sys::time::local_time)
         .flatten();
+    let effective_wallpaper = config.effective_wallpaper(now);
+    desktop.set_wallpaper_preset(
+        (!options.deterministic)
+            .then(|| crystal_config::WallpaperPreset::parse(effective_wallpaper))
+            .flatten(),
+    );
     if !desktop.has_measured_wallpaper() {
-        let wallpaper = config.effective_wallpaper(now);
+        let wallpaper = effective_wallpaper;
         let luma = match provisional.as_ref() {
             Some((value, luma)) if value == wallpaper => *luma,
             _ => {
@@ -1287,6 +1293,17 @@ impl<'a, B: Backend> Session<'a, B> {
             self.scenario.capture = Capture::Ready;
         }
         let debug = inner.debug_state();
+        if !options.deterministic && self.config.current().wallpaper_schedule.enabled {
+            let preset = crystal_config::WallpaperPreset::parse(
+                self.config
+                    .current()
+                    .effective_wallpaper(crystal_sys::time::local_time()),
+            );
+            self.desktop.set_wallpaper_preset(preset);
+            for desktop in self.heads.desktops() {
+                desktop.set_wallpaper_preset(preset);
+            }
+        }
         self.heads.set_layers(&mut self.backend, &surfaces);
         self.heads.set_snap_preview(inner.snap_preview());
         let primary = (!self.heads.is_single())

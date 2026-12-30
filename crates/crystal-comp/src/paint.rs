@@ -317,6 +317,19 @@ impl Painter<'_> {
         }
     }
 
+    /// Draws the wallpaper layer, using the GPU procedural/HDR path for
+    /// built-in presets when available and falling back to [`Self::surface`].
+    pub fn wallpaper(
+        &mut self,
+        layer: &SurfaceLayer,
+        preset: Option<crystal_config::WallpaperPreset>,
+    ) {
+        match self {
+            Self::Software(_) => self.surface(layer),
+            Self::Gpu(gpu) => gpu.wallpaper(layer, preset),
+        }
+    }
+
     /// `pixels` (`size`) scaled into `rect` with all corners rounded.
     pub fn scaled(
         &mut self,

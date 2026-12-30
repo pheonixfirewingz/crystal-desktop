@@ -85,6 +85,10 @@ pub(super) fn configure_head(
         let size = |choice: &str| crystal_config::pointer_size(choice) as f32;
         desktop
             .set_pointer_scale(size(config.preference("pointer_size", "Normal")) / size("Normal"));
+        let preset = crystal_config::WallpaperPreset::parse(
+            config.effective_wallpaper(crystal_sys::time::local_time()),
+        );
+        desktop.set_wallpaper_preset(preset);
     }
     desktop.set_power_saver(config.quick.power_saver && !options.deterministic);
 }

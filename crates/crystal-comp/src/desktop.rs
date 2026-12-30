@@ -781,6 +781,8 @@ pub struct DesktopState {
     /// Coarse wallpaper luminance grid (`width`, `height`, `u8` cells 0..=255)
     /// rebuilt only when the wallpaper layer itself changes.
     wallpaper_luma: Option<(u32, u32, Arc<[u8]>)>,
+    /// Active built-in wallpaper preset, when not showing a custom picture.
+    wallpaper_preset: Option<crystal_config::WallpaperPreset>,
     snap_preview: Option<Rect>,
     snap_popup: Option<crate::wm::SnapLayoutPopup>,
     osd_pill: Option<(OsdKind, String)>,
@@ -937,6 +939,7 @@ impl DesktopState {
             surface_tokens: HashMap::new(),
             surface_wires: HashMap::new(),
             wallpaper_luma: None,
+            wallpaper_preset: None,
             snap_preview: None,
             snap_popup: None,
             home_bar: false,
@@ -956,6 +959,15 @@ impl DesktopState {
     }
     pub fn set_kiosk_mode(&mut self, kiosk: bool) {
         self.kiosk_mode = kiosk;
+    }
+
+    /// Sets the active built-in wallpaper preset so the GPU renderer can draw
+    /// procedural presets natively at output resolution and HDR precision.
+    pub fn set_wallpaper_preset(&mut self, preset: Option<crystal_config::WallpaperPreset>) {
+        if self.wallpaper_preset != preset {
+            self.wallpaper_preset = preset;
+            self.invalidate_full();
+        }
     }
 
     pub fn set_transition_veil(&mut self, alpha: u8) {
@@ -2405,7 +2417,8 @@ impl DesktopState {
             && self.layers.first().is_some_and(|layer| {
                 layer.kind == LayerKind::Wallpaper
                     && layer.opaque_content()
-                    && layer.pixels.len() == layer.width as usize * layer.height as usize
+                    && (layer.pixels.len() == layer.width as usize * layer.height as usize
+                        || self.wallpaper_preset.is_some())
                     && painter
                         .clip()
                         .intersect(layer_rect(layer))
@@ -2909,7 +2922,11 @@ impl DesktopState {
                     }
                 }
             }
-            painter.surface(layer);
+            if layer.kind == LayerKind::Wallpaper {
+                painter.wallpaper(layer, self.wallpaper_preset);
+            } else {
+                painter.surface(layer);
+            }
         }
         if home_bar_pending {
             self.draw_home_bar(painter, tokens);

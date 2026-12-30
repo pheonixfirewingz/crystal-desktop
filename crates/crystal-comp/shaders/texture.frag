@@ -2,7 +2,8 @@
 // A client surface or a CPU-drawn patch. params.x flags: 1 opaque (ignore
 // alpha), 2 swap red and blue, 4 scaled (sample the whole buffer across
 // rect), 8 rounded (coverage against shape/radii), 16 colour-managed (see
-// below), 32 faded (multiply by params.w, wp_alpha_modifier_v1); a turned
+// below), 32 faded (multiply by params.w, wp_alpha_modifier_v1), 512 Nebula
+// HDR wallpaper enhancement (params.z = headroom); a turned
 // dma-buf (set_buffer_transform, y-inverted) is sampled through 256 swap
 // x and y, then 128 mirror x and 64 mirror y across the buffer. extra.xy:
 // the shown size, extra.zw: where the shown window starts, both in the
@@ -81,10 +82,51 @@ vec4 to_composition(vec4 texel) {
     return vec4(encoded * texel.a, texel.a);
 }
 
+vec4 nebula_hdr(vec4 texel, vec2 uv, bool swap_rb) {
+    vec3 c = texel.rgb;
+    // Edge-preserving 4-tap dark-cloud debanding: smooths 8-bit PNG steps in
+    // dark nebula regions without softening crisp star pinpoints.
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (luma < 0.12) {
+        vec2 step_uv = 1.5 / max(vec2(textureSize(source, 0)), vec2(1.0));
+        vec3 acc = c;
+        float w = 1.0;
+        vec2 offs[4] = vec2[4](
+            vec2(step_uv.x, 0.0),
+            vec2(-step_uv.x, 0.0),
+            vec2(0.0, step_uv.y),
+            vec2(0.0, -step_uv.y)
+        );
+        for (int i = 0; i < 4; ++i) {
+            vec3 s = texture(source, clamp(uv + offs[i], vec2(0.0), vec2(1.0))).rgb;
+            if (swap_rb) {
+                s = s.bgr;
+            }
+            vec3 diff = abs(s - c);
+            if (max(max(diff.r, diff.g), diff.b) < 0.045) {
+                acc += s;
+                w += 1.0;
+            }
+        }
+        c = acc / w;
+    }
+    vec3 linear = gamma22_decode(c);
+    float headroom = max(pc.params.z, 1.0);
+    float h = clamp(headroom - 1.0, 0.0, 2.5);
+    vec3 bt2020 = max(mix(linear * BT709_TO_BT2020, linear * P3_TO_BT2020, 0.70 * min(h, 1.0)), 0.0);
+    float y = dot(bt2020, vec3(0.2627, 0.6780, 0.0593));
+    float star = smoothstep(0.28, 0.92, y);
+    bt2020 *= 1.0 + star * min(h, 1.6) * 0.95;
+    bt2020 = tone_map(bt2020, headroom, headroom);
+    vec3 encoded = gamma22_encode(bt2020 * BT2020_TO_BT709);
+    return vec4(encoded, 1.0);
+}
+
 void main() {
     int flags = int(pc.params.x);
     vec2 pixel = gl_FragCoord.xy;
     vec2 local = pixel - pc.rect.xy;
+    vec2 sample_uv = vec2(0.0);
     vec4 texel;
     if ((flags & 4) != 0) {
         vec2 tex_size = vec2(textureSize(source, 0));
@@ -106,6 +148,7 @@ void main() {
         if ((flags & 64) != 0) {
             uv.y = 1.0 - uv.y;
         }
+        sample_uv = uv;
         texel = texture(source, uv);
     } else if (local.x < pc.extra.x && local.y < pc.extra.y) {
         ivec2 at = ivec2(local + pc.extra.zw);
@@ -119,6 +162,7 @@ void main() {
         if ((flags & 64) != 0) {
             at.y = size.y - 1 - at.y;
         }
+        sample_uv = (vec2(at) + 0.5) / max(vec2(size), vec2(1.0));
         texel = texelFetch(source, at, 0);
     } else {
         texel = pc.color;
@@ -137,6 +181,8 @@ void main() {
     }
     if ((flags & 16) != 0) {
         texel = to_composition(texel);
+    } else if ((flags & 512) != 0) {
+        texel = nebula_hdr(texel, sample_uv, (flags & 2) != 0);
     }
     if ((flags & 32) != 0) {
         texel *= pc.params.w;

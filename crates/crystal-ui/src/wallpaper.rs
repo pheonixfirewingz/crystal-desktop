@@ -366,15 +366,20 @@ fn gradient(
                 let dx = (u - radial.cx) / radial.rx;
                 let dy = (v - radial.cy) / radial.ry;
                 let dist = (dx * dx + dy * dy).sqrt();
-                let alpha = (1.0 - dist / 0.70).clamp(0.0, 1.0);
+                let r = (1.0 - dist / 0.72).clamp(0.0, 1.0);
+                let alpha = r * r * (3.0 - 2.0 * r);
                 if alpha > 0.0 {
                     for (channel, &target) in color.iter_mut().zip(&radial.rgb) {
                         *channel += (f32::from(target) - *channel) * alpha;
                     }
                 }
             }
-            let dither = ((x ^ y) & 3) as f32 * 0.5 - 0.75;
-            let ch = |value: f32| (value + dither).clamp(0.0, 255.0) as u32;
+            // Interleaved gradient noise avoids the periodic diagonal stripes
+            // of a 4-pixel XOR pattern on large smooth gradients.
+            let ign =
+                (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract();
+            let dither = ign - 0.5;
+            let ch = |value: f32| (value + dither).round().clamp(0.0, 255.0) as u32;
             pixels.push(0xff00_0000 | (ch(color[0]) << 16) | (ch(color[1]) << 8) | ch(color[2]));
         }
     }

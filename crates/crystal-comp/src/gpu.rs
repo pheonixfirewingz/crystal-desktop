@@ -49,6 +49,7 @@ const GLASS: &[u8] = include_bytes!("../shaders/glass.frag.spv");
 const DOWNSAMPLE: &[u8] = include_bytes!("../shaders/downsample.frag.spv");
 const BLUR: &[u8] = include_bytes!("../shaders/blur.frag.spv");
 const ENCODE: &[u8] = include_bytes!("../shaders/encode.frag.spv");
+const WALLPAPER: &[u8] = include_bytes!("../shaders/wallpaper.frag.spv");
 /// A display that reports no peak luminance is assumed to reach this.
 const DEFAULT_PEAK_NITS: f32 = 1000.0;
 /// White of an SDR output, for converting HDR surfaces to it (BT.2408).
@@ -78,6 +79,7 @@ struct Pipelines {
     /// The texture shader without blending, for opaque surfaces that cover
     /// their whole quad (the wallpaper): no framebuffer read.
     opaque: Pipeline,
+    wallpaper: Pipeline,
     glass: Pipeline,
     downsample: Pipeline,
     blur: Pipeline,
@@ -88,6 +90,7 @@ struct HdrPipelines {
     solid: Pipeline,
     texture: Pipeline,
     opaque: Pipeline,
+    wallpaper: Pipeline,
     glass: Pipeline,
 }
 
@@ -102,6 +105,7 @@ impl HdrPipelines {
             solid: pipeline(SOLID, Blend::Over, compose)?,
             texture: pipeline(TEXTURE, Blend::Over, compose)?,
             opaque: pipeline(TEXTURE, Blend::Replace, compose)?,
+            wallpaper: pipeline(WALLPAPER, Blend::Replace, compose)?,
             glass: pipeline(GLASS, Blend::Over, compose)?,
         })
     }
@@ -166,6 +170,7 @@ impl Pipelines {
             solid: pipeline(SOLID, Blend::Over)?,
             texture: pipeline(TEXTURE, Blend::Over)?,
             opaque: pipeline(TEXTURE, Blend::Replace)?,
+            wallpaper: pipeline(WALLPAPER, Blend::Replace)?,
             glass: pipeline(GLASS, Blend::Over)?,
             downsample: pipeline(DOWNSAMPLE, Blend::Replace)?,
             blur: pipeline(BLUR, Blend::Replace)?,
@@ -300,6 +305,7 @@ enum Pipe {
     Solid,
     Texture,
     Opaque,
+    Wallpaper,
     Glass,
 }
 
@@ -1190,10 +1196,12 @@ impl GpuPainter {
             (None, Pipe::Solid) => &self.pipelines.solid,
             (None, Pipe::Texture) => &self.pipelines.texture,
             (None, Pipe::Opaque) => &self.pipelines.opaque,
+            (None, Pipe::Wallpaper) => &self.pipelines.wallpaper,
             (None, Pipe::Glass) => &self.pipelines.glass,
             (Some(hdr), Pipe::Solid) => &hdr.pipelines.solid,
             (Some(hdr), Pipe::Texture) => &hdr.pipelines.texture,
             (Some(hdr), Pipe::Opaque) => &hdr.pipelines.opaque,
+            (Some(hdr), Pipe::Wallpaper) => &hdr.pipelines.wallpaper,
             (Some(hdr), Pipe::Glass) => &hdr.pipelines.glass,
         };
         let bytes = push.bytes();
@@ -1216,7 +1224,7 @@ impl GpuPainter {
         }
         self.records.push(Record {
             area,
-            replaces: pipe == Pipe::Opaque,
+            replaces: matches!(pipe, Pipe::Opaque | Pipe::Wallpaper),
             hash,
         });
     }
@@ -1298,6 +1306,71 @@ impl GpuPainter {
         self.draw(Pipe::Solid, &[], &push, 0);
     }
 
+    /// Draws the wallpaper layer. Built-in procedural presets render directly
+    /// on the GPU at native physical resolution (full float / FP16 in HDR,
+    /// avoiding 8-bit banding and 1080p-to-4K upscaling); `Nebula` gets
+    /// HDR starlight and shadow debanding on HDR outputs.
+    pub fn wallpaper(
+        &mut self,
+        layer: &SurfaceLayer,
+        preset: Option<crystal_config::WallpaperPreset>,
+    ) {
+        use crystal_config::WallpaperPreset;
+        let rect = Rect {
+            x: layer.x,
+            y: layer.y,
+            width: layer.width,
+            height: layer.height,
+        };
+        if !self.visible(rect) {
+            return;
+        }
+        let headroom = self.hdr.as_ref().map_or(1.0, |hdr| {
+            let white = hdr.encoding.sdr_white_nits;
+            let peak = hdr.encoding.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
+            (peak / white).max(1.0)
+        });
+        if let Some(index) = preset.and_then(|preset| match preset {
+            WallpaperPreset::Aurora => Some(0.0_f32),
+            WallpaperPreset::Midnight => Some(1.0),
+            WallpaperPreset::Dusk => Some(2.0),
+            WallpaperPreset::Ember => Some(3.0),
+            WallpaperPreset::Snow => Some(4.0),
+            WallpaperPreset::Nebula => None,
+        }) {
+            let mut push = self.base(rect);
+            push.params = [index, headroom, 0.0, 0.0];
+            self.draw(Pipe::Wallpaper, &[], &push, 0);
+            return;
+        }
+        let nebula_hdr = preset == Some(WallpaperPreset::Nebula) && self.hdr.is_some();
+        if nebula_hdr {
+            let buffer_limit = layer.buffer_dimensions();
+            let key = (layer.client_id, layer.surface_id);
+            let Some(surface) = self.surfaces.remove(&key) else {
+                crate::paint::Painter::Gpu(self).missing(rect);
+                return;
+            };
+            let scaled = layer.scale_buffer && buffer_limit != (rect.width, rect.height);
+            self.draw_window_image(
+                rect,
+                (&surface.image, surface.content),
+                (layer.argb, 0),
+                buffer_limit,
+                (0, 0),
+                0,
+                0,
+                scaled,
+                None,
+                layer.alpha_multiplier,
+                Some(headroom),
+            );
+            self.surfaces.insert(key, surface);
+            return;
+        }
+        self.window(layer, layer.buffer_dimensions(), 0, 0);
+    }
+
     pub fn window(
         &mut self,
         layer: &SurfaceLayer,
@@ -1356,6 +1429,7 @@ impl GpuPainter {
                 scaled,
                 layer.color.filter(|color| !color.is_srgb()),
                 layer.alpha_multiplier,
+                None,
             );
             self.imports.insert(address, import);
             return;
@@ -1378,6 +1452,7 @@ impl GpuPainter {
             scaled,
             layer.color.filter(|color| !color.is_srgb()),
             layer.alpha_multiplier,
+            None,
         );
         self.surfaces.insert(key, surface);
     }
@@ -1398,6 +1473,7 @@ impl GpuPainter {
         scaled: bool,
         color: Option<SurfaceColor>,
         alpha_multiplier: u32,
+        nebula_hdr_headroom: Option<f32>,
     ) {
         let mut push = self.base(rect);
         let radius = radius.min(rect.width / 2).min(rect.height / 2) as f32;
@@ -1405,6 +1481,9 @@ impl GpuPainter {
         if let Some(color) = color {
             flags |= 16;
             self.set_surface_color(&mut push, color);
+        } else if let Some(headroom) = nebula_hdr_headroom {
+            flags |= 512;
+            push.params[2] = headroom;
         }
         if scaled {
             flags |= 4;
@@ -3230,6 +3309,162 @@ mod tests {
         }
     }
 
+    /// Native GPU procedural wallpapers render directly into FP16 HDR with
+    /// smooth 10-bit PQ ramps (no 8-bit contour banding), Display-P3 richness,
+    /// and bounded HDR core radiance.
+    #[test]
+    fn hdr_procedural_wallpapers_render_smoothly_without_banding_or_clipping() {
+        use crystal_config::WallpaperPreset;
+        use crystal_renderer::color::pq_to_nits;
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (512, 72);
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+        gpu.add_offscreen_target_in(Format::Xrgb2101010).unwrap();
+        gpu.set_hdr(
+            Some(HdrEncoding {
+                sdr_white_nits: 203.0,
+                peak_nits: Some(486.0),
+                gains: [1.0; 3],
+            }),
+            Format::Xrgb2101010,
+        )
+        .unwrap();
+        let wall = layer(
+            1,
+            LayerKind::Wallpaper,
+            full,
+            vec![0xff00_0000; (w * h) as usize],
+            false,
+            vec![],
+        );
+        let glass = GlassCache::default();
+        let unpack = |word: u32| ((word >> 20) & 1023, (word >> 10) & 1023, word & 1023);
+
+        for preset in [
+            WallpaperPreset::Aurora,
+            WallpaperPreset::Midnight,
+            WallpaperPreset::Dusk,
+            WallpaperPreset::Ember,
+            WallpaperPreset::Snow,
+        ] {
+            gpu.prepare(vec![full], std::slice::from_ref(&wall), &glass, &[])
+                .unwrap();
+            gpu.set_clip(full);
+            gpu.wallpaper(&wall, Some(preset));
+            gpu.finish().unwrap();
+            let raw = device.read_pixels(&gpu.targets[0].image).unwrap();
+            let mut min_ch = f64::MAX;
+            let mut max_ch = 0.0_f64;
+            for &word in &raw {
+                let (r, g, b) = unpack(word);
+                for code in [r, g, b] {
+                    let nits = pq_to_nits(f64::from(code) / 1023.0);
+                    min_ch = min_ch.min(nits);
+                    max_ch = max_ch.max(nits);
+                }
+            }
+            assert!(
+                max_ch <= 495.0,
+                "{preset:?} exceeded display peak: {max_ch:.1} nits"
+            );
+            if preset == WallpaperPreset::Ember {
+                assert!(
+                    min_ch < 2.0,
+                    "Ember shadows should stay deep: {min_ch:.2} nits"
+                );
+                assert!(
+                    max_ch > 90.0,
+                    "Ember HDR core should glow well above its 54-nit SDR cap: {max_ch:.1} nits"
+                );
+                // Adjacent pixels along a dark row must step smoothly (no 8-bit
+                // 6-7 PQ-step banding jumps).
+                let row = &raw[..w as usize];
+                let max_step = row
+                    .windows(2)
+                    .map(|pair| {
+                        let (r0, g0, b0) = unpack(pair[0]);
+                        let (r1, g1, b1) = unpack(pair[1]);
+                        r0.abs_diff(r1).max(g0.abs_diff(g1)).max(b0.abs_diff(b1))
+                    })
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_step <= 4,
+                    "Ember dark row had banding step of {max_step} PQ codes"
+                );
+            }
+        }
+    }
+
+    /// The built-in Nebula wallpaper in HDR keeps deep space near 0 nits while
+    /// lifting bright star pinpoints cleanly above SDR white into HDR headroom.
+    #[test]
+    fn nebula_hdr_wallpaper_keeps_space_dark_and_lifts_stars_into_hdr() {
+        use crystal_config::WallpaperPreset;
+        use crystal_renderer::color::pq_to_nits;
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (8, 8);
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+        gpu.add_offscreen_target_in(Format::Xrgb2101010).unwrap();
+        gpu.set_hdr(
+            Some(HdrEncoding {
+                sdr_white_nits: 203.0,
+                peak_nits: Some(486.0),
+                gains: [1.0; 3],
+            }),
+            Format::Xrgb2101010,
+        )
+        .unwrap();
+        // Mostly pure space black, with a bright white star at (4, 4).
+        let mut pixels = vec![0xff00_0000_u32; (w * h) as usize];
+        pixels[(4 * w + 4) as usize] = 0xffff_ffff;
+        let wall = layer(1, LayerKind::Wallpaper, full, pixels, false, vec![]);
+        let glass = GlassCache::default();
+        gpu.prepare(vec![full], std::slice::from_ref(&wall), &glass, &[])
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.wallpaper(&wall, Some(WallpaperPreset::Nebula));
+        gpu.finish().unwrap();
+        let raw = device.read_pixels(&gpu.targets[0].image).unwrap();
+        let unpack = |word: u32| ((word >> 20) & 1023, (word >> 10) & 1023, word & 1023);
+        let (sr, sg, sb) = unpack(raw[0]);
+        let space_nits = pq_to_nits(f64::from(sr.max(sg).max(sb)) / 1023.0);
+        assert!(
+            space_nits < 0.5,
+            "Nebula space background should stay black: {space_nits:.3} nits"
+        );
+        let (tr, tg, tb) = unpack(raw[(4 * w + 4) as usize]);
+        let star_nits = pq_to_nits(f64::from(tr.min(tg).min(tb)) / 1023.0);
+        assert!(
+            star_nits > 280.0 && star_nits <= 495.0,
+            "Nebula star should sparkle above 203-nit SDR white within 486-nit peak: {star_nits:.1} nits"
+        );
+    }
+
     /// A scaled surface with a cropped source window (`wp_viewport.set_source`)
     /// must sample only inside `[offset, offset + shown]` and never bleed
     /// padding pixels from outside the crop.
@@ -3552,6 +3787,7 @@ mod shader_tests {
             "downsample.frag",
             "blur.frag",
             "encode.frag",
+            "wallpaper.frag",
         ] {
             let status = std::process::Command::new(&glslc)
                 .args(["--target-env=vulkan1.3", "-O", "-o"])
