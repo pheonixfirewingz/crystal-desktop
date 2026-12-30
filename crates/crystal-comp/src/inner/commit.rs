@@ -77,7 +77,7 @@ pub(super) fn fire_release_callbacks(
 pub(super) fn send_held_release(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     if let Some(buffer) = context.held_release.take()
         && matches!(
@@ -91,7 +91,7 @@ pub(super) fn send_held_release(
 }
 
 pub(super) fn retire_dmabuf(
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
     next: Option<(u32, Option<SyncobjRelease>)>,
 ) {
@@ -143,7 +143,7 @@ const STATES_CONSTRAINED: [u32; 4] = [10, 11, 12, 13];
 pub(super) fn send_toplevel_configure(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     (toplevel, surface): (u32, u32),
     size: (i32, i32),
     mut states: Vec<u32>,
@@ -238,7 +238,7 @@ pub(super) fn configure_window(
     xdg_surface: u32,
     maximized: bool,
     fullscreen: bool,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let surface = match objects.get(&xdg_surface) {
         Some(Object::XdgSurface { surface, .. }) => *surface,
@@ -470,7 +470,7 @@ pub(super) fn centered_position(area: Rect, size: (u32, u32), index: i32) -> (i3
 /// area a popup of it must stay in. `None` when the parent is not placed.
 pub(super) fn popup_bounds(
     objects: &HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     parent: Option<u32>,
 ) -> Option<Rect> {
     let surface = xdg_role_surface(objects, parent?)?;
@@ -621,7 +621,7 @@ pub(super) fn commit_surface(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     surface_id: u32,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     // A new frame: the app may report one more tree change.
     context.a11y.changed.remove(&surface_id);
@@ -998,7 +998,7 @@ fn commit_cursor(
     buffer_change: Option<Option<u32>>,
     scale: u32,
     offset: (i32, i32),
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let image = match buffer_change {
         None => None,
@@ -1176,7 +1176,7 @@ pub(super) fn commit_buffer(
     role: Option<SurfaceRole>,
     glass_regions: Arc<[GlassRegion]>,
     syncobj_release: Option<SyncobjRelease>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let attached = attached_buffer(objects, buffer_id)?;
     let layout = buffer_layout(
@@ -1429,7 +1429,7 @@ fn buffer_layout(
     buffer_scale: u32,
     (damage, surface_damage): (Option<Rect>, Option<Rect>),
     role: Option<SurfaceRole>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<BufferLayout> {
     let (raw_width, raw_height) = attached.size;
     let (dmabuf, single_pixel) = (&attached.dmabuf, attached.single_pixel);
@@ -1632,7 +1632,7 @@ fn read_contents(
     layout: &BufferLayout,
     surface_id: u32,
     role: Option<SurfaceRole>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<(Arc<[u32]>, DamageHistory, Option<Rect>)> {
     let (shm, single_pixel, argb) = (attached.shm, attached.single_pixel, attached.argb);
     let BufferLayout {
@@ -1730,7 +1730,7 @@ fn read_contents(
 fn role_details(
     objects: &HashMap<u32, Object>,
     role: Option<SurfaceRole>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> RoleDetails {
     let popup = role.and_then(|role| {
         let SurfaceRole::Xdg(xdg) = role else {
@@ -1865,7 +1865,7 @@ fn place_surface(
     surface_id: u32,
     details: &RoleDetails,
     (width, height): (u32, u32),
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> Placement {
     let (kind, popup) = (details.kind, details.popup);
     let workspace = context.input.locked().active_workspace;
@@ -1998,7 +1998,7 @@ fn place_surface(
 fn manage_toplevel(
     surfaces: &mut SurfaceList,
     input: &mut InputHub,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     window: NewWindow<'_>,
     position: &mut (i32, i32),
 ) -> (bool, bool) {
@@ -2057,7 +2057,7 @@ fn manage_toplevel(
 fn map_new_window(
     surfaces: &mut SurfaceList,
     input: &mut InputHub,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     window: NewWindow<'_>,
     position: &mut (i32, i32),
 ) {

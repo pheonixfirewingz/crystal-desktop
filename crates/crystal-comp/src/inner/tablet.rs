@@ -411,7 +411,7 @@ struct Seat {
 }
 
 /// A fresh server-side object id.
-fn server_id(objects: &HashMap<u32, Object>, context: &mut ClientContext<'_>) -> u32 {
+fn server_id(objects: &HashMap<u32, Object>, context: &mut ClientContext) -> u32 {
     while objects.contains_key(&context.next_server_id) {
         context.next_server_id = context.next_server_id.wrapping_add(1).max(0xff00_0000);
     }
@@ -423,7 +423,7 @@ fn server_id(objects: &HashMap<u32, Object>, context: &mut ClientContext<'_>) ->
 fn announce_tablet(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     seat: usize,
     (device, vendor, product): (u32, u32, u32),
 ) -> io::Result<()> {
@@ -443,7 +443,7 @@ fn announce_tablet(
 fn tool_object(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     seat: usize,
     tool: TabletTool,
 ) -> io::Result<Option<u32>> {
@@ -501,7 +501,7 @@ fn tool_object(
 }
 
 /// The tool objects of every seat that has one for `tool`.
-fn tool_objects(context: &ClientContext<'_>, tool: u64) -> Vec<u32> {
+fn tool_objects(context: &ClientContext, tool: u64) -> Vec<u32> {
     context
         .tablet
         .seats
@@ -519,7 +519,7 @@ fn tool_objects(context: &ClientContext<'_>, tool: u64) -> Vec<u32> {
 pub(super) fn send(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     routed: Routed,
     time: u32,
 ) -> io::Result<()> {
@@ -653,7 +653,7 @@ pub(super) fn send(
 pub(super) fn request(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     message: &Message,
 ) -> io::Result<()> {
     let sender = message.sender_id;

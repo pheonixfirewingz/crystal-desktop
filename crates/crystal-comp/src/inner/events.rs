@@ -49,7 +49,7 @@ fn send_window_icon(
 pub(super) fn send_capture_results(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> io::Result<()> {
     if !context.capture_client {
         return Ok(());
@@ -86,7 +86,7 @@ pub(super) fn send_capture_results(
 pub(super) fn send_shell_state(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> io::Result<()> {
     let has_shell = objects
         .values()
@@ -396,7 +396,7 @@ pub(super) fn send_shell_state(
 pub(super) fn send_theme_state(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> io::Result<()> {
     // Only Crystal apps bind `crystal_theme_v1`, usually once.
     let themes: Vec<u32> = objects
@@ -518,7 +518,7 @@ pub(super) struct OutputState {
 impl OutputState {
     /// The primary display's state: its size and scale from the session's
     /// atomics, the rest from `heads`.
-    pub fn primary(context: &ClientContext<'_>) -> Self {
+    pub fn primary(context: &ClientContext) -> Self {
         let heads = context.gpu.heads.locked();
         let primary = heads.head(0);
         Self {
@@ -537,7 +537,7 @@ impl OutputState {
     }
 
     /// Head `id`'s state; the primary's for `0`, `None` once it is gone.
-    pub fn of_head(context: &ClientContext<'_>, id: u32) -> Option<Self> {
+    pub fn of_head(context: &ClientContext, id: u32) -> Option<Self> {
         if id == 0 {
             return Some(Self::primary(context));
         }
@@ -652,7 +652,7 @@ pub(super) fn send_output(
 pub(super) fn send_pending_heads(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let (generation, extra) = {
         let heads = context.gpu.heads.locked();
@@ -767,7 +767,7 @@ pub(super) fn announce_head(
 pub(super) fn send_surface_outputs(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     if context.output_changes.is_empty() && !context.outputs_dirty {
         return Ok(());
@@ -943,7 +943,7 @@ fn send_preferred_scale(
 pub(super) fn send_pending_output(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     send_pending_heads(connection, objects, context)?;
     let color_generation = context.gpu.color.locked().0;
@@ -1162,7 +1162,7 @@ fn touches(objects: &HashMap<u32, Object>) -> Vec<u32> {
 fn send_gesture(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     pointers: &[u32],
     gesture: crystal_sys::input::Gesture,
     surface: u32,
@@ -1304,7 +1304,7 @@ fn stamp(
 pub(super) fn send_pending_input(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let mut events = context
         .input

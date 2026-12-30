@@ -36,7 +36,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     match message.opcode {
@@ -94,7 +94,7 @@ pub(super) fn dispatch(
 pub(super) fn send_pending(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> io::Result<()> {
     if !objects
         .values()

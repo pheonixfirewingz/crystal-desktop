@@ -53,7 +53,7 @@ pub(super) fn surface_commit(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     surface: u32,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let constraints = fifo::take(context, surface);
     if synchronized(objects, surface) {
@@ -82,7 +82,7 @@ pub(super) fn apply_unqueued(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     surface: u32,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     // A desynchronized commit adds its state to what was cached and
     // applies the whole.
@@ -100,7 +100,7 @@ fn apply_commit(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     surface: u32,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     depth: u32,
 ) -> io::Result<()> {
     let restacked = match context.pending_stacks.remove(&surface) {
@@ -197,7 +197,7 @@ fn synchronized(objects: &HashMap<u32, Object>, mut surface: u32) -> bool {
 
 pub(super) fn take_pending(
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
 ) -> SurfaceState {
     let mut state = SurfaceState {
@@ -244,7 +244,7 @@ pub(super) fn take_pending(
 
 pub(super) fn put_pending(
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
     state: SurfaceState,
 ) {
@@ -305,7 +305,7 @@ pub(super) fn put_pending(
 fn merge(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     cached: &mut SurfaceState,
     newer: SurfaceState,
 ) -> io::Result<()> {
@@ -363,7 +363,7 @@ fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
 fn release_unshown(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     buffer: u32,
     release: Option<SyncPoint>,
 ) -> io::Result<()> {
@@ -390,7 +390,7 @@ fn release_unshown(
 pub(super) fn drop_cached(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
 ) -> io::Result<()> {
     let Some(cached) = context.cached_commits.remove(&surface) else {
@@ -403,7 +403,7 @@ pub(super) fn drop_cached(
 pub(super) fn discard(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     cached: SurfaceState,
 ) -> io::Result<()> {
     if let Some(Some(buffer)) = cached.attached {
@@ -429,7 +429,7 @@ pub(super) fn discard(
 
 /// `wl_subcompositor.get_subsurface`: the new subsurface starts on top of
 /// its parent and siblings.
-pub(super) fn stack_new_child(context: &mut ClientContext<'_>, parent: u32, child: u32) {
+pub(super) fn stack_new_child(context: &mut ClientContext, parent: u32, child: u32) {
     let push = |stack: &mut Vec<u32>| {
         stack.retain(|&entry| entry != child);
         stack.push(child);
@@ -449,7 +449,7 @@ pub(super) fn stack_new_child(context: &mut ClientContext<'_>, parent: u32, chil
 /// next to `sibling` (its parent or another child of it) when the parent
 /// next commits.
 pub(super) fn restack_child(
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     parent: u32,
     child: u32,
     sibling: u32,
@@ -479,7 +479,7 @@ pub(super) fn restack_child(
 
 /// `surface` is no longer a subsurface (or no longer exists): it leaves
 /// its parent's stack, and its own children's order is forgotten.
-pub(super) fn unstack(context: &mut ClientContext<'_>, surface: u32, children_too: bool) {
+pub(super) fn unstack(context: &mut ClientContext, surface: u32, children_too: bool) {
     for stacks in [&mut context.subsurface_stacks, &mut context.pending_stacks] {
         if children_too {
             stacks.remove(&surface);
@@ -497,7 +497,7 @@ pub(super) fn unstack(context: &mut ClientContext<'_>, surface: u32, children_to
 pub(super) fn end_subsurface(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
 ) -> io::Result<()> {
     drop_cached(connection, objects, context, surface)?;

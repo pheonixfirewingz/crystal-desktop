@@ -500,7 +500,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -853,7 +853,7 @@ fn destroy(connection: &mut Connection, objects: &mut HashMap<u32, Object>, id: 
 }
 
 /// A destroyed text input stops being served.
-fn text_input_gone(context: &ClientContext<'_>, id: u32) {
+fn text_input_gone(context: &ClientContext, id: u32) {
     let ring = {
         let mut hub = context.input.locked();
         if hub
@@ -875,7 +875,7 @@ fn text_input_gone(context: &ClientContext<'_>, id: u32) {
 
 /// `zwp_text_input_v3.commit`: applies the pending state, then activates,
 /// updates, or deactivates the input method.
-fn commit_text_input(objects: &mut HashMap<u32, Object>, id: u32, context: &ClientContext<'_>) {
+fn commit_text_input(objects: &mut HashMap<u32, Object>, id: u32, context: &ClientContext) {
     let Some(Object::TextInput(text_input)) = objects.get_mut(&id) else {
         return;
     };
@@ -976,7 +976,7 @@ fn commit_text_input(objects: &mut HashMap<u32, Object>, id: u32, context: &Clie
 /// `zwp_input_method_v2.commit`: hands the pending changes to the active
 /// text input.
 fn commit_input_method(
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     commit: Option<String>,
     preedit: Option<(String, i32, i32)>,
     delete: (u32, u32),
@@ -1049,7 +1049,7 @@ fn commit_input_method(
 pub(super) fn send_pending(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     keymap: &Mutex<Option<Keymap>>,
 ) -> io::Result<()> {
     let (inputs, method) = {

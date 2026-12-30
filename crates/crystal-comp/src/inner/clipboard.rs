@@ -503,7 +503,7 @@ pub(super) fn is_terminal_app_id(app_id: &str) -> bool {
 /// owns the clipboard (so a password manager can clear its own copy), is
 /// the shell, or runs under the focused window's process (`pass -c` typed
 /// into a focused terminal). Reading always needs focus.
-pub(super) fn may_set_selection(context: &ClientContext<'_>) -> bool {
+pub(super) fn may_set_selection(context: &ClientContext) -> bool {
     let client = context.client_id;
     if client == SHELL_CLIENT
         || context
@@ -782,7 +782,7 @@ fn record_capture(capture: ClipboardCapture, clipboard: &Mutex<ClipboardHub>, be
 pub(super) fn send_selection_offer(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     selection: Option<SelectionDescriptor>,
 ) -> io::Result<()> {
     let Some((device, device_version)) = objects.iter().find_map(|(id, object)| match object {
@@ -833,7 +833,7 @@ pub(super) fn send_selection_offer(
 pub(super) fn send_primary_selection_offer(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     selection: Option<SelectionDescriptor>,
 ) -> io::Result<()> {
     let Some(device) = objects
@@ -872,7 +872,7 @@ pub(super) fn send_primary_selection_offer(
 pub(super) fn send_pending_clipboard(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let events = context
         .clipboard
@@ -1178,7 +1178,7 @@ pub(super) fn send_pending_clipboard(
 fn send_held_drag_motion(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let Some((x, y)) = context.held_input.drag.take() else {
         return Ok(());

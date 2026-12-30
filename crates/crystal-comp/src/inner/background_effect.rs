@@ -11,7 +11,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    _context: &mut ClientContext<'_>,
+    _context: &mut ClientContext,
 ) -> io::Result<()> {
     let object = objects
         .get_mut(&message.sender_id)

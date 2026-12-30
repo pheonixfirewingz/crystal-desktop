@@ -32,7 +32,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     match objects.get(&message.sender_id) {
         Some(Object::A11yProvider) => {
@@ -726,7 +726,7 @@ pub(super) fn activation_token() -> Option<String> {
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-pub(super) fn release_popup_grab(context: &mut ClientContext<'_>, popup: u32) {
+pub(super) fn release_popup_grab(context: &mut ClientContext, popup: u32) {
     let mut hub = context.input.locked();
     let client = context.client_id;
     let Some(index) = hub
@@ -755,7 +755,7 @@ pub(super) fn release_popup_grab(context: &mut ClientContext<'_>, popup: u32) {
 
 /// `wl_seat.capabilities`: pointer and keyboard, and touch while a
 /// touchscreen is attached.
-pub(super) fn seat_capabilities(context: &ClientContext<'_>) -> u32 {
+pub(super) fn seat_capabilities(context: &ClientContext) -> u32 {
     const POINTER_AND_KEYBOARD: u32 = 1 | 2;
     const TOUCH: u32 = 4;
     if context.input.locked().touch_available {
@@ -784,7 +784,7 @@ fn dispatch_fractional_scale(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -868,7 +868,7 @@ fn dispatch_cursor_shape(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -953,7 +953,7 @@ fn dispatch_activation(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -1143,7 +1143,7 @@ fn dispatch_primary_selection(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -1354,7 +1354,7 @@ fn dispatch_security_context(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -1465,7 +1465,7 @@ fn dispatch_idle_inhibit(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -1542,7 +1542,7 @@ fn dispatch_pointer_constraints(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -1669,7 +1669,7 @@ fn dispatch_shortcuts_inhibit(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -1723,7 +1723,7 @@ fn dispatch_syncobj(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -1827,7 +1827,7 @@ fn dispatch_dmabuf(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -2090,7 +2090,7 @@ pub(super) fn client_dmabuf_for_test(
 }
 
 /// The surface is a fullscreen window.
-fn shown_fullscreen(context: &ClientContext<'_>, surface: u32) -> bool {
+fn shown_fullscreen(context: &ClientContext, surface: u32) -> bool {
     context.shared.locked().iter().any(|snapshot| {
         (snapshot.client_id, snapshot.surface_id) == (context.client_id, surface)
             && snapshot.kind == SurfaceKind::Application
@@ -2103,7 +2103,7 @@ fn shown_fullscreen(context: &ClientContext<'_>, surface: u32) -> bool {
 pub(super) fn send_pending_dmabuf_feedback(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> io::Result<()> {
     let mut changed = Vec::new();
     for (&id, object) in objects.iter_mut() {
@@ -2137,7 +2137,7 @@ fn send_dmabuf_feedback(
     feedback: u32,
     version: u32,
     scanout: bool,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> io::Result<()> {
     const FLAG_SCANOUT: u32 = 1;
     const FLAG_SAMPLING: u32 = 2;
@@ -2175,7 +2175,7 @@ fn send_dmabuf_feedback(
 
 /// Takes `surface` off the screen (null attach, or its role object was
 /// destroyed): its window leaves the layout and its dma-buf is retired.
-pub(super) fn unmap_surface(context: &mut ClientContext<'_>, surface: u32) {
+pub(super) fn unmap_surface(context: &mut ClientContext, surface: u32) {
     context.spare_pixels.remove(&surface);
     if context.on_output.remove(&surface) {
         context.output_changes.push((surface, false));
@@ -2258,7 +2258,7 @@ pub(super) fn transient_of(
 /// Applies `toplevel`'s parent and modal state to its window, if mapped.
 pub(super) fn sync_transient(
     objects: &HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     toplevel: u32,
 ) {
     let Some(surface) = toplevel_surface(objects, toplevel) else {
@@ -2286,7 +2286,7 @@ pub(super) fn sync_transient(
     sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
 }
 
-pub(super) fn surface_mapped(context: &ClientContext<'_>, surface: u32) -> bool {
+pub(super) fn surface_mapped(context: &ClientContext, surface: u32) -> bool {
     context
         .shared
         .locked()
@@ -2297,7 +2297,7 @@ pub(super) fn surface_mapped(context: &ClientContext<'_>, surface: u32) -> bool 
 /// A committed toplevel icon change: kept for later buffer commits and
 /// shown at once if the window is mapped.
 pub(super) fn apply_toplevel_icon(
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
     icon: Option<Arc<WindowIcon>>,
 ) {

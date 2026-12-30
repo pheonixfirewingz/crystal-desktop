@@ -89,7 +89,7 @@ impl Fifo {
 
 /// `wp_fifo_v1.set_barrier` (`wait` false) or `wait_barrier`.
 pub(super) fn barrier(
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: Option<u32>,
     wait: bool,
 ) -> io::Result<()> {
@@ -110,7 +110,7 @@ pub(super) fn barrier(
 
 /// `wp_commit_timer_v1.set_timestamp`.
 pub(super) fn set_timestamp(
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: Option<u32>,
     body: &[u8],
 ) -> io::Result<()> {
@@ -142,17 +142,13 @@ pub(super) fn set_timestamp(
 
 /// The constraints of `surface`'s commit, taken from what is pending. A
 /// synchronized subsurface ignores them: its parent paces it.
-pub(super) fn take(context: &mut ClientContext<'_>, surface: u32) -> Constraints {
+pub(super) fn take(context: &mut ClientContext, surface: u32) -> Constraints {
     context.fifo.pending.remove(&surface).unwrap_or_default()
 }
 
 /// Whether a commit with `constraints` must wait behind the queue, or for
 /// its own constraints.
-pub(super) fn must_queue(
-    context: &ClientContext<'_>,
-    surface: u32,
-    constraints: &Constraints,
-) -> bool {
+pub(super) fn must_queue(context: &ClientContext, surface: u32, constraints: &Constraints) -> bool {
     if context
         .fifo
         .queues
@@ -174,7 +170,7 @@ pub(super) fn must_queue(
 pub(super) fn queue(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
     state: SurfaceState,
     constraints: Constraints,
@@ -207,7 +203,7 @@ pub(super) fn queue(
 }
 
 /// A commit's state was applied: its barrier goes up.
-pub(super) fn applied(context: &mut ClientContext<'_>, surface: u32, constraints: &Constraints) {
+pub(super) fn applied(context: &mut ClientContext, surface: u32, constraints: &Constraints) {
     if constraints.set_barrier {
         let presented = context.presentation.load(Ordering::Acquire);
         context.fifo.barriers.insert(surface, presented);
@@ -222,7 +218,7 @@ pub(super) fn applied(context: &mut ClientContext<'_>, surface: u32, constraints
 pub(super) fn drain(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     if context.fifo.queues.is_empty() {
         return Ok(());
@@ -266,7 +262,7 @@ pub(super) fn drain(
 fn apply(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
     update: Queued,
 ) -> io::Result<()> {
@@ -288,7 +284,7 @@ fn apply(
 /// Asks the compositor for a frame, as frame callbacks do, so a barrier on
 /// a shown surface clears even when nothing on screen changed. A hidden
 /// surface waits for a real frame, so its app sleeps.
-fn request_frame(context: &ClientContext<'_>, surface: u32) {
+fn request_frame(context: &ClientContext, surface: u32) {
     const MAX_FRAME_SURFACES: usize = 256;
     let mut wanted = context.bell.frame_surfaces.locked();
     if wanted.len() < MAX_FRAME_SURFACES {
@@ -305,7 +301,7 @@ fn request_frame(context: &ClientContext<'_>, surface: u32) {
 pub(super) fn surface_gone(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
 ) -> io::Result<()> {
     context.fifo.pending.remove(&surface);

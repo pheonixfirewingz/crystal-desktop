@@ -1,6 +1,7 @@
 //! Wayland global advertisement, and the accept loop that serves the public
 //! socket and the `wp_security_context_v1` listeners.
 
+use super::ClientSlot;
 use super::{
     ClientShared, GLOBAL_A11Y_BRIDGE, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER,
     GLOBAL_AGENT_LAUNCHER, GLOBAL_ALPHA_MODIFIER, GLOBAL_BACKGROUND_EFFECT,
@@ -19,8 +20,8 @@ use super::{
     GLOBAL_TEXT_INPUT, GLOBAL_TOPLEVEL_DRAG, GLOBAL_TOPLEVEL_ICON, GLOBAL_TOPLEVEL_TAG,
     GLOBAL_VIEWPORTER, GLOBAL_VIRTUAL_KEYBOARD, GLOBAL_WM_DIALOG, GLOBAL_XDG_ACTIVATION,
     GLOBAL_XDG_OUTPUT, GLOBAL_XDG_SESSION_MANAGER, GLOBAL_XDG_WM_BASE, LINUX_DMABUF_VERSION,
-    NEXT_SANDBOX_CLIENT_ID, SecurityContext, capture_wire, color_management, input_method,
-    peer_shutdown, protocol, serve_client_with_security,
+    NEXT_SANDBOX_CLIENT_ID, SecurityContext, capture_wire, color_management, crystal_capture,
+    input_method, peer_shutdown, protocol,
 };
 use crate::a11y;
 use crate::sync::Locked;
@@ -33,15 +34,51 @@ use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-/// Listening sockets open at once: the accept loop polls each with its
-/// `close_fd`, next to the public socket and two wakers, in one
-/// [`MAX_FDS`] poll set.
-pub(super) const MAX_SANDBOX_LISTENERS: usize = (MAX_FDS - 3) / 2;
+/// Sandbox listening sockets open at once (each takes two descriptors: its
+/// listener and its `close_fd`).
+pub(super) const MAX_SANDBOX_LISTENERS: usize = 30;
+/// Concurrent inner Wayland clients served from the single poll set (public,
+/// sandboxed, shell, desktop, IME, AT-SPI, accessibility consumers, capture).
+pub(super) const MAX_CLIENTS: usize = 256;
+// Public socket + stop_waker + sandbox.waker + bell.server + sandbox listeners + clients.
+const _: () = assert!(4 + 2 * MAX_SANDBOX_LISTENERS + MAX_CLIENTS <= MAX_FDS);
 /// Listeners one connection may commit. Flatpak makes one per app instance
 /// from a short-lived connection, so this only stops one client filling the
 /// whole set.
 pub(super) const MAX_SANDBOX_LISTENERS_PER_CLIENT: usize = 4;
+
+/// A pre-connected client handed to the inner server's single poll set (shell,
+/// desktop, IME, AT-SPI bridge, accessibility consumer, or capture).
+pub(super) struct PendingClient {
+    pub(super) stream: UnixStream,
+    pub(super) client_id: u64,
+    pub(super) trusted_shell: bool,
+    pub(super) security_context: Option<SecurityContext>,
+    pub(super) label: &'static str,
+    pub(super) capture_guard: Option<crystal_capture::LiveGuard>,
+}
+
+/// Queue of newly attached clients waiting to enter the single poll set.
+#[derive(Default)]
+pub(super) struct PendingClients {
+    queue: Mutex<Vec<PendingClient>>,
+}
+
+impl PendingClients {
+    pub(super) fn push(&self, client: PendingClient) {
+        self.queue.locked().push(client);
+    }
+
+    pub(super) fn drain(&self) -> Vec<PendingClient> {
+        std::mem::take(&mut *self.queue.locked())
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.queue.locked().is_empty()
+    }
+}
 
 /// Committed `wp_security_context_v1` listeners, served by the inner
 /// server's accept loop in its one poll set (no thread per listener).
@@ -136,9 +173,10 @@ impl SandboxListeners {
     }
 }
 
-/// Serves the public socket and every sandbox listener from one thread,
-/// blocked in one poll set until a connection, a new listener, a closed
-/// `close_fd`, or `stop`.
+/// Serves the public socket, every `wp_security_context_v1` sandbox listener,
+/// and ALL connected Wayland clients (public, sandboxed, shell, desktop, IME,
+/// AT-SPI, accessibility consumers, and capture) from ONE poll set on one
+/// thread — zero threads per client and zero idle wakeups.
 pub(super) fn run_accept_loop(
     listener: UnixListener,
     stop: &AtomicBool,
@@ -152,55 +190,203 @@ pub(super) fn run_accept_loop(
     // and refused.
     let mut spare = File::open("/dev/null").ok();
     let sandbox = Arc::clone(&shared.sandbox);
+    let bell = Arc::clone(&shared.bell);
+    let pending = Arc::clone(&shared.pending_clients);
     let mut active: Vec<SandboxListener> = Vec::new();
-    let spawn = |stream: UnixStream, client_id: u64, context: Option<SecurityContext>| {
-        let shared = shared.clone();
-        let errors = Arc::clone(&protocol_errors);
-        let sandboxed = context.is_some();
-        let spawned = std::thread::Builder::new().spawn(move || {
-            if let Err(error) =
-                serve_client_with_security(stream, client_id, false, shared, context)
-                && !peer_shutdown(&error)
-            {
-                errors.fetch_add(1, Ordering::Relaxed);
-                let kind = if sandboxed {
-                    "sandboxed client"
-                } else {
-                    "client"
-                };
-                eprintln!("crystal-inner: {kind} {client_id} protocol failure: {error}");
+    let mut clients: Vec<ClientSlot> = Vec::new();
+
+    let adopt = |clients: &mut Vec<ClientSlot>, entry: PendingClient| {
+        if clients.len() >= MAX_CLIENTS {
+            eprintln!(
+                "crystal-inner: refused {} {}: client limit ({MAX_CLIENTS}) reached",
+                entry.label, entry.client_id
+            );
+            return;
+        }
+        let client_id = entry.client_id;
+        let label = entry.label;
+        match ClientSlot::open(
+            entry.stream,
+            client_id,
+            entry.trusted_shell,
+            shared.clone(),
+            entry.security_context,
+            label,
+            entry.capture_guard,
+        ) {
+            Ok(mut slot) => {
+                // Run the initial outbound flush/step immediately.
+                match slot.step(false) {
+                    Ok(true) => clients.push(slot),
+                    Ok(false) => slot.finish(),
+                    Err(error) => {
+                        if !peer_shutdown(&error) {
+                            protocol_errors.fetch_add(1, Ordering::Relaxed);
+                            eprintln!(
+                                "crystal-inner: {label} {client_id} protocol failure: {error}"
+                            );
+                        }
+                        slot.finish();
+                    }
+                }
             }
-        });
-        if let Err(error) = spawned {
-            eprintln!("crystal-inner: cannot serve client {client_id}: {error}");
+            Err(error) => {
+                if !peer_shutdown(&error) {
+                    eprintln!("crystal-inner: cannot open {label} {client_id}: {error}");
+                }
+            }
         }
     };
+
     while !stop.load(Ordering::Relaxed) {
+        // Adopt any newly attached clients and deliver dirty outbound state
+        // before sleeping (bounded passes so peer notifications settle in one
+        // turn without an extra eventfd round-trip).
+        for _ in 0..8 {
+            bell.drain_server();
+            for entry in pending.drain() {
+                adopt(&mut clients, entry);
+            }
+            let (all_dirty, dirty_ids) = bell.take_dirty();
+            let now = Instant::now();
+            let mut stepped_any = false;
+            let mut idx = 0;
+            while idx < clients.len() {
+                let id = clients[idx].client_id();
+                let due = clients[idx].next_deadline().is_some_and(|at| at <= now);
+                let frame_due = clients[idx].frame_ready();
+                if all_dirty || dirty_ids.contains(&id) || due || frame_due {
+                    stepped_any = true;
+                    match clients[idx].step(false) {
+                        Ok(true) => {
+                            idx += 1;
+                        }
+                        Ok(false) => {
+                            let slot = clients.swap_remove(idx);
+                            slot.finish();
+                        }
+                        Err(error) => {
+                            let slot = clients.swap_remove(idx);
+                            if !peer_shutdown(&error) {
+                                protocol_errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "crystal-inner: {} {} protocol failure: {error}",
+                                    slot.label(),
+                                    slot.client_id()
+                                );
+                            }
+                            slot.finish();
+                        }
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            if !stepped_any && !pending.has_pending() && !bell.has_dirty() {
+                break;
+            }
+        }
+
+        // Compute the nearest real deadline across all clients (`None` when idle).
+        let now = Instant::now();
+        let timeout = clients
+            .iter()
+            .filter_map(ClientSlot::next_deadline)
+            .min()
+            .map(|at| at.saturating_duration_since(now));
+
         let mut ready = [false; MAX_FDS];
+        let base_sandbox =
+            2 + usize::from(sandbox.waker.is_some()) + usize::from(bell.server_fd().is_some());
+        let base_clients = base_sandbox + 2 * active.len();
         {
-            let mut fds = Vec::with_capacity(3 + 2 * active.len());
+            let mut fds = Vec::with_capacity(base_clients + clients.len());
             fds.push(PollFd::readable(listener.as_fd()));
             fds.push(PollFd::readable(stop_waker.as_fd()));
             if let Some(waker) = &sandbox.waker {
                 fds.push(PollFd::readable(waker.as_fd()));
             }
+            if let Some(server_fd) = bell.server_fd() {
+                fds.push(PollFd::readable(server_fd));
+            }
             for entry in &active {
                 fds.push(PollFd::readable(entry.listener.as_fd()));
                 fds.push(PollFd::readable(entry.close_fd.as_fd()));
             }
-            if crystal_sys::poll::wait(&mut fds, None).is_err() {
+            for client in &clients {
+                fds.push(client.poll_fd());
+            }
+            if crystal_sys::poll::wait(&mut fds, timeout).is_err() {
                 break;
             }
             for (slot, fd) in ready.iter_mut().zip(&fds) {
                 *slot = fd.is_ready();
             }
         }
+
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // 1. Step clients whose sockets became readable/writable or whose deadline passed.
+        let now = Instant::now();
+        let mut idx = 0;
+        while idx < clients.len() {
+            let sock_ready = ready[base_clients + idx];
+            let due = clients[idx].next_deadline().is_some_and(|at| at <= now);
+            if sock_ready || due {
+                match clients[idx].step(sock_ready) {
+                    Ok(true) => {
+                        idx += 1;
+                    }
+                    Ok(false) => {
+                        let slot = clients.swap_remove(idx);
+                        slot.finish();
+                        let last = clients.len();
+                        if idx < last {
+                            ready.swap(base_clients + idx, base_clients + last);
+                        }
+                    }
+                    Err(error) => {
+                        let slot = clients.swap_remove(idx);
+                        if !peer_shutdown(&error) {
+                            protocol_errors.fetch_add(1, Ordering::Relaxed);
+                            eprintln!(
+                                "crystal-inner: {} {} protocol failure: {error}",
+                                slot.label(),
+                                slot.client_id()
+                            );
+                        }
+                        slot.finish();
+                        let last = clients.len();
+                        if idx < last {
+                            ready.swap(base_clients + idx, base_clients + last);
+                        }
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+
+        // 2. Accept new public Wayland connections.
         if ready[0] {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        spawn(stream, next_client, None);
+                        let client_id = next_client;
                         next_client += 1;
+                        adopt(
+                            &mut clients,
+                            PendingClient {
+                                stream,
+                                client_id,
+                                trusted_shell: false,
+                                security_context: None,
+                                label: "client",
+                                capture_guard: None,
+                            },
+                        );
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) if spare.take().is_some() => {
@@ -211,23 +397,36 @@ pub(super) fn run_accept_loop(
                                 eprintln!("crystal-inner: out of descriptors, refused a client")
                             }
                             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(_) => return,
+                            Err(_) => break,
                         }
                     }
-                    Err(_) => return,
+                    Err(_) => break,
                 }
             }
         }
-        let base = 2 + usize::from(sandbox.waker.is_some());
-        // Back to front, so removing an entry keeps the earlier indexes.
+
+        // 3. Accept new sandboxed connections and retire closed sandbox listeners.
         for index in (0..active.len()).rev() {
-            let (accept_ready, closed) = (ready[base + 2 * index], ready[base + 2 * index + 1]);
+            let (accept_ready, closed) = (
+                ready[base_sandbox + 2 * index],
+                ready[base_sandbox + 2 * index + 1],
+            );
             let mut keep = !closed;
             while keep && accept_ready {
                 match active[index].listener.accept() {
                     Ok((stream, _)) => {
                         let client_id = NEXT_SANDBOX_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-                        spawn(stream, client_id, Some(active[index].context.clone()));
+                        adopt(
+                            &mut clients,
+                            PendingClient {
+                                stream,
+                                client_id,
+                                trusted_shell: false,
+                                security_context: Some(active[index].context.clone()),
+                                label: "sandboxed client",
+                                capture_guard: None,
+                            },
+                        );
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -240,9 +439,19 @@ pub(super) fn run_accept_loop(
                 sandbox.retire(active.swap_remove(index));
             }
         }
-        if base == 3 && ready[2] {
+
+        // 4. Take newly committed sandbox listeners.
+        if sandbox.waker.is_some() && ready[2] {
             sandbox.take_pending(&mut active);
         }
+    }
+
+    // Server shutting down: cleanly release every active client.
+    for slot in clients {
+        slot.finish();
+    }
+    for entry in active {
+        sandbox.retire(entry);
     }
 }
 

@@ -141,6 +141,7 @@ fn shm_buffer_width_cannot_wrap_past_the_stride_check() {
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
                 sandbox: Arc::default(),
+                pending_clients: Arc::default(),
             },
         )
     });
@@ -217,6 +218,7 @@ fn shm_client_commits_owned_surface_copy() {
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
                 sandbox: Arc::default(),
+                pending_clients: Arc::default(),
             },
         )
     });
@@ -702,6 +704,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        pending_clients: Arc::default(),
         atspi_bus: Mutex::new(None),
     };
     server.set_layout_mode(LayoutMode::Floating);
@@ -973,6 +976,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        pending_clients: Arc::default(),
         atspi_bus: Mutex::new(None),
     };
     server.set_layout_mode(LayoutMode::Floating);
@@ -1196,6 +1200,7 @@ fn clipboard_forwards_transfer_fd_without_copying_payload() {
             gpu: GpuShared::default(),
             a11y: Arc::default(),
             sandbox: Arc::default(),
+            pending_clients: Arc::default(),
         };
         let thread =
             std::thread::spawn(move || serve_client(server_stream, client_id, false, state));
@@ -1321,6 +1326,7 @@ fn malformed_client_isolated_from_following_valid_client() {
             gpu: GpuShared::default(),
             a11y: Arc::default(),
             sandbox: Arc::default(),
+            pending_clients: Arc::default(),
         };
         let thread =
             std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
@@ -1460,6 +1466,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
             gpu: GpuShared::default(),
             a11y: Arc::default(),
             sandbox: Arc::default(),
+            pending_clients: Arc::default(),
         };
         let thread =
             std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
@@ -1538,6 +1545,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        pending_clients: Arc::default(),
         atspi_bus: Mutex::new(None),
     };
     server.forward_input(InputEvent::PointerButton {
@@ -1793,16 +1801,16 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         ),
     ]);
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((800u64 << 32) | 600);
-    let input = Mutex::new(floating_hub());
+    let presentation = Arc::new(AtomicU64::new(0));
+    let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+    let input = Arc::new(Mutex::new(floating_hub()));
     let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
     let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
+    let theme = Arc::new(Mutex::new(ThemeHub::default()));
     let gpu = GpuShared::default();
     let mut context = ClientContext {
         client_id: 101,
-        shared: &surfaces,
+        shared: Arc::clone(&surfaces),
         serial: 1,
         last_pointer_button_serial: None,
         last_contact_serial: None,
@@ -1821,7 +1829,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         announced_heads: Vec::new(),
         removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
-        presentation: &presentation,
+        presentation: Arc::clone(&presentation),
         presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
@@ -1834,18 +1842,18 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         hints: Default::default(),
         last_refresh: 0,
         last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &AtomicU32::new(120),
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
+        output_size: Arc::clone(&output_size),
+        physical_output_size: Arc::clone(&output_size),
+        output_scale_120: Arc::new(AtomicU32::new(120)),
+        input: Arc::clone(&input),
+        clipboard: Arc::clone(&clipboard),
+        bell: Arc::clone(&bell),
+        theme: Arc::clone(&theme),
         next_server_id: 0xff00_0000,
         trusted_shell: false,
         capture_client: false,
         shell_positions: HashMap::new(),
-        gpu: &gpu,
+        gpu: gpu.clone(),
         a11y: A11yConn::new(Arc::default()),
         security_context: None,
         shared_state: None,
@@ -1979,6 +1987,7 @@ fn private_shell_global_streams_state_and_routes_actions() {
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
                 sandbox: Arc::default(),
+                pending_clients: Arc::default(),
             },
         )
     });
@@ -2155,6 +2164,7 @@ fn presentation_dialog_and_toplevel_icon_protocols() {
             gpu: GpuShared::default(),
             a11y: Arc::default(),
             sandbox: Arc::default(),
+            pending_clients: Arc::default(),
         };
         std::thread::spawn(move || serve_client(server_stream, 7, false, shared))
     };
@@ -2437,6 +2447,7 @@ fn drag_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        pending_clients: Arc::default(),
         atspi_bus: Mutex::new(None),
     };
     server.input.locked().wm.set_layout_mode(
@@ -3005,6 +3016,7 @@ pub(super) fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        pending_clients: Arc::default(),
         atspi_bus: Mutex::new(None),
     }
 }
@@ -4458,6 +4470,7 @@ fn capture_test_shared(input: Arc<Mutex<InputHub>>) -> ClientShared {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        pending_clients: Arc::default(),
     }
 }
 
@@ -4682,6 +4695,7 @@ fn crystal_theme_sends_on_bind_and_on_change_only() {
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
                 sandbox: Arc::default(),
+                pending_clients: Arc::default(),
             },
         )
     });
@@ -4817,6 +4831,7 @@ fn crystal_glass_sets_and_validates_regions() {
                 gpu: GpuShared::default(),
                 a11y: Arc::default(),
                 sandbox: Arc::default(),
+                pending_clients: Arc::default(),
             },
         )
     });
@@ -5775,25 +5790,25 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         ),
     ]);
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((800u64 << 32) | 600);
+    let presentation = Arc::new(AtomicU64::new(0));
+    let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
     let mut input_hub = InputHub::default();
     queue_input(
         &mut input_hub,
         10,
         RoutedInput::KeyboardEnter { surface: 5 },
     );
-    let input = Mutex::new(input_hub);
+    let input = Arc::new(Mutex::new(input_hub));
     let mut clip_hub = ClipboardHub::default();
     clip_hub.set_compositor_selection(Arc::from("hello clipboard"));
     clip_hub.queues.clear(); // simulate focus gain after selection was set earlier
     let clipboard = Arc::new(Mutex::new(clip_hub));
     let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
+    let theme = Arc::new(Mutex::new(ThemeHub::default()));
     let gpu = GpuShared::default();
     let mut context = ClientContext {
         client_id: 10,
-        shared: &surfaces,
+        shared: Arc::clone(&surfaces),
         serial: 1,
         last_pointer_button_serial: None,
         last_contact_serial: None,
@@ -5812,7 +5827,7 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         announced_heads: Vec::new(),
         removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
-        presentation: &presentation,
+        presentation: Arc::clone(&presentation),
         presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
@@ -5825,18 +5840,18 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         hints: Default::default(),
         last_refresh: 0,
         last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &AtomicU32::new(120),
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
+        output_size: Arc::clone(&output_size),
+        physical_output_size: Arc::clone(&output_size),
+        output_scale_120: Arc::new(AtomicU32::new(120)),
+        input: Arc::clone(&input),
+        clipboard: Arc::clone(&clipboard),
+        bell: Arc::clone(&bell),
+        theme: Arc::clone(&theme),
         next_server_id: 0xff00_0000,
         trusted_shell: false,
         capture_client: false,
         shell_positions: HashMap::new(),
-        gpu: &gpu,
+        gpu: gpu.clone(),
         a11y: A11yConn::new(Arc::default()),
         security_context: None,
         shared_state: None,
@@ -5900,8 +5915,8 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         (28, Object::Pointer { version: 4 }),
     ]);
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((800u64 << 32) | 600);
+    let presentation = Arc::new(AtomicU64::new(0));
+    let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
     let mut input_hub = InputHub::default();
     queue_input(
         &mut input_hub,
@@ -5911,14 +5926,14 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
             pressed: true,
         },
     );
-    let input = Mutex::new(input_hub);
+    let input = Arc::new(Mutex::new(input_hub));
     let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
     let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
+    let theme = Arc::new(Mutex::new(ThemeHub::default()));
     let gpu = GpuShared::default();
     let mut context = ClientContext {
         client_id: 10,
-        shared: &surfaces,
+        shared: Arc::clone(&surfaces),
         serial: 1,
         last_pointer_button_serial: None,
         last_contact_serial: None,
@@ -5937,7 +5952,7 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         announced_heads: Vec::new(),
         removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
-        presentation: &presentation,
+        presentation: Arc::clone(&presentation),
         presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
@@ -5950,18 +5965,18 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         hints: Default::default(),
         last_refresh: 0,
         last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &AtomicU32::new(120),
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
+        output_size: Arc::clone(&output_size),
+        physical_output_size: Arc::clone(&output_size),
+        output_scale_120: Arc::new(AtomicU32::new(120)),
+        input: Arc::clone(&input),
+        clipboard: Arc::clone(&clipboard),
+        bell: Arc::clone(&bell),
+        theme: Arc::clone(&theme),
         next_server_id: 0xff00_0000,
         trusted_shell: false,
         capture_client: false,
         shell_positions: HashMap::new(),
-        gpu: &gpu,
+        gpu: gpu.clone(),
         a11y: A11yConn::new(Arc::default()),
         security_context: None,
         shared_state: None,
@@ -6535,6 +6550,7 @@ fn fractional_scale_and_hidpi_buffers_preserve_physical_resolution_and_update_li
         gpu: GpuShared::default(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        pending_clients: Arc::default(),
     };
     let thread = std::thread::spawn(move || serve_client(server_stream, 42, false, shared));
     let mut client = Connection::from_stream(client_stream).unwrap();
@@ -6719,6 +6735,7 @@ fn color_client(gpu_renderer: bool) -> ColorClient {
         gpu: gpu.clone(),
         a11y: Arc::default(),
         sandbox: Arc::default(),
+        pending_clients: Arc::default(),
     };
     let thread = std::thread::spawn(move || serve_client(server_stream, 7, false, shared));
     let mut client = Connection::from_stream(client_stream).unwrap();
@@ -6943,16 +6960,16 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         (6, Object::PrimarySelectionDevice),
     ]);
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((800u64 << 32) | 600);
-    let input = Mutex::new(InputHub::default());
+    let presentation = Arc::new(AtomicU64::new(0));
+    let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+    let input = Arc::new(Mutex::new(InputHub::default()));
     let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
     let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
+    let theme = Arc::new(Mutex::new(ThemeHub::default()));
     let gpu = GpuShared::default();
     let mut context = ClientContext {
         client_id: 10,
-        shared: &surfaces,
+        shared: Arc::clone(&surfaces),
         serial: 1,
         last_pointer_button_serial: None,
         last_contact_serial: None,
@@ -6971,7 +6988,7 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         announced_heads: Vec::new(),
         removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
-        presentation: &presentation,
+        presentation: Arc::clone(&presentation),
         presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
@@ -6984,18 +7001,18 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         hints: Default::default(),
         last_refresh: 0,
         last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &AtomicU32::new(120),
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
+        output_size: Arc::clone(&output_size),
+        physical_output_size: Arc::clone(&output_size),
+        output_scale_120: Arc::new(AtomicU32::new(120)),
+        input: Arc::clone(&input),
+        clipboard: Arc::clone(&clipboard),
+        bell: Arc::clone(&bell),
+        theme: Arc::clone(&theme),
         next_server_id: 0xff00_0000,
         trusted_shell: false,
         capture_client: false,
         shell_positions: HashMap::new(),
-        gpu: &gpu,
+        gpu: gpu.clone(),
         a11y: A11yConn::new(Arc::default()),
         security_context: None,
         shared_state: None,
@@ -7197,13 +7214,13 @@ fn selections_accept_reasserting_same_source_with_added_targets() {
         (9, Object::PrimarySelectionDevice),
     ]);
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((800u64 << 32) | 600);
-    let input = Mutex::new(InputHub {
+    let presentation = Arc::new(AtomicU64::new(0));
+    let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+    let input = Arc::new(Mutex::new(InputHub {
         keyboard_focus: Some((10, 2)),
         shell_ready: true,
         ..InputHub::default()
-    });
+    }));
     let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
     {
         let mut hub = clipboard.locked();
@@ -7212,11 +7229,11 @@ fn selections_accept_reasserting_same_source_with_added_targets() {
         hub.queues.insert(10, VecDeque::new());
     }
     let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
+    let theme = Arc::new(Mutex::new(ThemeHub::default()));
     let gpu = GpuShared::default();
     let mut context = ClientContext {
         client_id: 10,
-        shared: &surfaces,
+        shared: Arc::clone(&surfaces),
         serial: 1,
         last_pointer_button_serial: None,
         last_contact_serial: None,
@@ -7228,7 +7245,7 @@ fn selections_accept_reasserting_same_source_with_added_targets() {
         announced_heads: Vec::new(),
         removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
-        presentation: &presentation,
+        presentation: Arc::clone(&presentation),
         presentation_version: 0,
         last_key_serial: None,
         last_pointer_enter_serial: None,
@@ -7248,18 +7265,18 @@ fn selections_accept_reasserting_same_source_with_added_targets() {
         hints: Default::default(),
         last_refresh: 0,
         last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &AtomicU32::new(120),
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
+        output_size: Arc::clone(&output_size),
+        physical_output_size: Arc::clone(&output_size),
+        output_scale_120: Arc::new(AtomicU32::new(120)),
+        input: Arc::clone(&input),
+        clipboard: Arc::clone(&clipboard),
+        bell: Arc::clone(&bell),
+        theme: Arc::clone(&theme),
         next_server_id: 0xff00_0000,
         trusted_shell: false,
         capture_client: false,
         shell_positions: HashMap::new(),
-        gpu: &gpu,
+        gpu: gpu.clone(),
         a11y: A11yConn::new(Arc::default()),
         security_context: None,
         shared_state: None,
@@ -7439,16 +7456,16 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         ),
     ]);
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((800u64 << 32) | 600);
-    let input = Mutex::new(InputHub::default());
+    let presentation = Arc::new(AtomicU64::new(0));
+    let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+    let input = Arc::new(Mutex::new(InputHub::default()));
     let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
     let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
+    let theme = Arc::new(Mutex::new(ThemeHub::default()));
     let gpu = GpuShared::default();
     let mut context = ClientContext {
         client_id: 10,
-        shared: &surfaces,
+        shared: Arc::clone(&surfaces),
         serial: 1,
         last_pointer_button_serial: None,
         last_contact_serial: None,
@@ -7460,7 +7477,7 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         announced_heads: Vec::new(),
         removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
-        presentation: &presentation,
+        presentation: Arc::clone(&presentation),
         presentation_version: 0,
         last_key_serial: None,
         last_pointer_enter_serial: None,
@@ -7480,18 +7497,18 @@ fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
         hints: Default::default(),
         last_refresh: 0,
         last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &AtomicU32::new(120),
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
+        output_size: Arc::clone(&output_size),
+        physical_output_size: Arc::clone(&output_size),
+        output_scale_120: Arc::new(AtomicU32::new(120)),
+        input: Arc::clone(&input),
+        clipboard: Arc::clone(&clipboard),
+        bell: Arc::clone(&bell),
+        theme: Arc::clone(&theme),
         next_server_id: 0xff00_0001,
         trusted_shell: false,
         capture_client: false,
         shell_positions: HashMap::new(),
-        gpu: &gpu,
+        gpu: gpu.clone(),
         a11y: A11yConn::new(Arc::default()),
         security_context: None,
         shared_state: None,
@@ -7868,16 +7885,16 @@ fn destroying_a_surface_forgets_its_offset_and_shell_position() {
         ),
     ]);
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((800u64 << 32) | 600);
-    let input = Mutex::new(InputHub::default());
+    let presentation = Arc::new(AtomicU64::new(0));
+    let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+    let input = Arc::new(Mutex::new(InputHub::default()));
     let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
     let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
+    let theme = Arc::new(Mutex::new(ThemeHub::default()));
     let gpu = GpuShared::default();
     let mut context = ClientContext {
         client_id: 10,
-        shared: &surfaces,
+        shared: Arc::clone(&surfaces),
         serial: 1,
         last_pointer_button_serial: None,
         last_key_serial: None,
@@ -7896,7 +7913,7 @@ fn destroying_a_surface_forgets_its_offset_and_shell_position() {
         announced_heads: Vec::new(),
         removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
-        presentation: &presentation,
+        presentation: Arc::clone(&presentation),
         presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
@@ -7909,18 +7926,18 @@ fn destroying_a_surface_forgets_its_offset_and_shell_position() {
         hints: Default::default(),
         last_refresh: 0,
         last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &AtomicU32::new(120),
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
+        output_size: Arc::clone(&output_size),
+        physical_output_size: Arc::clone(&output_size),
+        output_scale_120: Arc::new(AtomicU32::new(120)),
+        input: Arc::clone(&input),
+        clipboard: Arc::clone(&clipboard),
+        bell: Arc::clone(&bell),
+        theme: Arc::clone(&theme),
         next_server_id: 0xff00_0000,
         trusted_shell: false,
         capture_client: false,
         shell_positions: HashMap::new(),
-        gpu: &gpu,
+        gpu: gpu.clone(),
         a11y: A11yConn::new(Arc::default()),
         security_context: None,
         shared_state: None,
@@ -8112,17 +8129,17 @@ fn ext_srgb_hdr_luminance_and_opaque_region_and_dmabuf_viewport() {
     let (server_stream, _client_stream) = UnixStream::pair().unwrap();
     let mut connection = Connection::from_stream(server_stream).unwrap();
     let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
-    let presentation = AtomicU64::new(0);
-    let output_size = AtomicU64::new((1920u64 << 32) | 1080);
-    let input = Mutex::new(InputHub::default());
+    let presentation = Arc::new(AtomicU64::new(0));
+    let output_size = Arc::new(AtomicU64::new((1920u64 << 32) | 1080));
+    let input = Arc::new(Mutex::new(InputHub::default()));
     let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
     let bell = Arc::new(Bell::default());
-    let theme = Mutex::new(ThemeHub::default());
+    let theme = Arc::new(Mutex::new(ThemeHub::default()));
     let gpu = GpuShared::default();
-    let scale = AtomicU32::new(240);
+    let scale = Arc::new(AtomicU32::new(240));
     let mut context = ClientContext {
         client_id: 10,
-        shared: &surfaces,
+        shared: Arc::clone(&surfaces),
         serial: 1,
         last_pointer_button_serial: None,
         last_key_serial: None,
@@ -8141,7 +8158,7 @@ fn ext_srgb_hdr_luminance_and_opaque_region_and_dmabuf_viewport() {
         announced_heads: Vec::new(),
         removed_globals: HashMap::new(),
         pending_callbacks: Vec::new(),
-        presentation: &presentation,
+        presentation: Arc::clone(&presentation),
         presentation_version: 0,
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
@@ -8154,18 +8171,18 @@ fn ext_srgb_hdr_luminance_and_opaque_region_and_dmabuf_viewport() {
         hints: Default::default(),
         last_refresh: 0,
         last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &output_size,
-        output_scale_120: &scale,
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
+        output_size: Arc::clone(&output_size),
+        physical_output_size: Arc::clone(&output_size),
+        output_scale_120: Arc::clone(&scale),
+        input: Arc::clone(&input),
+        clipboard: Arc::clone(&clipboard),
+        bell: Arc::clone(&bell),
+        theme: Arc::clone(&theme),
         next_server_id: 0xff00_0000,
         trusted_shell: false,
         capture_client: false,
         shell_positions: HashMap::new(),
-        gpu: &gpu,
+        gpu: gpu.clone(),
         a11y: A11yConn::new(Arc::default()),
         security_context: None,
         shared_state: None,

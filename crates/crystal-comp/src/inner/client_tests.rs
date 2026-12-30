@@ -34,6 +34,7 @@ fn connect(server: &InnerServer, client_id: u64) -> (Connection, Served) {
         gpu: server.gpu.clone(),
         a11y: Arc::clone(&server.a11y),
         sandbox: Arc::clone(&server.sandbox),
+        pending_clients: Arc::clone(&server.pending_clients),
     };
     let (stream, client) = UnixStream::pair().unwrap();
     let trusted = client_id == SHELL_CLIENT;
@@ -3265,4 +3266,79 @@ fn unplugging_a_display_moves_its_windows_without_crashing_wl_fixes_clients() {
         .send(FIXES, 2, Arguments::new().uint(GLOBAL_EXTRA_OUTPUT + 1))
         .unwrap();
     assert!(thread.join().unwrap().is_err());
+}
+
+#[test]
+fn single_poll_set_serves_public_sandboxed_and_attached_clients_concurrently() {
+    let dir = std::env::temp_dir().join(format!("crystal-single-poll-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = InnerServer::start(&dir).unwrap();
+    let socket = dir.join(server.display_name());
+
+    // Attached trusted shell peer, two public clients, and a sandboxed client
+    // are all served concurrently on InnerServer's single poll set.
+    let (shell_server, shell_stream) = UnixStream::pair().unwrap();
+    server.attach_shell(shell_server);
+    let mut shell = Connection::from_stream(shell_stream).unwrap();
+    let mut public_a = Connection::connect(&socket).unwrap();
+    let mut public_bad = Connection::connect(&socket).unwrap();
+
+    let shell_globals = globals(&mut shell);
+    assert!(shell_globals.contains_key("crystal_shell_v1"));
+    let public_globals = globals(&mut public_a);
+    assert!(!public_globals.contains_key("crystal_shell_v1"));
+    let _ = globals(&mut public_bad);
+
+    // Commit a wp_security_context_v1 listener from public_a and connect a sandboxed client.
+    const MANAGER: u32 = 10;
+    bind(
+        &mut public_a,
+        &public_globals,
+        "wp_security_context_manager_v1",
+        1,
+        MANAGER,
+    );
+    let sandbox_path = dir.join("sandbox-single-poll");
+    let listener = UnixListener::bind(&sandbox_path).unwrap();
+    let (close_read, close_write) = nonblocking_read_pipe().unwrap();
+    public_a
+        .send_fd(1, 0, Arguments::new().new_id(101), listener.as_fd())
+        .unwrap();
+    public_a
+        .send_fd(MANAGER, 1, Arguments::new().new_id(20), close_read.as_fd())
+        .unwrap();
+    public_a
+        .send(20, 2, Arguments::new().string("org.example.Sandboxed"))
+        .unwrap();
+    public_a.send(20, 4, Arguments::new()).unwrap();
+    sync(&mut public_a, 102);
+    wait_until(|| server.sandbox.live() == 1);
+
+    let mut sandboxed = Connection::connect(&sandbox_path).unwrap();
+    let sandboxed_globals = globals(&mut sandboxed);
+    assert!(sandboxed_globals.contains_key("wl_compositor"));
+    assert!(!sandboxed_globals.contains_key("wp_security_context_manager_v1"));
+    assert!(!sandboxed_globals.contains_key("crystal_shell_v1"));
+
+    // Trigger a protocol error on `public_bad` (invalid opcode on wl_display).
+    let before_errors = server.protocol_errors.load(Ordering::Relaxed);
+    public_bad.send(1, 99, Arguments::new()).unwrap();
+    let (object, code, _) = display_error(&mut public_bad);
+    assert_eq!((object, code), (1, error::DISPLAY_INVALID_METHOD));
+    wait_until(|| server.protocol_errors.load(Ordering::Relaxed) > before_errors);
+
+    // Every healthy peer stays alive and responsive on the same poll set.
+    sync(&mut shell, 200);
+    sync(&mut public_a, 201);
+    sync(&mut sandboxed, 202);
+
+    drop(close_write);
+    wait_until(|| server.sandbox.live() == 0);
+    drop(sandboxed);
+    drop(public_a);
+    drop(public_bad);
+    drop(shell);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
 }

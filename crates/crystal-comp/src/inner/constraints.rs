@@ -44,7 +44,7 @@ fn region_contains(region: Option<&InputRegion>, (x, y): (f64, f64)) -> bool {
 
 /// Where the window's content starts in its surface (the window geometry
 /// origin), and how big it is.
-fn window_in_surface(context: &ClientContext<'_>, surface: u32) -> Option<Rect> {
+fn window_in_surface(context: &ClientContext, surface: u32) -> Option<Rect> {
     let (offset_x, offset_y) = context
         .surface_offsets
         .get(&surface)
@@ -65,7 +65,7 @@ fn window_in_surface(context: &ClientContext<'_>, surface: u32) -> Option<Rect> 
 /// The confinement area of a constraint with `region` on `surface`: the
 /// region within the window, from the window's `(x, y)`.
 fn confinement_rects(
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     surface: u32,
     region: Option<&InputRegion>,
 ) -> Option<Arc<[Rect]>> {
@@ -109,7 +109,7 @@ fn confinement_rects(
 }
 
 /// Where the pointer is on `surface`, surface-local, when it is over it.
-pub(super) fn pointer_at(context: &ClientContext<'_>, surface: u32) -> Option<(f64, f64)> {
+pub(super) fn pointer_at(context: &ClientContext, surface: u32) -> Option<(f64, f64)> {
     let window = window_in_surface(context, surface)?;
     let origin = {
         let shared = context.shared.locked();
@@ -133,7 +133,7 @@ pub(super) fn pointer_at(context: &ClientContext<'_>, surface: u32) -> Option<(f
 pub(super) fn activate(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     surface: u32,
     point: (f64, f64),
 ) -> io::Result<()> {
@@ -216,7 +216,7 @@ pub(super) fn waiting(objects: &HashMap<u32, Object>, surface: u32) -> bool {
 pub(super) fn deactivate(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     surface: u32,
 ) -> io::Result<()> {
     let mut deactivated = Vec::new();
@@ -256,7 +256,7 @@ pub(super) fn deactivate(
 
 /// Frees the pointer from `surface`'s constraints in the hub, and moves it
 /// to surface-local `warp` when the lock had a cursor position hint.
-pub(super) fn release(context: &ClientContext<'_>, surface: u32, warp: Option<(f64, f64)>) {
+pub(super) fn release(context: &ClientContext, surface: u32, warp: Option<(f64, f64)>) {
     let origin = warp.and_then(|_| {
         let window = window_in_surface(context, surface)?;
         let shared = context.shared.locked();
@@ -289,7 +289,7 @@ pub(super) fn release(context: &ClientContext<'_>, surface: u32, warp: Option<(f
 /// `surface` when it is the surface under the pointer, `serial` is the
 /// client's last enter, and the point is in the window. Anything else is
 /// ignored, as the protocol allows.
-pub(super) fn warp(context: &ClientContext<'_>, surface: u32, x: f64, y: f64, serial: u32) {
+pub(super) fn warp(context: &ClientContext, surface: u32, x: f64, y: f64, serial: u32) {
     if context.last_pointer_enter_serial != Some(serial) {
         return;
     }
@@ -326,11 +326,7 @@ pub(super) fn warp(context: &ClientContext<'_>, surface: u32, x: f64, y: f64, se
 
 /// `surface` committed: its constraints take their new region and hint.
 /// An active confinement follows the new region.
-pub(super) fn commit(
-    objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
-    surface: u32,
-) {
+pub(super) fn commit(objects: &mut HashMap<u32, Object>, context: &ClientContext, surface: u32) {
     let mut confined = None;
     for object in objects.values_mut() {
         let (Object::LockedPointer {

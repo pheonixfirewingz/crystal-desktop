@@ -37,7 +37,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let mut prepared_popup = if message.opcode == 2
         && let Some(&Object::XdgSurface { wm_base, .. }) = objects.get(&message.sender_id)
@@ -715,7 +715,7 @@ pub(super) fn dispatch(
 /// `contact` is the finger or pen tip that pressed, `None` for a pointer
 /// button: the drag then follows it until it lifts.
 fn begin_client_drag(
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     surface: u32,
     resize: bool,
     edges: u32,

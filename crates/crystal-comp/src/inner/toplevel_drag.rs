@@ -14,7 +14,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let object = objects
         .get_mut(&message.sender_id)
@@ -121,7 +121,7 @@ pub(super) fn dispatch(
 
 /// The client's drag with data source `source` has not ended (no drop or
 /// cancellation yet).
-fn drag_in_progress(context: &ClientContext<'_>, source: u32) -> bool {
+fn drag_in_progress(context: &ClientContext, source: u32) -> bool {
     context
         .clipboard
         .locked()

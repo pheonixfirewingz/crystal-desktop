@@ -20,7 +20,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let object = objects
         .get_mut(&message.sender_id)
@@ -561,7 +561,7 @@ pub(super) fn dispatch(
                     (None, None) => None,
                 };
                 if let Some(payload) = held {
-                    clipboard_send::send(context.clipboard, context.client_id, payload, fd);
+                    clipboard_send::send(&context.clipboard, context.client_id, payload, fd);
                 } else if *source_client != 0 {
                     context.clipboard.locked().push(
                         *source_client,
@@ -653,7 +653,7 @@ pub(super) fn dispatch(
 /// it sends. Returns whether the capture started.
 fn capture_selection(
     clipboard: &mut ClipboardHub,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     source: u32,
     mime_type: String,
 ) -> bool {
@@ -675,8 +675,8 @@ fn capture_selection(
             source: (context.client_id, source),
             mime_type,
         },
-        context.clipboard,
-        context.bell,
+        &context.clipboard,
+        &context.bell,
     );
     true
 }

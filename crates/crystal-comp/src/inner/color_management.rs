@@ -284,11 +284,11 @@ fn match_primaries(primaries: Primaries) -> Option<ColorPrimaries> {
 }
 
 /// Converting non-sRGB content needs the GPU renderer.
-pub(super) fn converts(context: &ClientContext<'_>) -> bool {
+pub(super) fn converts(context: &ClientContext) -> bool {
     context.gpu.dmabuf.locked().is_some()
 }
 
-fn supported_transfers(context: &ClientContext<'_>, version: u32) -> &'static [u32] {
+fn supported_transfers(context: &ClientContext, version: u32) -> &'static [u32] {
     match (converts(context), version >= 2) {
         (true, false) => &[
             TF_SRGB,
@@ -313,11 +313,11 @@ fn supported_transfers(context: &ClientContext<'_>, version: u32) -> &'static [u
 }
 
 /// Windows-BT.2100: BT.2020 primaries, PQ, a 203 cd/m² reference white.
-fn offers_bt2100(context: &ClientContext<'_>, version: u32) -> bool {
+fn offers_bt2100(context: &ClientContext, version: u32) -> bool {
     version >= 3 && converts(context)
 }
 
-fn supported_primaries(context: &ClientContext<'_>) -> &'static [u32] {
+fn supported_primaries(context: &ClientContext) -> &'static [u32] {
     if converts(context) {
         &[
             PRIMARIES_SRGB,
@@ -336,7 +336,7 @@ pub(super) fn send_capabilities(
     connection: &mut Connection,
     id: u32,
     version: u32,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> io::Result<()> {
     connection.send(id, 0, Arguments::new().uint(INTENT_PERCEPTUAL))?;
     let gpu = converts(context);
@@ -370,13 +370,13 @@ pub(super) fn send_capabilities(
     connection.send(id, 4, Arguments::new())
 }
 
-fn current_output(context: &ClientContext<'_>) -> OutputDescription {
+fn current_output(context: &ClientContext) -> OutputDescription {
     context.gpu.color.locked().1
 }
 
 /// Display `head`'s description: the primary's for `0`, or for a display
 /// the compositor has not described.
-fn head_output(context: &ClientContext<'_>, head: u32) -> OutputDescription {
+fn head_output(context: &ClientContext, head: u32) -> OutputDescription {
     if head != 0 {
         let name = context
             .gpu
@@ -399,7 +399,7 @@ fn head_output(context: &ClientContext<'_>, head: u32) -> OutputDescription {
 }
 
 /// The description preferred for `surface`: its display's.
-fn surface_output(context: &ClientContext<'_>, surface: u32) -> OutputDescription {
+fn surface_output(context: &ClientContext, surface: u32) -> OutputDescription {
     head_output(
         context,
         context.surface_heads.get(&surface).copied().unwrap_or(0),
@@ -455,7 +455,7 @@ fn send_frog_preferred_metadata(
 pub(super) fn send_preferred_changed(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     surface: u32,
 ) -> io::Result<()> {
     let output = surface_output(context, surface);
@@ -597,7 +597,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: &Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let id = message.sender_id;
     let mut reader = Reader::new(&message.body);
@@ -1110,7 +1110,7 @@ pub(super) fn dispatch(
 pub(super) fn send_output_changed(
     connection: &mut Connection,
     objects: &HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
 ) -> io::Result<()> {
     let live_heads: Vec<u32> = context
         .gpu

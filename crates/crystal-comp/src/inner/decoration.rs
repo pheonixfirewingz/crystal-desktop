@@ -11,7 +11,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let object = objects
         .get_mut(&message.sender_id)
@@ -91,7 +91,7 @@ pub(super) fn dispatch(
 fn end_decoration_configure(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     toplevel: u32,
 ) -> io::Result<()> {
     let Some(&Object::XdgToplevel { xdg_surface, .. }) = objects.get(&toplevel) else {

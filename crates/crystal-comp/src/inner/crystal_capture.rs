@@ -1,9 +1,10 @@
 //! `crystal_capture_v1` requests from the `crystal-capture` the compositor
 //! started, and `crystal_capture_launcher_v1`, which asks it to start one.
 
+use super::globals::PendingClient;
 use super::{
     CaptureLaunch, CaptureRequest, ClientContext, ClientShared, Object, SurfaceKind, capture_wire,
-    peer_shutdown, protocol_error, serve_client, truncate_utf8,
+    protocol_error, truncate_utf8,
 };
 use crate::sync::Locked;
 use crystal_sys::net::UnixStream;
@@ -20,40 +21,49 @@ static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(CAPTURE_ID_BASE);
 /// Capture connections served now.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// Holds one slot in [`LIVE`] until the capture client's [`super::ClientSlot`]
+/// finishes.
+pub(super) struct LiveGuard;
+
+impl LiveGuard {
+    fn try_acquire() -> Option<Self> {
+        if LIVE.fetch_add(1, Ordering::AcqRel) >= capture_wire::MAX_CONNECTIONS {
+            LIVE.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Whether `client` is a capture connection the compositor made.
 pub(super) fn is_capture_client(client: u64) -> bool {
     (CAPTURE_ID_BASE..CAPTURE_ID_BASE << 1).contains(&client)
 }
 
-/// Serves `stream` as a capture connection on a thread of its own, unless
-/// [`capture_wire::MAX_CONNECTIONS`] are served already (then it is closed).
+/// Enqueues `stream` as a capture connection on the inner server's single poll
+/// set, unless [`capture_wire::MAX_CONNECTIONS`] are served already (then it is
+/// closed).
 pub(super) fn serve(stream: UnixStream, shared: ClientShared) {
-    struct Live;
-    impl Drop for Live {
-        fn drop(&mut self) {
-            LIVE.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    if LIVE.fetch_add(1, Ordering::AcqRel) >= capture_wire::MAX_CONNECTIONS {
-        LIVE.fetch_sub(1, Ordering::AcqRel);
+    let Some(guard) = LiveGuard::try_acquire() else {
         eprintln!("crystal-inner: refused a capture connection: too many");
         return;
-    }
-    let live = Live;
+    };
     let client_id = NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new()
-        .name(format!("capture-{client_id}"))
-        .spawn(move || {
-            let _live = live;
-            if let Err(error) = serve_client(stream, client_id, false, shared)
-                && !peer_shutdown(&error)
-            {
-                eprintln!("crystal-inner: capture connection failure: {error}");
-            }
-        });
-    if let Err(error) = spawned {
-        eprintln!("crystal-inner: no thread for a capture connection: {error}");
-    }
+    shared.pending_clients.push(PendingClient {
+        stream,
+        client_id,
+        trusted_shell: false,
+        security_context: None,
+        label: "capture connection",
+        capture_guard: Some(guard),
+    });
+    shared.bell.ring_server();
 }
 
 /// `crystal_capture_launcher_v1`: records the launch for the compositor's
@@ -63,7 +73,7 @@ pub(super) fn dispatch_launcher(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: &Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     match message.opcode {
         capture_wire::LAUNCHER_REQ_DESTROY => {
@@ -85,7 +95,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let object = objects
         .get_mut(&message.sender_id)

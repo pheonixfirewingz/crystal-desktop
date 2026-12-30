@@ -58,7 +58,7 @@ fn toplevel_of_surface(objects: &HashMap<u32, Object>, surface: u32) -> Option<u
 pub(super) fn export(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     body: &[u8],
     v2: bool,
 ) -> io::Result<()> {
@@ -110,7 +110,7 @@ pub(super) fn export(
 }
 
 /// `zxdg_exported.destroy`: the handle stops working.
-pub(super) fn unexport(context: &ClientContext<'_>, handle: &str) {
+pub(super) fn unexport(context: &ClientContext, handle: &str) {
     let removed = {
         let mut hub = context.input.locked();
         let removed = hub.foreign.handles.remove(handle).is_some();
@@ -125,7 +125,7 @@ pub(super) fn unexport(context: &ClientContext<'_>, handle: &str) {
 }
 
 /// An exported toplevel's surface is gone: so is its handle.
-pub(super) fn surface_gone(context: &ClientContext<'_>, surface: u32) {
+pub(super) fn surface_gone(context: &ClientContext, surface: u32) {
     let client = context.client_id;
     let removed = context
         .input
@@ -142,7 +142,7 @@ pub(super) fn surface_gone(context: &ClientContext<'_>, surface: u32) {
 pub(super) fn import(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     body: &[u8],
     v2: bool,
 ) -> io::Result<()> {
@@ -180,7 +180,7 @@ pub(super) fn import(
 /// for the imported window.
 pub(super) fn set_parent_of(
     objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     imported: u32,
     body: &[u8],
 ) -> io::Result<()> {
@@ -217,7 +217,7 @@ pub(super) fn set_parent_of(
 /// `zxdg_imported.destroy`: the parent relations it set up end.
 pub(super) fn unimport(
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     imported: u32,
 ) {
     objects.remove(&imported);
@@ -227,7 +227,7 @@ pub(super) fn unimport(
 
 fn end_relations(
     objects: &mut HashMap<u32, Object>,
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     ended: impl Fn(u32) -> bool,
 ) {
     let mut changed = Vec::new();
@@ -248,7 +248,7 @@ fn end_relations(
 pub(super) fn send_pending(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     if context.imports == 0 {
         return Ok(());

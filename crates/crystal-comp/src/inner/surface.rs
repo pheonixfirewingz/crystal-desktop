@@ -58,7 +58,7 @@ impl SurfaceIndex {
 fn detach_surface_objects(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     surface: u32,
 ) -> io::Result<()> {
     super::constraints::deactivate(connection, objects, context, surface)?;
@@ -109,7 +109,7 @@ pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     let object = objects
         .get_mut(&message.sender_id)
@@ -516,7 +516,7 @@ fn bounding_box(rectangles: &[RegionRect]) -> RegionRect {
 }
 
 /// Adds `offset` to the surface's pending `wl_surface.attach`/`offset` move.
-fn add_pending_offset(context: &mut ClientContext<'_>, surface: u32, offset: (i32, i32)) {
+fn add_pending_offset(context: &mut ClientContext, surface: u32, offset: (i32, i32)) {
     let pending = context.pending_offsets.entry(surface).or_default();
     pending.0 = pending.0.saturating_add(offset.0);
     pending.1 = pending.1.saturating_add(offset.1);

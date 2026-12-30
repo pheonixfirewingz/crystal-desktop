@@ -103,7 +103,9 @@ use self::events::{
     send_pending_keymap, send_pending_output, send_shell_state, send_surface_outputs,
     send_theme_state, send_xdg_output,
 };
-use self::globals::{GlobalOffer, SandboxListeners, announce_globals, run_accept_loop};
+use self::globals::{
+    GlobalOffer, PendingClient, PendingClients, SandboxListeners, announce_globals, run_accept_loop,
+};
 
 const MAX_OBJECTS: usize = 4096;
 /// Objects holding a descriptor or a kernel object (pools, shm and dma-buf
@@ -1175,6 +1177,7 @@ pub struct InnerServer {
     gpu: GpuShared,
     a11y: SharedHub,
     sandbox: Arc<SandboxListeners>,
+    pending_clients: Arc<PendingClients>,
     /// The private AT-SPI bus socket's path, once opened.
     atspi_bus: Mutex<Option<PathBuf>>,
 }
@@ -1209,6 +1212,7 @@ impl InnerServer {
         let bell = Arc::new(Bell::with_compositor()?);
         let stop_waker = Arc::new(Waker::new()?);
         let sandbox = Arc::new(SandboxListeners::new()?);
+        let pending_clients = Arc::new(PendingClients::default());
         let accept_shared = ClientShared {
             bell: Arc::clone(&bell),
             surfaces: Arc::clone(&surfaces),
@@ -1223,6 +1227,7 @@ impl InnerServer {
             gpu: gpu.clone(),
             a11y: Arc::clone(&a11y_hub),
             sandbox: Arc::clone(&sandbox),
+            pending_clients: Arc::clone(&pending_clients),
         };
         let thread_stop = Arc::clone(&stop);
         let thread_stop_waker = Arc::clone(&stop_waker);
@@ -1257,6 +1262,7 @@ impl InnerServer {
             gpu,
             a11y: a11y_hub,
             sandbox,
+            pending_clients,
             atspi_bus: Mutex::new(None),
         })
     }
@@ -1297,16 +1303,7 @@ impl InnerServer {
     pub fn attach_atspi_bridge(&self, stream: UnixStream) {
         let client_id = a11y::next_bridge_client_id();
         self.a11y.locked().bridge_attached(client_id);
-        let shared = self.client_shared();
-        let protocol_errors = Arc::clone(&self.protocol_errors);
-        std::thread::spawn(move || {
-            if let Err(error) = serve_client(stream, client_id, false, shared)
-                && !peer_shutdown(&error)
-            {
-                protocol_errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!("crystal-inner: AT-SPI bridge failure: {error}");
-            }
-        });
+        self.enqueue_client(stream, client_id, false, "AT-SPI bridge");
     }
 
     /// Offers `zwp_linux_dmabuf_v1` to clients that bind from now on:
@@ -1395,16 +1392,25 @@ impl InnerServer {
     }
 
     fn attach_shell_peer(&self, stream: UnixStream, client_id: u64) {
-        let shared = self.client_shared();
-        let protocol_errors = Arc::clone(&self.protocol_errors);
-        std::thread::spawn(move || {
-            if let Err(error) = serve_client(stream, client_id, true, shared)
-                && !peer_shutdown(&error)
-            {
-                protocol_errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!("crystal-inner: trusted shell failure: {error}");
-            }
+        self.enqueue_client(stream, client_id, true, "trusted shell");
+    }
+
+    fn enqueue_client(
+        &self,
+        stream: UnixStream,
+        client_id: u64,
+        trusted_shell: bool,
+        label: &'static str,
+    ) {
+        self.pending_clients.push(PendingClient {
+            stream,
+            client_id,
+            trusted_shell,
+            security_context: None,
+            label,
+            capture_guard: None,
         });
+        self.bell.ring_server();
     }
     /// Attaches a consumer connection the compositor created for a consumer
     /// it spawned (I1). Only this connection is offered
@@ -1449,19 +1455,11 @@ impl InnerServer {
     }
 
     fn serve_consumer(&self, stream: UnixStream, client_id: u64, kind: ConsumerKind) {
-        let shared = self.client_shared();
-        let protocol_errors = Arc::clone(&self.protocol_errors);
-        std::thread::spawn(move || {
-            if let Err(error) = serve_client(stream, client_id, false, shared)
-                && !peer_shutdown(&error)
-            {
-                protocol_errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "crystal-inner: {} consumer failure: {error}",
-                    kind.env_value()
-                );
-            }
-        });
+        let label = match kind {
+            ConsumerKind::ScreenReader => "screen-reader consumer",
+            ConsumerKind::Agent => "agent consumer",
+        };
+        self.enqueue_client(stream, client_id, false, label);
     }
 
     /// Attaches the connection the compositor made for `crystal-ime`, the
@@ -1469,16 +1467,7 @@ impl InnerServer {
     /// `zwp_virtual_keyboard_manager_v1`.
     pub fn attach_input_method(&self, stream: UnixStream) {
         let client_id = input_method::next_ime_client_id();
-        let shared = self.client_shared();
-        let protocol_errors = Arc::clone(&self.protocol_errors);
-        std::thread::spawn(move || {
-            if let Err(error) = serve_client(stream, client_id, false, shared)
-                && !peer_shutdown(&error)
-            {
-                protocol_errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!("crystal-inner: input method failure: {error}");
-            }
-        });
+        self.enqueue_client(stream, client_id, false, "input method");
     }
 
     /// Attaches the connection the compositor made for a `crystal-capture`
@@ -1559,6 +1548,7 @@ impl InnerServer {
             gpu: self.gpu.clone(),
             a11y: Arc::clone(&self.a11y),
             sandbox: Arc::clone(&self.sandbox),
+            pending_clients: Arc::clone(&self.pending_clients),
         }
     }
     /// Publishes the global adaptive theme wire state to connected Crystal
@@ -5267,10 +5257,24 @@ struct ShellState {
 
 /// Wakes sleeping client threads and the compositor when shared state
 /// changes. Client threads block on their socket plus their own waker, so an
+#[derive(Default)]
+struct BellDirty {
+    all: bool,
+    clients: HashSet<u64>,
+}
+
+/// Coordinates waking the inner server's single poll set (and, in standalone
+/// unit tests, per-client wakers) plus the compositor's main loop, so an
 /// idle session performs no periodic wakeups.
 #[derive(Default)]
 struct Bell {
+    /// Standalone per-client wakers (used only by unit tests calling
+    /// `serve_client` directly without [`InnerServer::start`]).
     clients: Mutex<HashMap<u64, Arc<Waker>>>,
+    /// Single waker for the inner server's unified poll set.
+    server: Option<Waker>,
+    /// Which clients have pending outbound state to send on the server poll set.
+    dirty: Mutex<BellDirty>,
     compositor: Option<Waker>,
     /// A client waits on `wl_surface.frame` callbacks, which only a
     /// presented frame (or a frame interval passing) releases.
@@ -5279,7 +5283,7 @@ struct Bell {
     frame_surfaces: Mutex<HashSet<(u64, u32)>>,
     /// Clients waiting on a presented frame or a released dma-buf. Only
     /// they are woken by [`Self::ring_frame_waiters`], so a frame does not
-    /// wake every idle client thread.
+    /// wake every idle client.
     frame_waiters: Mutex<HashSet<u64>>,
     /// The last frame that reached the screen.
     shown: Mutex<ShownFrame>,
@@ -5300,6 +5304,8 @@ impl Bell {
     fn with_compositor() -> io::Result<Self> {
         Ok(Self {
             clients: Mutex::default(),
+            server: Some(Waker::new()?),
+            dirty: Mutex::default(),
             compositor: Some(Waker::new()?),
             frame_wanted: AtomicBool::new(false),
             frame_surfaces: Mutex::default(),
@@ -5308,6 +5314,41 @@ impl Bell {
         })
     }
 
+    pub(super) fn server_fd(&self) -> Option<crystal_sys::fd::BorrowedFd<'_>> {
+        self.server.as_ref().map(AsFd::as_fd)
+    }
+
+    pub(super) fn ring_server(&self) {
+        if let Some(waker) = &self.server {
+            waker.wake();
+        }
+        // In standalone unit tests without a server waker, wake every test waker.
+        if self.server.is_none() {
+            for waker in self.clients.locked().values() {
+                waker.wake();
+            }
+        }
+    }
+
+    pub(super) fn drain_server(&self) {
+        if let Some(waker) = &self.server {
+            waker.drain();
+        }
+    }
+
+    pub(super) fn take_dirty(&self) -> (bool, HashSet<u64>) {
+        let mut dirty = self.dirty.locked();
+        let all = std::mem::take(&mut dirty.all);
+        let clients = std::mem::take(&mut dirty.clients);
+        (all, clients)
+    }
+
+    pub(super) fn has_dirty(&self) -> bool {
+        let dirty = self.dirty.locked();
+        dirty.all || !dirty.clients.is_empty()
+    }
+
+    #[cfg(test)]
     fn register(&self, client: u64) -> io::Result<Arc<Waker>> {
         let waker = Arc::new(Waker::new()?);
         self.clients.locked().insert(client, Arc::clone(&waker));
@@ -5317,11 +5358,16 @@ impl Bell {
     fn unregister(&self, client: u64) {
         self.clients.locked().remove(&client);
         self.frame_waiters.locked().remove(&client);
+        self.dirty.locked().clients.remove(&client);
         self.ring_compositor();
     }
 
-    /// Wakes one client thread.
+    /// Wakes one client.
     fn ring(&self, client: u64) {
+        self.dirty.locked().clients.insert(client);
+        if let Some(waker) = &self.server {
+            waker.wake();
+        }
         if let Some(waker) = self.clients.locked().get(&client) {
             waker.wake();
         }
@@ -5339,6 +5385,13 @@ impl Bell {
         if waiters.is_empty() {
             return;
         }
+        {
+            let mut dirty = self.dirty.locked();
+            dirty.clients.extend(waiters.iter().copied());
+        }
+        if let Some(waker) = &self.server {
+            waker.wake();
+        }
         let clients = self.clients.locked();
         for client in waiters {
             if let Some(waker) = clients.get(&client) {
@@ -5348,6 +5401,10 @@ impl Bell {
     }
 
     fn ring_clients(&self) {
+        self.dirty.locked().all = true;
+        if let Some(waker) = &self.server {
+            waker.wake();
+        }
         for waker in self.clients.locked().values() {
             waker.wake();
         }
@@ -5355,6 +5412,10 @@ impl Bell {
 
     /// Announces that `client` changed shared state.
     fn ring_others(&self, client: u64) {
+        self.dirty.locked().all = true;
+        if let Some(waker) = &self.server {
+            waker.wake();
+        }
         for (id, waker) in self.clients.locked().iter() {
             if *id != client {
                 waker.wake();
@@ -5384,9 +5445,11 @@ struct ClientShared {
     theme: Arc<Mutex<ThemeHub>>,
     gpu: GpuShared,
     a11y: SharedHub,
-    /// Committed `wp_security_context_v1` listeners, served by the accept
-    /// loop.
+    /// Committed `wp_security_context_v1` listeners, served by the single
+    /// inner-server poll set.
     sandbox: Arc<SandboxListeners>,
+    /// Pre-connected clients waiting to enter the single poll set.
+    pending_clients: Arc<PendingClients>,
 }
 
 /// GPU buffer sharing between client threads and the compositor.
@@ -5489,11 +5552,11 @@ type CursorImage = (Arc<[u32]>, u32, u32, u32);
 
 type SyncobjRelease = (Arc<crystal_sys::drm::SyncobjTimeline>, u64);
 
-struct ClientContext<'a> {
+struct ClientContext {
     client_id: u64,
     /// Each surface's viewport and syncobj surface.
     surface_index: surface::SurfaceIndex,
-    shared: &'a Arc<Mutex<SurfaceList>>,
+    shared: Arc<Mutex<SurfaceList>>,
     serial: u32,
     last_pointer_button_serial: Option<u32>,
     /// The serial of the last `wl_touch.down` or tablet tool `down` this
@@ -5529,7 +5592,7 @@ struct ClientContext<'a> {
     /// registries received each removal, for `wl_fixes.ack_global_remove`.
     removed_globals: HashMap<u32, usize>,
     pending_callbacks: Vec<(u32, u64)>,
-    presentation: &'a AtomicU64,
+    presentation: Arc<AtomicU64>,
     /// The highest `wp_presentation` version bound: feedback flags it
     /// does not know stay out.
     presentation_version: u32,
@@ -5555,13 +5618,13 @@ struct ClientContext<'a> {
     last_refresh: u32,
     /// The output description generation last sent.
     last_color_generation: u64,
-    output_size: &'a AtomicU64,
-    physical_output_size: &'a AtomicU64,
-    output_scale_120: &'a AtomicU32,
-    input: &'a Mutex<InputHub>,
-    clipboard: &'a Arc<Mutex<ClipboardHub>>,
-    bell: &'a Arc<Bell>,
-    theme: &'a Mutex<ThemeHub>,
+    output_size: Arc<AtomicU64>,
+    physical_output_size: Arc<AtomicU64>,
+    output_scale_120: Arc<AtomicU32>,
+    input: Arc<Mutex<InputHub>>,
+    clipboard: Arc<Mutex<ClipboardHub>>,
+    bell: Arc<Bell>,
+    theme: Arc<Mutex<ThemeHub>>,
     next_server_id: u32,
     trusted_shell: bool,
     /// The compositor made this connection for the `crystal-capture` it
@@ -5570,7 +5633,7 @@ struct ClientContext<'a> {
     capture_client: bool,
     /// Positions the trusted shell assigned to its surfaces.
     shell_positions: HashMap<u32, (i32, i32)>,
-    gpu: &'a GpuShared,
+    gpu: GpuShared,
     /// The dma-buf each surface shows, plus its optional explicit-sync release
     /// timeline point to signal once the compositor is done reading it.
     current_dmabufs: HashMap<u32, (u32, Option<SyncobjRelease>)>,
@@ -5653,6 +5716,445 @@ struct ClientContext<'a> {
     wake_peers: bool,
 }
 
+/// One connected Wayland client served inside the inner server's single
+/// poll set (no thread per client).
+struct ClientSlot {
+    client_id: u64,
+    label: &'static str,
+    connection: Connection,
+    objects: HashMap<u32, Object>,
+    context: ClientContext,
+    keymap: Arc<Mutex<Option<Keymap>>>,
+    a11y_hub: SharedHub,
+    _capture_guard: Option<crystal_capture::LiveGuard>,
+}
+
+impl ClientSlot {
+    fn open(
+        stream: UnixStream,
+        client_id: u64,
+        trusted_shell: bool,
+        shared_state: ClientShared,
+        security_context: Option<SecurityContext>,
+        label: &'static str,
+        capture_guard: Option<crystal_capture::LiveGuard>,
+    ) -> io::Result<Self> {
+        let shared_for_ctx = shared_state.clone();
+        let ClientShared {
+            bell,
+            surfaces: shared,
+            presentation,
+            keymap,
+            output_size,
+            physical_output_size,
+            output_scale_120,
+            input,
+            clipboard,
+            theme,
+            gpu,
+            a11y: a11y_hub,
+            sandbox: _,
+            pending_clients: _,
+        } = shared_state;
+        let client_pid = crystal_sys::net::peer_pid(&stream).unwrap_or(0);
+        if client_pid > 0 {
+            input.locked().client_pids.insert(client_id, client_pid);
+        }
+        let mut a11y_conn = A11yConn::new(Arc::clone(&a11y_hub));
+        let capture_client = !trusted_shell && crystal_capture::is_capture_client(client_id);
+        {
+            let mut hub = a11y_hub.locked();
+            hub.register_client(client_id, trusted_shell, capture_client);
+            hub.set_client_pid(client_id, client_pid);
+            a11y_conn.kind = hub.consumer_kind(client_id);
+        }
+        stream.set_nonblocking(true)?;
+        let mut connection = Connection::from_stream(stream)?;
+        // A client that is busy for a while gets its events when it reads again.
+        connection.queue_output();
+        connection.mark_inner(client_id);
+        connection.register_interface(1, "wl_display");
+        let objects = HashMap::from([(1, Object::Display)]);
+        let last_output_size = output_size.load(Ordering::Acquire);
+        let last_physical_output_size = physical_output_size.load(Ordering::Acquire);
+        let last_output_scale_120 = output_scale_120.load(Ordering::Acquire);
+        let last_color_generation = gpu.color.locked().0;
+        let last_refresh = gpu.refresh.load(Ordering::Acquire);
+        let context = ClientContext {
+            client_id,
+            shared,
+            serial: 1,
+            last_pointer_button_serial: None,
+            last_contact_serial: None,
+            touch_ids: Vec::new(),
+            last_key_serial: None,
+            last_pointer_enter_serial: None,
+            fifo: fifo::Fifo::default(),
+            tablet: tablet::Client::default(),
+            imports: 0,
+            foreign_generation: 0,
+            timestamp_objects: 0,
+            last_output_size,
+            last_physical_output_size,
+            last_output_scale_120,
+            last_heads_generation: 0,
+            announced_heads: Vec::new(),
+            removed_globals: HashMap::new(),
+            pending_callbacks: Vec::new(),
+            presentation,
+            presentation_version: 0,
+            feedback_requests: HashMap::new(),
+            feedback_queue: Vec::new(),
+            toplevel_icons: HashMap::new(),
+            surface_colors: HashMap::new(),
+            pending_surface_colors: HashMap::new(),
+            alpha_modifiers: HashMap::new(),
+            surface_alpha: HashMap::new(),
+            pending_alpha: HashMap::new(),
+            hints: Default::default(),
+            last_refresh,
+            last_color_generation,
+            output_size,
+            physical_output_size,
+            output_scale_120,
+            input,
+            clipboard,
+            bell,
+            theme,
+            next_server_id: 0xff00_0000,
+            trusted_shell,
+            capture_client,
+            shell_positions: HashMap::new(),
+            gpu,
+            current_dmabufs: HashMap::new(),
+            pending_releases: Vec::new(),
+            held_release: None,
+            initial_configures: HashMap::new(),
+            window_geometry: HashMap::new(),
+            surface_offsets: HashMap::new(),
+            spare_pixels: HashMap::new(),
+            held_input: events::HeldInput::default(),
+            pointer_surface: None,
+            cursor_images: HashMap::new(),
+            pending_offsets: HashMap::new(),
+            pending_transforms: HashMap::new(),
+            buffer_transforms: HashMap::new(),
+            pending_release_callbacks: HashMap::new(),
+            shown_release_callbacks: HashMap::new(),
+            release_callback_queue: Vec::new(),
+            cached_commits: HashMap::new(),
+            subsurface_stacks: HashMap::new(),
+            pending_stacks: HashMap::new(),
+            on_output: HashSet::new(),
+            output_changes: Vec::new(),
+            surface_outputs: HashMap::new(),
+            surface_scales: HashMap::new(),
+            surface_heads: HashMap::new(),
+            outputs_dirty: false,
+            pending_input_regions: HashMap::new(),
+            input_regions: HashMap::new(),
+            server_decorated: HashSet::new(),
+            a11y: a11y_conn,
+            security_context,
+            shared_state: Some(shared_for_ctx),
+            surface_index: surface::SurfaceIndex::default(),
+            wake_peers: false,
+        };
+        Ok(Self {
+            client_id,
+            label,
+            connection,
+            objects,
+            context,
+            keymap,
+            a11y_hub,
+            _capture_guard: capture_guard,
+        })
+    }
+
+    fn client_id(&self) -> u64 {
+        self.client_id
+    }
+
+    fn label(&self) -> &'static str {
+        self.label
+    }
+
+    fn poll_fd(&self) -> PollFd<'_> {
+        if self.connection.has_queued_output() {
+            PollFd::readable_or_writable(self.connection.as_fd())
+        } else {
+            PollFd::readable(self.connection.as_fd())
+        }
+    }
+
+    fn frame_ready(&self) -> bool {
+        waits_for_frame(&self.context) && frame_ready(&self.context)
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let client_id = self.client_id;
+        let secret_deadline = self.context.clipboard.locked().secret_deadline(client_id);
+        let a11y_deadline = if self.context.a11y.kind.is_some()
+            || client_id == SHELL_CLIENT
+            || self.context.a11y.changes_held
+        {
+            let hub = self.a11y_hub.locked();
+            [
+                self.context
+                    .a11y
+                    .kind
+                    .and_then(|_| hub.next_deadline(client_id)),
+                (client_id == SHELL_CLIENT)
+                    .then(|| hub.reading_deadline())
+                    .flatten(),
+                self.context
+                    .a11y
+                    .changes_held
+                    .then(|| hub.change_deadline(client_id))
+                    .flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        } else {
+            None
+        };
+        a11y_deadline
+            .into_iter()
+            .chain(secret_deadline)
+            .chain(self.context.fifo.deadline())
+            .min()
+    }
+
+    /// Runs one nonblocking turn for this client inside panic isolation.
+    /// Returns `Ok(true)` to keep serving, `Ok(false)` when cleanly closed
+    /// (e.g. an accessibility consumer switched off), or `Err` on failure.
+    fn step(&mut self, read_socket: bool) -> io::Result<bool> {
+        let client_id = self.client_id;
+        let presentation = Arc::clone(&self.context.presentation);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.connection.flush()?;
+            buffer::drop_unused_spares(&mut self.context.spare_pixels, Instant::now());
+            // A secret this client copied is withdrawn when its time is up.
+            if self
+                .context
+                .clipboard
+                .locked()
+                .expire_secret(client_id, Instant::now())
+            {
+                self.context.bell.ring_others(client_id);
+            }
+            // A consumer that was switched off is disconnected at once.
+            if self.context.a11y.kind.is_some() && self.a11y_hub.locked().consumer_closed(client_id)
+            {
+                return Ok(false);
+            }
+            send_pending_state(
+                &mut self.connection,
+                &mut self.objects,
+                &mut self.context,
+                &self.keymap,
+                &presentation,
+            )?;
+            if read_socket {
+                let mut dispatched = false;
+                let mut send_due = false;
+                let failure = loop {
+                    let message = match self.connection.receive() {
+                        Ok(message) => message,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break None,
+                        Err(error) => break Some(error),
+                    };
+                    dispatched = true;
+                    if self.objects.len() >= MAX_OBJECTS {
+                        let message = "client object limit exceeded";
+                        send_display_error(
+                            &mut self.connection,
+                            (1, error::DISPLAY_NO_MEMORY, message.to_owned()),
+                        );
+                        break Some(protocol_error(message));
+                    }
+                    let content_only = content_only_request(&self.objects, &message);
+                    if !content_only {
+                        self.context.wake_peers = true;
+                    }
+                    let sender = message.sender_id;
+                    let sync = sender == 1 && message.opcode == 0;
+                    if send_due && (sync || !content_only) {
+                        send_due = false;
+                        if let Err(error) = send_pending_state(
+                            &mut self.connection,
+                            &mut self.objects,
+                            &mut self.context,
+                            &self.keymap,
+                            &presentation,
+                        ) {
+                            break Some(error);
+                        }
+                    }
+                    if let Err(error) = dispatch(
+                        &mut self.connection,
+                        &mut self.objects,
+                        message,
+                        &mut self.context,
+                    ) {
+                        if let Some(report) = display_error(&error, sender, &self.objects) {
+                            send_display_error(&mut self.connection, report);
+                        }
+                        break Some(error);
+                    }
+                    if content_only {
+                        send_due = true;
+                    } else if let Err(error) = send_pending_state(
+                        &mut self.connection,
+                        &mut self.objects,
+                        &mut self.context,
+                        &self.keymap,
+                        &presentation,
+                    ) {
+                        break Some(error);
+                    }
+                };
+                let failure = match failure {
+                    None if send_due => send_pending_state(
+                        &mut self.connection,
+                        &mut self.objects,
+                        &mut self.context,
+                        &self.keymap,
+                        &presentation,
+                    )
+                    .err(),
+                    failure => failure,
+                };
+                if dispatched {
+                    if std::mem::take(&mut self.context.wake_peers) {
+                        self.context.bell.ring_others(client_id);
+                    } else {
+                        self.context.bell.ring_compositor();
+                    }
+                }
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+            }
+            if waits_for_frame(&self.context) {
+                self.context.bell.wait_for_frame(client_id);
+            }
+            self.connection.flush()?;
+            Ok(true)
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("client handler panicked")))
+    }
+
+    /// Flushes any final error, unregisters from shared hubs, and removes all
+    /// surfaces, focus, and selections owned by this client.
+    fn finish(mut self) {
+        let client_id = self.client_id;
+        let _ = self.connection.flush();
+        self.context.bell.unregister(client_id);
+        {
+            let wake = {
+                let mut hub = self.a11y_hub.locked();
+                hub.client_gone(client_id);
+                hub.take_wake()
+            };
+            for client in wake {
+                self.context.bell.ring(client);
+            }
+        }
+        {
+            let output = unpack_size(self.context.output_size.load(Ordering::Acquire));
+            let now = Instant::now();
+            let mut surfaces = self.context.shared.locked();
+            let mut hub = self.context.input.locked();
+            let removed: Vec<(u64, u32)> = surfaces
+                .iter()
+                .filter(|s| s.client_id == client_id && s.kind == SurfaceKind::Application)
+                .map(|s| (s.client_id, s.surface_id))
+                .collect();
+            surfaces.retain(|surface| surface.client_id != client_id);
+            let reserved = (hub.reserved_top, hub.reserved_bottom);
+            for id in removed {
+                hub.wm.remove_window(id, output, reserved, now);
+            }
+            if hub.foreign.client_gone(client_id) {
+                self.context.bell.ring_clients();
+            }
+            if client_id == SHELL_CLIENT {
+                forget_shell(&mut hub);
+            }
+            if hub.keyboard_focus.is_some_and(|(c, _)| c == client_id) {
+                let next = hub.wm.focused();
+                set_keyboard_focus(&mut hub, next);
+            }
+            hub.idle_inhibitors.retain(|&(c, _, _)| c != client_id);
+            hub.shortcut_inhibitors.retain(|&(c, _)| c != client_id);
+            hub.window_layouts.retain(|&(c, _), _| c != client_id);
+            if hub.pointer_lock.is_some_and(|(c, _)| c == client_id) {
+                hub.pointer_lock = None;
+            }
+            if hub
+                .pointer_confine
+                .as_ref()
+                .is_some_and(|confine| confine.client == client_id)
+            {
+                hub.pointer_confine = None;
+            }
+            if hub.client_cursor_shape.is_some_and(|(c, _)| c == client_id) {
+                hub.client_cursor_shape = None;
+            }
+            if hub.cursor_surface.is_some_and(|(c, _, _)| c == client_id) {
+                hub.cursor_surface = None;
+            }
+            if hub
+                .client_cursor
+                .as_ref()
+                .is_some_and(|(c, _)| *c == client_id)
+            {
+                hub.client_cursor = None;
+            }
+            if hub
+                .popup_grabs
+                .first()
+                .is_some_and(|&(c, _, _)| c == client_id)
+            {
+                hub.popup_grabs.clear();
+            }
+            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+            hub.client_pids.remove(&client_id);
+            if let Some(method) = input_method::client_gone(&mut hub, client_id) {
+                self.context.bell.ring(method);
+            }
+            forget_input(&mut hub, client_id);
+        }
+        self.context.spare_pixels.clear();
+        crystal_sys::process::trim_heap();
+        {
+            let mut clipboard = self.context.clipboard.locked();
+            clipboard.devices.remove(&client_id);
+            clipboard.primary_devices.remove(&client_id);
+            clipboard.queues.remove(&client_id);
+            clipboard.promote_or_clear_client_selection(client_id, None);
+            clipboard.clear_primary_selection(client_id, None);
+            if clipboard.drag.as_ref().is_some_and(|drag| {
+                drag.origin_client == client_id
+                    || drag.target.is_some_and(|(target, _)| target == client_id)
+            }) && let Some(source) = clipboard.drag.take().and_then(|drag| drag.source)
+            {
+                clipboard.push(
+                    source.client,
+                    ClipboardEvent::Cancelled {
+                        source: source.source,
+                    },
+                );
+            }
+        }
+        self.context.bell.ring_others(client_id);
+    }
+}
+
+#[cfg(test)]
 fn serve_client(
     stream: UnixStream,
     client_id: u64,
@@ -5662,6 +6164,7 @@ fn serve_client(
     serve_client_with_security(stream, client_id, trusted_shell, shared_state, None)
 }
 
+#[cfg(test)]
 fn serve_client_with_security(
     stream: UnixStream,
     client_id: u64,
@@ -5669,406 +6172,88 @@ fn serve_client_with_security(
     shared_state: ClientShared,
     security_context: Option<SecurityContext>,
 ) -> io::Result<()> {
-    // Unregister on every exit path, then wake peers for the cleanup below.
-    struct Departure<'a>(&'a Bell, u64);
-    impl Drop for Departure<'_> {
-        fn drop(&mut self) {
-            self.0.unregister(self.1);
-            self.0.ring_others(self.1);
-        }
-    }
-    let shared_for_ctx = shared_state.clone();
-    let ClientShared {
-        bell,
-        surfaces: shared,
-        presentation,
-        keymap,
-        output_size,
-        physical_output_size,
-        output_scale_120,
-        input,
-        clipboard,
-        theme,
-        gpu,
-        a11y: a11y_hub,
-        sandbox: _,
-    } = shared_state;
-    let client_pid = crystal_sys::net::peer_pid(&stream).unwrap_or(0);
-    if client_pid > 0 {
-        input.locked().client_pids.insert(client_id, client_pid);
-    }
-    // I4: whether the peer runs a root-owned executable next to the
-    // compositor's own, decided here from the peer's process (a pidfd where
-    // the kernel has SO_PEERPIDFD) and /proc, never from its app_id. See the
-    // spec for the limits.
-    let mut a11y_conn = A11yConn::new(Arc::clone(&a11y_hub));
-    // Pixels go only to connections the compositor made itself (I1): the
-    // peer's executable proves nothing about the code running in it
-    // (`LD_PRELOAD`).
-    let capture_client = !trusted_shell && crystal_capture::is_capture_client(client_id);
-    {
-        let mut hub = a11y_hub.locked();
-        hub.register_client(client_id, trusted_shell, capture_client);
-        hub.set_client_pid(client_id, client_pid);
-        a11y_conn.kind = hub.consumer_kind(client_id);
-    }
-    stream.set_nonblocking(true)?;
-    let mut connection = Connection::from_stream(stream)?;
-    // A client that is busy for a while gets its events when it reads again.
-    connection.queue_output();
-    connection.mark_inner(client_id);
-    connection.register_interface(1, "wl_display");
-    let mut objects = HashMap::from([(1, Object::Display)]);
-    let mut context = ClientContext {
-        client_id,
-        shared: &shared,
-        serial: 1,
-        last_pointer_button_serial: None,
-        last_contact_serial: None,
-        touch_ids: Vec::new(),
-        last_key_serial: None,
-        last_pointer_enter_serial: None,
-        fifo: fifo::Fifo::default(),
-        tablet: tablet::Client::default(),
-        imports: 0,
-        foreign_generation: 0,
-        timestamp_objects: 0,
-        last_output_size: output_size.load(Ordering::Acquire),
-        last_physical_output_size: physical_output_size.load(Ordering::Acquire),
-        last_output_scale_120: output_scale_120.load(Ordering::Acquire),
-        last_heads_generation: 0,
-        announced_heads: Vec::new(),
-        removed_globals: HashMap::new(),
-        pending_callbacks: Vec::new(),
-        presentation: &presentation,
-        presentation_version: 0,
-        feedback_requests: HashMap::new(),
-        feedback_queue: Vec::new(),
-        toplevel_icons: HashMap::new(),
-        surface_colors: HashMap::new(),
-        pending_surface_colors: HashMap::new(),
-        alpha_modifiers: HashMap::new(),
-        surface_alpha: HashMap::new(),
-        pending_alpha: HashMap::new(),
-        hints: Default::default(),
-        last_refresh: 0,
-        last_color_generation: 0,
-        output_size: &output_size,
-        physical_output_size: &physical_output_size,
-        output_scale_120: &output_scale_120,
-        input: &input,
-        clipboard: &clipboard,
-        bell: &bell,
-        theme: &theme,
-        next_server_id: 0xff00_0000,
-        trusted_shell,
-        capture_client,
-        shell_positions: HashMap::new(),
-        gpu: &gpu,
-        current_dmabufs: HashMap::new(),
-        pending_releases: Vec::new(),
-        held_release: None,
-        initial_configures: HashMap::new(),
-        window_geometry: HashMap::new(),
-        surface_offsets: HashMap::new(),
-        spare_pixels: HashMap::new(),
-        held_input: events::HeldInput::default(),
-        pointer_surface: None,
-        cursor_images: HashMap::new(),
-        pending_offsets: HashMap::new(),
-        pending_transforms: HashMap::new(),
-        buffer_transforms: HashMap::new(),
-        pending_release_callbacks: HashMap::new(),
-        shown_release_callbacks: HashMap::new(),
-        release_callback_queue: Vec::new(),
-        cached_commits: HashMap::new(),
-        subsurface_stacks: HashMap::new(),
-        pending_stacks: HashMap::new(),
-        on_output: HashSet::new(),
-        output_changes: Vec::new(),
-        surface_outputs: HashMap::new(),
-        surface_scales: HashMap::new(),
-        surface_heads: HashMap::new(),
-        outputs_dirty: false,
-        pending_input_regions: HashMap::new(),
-        input_regions: HashMap::new(),
-        server_decorated: HashSet::new(),
-        a11y: a11y_conn,
-        security_context,
-        shared_state: Some(shared_for_ctx),
-        surface_index: surface::SurfaceIndex::default(),
-        wake_peers: false,
-    };
-    context.last_color_generation = context.gpu.color.locked().0;
-    context.last_refresh = context.gpu.refresh.load(Ordering::Acquire);
+    let bell = Arc::clone(&shared_state.bell);
+    let pending = Arc::clone(&shared_state.pending_clients);
     let waker = bell.register(client_id)?;
-    let _departure = Departure(&bell, client_id);
-    // A panic serving this client ends only this client: it is treated as
-    // a protocol failure, so the cleanup below still removes its windows,
-    // focus, and selections. Locks it held stay usable (`sync::Locked`).
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        loop {
-            waker.drain();
-            if let Err(error) = connection.flush() {
-                break Err(error);
-            }
-            buffer::drop_unused_spares(&mut context.spare_pixels, Instant::now());
-            // A secret this client copied is withdrawn when its time is up.
-            if context
-                .clipboard
-                .locked()
-                .expire_secret(client_id, Instant::now())
-            {
-                bell.ring_others(client_id);
-            }
-            // A consumer that was switched off is disconnected at once.
-            if context.a11y.kind.is_some() && a11y_hub.locked().consumer_closed(client_id) {
-                break Ok(());
-            }
-            // Errors break out of the loop so the disconnect cleanup below runs.
-            if let Err(error) = send_pending_state(
-                &mut connection,
-                &mut objects,
-                &mut context,
-                &keymap,
-                &presentation,
+    let slot = ClientSlot::open(
+        stream,
+        client_id,
+        trusted_shell,
+        shared_state.clone(),
+        security_context,
+        "test client",
+        None,
+    )?;
+    let mut slots = vec![slot];
+    let mut root_result = Ok(());
+    loop {
+        waker.drain();
+        for entry in pending.drain() {
+            if let Ok(extra) = ClientSlot::open(
+                entry.stream,
+                entry.client_id,
+                entry.trusted_shell,
+                shared_state.clone(),
+                entry.security_context,
+                entry.label,
+                entry.capture_guard,
             ) {
-                break Err(error);
-            }
-            let mut dispatched = false;
-            // A content request (attach, damage, frame, commit…) left state
-            // unsent. It goes out before the next other request, so a
-            // following `wl_display.sync` observes it (initial-state
-            // roundtrips depend on this ordering), or at the end of the
-            // batch: an animating client runs the send step once a frame,
-            // not once a request.
-            let mut send_due = false;
-            let failure = loop {
-                let message = match connection.receive() {
-                    Ok(message) => message,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break None,
-                    Err(error) => break Some(error),
-                };
-                dispatched = true;
-                if objects.len() >= MAX_OBJECTS {
-                    let message = "client object limit exceeded";
-                    send_display_error(
-                        &mut connection,
-                        (1, error::DISPLAY_NO_MEMORY, message.to_owned()),
-                    );
-                    break Some(protocol_error(message));
-                }
-                let content_only = content_only_request(&objects, &message);
-                if !content_only {
-                    context.wake_peers = true;
-                }
-                let sender = message.sender_id;
-                let sync = sender == 1 && message.opcode == 0;
-                if send_due && (sync || !content_only) {
-                    send_due = false;
-                    if let Err(error) = send_pending_state(
-                        &mut connection,
-                        &mut objects,
-                        &mut context,
-                        &keymap,
-                        &presentation,
-                    ) {
-                        break Some(error);
-                    }
-                }
-                if let Err(error) = dispatch(&mut connection, &mut objects, message, &mut context) {
-                    if let Some(report) = display_error(&error, sender, &objects) {
-                        send_display_error(&mut connection, report);
-                    }
-                    break Some(error);
-                }
-                if content_only {
-                    send_due = true;
-                } else if let Err(error) = send_pending_state(
-                    &mut connection,
-                    &mut objects,
-                    &mut context,
-                    &keymap,
-                    &presentation,
-                ) {
-                    break Some(error);
-                }
-            };
-            let failure = match failure {
-                None if send_due => send_pending_state(
-                    &mut connection,
-                    &mut objects,
-                    &mut context,
-                    &keymap,
-                    &presentation,
-                )
-                .err(),
-                failure => failure,
-            };
-            if dispatched {
-                // Requests may have queued events for peers, the shell, or the
-                // compositor; this thread re-runs its own send step next. A
-                // batch that only drew new content concerns the compositor
-                // alone, so an animating app does not wake every other client.
-                if std::mem::take(&mut context.wake_peers) {
-                    bell.ring_others(client_id);
-                } else {
-                    bell.ring_compositor();
-                }
-            }
-            if let Some(error) = failure {
-                break Err(error);
-            }
-            if waits_for_frame(&context) {
-                bell.wait_for_frame(client_id);
-                // A frame presented before the registration rang nobody.
-                if frame_ready(&context) {
-                    continue;
-                }
-            }
-            let socket = if connection.has_queued_output() {
-                PollFd::readable_or_writable(connection.as_fd())
-            } else {
-                PollFd::readable(connection.as_fd())
-            };
-            let mut fds = [socket, PollFd::readable(waker.as_fd())];
-            // Deadlines are real and exist only while needed: a consumer's
-            // pending requests, the shell's reading-indicator latch, an app's
-            // held (rate-limited) change, and a copied secret's expiry.
-            // Otherwise the thread sleeps until an event.
-            let secret_deadline = context.clipboard.locked().secret_deadline(client_id);
-            let timeout = if context.a11y.kind.is_some()
-                || client_id == SHELL_CLIENT
-                || context.a11y.changes_held
-            {
-                let hub = a11y_hub.locked();
-                [
-                    context.a11y.kind.and_then(|_| hub.next_deadline(client_id)),
-                    (client_id == SHELL_CLIENT)
-                        .then(|| hub.reading_deadline())
-                        .flatten(),
-                    context
-                        .a11y
-                        .changes_held
-                        .then(|| hub.change_deadline(client_id))
-                        .flatten(),
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-            } else {
-                None
-            }
-            .into_iter()
-            .chain(secret_deadline)
-            .chain(context.fifo.deadline())
-            .min()
-            .map(|at| at.saturating_duration_since(Instant::now()));
-            if let Err(error) = crystal_sys::poll::wait(&mut fds, timeout) {
-                break Err(error);
+                slots.push(extra);
             }
         }
-    }))
-    .unwrap_or_else(|_| Err(io::Error::other("client thread panicked")));
-    // The error that ended a busy client may still wait to be sent.
-    let _ = connection.flush();
-    bell.unregister(client_id);
-    {
-        let wake = {
-            let mut hub = a11y_hub.locked();
-            hub.client_gone(client_id);
-            hub.take_wake()
-        };
-        for client in wake {
-            bell.ring(client);
+        let mut idx = 0;
+        let mut root_done = false;
+        while idx < slots.len() {
+            let is_root = slots[idx].client_id() == client_id;
+            match slots[idx].step(true) {
+                Ok(true) => idx += 1,
+                Ok(false) => {
+                    let s = slots.swap_remove(idx);
+                    s.finish();
+                    if is_root {
+                        root_done = true;
+                    }
+                }
+                Err(error) => {
+                    let s = slots.swap_remove(idx);
+                    s.finish();
+                    if is_root {
+                        root_result = Err(error);
+                        root_done = true;
+                    }
+                }
+            }
         }
-    }
-    {
-        let output = unpack_size(output_size.load(Ordering::Acquire));
+        if root_done && slots.is_empty() {
+            break;
+        }
+        if slots.is_empty() {
+            break;
+        }
+        if slots.iter().any(ClientSlot::frame_ready) || pending.has_pending() {
+            continue;
+        }
         let now = Instant::now();
-        let mut surfaces = shared.locked();
-        let mut hub = input.locked();
-        let removed: Vec<(u64, u32)> = surfaces
+        let timeout = slots
             .iter()
-            .filter(|s| s.client_id == client_id && s.kind == SurfaceKind::Application)
-            .map(|s| (s.client_id, s.surface_id))
-            .collect();
-        surfaces.retain(|surface| surface.client_id != client_id);
-        let reserved = (hub.reserved_top, hub.reserved_bottom);
-        for id in removed {
-            hub.wm.remove_window(id, output, reserved, now);
+            .filter_map(ClientSlot::next_deadline)
+            .min()
+            .map(|at| at.saturating_duration_since(now));
+        let mut fds = Vec::with_capacity(slots.len() + 1);
+        for s in &slots {
+            fds.push(s.poll_fd());
         }
-        if hub.foreign.client_gone(client_id) {
-            bell.ring_clients();
+        fds.push(PollFd::readable(waker.as_fd()));
+        if let Err(error) = crystal_sys::poll::wait(&mut fds, timeout) {
+            root_result = Err(error);
+            break;
         }
-        if client_id == SHELL_CLIENT {
-            forget_shell(&mut hub);
-        }
-        if hub.keyboard_focus.is_some_and(|(c, _)| c == client_id) {
-            let next = hub.wm.focused();
-            set_keyboard_focus(&mut hub, next);
-        }
-        hub.idle_inhibitors.retain(|&(c, _, _)| c != client_id);
-        hub.shortcut_inhibitors.retain(|&(c, _)| c != client_id);
-        hub.window_layouts.retain(|&(c, _), _| c != client_id);
-        if hub.pointer_lock.is_some_and(|(c, _)| c == client_id) {
-            hub.pointer_lock = None;
-        }
-        if hub
-            .pointer_confine
-            .as_ref()
-            .is_some_and(|confine| confine.client == client_id)
-        {
-            hub.pointer_confine = None;
-        }
-        if hub.client_cursor_shape.is_some_and(|(c, _)| c == client_id) {
-            hub.client_cursor_shape = None;
-        }
-        if hub.cursor_surface.is_some_and(|(c, _, _)| c == client_id) {
-            hub.cursor_surface = None;
-        }
-        if hub
-            .client_cursor
-            .as_ref()
-            .is_some_and(|(c, _)| *c == client_id)
-        {
-            hub.client_cursor = None;
-        }
-        if hub
-            .popup_grabs
-            .first()
-            .is_some_and(|&(c, _, _)| c == client_id)
-        {
-            hub.popup_grabs.clear();
-        }
-        sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-        hub.client_pids.remove(&client_id);
-        if let Some(method) = input_method::client_gone(&mut hub, client_id) {
-            bell.ring(method);
-        }
-        forget_input(&mut hub, client_id);
     }
-    context.spare_pixels.clear();
-    crystal_sys::process::trim_heap();
-    let mut clipboard = clipboard.locked();
-    clipboard.devices.remove(&client_id);
-    clipboard.primary_devices.remove(&client_id);
-    clipboard.queues.remove(&client_id);
-    clipboard.promote_or_clear_client_selection(client_id, None);
-    clipboard.clear_primary_selection(client_id, None);
-    if clipboard.drag.as_ref().is_some_and(|drag| {
-        drag.origin_client == client_id
-            || drag.target.is_some_and(|(target, _)| target == client_id)
-    }) && let Some(source) = clipboard.drag.take().and_then(|drag| drag.source)
-    {
-        clipboard.push(
-            source.client,
-            ClipboardEvent::Cancelled {
-                source: source.source,
-            },
-        );
+    for s in slots {
+        s.finish();
     }
-    result
+    bell.unregister(client_id);
+    root_result
 }
 
 /// Drops what the departed shell owned in the input hub. An open panel is
@@ -6169,7 +6354,7 @@ fn forget_input(hub: &mut InputHub, client_id: u64) {
 
 /// The client holds frame callbacks, presentation feedback, or dma-bufs the
 /// compositor still reads, all released by a presented frame.
-fn waits_for_frame(context: &ClientContext<'_>) -> bool {
+fn waits_for_frame(context: &ClientContext) -> bool {
     !context.pending_callbacks.is_empty()
         || !context.feedback_queue.is_empty()
         || !context.pending_releases.is_empty()
@@ -6178,7 +6363,7 @@ fn waits_for_frame(context: &ClientContext<'_>) -> bool {
 }
 
 /// Something [`waits_for_frame`] covers can be released now.
-fn frame_ready(context: &ClientContext<'_>) -> bool {
+fn frame_ready(context: &ClientContext) -> bool {
     let presented = context.presentation.load(Ordering::Acquire);
     let released = context.gpu.released.load(Ordering::Acquire);
     context
@@ -6247,7 +6432,7 @@ fn content_only_request(objects: &HashMap<u32, Object>, message: &Message) -> bo
 /// What peers (the shell's window list, other apps' state) read from one
 /// surface and the hub, hashed. A commit that leaves it unchanged wakes
 /// only the compositor.
-fn peer_view(context: &ClientContext<'_>, surface_id: u32) -> u64 {
+fn peer_view(context: &ClientContext, surface_id: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     {
@@ -6280,7 +6465,7 @@ fn peer_view(context: &ClientContext<'_>, surface_id: u32) -> u64 {
 fn send_pending_state(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
     keymap: &Mutex<Option<Keymap>>,
     presentation: &AtomicU64,
 ) -> io::Result<()> {
@@ -6424,7 +6609,7 @@ fn release_feedback(
     Ok(())
 }
 
-fn next_serial(context: &mut ClientContext<'_>) -> u32 {
+fn next_serial(context: &mut ClientContext) -> u32 {
     let serial = context.serial;
     context.serial = context.serial.wrapping_add(1).max(1);
     serial
@@ -6435,7 +6620,7 @@ fn to_fixed(value: f64) -> i32 {
 /// Surface coordinates of the shown (cropped) window to buffer coordinates.
 /// The committed input region of `surface` relative to its shown
 /// rectangle (the buffer cropped to the window geometry).
-fn shown_input_region(context: &ClientContext<'_>, surface: u32) -> Option<InputRegion> {
+fn shown_input_region(context: &ClientContext, surface: u32) -> Option<InputRegion> {
     let region = context.input_regions.get(&surface)?;
     let (dx, dy) = context
         .surface_offsets
@@ -6450,12 +6635,7 @@ fn shown_input_region(context: &ClientContext<'_>, surface: u32) -> Option<Input
     )
 }
 
-fn to_buffer_space(
-    context: &ClientContext<'_>,
-    surface: Option<u32>,
-    x: f64,
-    y: f64,
-) -> (f64, f64) {
+fn to_buffer_space(context: &ClientContext, surface: Option<u32>, x: f64, y: f64) -> (f64, f64) {
     let (dx, dy) = surface
         .and_then(|surface| context.surface_offsets.get(&surface))
         .copied()

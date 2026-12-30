@@ -16,10 +16,7 @@ use std::time::Instant;
 
 /// Runs `f` on the accessibility broker, then wakes the client threads it
 /// queued work for (after the lock is released).
-pub(super) fn with_a11y<R>(
-    context: &ClientContext<'_>,
-    f: impl FnOnce(&mut A11yHub, u64) -> R,
-) -> R {
+pub(super) fn with_a11y<R>(context: &ClientContext, f: impl FnOnce(&mut A11yHub, u64) -> R) -> R {
     let (result, wake) = {
         let mut hub = context.a11y.hub.locked();
         let result = f(&mut hub, context.client_id);
@@ -34,7 +31,7 @@ pub(super) fn with_a11y<R>(
 /// Like [`with_a11y`] for work that checks policy against the surface list
 /// (lock order: surfaces, then the broker).
 pub(super) fn with_a11y_surfaces<R>(
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     f: impl FnOnce(&mut A11yHub, u64, &[SurfaceSnapshot]) -> R,
 ) -> R {
     let (result, wake) = {
@@ -60,7 +57,7 @@ pub(super) fn dispatch_a11y_provider(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     use a11y::wire::*;
     let id = message.sender_id;
@@ -183,7 +180,7 @@ pub(super) fn dispatch_a11y_bridge(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
     mut message: Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     use a11y::wire::*;
     let id = message.sender_id;
@@ -277,7 +274,7 @@ pub(super) fn dispatch_a11y_bridge(
 fn send_bridge_state(
     connection: &mut Connection,
     bridge: u32,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     use a11y::wire::*;
     if !context.a11y.bridge_bus_sent {
@@ -405,7 +402,7 @@ fn send_bridge_state(
 /// `crystal_a11y_consumer_v1` requests (only on consumer connections).
 pub(super) fn dispatch_a11y_consumer(
     message: &Message,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     use a11y::wire::*;
     let id = message.sender_id;
@@ -725,7 +722,7 @@ pub(super) fn dispatch_a11y_consumer(
 /// Applies a window-management operation (`manage_window`) to an
 /// application window the agent may control.
 fn agent_manage_window(
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     serial: u32,
     window: u64,
     op: u32,
@@ -903,7 +900,7 @@ fn agent_manage_window(
 
 /// Switches to the 1-based `workspace` (1..=9) when the agent may control
 /// the desktop.
-fn agent_switch_workspace(context: &ClientContext<'_>, serial: u32, workspace: u32, now: Instant) {
+fn agent_switch_workspace(context: &ClientContext, serial: u32, workspace: u32, now: Instant) {
     use a11y::wire::*;
     let output = super::unpack_size(context.output_size.load(Ordering::Acquire));
     let mut surfaces = context.shared.locked();
@@ -953,7 +950,7 @@ fn agent_switch_workspace(context: &ClientContext<'_>, serial: u32, workspace: u
 /// Checks the agent's `drag` and hands it to the main loop, which answers;
 /// a refusal is answered here.
 fn agent_drag(
-    context: &ClientContext<'_>,
+    context: &ClientContext,
     serial: u32,
     (source, from): (u64, (i32, i32)),
     (target, to): (u64, (i32, i32)),
@@ -999,13 +996,7 @@ fn agent_drag(
 
 /// Runs the agent's synthetic input on `window` and answers it. The broker
 /// checks the window and the grant; [`agent_input::perform`] the rest.
-fn agent_input(
-    context: &ClientContext<'_>,
-    serial: u32,
-    window: u64,
-    input: AgentInput,
-    now: Instant,
-) {
+fn agent_input(context: &ClientContext, serial: u32, window: u64, input: AgentInput, now: Instant) {
     // Lock order: surfaces, input, then the broker.
     let output = super::unpack_size(context.output_size.load(Ordering::Acquire));
     let mut surfaces = context.shared.locked();
@@ -1038,7 +1029,7 @@ fn agent_input(
 pub(super) fn send_a11y_state(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    context: &mut ClientContext<'_>,
+    context: &mut ClientContext,
 ) -> io::Result<()> {
     use a11y::wire::*;
     let provider = objects
