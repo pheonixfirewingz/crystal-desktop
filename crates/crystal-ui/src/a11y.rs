@@ -1082,11 +1082,14 @@ mod tests {
         .unwrap();
         let tree = tree_of(Node::column(vec![
             MenuState::new(
-                MenuSpec::new(vec![
-                    MenuAction::new("Copy", Some(IconName::Gear), Msg::Save)
-                        .with_shortcut("Ctrl+C")
-                        .into(),
-                ]),
+                MenuSpec {
+                    strip: vec![MenuAction::new("Cut", Some(IconName::Scissors), Msg::Save)],
+                    ..MenuSpec::new(vec![
+                        MenuAction::new("Copy", Some(IconName::Gear), Msg::Save)
+                            .with_shortcut("Ctrl+C")
+                            .into(),
+                    ])
+                },
                 Breakpoint::Desktop,
                 MenuAnchor::Point(Point::ZERO),
                 std::time::Instant::now(),
@@ -1102,11 +1105,13 @@ mod tests {
             .iter()
             .find(|n| n.role == Role::Menu)
             .unwrap();
-        let item = &snapshot.nodes[menu.children[0] as usize];
-        assert_eq!(
-            (item.role, item.label.as_str()),
-            (Role::MenuItem, "Copy Ctrl+C")
-        );
+        assert_eq!(menu.role, Role::Menu);
+        // The strip shows icons alone; its actions still say their names.
+        for label in ["Cut", "Copy Ctrl+C"] {
+            let item = by_label(&snapshot, label);
+            assert_eq!(item.role, Role::MenuItem);
+            assert!(item.actions.contains(ActionFlags::ACTIVATE));
+        }
         assert!(snapshot.nodes.iter().any(|n| n.role == Role::TabList));
         let one = by_label(&snapshot, "One");
         assert_eq!(one.role, Role::Tab);

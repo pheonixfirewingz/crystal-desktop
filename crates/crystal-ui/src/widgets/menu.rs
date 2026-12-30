@@ -840,6 +840,11 @@ fn strip_rows<Msg: Clone, M: Clone>(
                             send(MenuEvent::Leave(target)),
                         )
                     };
+                    // Icon only outside the compact menu: the name is said here.
+                    button = button.semantics(
+                        crate::a11y::Semantics::role(crate::a11y::Role::MenuItem)
+                            .with_label(&action.label),
+                    );
                     if !action.disabled {
                         button = button.on_click(send(MenuEvent::Select(target)));
                     }

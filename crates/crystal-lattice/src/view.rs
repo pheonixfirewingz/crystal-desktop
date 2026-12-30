@@ -725,6 +725,10 @@ impl Lattice {
         }
         .grow(1.0)
         .fill_width()
+        // A click on the empty space clears the selection; it is no button.
+        .semantics(
+            crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Group).with_label("Files"),
+        )
         .on_click(Msg::Select(None))
         .on_secondary_at(|p| Msg::Context(Target::Background, p));
         if compact {
