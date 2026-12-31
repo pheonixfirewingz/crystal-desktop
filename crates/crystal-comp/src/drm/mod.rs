@@ -1630,19 +1630,17 @@ impl DrmBackend {
         let Some(framebuffer) = self.head.framebuffers[back].as_mut() else {
             return Ok(());
         };
-        let pitch = framebuffer.pitch() as usize;
-        let bytes = framebuffer.bytes_mut();
-        for rect in self.head.previous_damage.iter().chain(damage) {
+        // Rows of 32-bit pixels: a dumb buffer's pitch is whole pixels.
+        let pitch = framebuffer.pitch() as usize / 4;
+        let pixels = framebuffer.pixels_mut();
+        for rect in stale_areas(&self.head.previous_damage, damage) {
             let x0 = (rect.x.max(0) as usize).min(width);
             let x1 = ((rect.x + rect.width as i32).max(0) as usize).min(width);
             let y0 = (rect.y.max(0) as usize).min(height);
             let y1 = ((rect.y + rect.height as i32).max(0) as usize).min(height);
             for y in y0..y1 {
-                let source = &self.head.pixels[y * width + x0..y * width + x1];
-                let target = &mut bytes[y * pitch + x0 * 4..y * pitch + x1 * 4];
-                for (target, pixel) in target.chunks_exact_mut(4).zip(source) {
-                    target.copy_from_slice(&pixel.to_ne_bytes());
-                }
+                pixels[y * pitch + x0..y * pitch + x1]
+                    .copy_from_slice(&self.head.pixels[y * width + x0..y * width + x1]);
             }
         }
         self.head.previous_damage = damage.to_vec();
@@ -1975,6 +1973,26 @@ fn dumb_framebuffers(card: &Card, output: &Output) -> io::Result<[Option<Framebu
         Some(card.create_framebuffer(output.width, output.height)?),
         Some(card.create_framebuffer(output.width, output.height)?),
     ])
+}
+
+/// What the back buffer lacks: this frame's damage and the last one's. A
+/// moving window damages nearly the same area twice, so overlaps are merged
+/// and copied once, unless their bounding boxes would copy more in total.
+fn stale_areas(previous: &[Rect], damage: &[Rect]) -> Vec<Rect> {
+    let area = |rects: &[Rect]| -> u64 {
+        rects
+            .iter()
+            .map(|rect| u64::from(rect.width) * u64::from(rect.height))
+            .sum()
+    };
+    let both = [previous, damage].concat();
+    let mut merged = crystal_renderer::DamageList::<{ usize::MAX }>::new();
+    merged.extend(both.iter().copied());
+    if area(merged.as_slice()) <= area(&both) {
+        merged.into_vec()
+    } else {
+        both
+    }
 }
 
 /// Probes whether software compositing can draw straight into the dumb
@@ -2906,6 +2924,24 @@ fn keymap_from_text(text: &str) -> io::Result<Keymap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_damage_is_copied_once() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        // A dragged window: nearly the same area twice.
+        assert_eq!(
+            stale_areas(&[rect(10, 10, 100, 80)], &[rect(14, 10, 100, 80)]),
+            [rect(10, 10, 104, 80)]
+        );
+        // A crossing row and column: their bounding box would copy more.
+        let cross = [rect(0, 50, 100, 1), rect(50, 0, 1, 100)];
+        assert_eq!(stale_areas(&cross[..1], &cross[1..]), cross);
+    }
 
     #[test]
     fn only_a_fast_mouse_is_left_unread() {

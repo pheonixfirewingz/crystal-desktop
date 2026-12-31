@@ -2,12 +2,11 @@
 
 use crate::blend::{bilinear_mix, bilinear_sample, gamma_lut, over_saturating, window_span};
 use crate::coverage::{
-    CornerMask, RoundedAxes, erfc_approx, rounded_coverage, rounded_distance,
-    rounded_distance_corners,
+    CornerMask, RoundedAxes, erfc_approx, len2, rounded_coverage, rounded_distance_corners,
 };
 use crate::path::{self, CornerRadii, InnerStroke, Path, Transform2D};
 use crate::pixels::Pixels;
-use crate::{BlurCache, Rect, image, over, over_span, scale_argb, with_row_scratch};
+use crate::{BlurCache, Rect, image, over, over_span, round_byte, scale_argb, with_row_scratch};
 
 const INLINE_DAMAGE_CAP: usize = 16;
 const EMPTY_RECT: Rect = Rect {
@@ -565,6 +564,9 @@ impl<'a> Canvas<'a> {
         }
     }
     pub fn shadow(&mut self, rect: Rect, radius: u32, blur: u32, offset: (i32, i32), color: u32) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
         let blur = blur.clamp(1, 64);
         let shape_x = i64::from(rect.x) + i64::from(offset.0);
         let shape_y = i64::from(rect.y) + i64::from(offset.1);
@@ -585,86 +587,55 @@ impl<'a> Canvas<'a> {
         };
         let stride = self.width as usize;
         let (target_left, target_right) = (target.x, target.x + target.width as i32);
-        let coverage_at = |distance: f32| -> u8 {
-            if distance >= blur as f32 {
-                return 0;
-            }
-            let strength = if distance <= 0.0 {
-                1.0
-            } else {
-                let remaining = 1.0 - distance / blur as f32;
-                remaining * remaining
-            };
-            (strength * 255.0).round() as u8
-        };
-        // Away from the corner squares the distance to the rounded shape
-        // depends on one axis only (see `RoundedAxes`), so the ring costs one
-        // distance per row and column; only corner pixels need their own.
         let axes = RoundedAxes::new(shape, radius);
-        // Each pixel becomes `over(colors[i], pixel)`, with a transparent
-        // colour where the shadow does not reach: `over(0, p) == p`, so the
-        // row loops have no branch and vectorize.
-        let scaled = |coverage: u8| match coverage {
-            255 => color,
-            0 => 0,
-            _ => scale_argb(color, coverage),
+        let radius = radius.min(rect.width / 2).min(rect.height / 2) as f32;
+        // The shadow's colour at a pixel `across` and `down` from the
+        // straight part of the shape (zero inside it): full within the
+        // rounded edge, fading out over `blur` pixels. Free of branches and
+        // library calls, so the corner loop vectorizes.
+        let blur = blur as f32;
+        let shade = |across: f32, down: f32| {
+            let distance: f32 = len2(across, down) - radius;
+            let remaining = (1.0 - distance / blur).clamp(0.0, 1.0);
+            scale_argb(color, round_byte(remaining * remaining * 255.0) as u8)
         };
         let count = (target_right - target_left) as usize;
         let pixels = self.pixels.area(target);
         with_row_scratch(count * 3, |scratch| {
             // Per column: `qx` (as bits), the middle rows' colour, and the
-            // colour of the corner row being drawn.
+            // colour of the row being drawn beyond them.
             let (qxs, rest) = scratch.split_at_mut(count);
-            let (middle, corner_row) = rest.split_at_mut(count);
+            let (middle, outer) = rest.split_at_mut(count);
             for ((qx_bits, color), x) in qxs.iter_mut().zip(middle.iter_mut()).zip(target_left..) {
-                let qx = axes.qx(x as f32 + 0.5);
-                let coverage = if qx > 0.0 {
-                    coverage_at(rounded_distance(
-                        shape,
-                        radius,
-                        x as f32 + 0.5,
-                        axes.center_y,
-                    ))
-                } else {
-                    255
-                };
+                let qx = axes.qx(x as f32 + 0.5).max(0.0);
                 *qx_bits = qx.to_bits();
-                *color = scaled(coverage);
+                *color = shade(qx, 0.0);
             }
-            let qx = |bits: &u32| f32::from_bits(*bits);
+            // Between the corners a row has one colour.
+            let is_corner = |bits: &u32| f32::from_bits(*bits) > 0.0;
+            let left = qxs.iter().take_while(|bits| is_corner(bits)).count();
+            let right = count
+                - qxs[left..]
+                    .iter()
+                    .rev()
+                    .take_while(|bits| is_corner(bits))
+                    .count();
             for y in target.y..target.y + target.height as i32 {
                 let qy = axes.qy(y as f32 + 0.5);
                 let row = y as usize * stride;
                 let line = &mut pixels[row + target_left as usize..row + target_right as usize];
                 let colors: &[u32] = if qy > 0.0 {
-                    let edge = coverage_at(rounded_distance(
-                        shape,
-                        radius,
-                        axes.center_x,
-                        y as f32 + 0.5,
-                    ));
-                    if edge == 0 && qxs.iter().all(|bits| qx(bits) <= 0.0) {
-                        continue;
+                    for corner in [0..left, right..count] {
+                        for (slot, bits) in outer[corner.clone()].iter_mut().zip(&qxs[corner]) {
+                            *slot = shade(f32::from_bits(*bits), qy);
+                        }
                     }
-                    let edge_color = scaled(edge);
-                    for ((slot, bits), x) in
-                        corner_row.iter_mut().zip(qxs.iter()).zip(target_left..)
-                    {
-                        *slot = if qx(bits) > 0.0 {
-                            scaled(coverage_at(rounded_distance(
-                                shape,
-                                radius,
-                                x as f32 + 0.5,
-                                y as f32 + 0.5,
-                            )))
-                        } else {
-                            edge_color
-                        };
-                    }
-                    corner_row
+                    outer[left..right].fill(shade(0.0, qy));
+                    outer
                 } else {
                     middle
                 };
+                // `over(0, p) == p` where the shadow does not reach.
                 for (pixel, color) in line.iter_mut().zip(colors) {
                     *pixel = over(*color, *pixel);
                 }
@@ -1428,6 +1399,7 @@ fn intersect_i64(x0: i64, y0: i64, x1: i64, y1: i64, clip: Rect) -> Option<Rect>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coverage::rounded_distance;
 
     /// A remembered blend is the one that would be worked out again, also
     /// when backdrops and colours alternate.

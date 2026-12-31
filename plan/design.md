@@ -66,7 +66,7 @@ Source of truth for Crystal's look, layout, shell panels, window management, Way
 
   4. Card/reading shade from composited backdrop brightness `B` using `grey(v) = [clamp(x−3,0,255), x, clamp(x+7,0,255)]` (`x = round(v×255)`): bright cards `B + 0.10` (`0.80–0.97`), read `B + 0.14` (`0.90–0.98`); dim cards `B + 0.06` (`0.14–0.36`), read `B − 0.02` (`0.08–0.20`).
   5. Text adaptation: glass/window/card uses side `text`; desktop icon labels/glyphs sample each icon's wallpaper area + opposite-tone halo; accent fills use `on accent`; wallpaper thumbnails use their own brightness. Acceptance: every visible text element must sit on the right side of 0.5 luminance for its surface.
-- **Keeping glass cheap:** Wallpaper is blurred once at ¼ resolution (~0.5 MB at 1080p) and cached. Live blur runs at ¼ resolution only where glass overlaps a window (software renderer retains each live region's ¼-scale source and expands damage by ~44px blur reach at 28px blur, bit-identical to full recomposition; new/moved/GPU regions recompose whole). Taskbar sits over wallpaper and never needs live blur.
+- **Keeping glass cheap:** Wallpaper is blurred once at ¼ resolution (~0.5 MB at 1080p) and cached. Live blur runs at ¼ resolution only where glass overlaps a window (software renderer retains each live region's ¼-scale source and expands damage by ~44px blur reach at 28px blur, bit-identical to full recomposition; new/moved/GPU regions recompose whole). Taskbar sits over wallpaper and never needs live blur. The software contrast clamp runs on the ¼-scale rows before upsampling (within 3 levels of clamping every pixel, as the GPU does).
 - **Frosted windows:** Frame/title bar/sidebars use `window glass` (50–52% tint + `rim`). Body text uses `window read` (92% tint over glass → ~4% backdrop). Bubble layouts (Refract, Lattice) use `window page` (15%) whitespace + `window panel` (86%) bubbles. Body text must meet WCAG AA (4.5:1) over every shipped wallpaper. **Exception — Onyx (`apps.md`):** single 72% `window` layer over blur, no reading layer or title-bar divider; solid under Increase contrast / Reduce transparency.
 
 ## Icons
@@ -253,7 +253,7 @@ One shared menu model (header, optional quick-action strip, items; strip actions
 | Midnight / Ember | gradient | 0.12 / 0.10 | dim |
 | Nebula | image (`wallpaper.png`) | 0.06 | dim |
 
-- Gradients render once at output size. User PNG/JPEG/BMP decodes down to smallest whole factor covering output (≤16 MP); failures fall back to Aurora + notification.
+- Gradients render once at output size; in software, colours are computed on a grid of at most 8 px and interpolated, with only the dither per pixel. User PNG/JPEG/BMP decodes down to smallest whole factor covering output (≤16 MP); failures fall back to Aurora + notification.
 - **Motion curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)`. Disabled by `animations`, `--no-animations`, reduced motion, and Power saver. Zero looping/idle animations.
 
 | Element | Motion | Duration |
@@ -307,8 +307,9 @@ Verified by `crystal-acceptance` (10s idle wakeups & memory with all apps open; 
 | Power saver | Blur off, motion off, 30 Hz cap |
 
 - **Vulkan (DRM default):** Composes directly into two tiled scan-out images with buffer age; partial SHM row uploads; ¼-res GPU live blur; cached software title/icon/text textures; <1ms CPU record; GPU completion fence polled, never blocked. Imports single-plane `zwp_linux_dmabuf_v1` buffers once and waits on client fences.
-- **Software (fallback & goldens):** Deterministic reference (`crystal-comp/src/paint.rs`); runtime Vulkan error falls back seamlessly. Forced via Refract › Displays › Rendering, `--renderer`, or `~/.local/state/crystal/renderer`.
+- **Software (fallback & goldens):** Deterministic reference (`crystal-comp/src/paint.rs`); runtime Vulkan error falls back seamlessly. Portable Rust with no CPU-specific code: pixel loops are written so the compiler vectorizes them for any CPU (no library calls or saturating float casts inside them). Damage is split so hidden pixels are not drawn, and copied to write-combined scan-out memory once. Forced via Refract › Displays › Rendering, `--renderer`, or `~/.local/state/crystal/renderer`.
 - **1080p reference timings (i7-1255U Iris Xe, blur 28):** Drag over wallpaper 12.7ms SW / 3.0ms GPU (0.4ms CPU); Drag live blur 37.9ms SW / 4.9ms GPU (0.7ms CPU); Stacked glass pointer 28.1ms SW / 3.8ms GPU (0.4ms CPU); Accent redraw 14.8ms SW / 2.4ms GPU (0.4ms CPU); Terminal scroll 11.6ms SW / 3.6ms GPU (2.0ms CPU).
+- **1080p software compose times (i7-1255U, one core, x86-64-v3 / baseline SSE2 build):** Drag glass over wallpaper 1.1 / 1.9 ms; Drag glass over glass 3.2 / 5.4 ms; Drag opaque over opaque 0.7 / 0.9 ms; Glass window content change 0.9 / 1.5 ms; Taskbar change 0.3 / 0.6 ms; Whole built-in wallpaper 3.3 / 4.3 ms.
 
 ### Memory (Release Builds)
 

@@ -280,26 +280,15 @@ impl GlassCache {
         let scale = scale.max(1);
         if blur_radius > 0 {
             let effective = blur_radius.saturating_mul(scale).min(64);
-            let box_radius = (effective / 4 / 2).clamp(1, 128) as usize;
+            let box_radius = (effective / 4 / 2).max(1) as usize;
             let mut scratch = vec![0u32; small.len()];
-            for _ in 0..3 {
-                box_pass(
-                    &small,
-                    &mut scratch,
-                    small_width as usize,
-                    small_height as usize,
-                    box_radius,
-                    true,
-                );
-                box_pass(
-                    &scratch,
-                    &mut small,
-                    small_width as usize,
-                    small_height as usize,
-                    box_radius,
-                    false,
-                );
-            }
+            box_blur(
+                &mut small,
+                &mut scratch,
+                small_width as usize,
+                small_height as usize,
+                box_radius,
+            );
             saturate(&mut small, DEFAULT_SATURATION);
         }
         let sum: f64 = small
@@ -604,9 +593,8 @@ impl Canvas<'_> {
             small.column_taps(x0, area.width, columns);
             RowX::Taps(columns)
         };
-        lines.reset();
+        lines.reset(self.glass_side);
         let stride = self.width as usize;
-        let side = self.glass_side;
         for y in area.y..area.y + area.height as i32 {
             let (full_start, full_end) = mask.full_span(y);
             let row = tap(y - target.y, small.factor, small.height);
@@ -617,20 +605,9 @@ impl Canvas<'_> {
                 area.x,
                 y,
                 (full_start, full_end),
-                |index| {
-                    let px = crate::lerp_pixel(upper[index], lower[index], row.weight);
-                    match side {
-                        Some(s) => clamp_backdrop_for_side(px, s),
-                        None => px,
-                    }
-                },
+                |index| crate::lerp_pixel(upper[index], lower[index], row.weight),
                 |pixels, start| {
                     crate::lerp_row(pixels, &upper[start..], &lower[start..], row.weight);
-                    if let Some(s) = side {
-                        for px in pixels.iter_mut() {
-                            *px = clamp_backdrop_for_side(*px, s);
-                        }
-                    }
                 },
             );
         }
@@ -679,9 +656,8 @@ impl Canvas<'_> {
             x0: target.x,
             width: target.width,
         };
-        lines.reset();
+        lines.reset(self.glass_side);
         let stride = self.width as usize;
-        let side = self.glass_side;
         let pixels = self.pixels.area(target);
         for y in target.y..target.y + target.height as i32 {
             let (full_start, full_end) = mask.full_span(y);
@@ -694,20 +670,9 @@ impl Canvas<'_> {
                 target.x,
                 y,
                 (full_start, full_end),
-                |index| {
-                    let px = crate::lerp_pixel(upper[index], lower[index], row.weight);
-                    match side {
-                        Some(s) => clamp_backdrop_for_side(px, s),
-                        None => px,
-                    }
-                },
+                |index| crate::lerp_pixel(upper[index], lower[index], row.weight),
                 |pixels, start| {
                     crate::lerp_row(pixels, &upper[start..], &lower[start..], row.weight);
-                    if let Some(s) = side {
-                        for px in pixels.iter_mut() {
-                            *px = clamp_backdrop_for_side(*px, s);
-                        }
-                    }
                 },
             );
         }
@@ -716,32 +681,68 @@ impl Canvas<'_> {
     }
 }
 
-/// Adaptive per-pixel backdrop contrast clamp matching `shaders/glass.frag`:
-/// leaves matching backdrops untouched and smoothly thickens frost over
-/// opposing-brightness pixels so text on `side` stays WCAG AA legible.
-#[inline]
-pub fn clamp_backdrop_for_side(pixel: u32, side: crate::Side) -> u32 {
-    let r = ((pixel >> 16) & 0xff) as f32 / 255.0;
-    let g = ((pixel >> 8) & 0xff) as f32 / 255.0;
-    let b = (pixel & 0xff) as f32 / 255.0;
-    let cl = (77.0 * r + 150.0 * g + 29.0 * b) / 256.0;
-    let (nr, ng, nb) = match side {
-        crate::Side::Bright if cl < 0.78 => {
-            let t = ((0.78 - cl) / 0.78).clamp(0.0, 1.0) * 0.80;
-            let inv = 1.0 - t;
-            (r * inv + 0.95 * t, g * inv + 0.96 * t, b * inv + 0.98 * t)
+/// The adaptive contrast clamp of `shaders/glass.frag` for one text side, in
+/// fixed point: matching backdrops are untouched, and pixels of the opposing
+/// brightness fade towards a frost colour so text stays WCAG AA legible.
+///
+/// It runs on the reduced backdrop rows, before upsampling: they are smooth
+/// and hold 1/16 of the pixels a region shows.
+#[derive(Clone, Copy)]
+struct ContrastClamp {
+    /// Mixing starts where `sign * (77 r + 150 g + 29 b)` passes `start`,
+    /// and grows by `slope` / 2^29 per unit.
+    sign: i32,
+    start: i32,
+    slope: i32,
+    /// The frost colour's channels, times 128.
+    frost: [i32; 3],
+}
+
+impl ContrastClamp {
+    /// A luma of 1.0 as the weighted channel sum.
+    const WHITE: f64 = 256.0 * 255.0;
+
+    const fn new(sign: i32, start: f64, span: f64, strength: f64, frost: [f64; 3]) -> Self {
+        const fn channel(value: f64) -> i32 {
+            (value * 255.0 * 128.0 + 0.5) as i32
         }
-        crate::Side::Dim if cl > 0.18 => {
-            let t = ((cl - 0.18) / 0.82).clamp(0.0, 1.0) * 0.85;
-            let inv = 1.0 - t;
-            (r * inv + 0.10 * t, g * inv + 0.11 * t, b * inv + 0.14 * t)
+        Self {
+            sign,
+            start: (start * Self::WHITE) as i32,
+            slope: (strength / (span * Self::WHITE) * (1 << 29) as f64 + 0.5) as i32,
+            frost: [channel(frost[0]), channel(frost[1]), channel(frost[2])],
         }
-        _ => return pixel,
-    };
-    let ro = (nr * 255.0).round().clamp(0.0, 255.0) as u32;
-    let go = (ng * 255.0).round().clamp(0.0, 255.0) as u32;
-    let bo = (nb * 255.0).round().clamp(0.0, 255.0) as u32;
-    (pixel & 0xff00_0000) | (ro << 16) | (go << 8) | bo
+    }
+
+    const BRIGHT: Self = Self::new(-1, -0.78, 0.78, 0.80, [0.95, 0.96, 0.98]);
+    const DIM: Self = Self::new(1, 0.18, 0.82, 0.85, [0.10, 0.11, 0.14]);
+
+    const fn for_side(side: crate::Side) -> Self {
+        match side {
+            crate::Side::Bright => Self::BRIGHT,
+            crate::Side::Dim => Self::DIM,
+        }
+    }
+
+    /// Writes the clamped `source` into `output`. No branches, so it
+    /// vectorizes.
+    fn row(self, output: &mut [u32], source: &[u32]) {
+        for (output, &pixel) in output.iter_mut().zip(source) {
+            let r = (pixel >> 16 & 255) as i32;
+            let g = (pixel >> 8 & 255) as i32;
+            let b = (pixel & 255) as i32;
+            let over = (self.sign * (77 * r + 150 * g + 29 * b) - self.start).max(0);
+            // Up to 0.85 in 1/2^15 units.
+            let t = (over * self.slope) >> 14;
+            let mix = |channel: i32, frost: i32| {
+                ((channel * 128 * (32768 - t) + frost * t + (1 << 21)) >> 22) as u32
+            };
+            *output = pixel & 0xff00_0000
+                | mix(r, self.frost[0]) << 16
+                | mix(g, self.frost[1]) << 8
+                | mix(b, self.frost[2]);
+        }
+    }
 }
 
 /// Salt that keeps glass and plain-blur signatures of one region apart.
@@ -785,6 +786,22 @@ pub(crate) enum RowX<'a> {
     Taps(&'a [Tap]),
 }
 
+impl RowX<'_> {
+    /// The columns `[first, last)` it reads of a row `length` wide.
+    fn reach(self, length: u32) -> (usize, usize) {
+        let ends = match self {
+            Self::Factor4 { width: 0, .. } => None,
+            Self::Factor4 { x0, width } => {
+                Some((tap(x0, 4, length), tap(x0 + width as i32 - 1, 4, length)))
+            }
+            Self::Taps(taps) => taps.first().copied().zip(taps.last().copied()),
+        };
+        ends.map_or((0, 0), |(first, last)| {
+            (first.first as usize, last.second as usize + 1)
+        })
+    }
+}
+
 /// Two cache rows interpolated across the output columns of one region.
 /// Neighbouring output rows sample the same pair, so each row is computed
 /// once instead of once per output row.
@@ -792,11 +809,17 @@ pub(crate) enum RowX<'a> {
 pub(crate) struct RowLines {
     rows: [Option<u32>; 2],
     lines: [Vec<u32>; 2],
+    /// The contrast clamp of this region, and the reduced row it was applied
+    /// to last.
+    clamp: Option<ContrastClamp>,
+    clamped: Vec<u32>,
 }
 
 impl RowLines {
-    pub(crate) fn reset(&mut self) {
+    /// Starts a region whose text is on `side` (`None`: no contrast clamp).
+    pub(crate) fn reset(&mut self, side: Option<crate::Side>) {
         self.rows = [None; 2];
+        self.clamp = side.map(ContrastClamp::for_side);
     }
 
     /// The interpolated lines for the two rows `row` blends between.
@@ -818,6 +841,15 @@ impl RowLines {
         let slot = usize::from(self.rows[0] == Some(keep));
         let start = (row * image.width) as usize;
         let source = &image.pixels[start..start + image.width as usize];
+        let source = if let Some(clamp) = self.clamp {
+            // Only the columns this region reads; the rest stay stale.
+            let (first, last) = x_mode.reach(image.width);
+            self.clamped.resize(source.len(), 0);
+            clamp.row(&mut self.clamped[first..last], &source[first..last]);
+            &self.clamped
+        } else {
+            source
+        };
         let line = &mut self.lines[slot];
         match x_mode {
             RowX::Factor4 { x0, width } => {
@@ -940,12 +972,9 @@ fn tap(position: i32, factor: u32, length: u32) -> Tap {
 
 /// A region's frosted blur, kept at its reduced scale (already saturated for glass).
 pub(crate) struct SmallBlur {
-    /// Signature of the full-size pixels last blurred whole; `None` once a
-    /// partial update has changed the blur since.
-    pub(crate) signature: Option<u64>,
     pub(crate) pixels: Vec<u32>,
-    /// The reduced-scale pixels before blurring, kept for glass so damage
-    /// can be re-blurred locally. Empty for plain blurs.
+    /// The reduced-scale pixels before blurring. While they stay the same so
+    /// does the blur, and damage can be re-blurred locally.
     pub(crate) source: Vec<u32>,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -956,7 +985,7 @@ pub(crate) struct SmallBlur {
 
 impl SmallBlur {
     pub(crate) fn is_glass(&self) -> bool {
-        self.tag == GLASS_TAG && !self.source.is_empty()
+        self.tag == GLASS_TAG
     }
 
     fn image(&self) -> SmallImage<'_> {
@@ -993,7 +1022,7 @@ impl SmallBlur {
             self.column_taps(0, rect.width, columns);
             RowX::Taps(columns)
         };
-        lines.reset();
+        lines.reset(None);
         for y in 0..rect.height as i32 {
             let row = tap(y, self.factor, self.height);
             let (upper, lower) = lines.pair(self.image(), x_mode, row);
@@ -1010,12 +1039,14 @@ impl SmallBlur {
 
 /// The reduced-scale block size and the box-pass half-width of a blur of
 /// `radius`. Three box passes of half-width r approximate a Gaussian; r =
-/// radius / factor / 2 keeps the visual radius near the configured one. At
-/// most 128 keeps `box_pass` lanes in range; that window is already wider
-/// than any region at reduced scale.
+/// radius / factor / 2 keeps the visual radius near the configured one, up to
+/// [`MAX_BOX_RADIUS`].
 fn blur_scale(radius: u32) -> (u32, usize) {
     let factor = if radius >= 8 { 4 } else { 2 };
-    (factor, (radius / factor / 2).clamp(1, 128) as usize)
+    (
+        factor,
+        (radius / factor / 2).clamp(1, MAX_BOX_RADIUS) as usize,
+    )
 }
 
 /// See [`BlurCache::live_grid`]. A changed block moves the blurred image
@@ -1026,26 +1057,10 @@ pub(crate) fn live_grid(radius: u32) -> (u32, u32) {
     (factor, (3 * box_radius as u32 + 2) * factor)
 }
 
-/// Three horizontal and vertical box passes over `pixels` in place.
-fn blur_passes(
-    pixels: &mut [u32],
-    scratch: &mut Vec<u32>,
-    width: usize,
-    height: usize,
-    radius: usize,
-) {
-    scratch.clear();
-    scratch.resize(pixels.len(), 0);
-    for _ in 0..3 {
-        box_pass(pixels, scratch, width, height, radius, true);
-        box_pass(scratch, pixels, width, height, radius, false);
-    }
-}
-
 impl BlurCache {
     /// Makes sure the cache holds the current blur of `rect` in `pixels`
-    /// and returns its key. A cheap signature of the region decides whether
-    /// a stored blur is still valid.
+    /// and returns its key. A held blur is still valid while the reduced
+    /// pixels it was made from are the same.
     pub(crate) fn blurred(
         &mut self,
         pixels: &[u32],
@@ -1057,9 +1072,11 @@ impl BlurCache {
         let key = (rect.x, rect.y, rect.width, rect.height, radius);
         let tick = self.tick;
         self.tick += 1;
-        let signature = region_signature(pixels, stride, rect, radius ^ tag);
+        let (factor, box_radius) = blur_scale(radius);
+        downsample_region(pixels, stride, rect, factor, &mut self.window);
         if let Some(entry) = self.entries.get_mut(&key)
-            && entry.signature == Some(signature)
+            && entry.tag == tag
+            && entry.source == self.window
         {
             entry.last_used = tick;
             self.hits += 1;
@@ -1075,42 +1092,31 @@ impl BlurCache {
                 self.entries.clear();
             }
         }
-        let (factor, box_radius) = blur_scale(radius);
         let width = rect.width.div_ceil(factor);
         let height = rect.height.div_ceil(factor);
-        let (mut small, mut source) = self
-            .entries
-            .remove(&key)
-            .map(|entry| (entry.pixels, entry.source))
-            .unwrap_or_default();
-        downsample_region(pixels, stride, rect, factor, &mut small);
-        source.clear();
-        if tag == GLASS_TAG {
-            source.extend_from_slice(&small);
-        }
-        blur_passes(
-            &mut small,
+        let entry = self.entries.entry(key).or_insert_with(|| SmallBlur {
+            pixels: Vec::new(),
+            source: Vec::new(),
+            width,
+            height,
+            factor,
+            tag,
+            last_used: tick,
+        });
+        entry.tag = tag;
+        entry.last_used = tick;
+        entry.source.clone_from(&self.window);
+        entry.pixels.clone_from(&self.window);
+        box_blur(
+            &mut entry.pixels,
             &mut self.scratch,
             width as usize,
             height as usize,
             box_radius,
         );
         if tag == GLASS_TAG {
-            saturate(&mut small, DEFAULT_SATURATION);
+            saturate(&mut entry.pixels, DEFAULT_SATURATION);
         }
-        self.entries.insert(
-            key,
-            SmallBlur {
-                signature: Some(signature),
-                pixels: small,
-                source,
-                width,
-                height,
-                factor,
-                tag,
-                last_used: tick,
-            },
-        );
         key
     }
 
@@ -1181,7 +1187,7 @@ impl BlurCache {
             let start = (y * sw + sx0) as usize;
             window.extend_from_slice(&entry.source[start..start + window_width]);
         }
-        blur_passes(
+        box_blur(
             window,
             scratch,
             window_width,
@@ -1196,39 +1202,9 @@ impl BlurCache {
             dst.copy_from_slice(&window[from..from + span]);
             saturate(dst, DEFAULT_SATURATION);
         }
-        entry.signature = None;
         entry.last_used = tick;
         key
     }
-}
-
-/// An order-sensitive 64-bit signature of a region. Four independent lanes
-/// keep the multiply chain from serialising the loop.
-fn region_signature(pixels: &[u32], stride: u32, rect: Rect, tag: u32) -> u64 {
-    const PRIME: u64 = 0x100_0000_01b3;
-    let mut lanes = [
-        0xcbf2_9ce4_8422_2325 ^ u64::from(tag),
-        0x8422_2325_cbf2_9ce4,
-        0x9e37_79b9_7f4a_7c15,
-        0xd1b5_4a32_d192_ed03,
-    ];
-    for row in 0..rect.height {
-        let start = (rect.y as u32 + row) as usize * stride as usize + rect.x as usize;
-        let line = &pixels[start..start + rect.width as usize];
-        let mut chunks = line.chunks_exact(4);
-        for chunk in &mut chunks {
-            for (lane, pixel) in lanes.iter_mut().zip(chunk) {
-                *lane = (*lane ^ u64::from(*pixel)).wrapping_mul(PRIME);
-            }
-        }
-        for (lane, pixel) in lanes.iter_mut().zip(chunks.remainder()) {
-            *lane = (*lane ^ u64::from(*pixel)).wrapping_mul(PRIME);
-        }
-    }
-    lanes.iter().fold(
-        (u64::from(rect.width) << 32) | u64::from(rect.height),
-        |hash, lane| (hash ^ lane).wrapping_mul(PRIME).rotate_left(29),
-    )
 }
 
 /// A [`GlassMask`] with its per-shape work done once, outside pixel loops.
@@ -1489,9 +1465,9 @@ fn downsample_blocks(
     out_w: u32,
 ) {
     let (width, height) = (rect.width, rect.height);
-    // Channel sums two to a word (`LANES`): a block holds at most 256
-    // pixels (factor 16), so no 16-bit lane overflows.
-    debug_assert!(factor <= 16);
+    // Channel sums two to a word (`LANES`): a block holds at most 16
+    // pixels, so no 16-bit lane overflows.
+    debug_assert!(factor <= 4);
     let full = Divider::new(factor * factor);
     for y in rows.0..rows.1 {
         let lines = (y * factor..((y + 1) * factor).min(height)).map(|sy| {
@@ -1500,6 +1476,20 @@ fn downsample_blocks(
         });
         let block_rows = lines.len() as u32;
         let lines = lines.collect::<SmallRows>();
+        let mut columns = columns;
+        // Whole 4×4 blocks, which nearly all are, go many at a time.
+        if factor == 4 && block_rows == 4 {
+            let whole = columns.1.min(width / 4).max(columns.0);
+            let sources = std::array::from_fn(|row| {
+                &lines.rows[row][columns.0 as usize * 4..whole as usize * 4]
+            });
+            let start = (y * out_w) as usize;
+            average_4x4(
+                sources,
+                &mut output[start + columns.0 as usize..start + whole as usize],
+            );
+            columns.0 = whole;
+        }
         for x in columns.0..columns.1 {
             let (from, to) = (
                 (x * factor) as usize,
@@ -1530,16 +1520,42 @@ fn downsample_blocks(
     }
 }
 
-/// The source rows of one block row (at most 16), without allocating.
+/// The rounded averages of the 4×4 blocks of four rows. Adding the rows up
+/// first keeps every loop straight, so both vectorize.
+fn average_4x4(rows: [&[u32]; 4], output: &mut [u32]) {
+    const BLOCKS: usize = 32;
+    let [a, b, c, d] = rows.map(|row| row.chunks(BLOCKS * 4));
+    for ((((output, a), b), c), d) in output.chunks_mut(BLOCKS).zip(a).zip(b).zip(c).zip(d) {
+        let mut red_blue = [0u32; BLOCKS * 4];
+        let mut alpha_green = [0u32; BLOCKS * 4];
+        let sums = red_blue.iter_mut().zip(&mut alpha_green);
+        for ((((sum, &a), &b), &c), &d) in sums.zip(a).zip(b).zip(c).zip(d) {
+            *sum.0 = (a & LANES) + (b & LANES) + (c & LANES) + (d & LANES);
+            *sum.1 =
+                ((a >> 8) & LANES) + ((b >> 8) & LANES) + ((c >> 8) & LANES) + ((d >> 8) & LANES);
+        }
+        let (red_blue, _) = red_blue.as_chunks::<4>();
+        let (alpha_green, _) = alpha_green.as_chunks::<4>();
+        for ((output, rb), ag) in output.iter_mut().zip(red_blue).zip(alpha_green) {
+            // Exact rounded division by 16 in both 16-bit lanes at once.
+            let average = |sums: &[u32; 4]| {
+                ((sums[0] + sums[1] + sums[2] + sums[3] + 0x0008_0008) >> 4) & LANES
+            };
+            *output = average(rb) | average(ag) << 8;
+        }
+    }
+}
+
+/// The source rows of one block row (at most 4), without allocating.
 struct SmallRows<'a> {
-    rows: [&'a [u32]; 16],
+    rows: [&'a [u32]; 4],
     len: usize,
 }
 
 impl<'a> FromIterator<&'a [u32]> for SmallRows<'a> {
     fn from_iter<I: IntoIterator<Item = &'a [u32]>>(iter: I) -> Self {
         let mut rows = SmallRows {
-            rows: [&[]; 16],
+            rows: [&[]; 4],
             len: 0,
         };
         for row in iter {
@@ -1579,108 +1595,122 @@ fn downsample(
     output
 }
 
-/// One sliding-window box pass with clamped edges; O(1) per pixel.
-/// Channel sums run two to a word (`LANES`): a window of at most 257
-/// pixels keeps every 16-bit lane below 65536, and each lane only ever
-/// loses a pixel it gained, so no lane borrows from its neighbour.
-fn box_pass(
-    source: &[u32],
-    output: &mut [u32],
+/// The widest box half-width: its window's channel sums fit 16-bit lanes
+/// and [`Divider`] divides them exactly.
+const MAX_BOX_RADIUS: u32 = 64;
+
+/// Rows blurred along x together, one to a vector lane.
+const BATCH: usize = 8;
+
+/// Red/blue and alpha/green channel sums, two to a word ([`LANES`]). A sum
+/// only ever loses a pixel it gained, so no lane borrows from the other.
+#[inline(always)]
+fn slide(red_blue: &mut u32, alpha_green: &mut u32, entering: u32, leaving: u32) {
+    *red_blue = *red_blue + (entering & LANES) - (leaving & LANES);
+    *alpha_green = *alpha_green + ((entering >> 8) & LANES) - ((leaving >> 8) & LANES);
+}
+
+/// Three box passes along x, then three along y, over `pixels` in place,
+/// with clamped edges. A pass costs the same at any radius.
+///
+/// A running sum along a row depends on the pixel before, which no vector
+/// unit helps with, so rows are turned on their side [`BATCH`] at a time:
+/// each step then moves that many independent sums. All three passes happen
+/// on the turned rows, which stay in the first-level cache.
+fn box_blur(
+    pixels: &mut [u32],
+    scratch: &mut Vec<u32>,
     width: usize,
     height: usize,
     radius: usize,
-    horizontal: bool,
 ) {
-    debug_assert!(radius <= 128);
-    let window = (radius * 2 + 1) as u32;
-    let divider = Divider::new(window);
-    if horizontal {
-        let last = width as isize - 1;
-        for line in 0..height {
-            let base = line * width;
-            let src = &source[base..base + width];
-            let dst = &mut output[base..base + width];
-            let sample = |position: isize| src[position.clamp(0, last) as usize];
-            let (mut red_blue, mut alpha_green) = (0u32, 0u32);
-            for position in -(radius as isize)..=radius as isize {
-                let pixel = sample(position);
-                red_blue += pixel & LANES;
-                alpha_green += (pixel >> 8) & LANES;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let divider = Divider::new((radius * 2 + 1) as u32);
+    scratch.clear();
+    scratch.resize(pixels.len(), 0);
+    crate::with_row_scratch(width * BATCH * 2, |turned| {
+        let (columns, _) = turned.as_chunks_mut::<BATCH>();
+        let (first, second) = columns.split_at_mut(width);
+        for (rows, output) in pixels
+            .chunks(width * BATCH)
+            .zip(scratch.chunks_mut(width * BATCH))
+        {
+            for (lane, row) in rows.chunks_exact(width).enumerate() {
+                for (column, pixel) in first.iter_mut().zip(row) {
+                    column[lane] = *pixel;
+                }
             }
-            if width > radius * 2 + 1 {
-                for position in 0..radius {
-                    dst[position] = divider.pack(alpha_green, red_blue);
-                    let leaving = src[0];
-                    let entering = src[position + radius + 1];
-                    red_blue = red_blue - (leaving & LANES) + (entering & LANES);
-                    alpha_green =
-                        alpha_green - ((leaving >> 8) & LANES) + ((entering >> 8) & LANES);
-                }
-                for position in radius..width - radius - 1 {
-                    dst[position] = divider.pack(alpha_green, red_blue);
-                    let leaving = src[position - radius];
-                    let entering = src[position + radius + 1];
-                    red_blue = red_blue - (leaving & LANES) + (entering & LANES);
-                    alpha_green =
-                        alpha_green - ((leaving >> 8) & LANES) + ((entering >> 8) & LANES);
-                }
-                for (offset, slot) in dst[width - radius - 1..].iter_mut().enumerate() {
-                    let position = width - radius - 1 + offset;
-                    *slot = divider.pack(alpha_green, red_blue);
-                    let leaving = sample(position as isize - radius as isize);
-                    let entering = src[width - 1];
-                    red_blue = red_blue - (leaving & LANES) + (entering & LANES);
-                    alpha_green =
-                        alpha_green - ((leaving >> 8) & LANES) + ((entering >> 8) & LANES);
-                }
-            } else {
-                for (position, slot) in dst.iter_mut().enumerate() {
-                    *slot = divider.pack(alpha_green, red_blue);
-                    let leaving = sample(position as isize - radius as isize);
-                    let entering = sample(position as isize + radius as isize + 1);
-                    red_blue = red_blue - (leaving & LANES) + (entering & LANES);
-                    alpha_green =
-                        alpha_green - ((leaving >> 8) & LANES) + ((entering >> 8) & LANES);
+            box_columns(first, second, radius, divider);
+            box_columns(second, first, radius, divider);
+            box_columns(first, second, radius, divider);
+            for (lane, row) in output.chunks_exact_mut(width).enumerate() {
+                for (pixel, column) in row.iter_mut().zip(second.iter()) {
+                    *pixel = column[lane];
                 }
             }
         }
-    } else {
-        // Row-major vertical pass: keeps every read/write contiguous and
-        // lets the per-column accumulator update vectorize.
-        let last = height as isize - 1;
-        crate::with_row_scratch(width * 2, |scratch| {
-            let (rb, ag) = scratch.split_at_mut(width);
-            rb.fill(0);
-            ag.fill(0);
-            for position in -(radius as isize)..=radius as isize {
-                let row = position.clamp(0, last) as usize * width;
-                for ((rb, ag), &pixel) in rb
-                    .iter_mut()
-                    .zip(ag.iter_mut())
-                    .zip(&source[row..row + width])
-                {
-                    *rb += pixel & LANES;
-                    *ag += (pixel >> 8) & LANES;
-                }
-            }
-            for y in 0..height {
-                let out_row = &mut output[y * width..(y + 1) * width];
-                for ((slot, &ag_v), &rb_v) in out_row.iter_mut().zip(ag.iter()).zip(rb.iter()) {
-                    *slot = divider.pack(ag_v, rb_v);
-                }
-                let leave_row = (y as isize - radius as isize).clamp(0, last) as usize * width;
-                let enter_row = (y as isize + radius as isize + 1).clamp(0, last) as usize * width;
-                let leaving = &source[leave_row..leave_row + width];
-                let entering = &source[enter_row..enter_row + width];
-                for (((rb, ag), &enter), &leave) in
-                    rb.iter_mut().zip(ag.iter_mut()).zip(entering).zip(leaving)
-                {
-                    *rb = *rb - (leave & LANES) + (enter & LANES);
-                    *ag = *ag - ((leave >> 8) & LANES) + ((enter >> 8) & LANES);
-                }
-            }
-        });
+    });
+    box_rows(scratch, pixels, width, radius, divider);
+    box_rows(pixels, scratch, width, radius, divider);
+    box_rows(scratch, pixels, width, radius, divider);
+}
+
+/// One box pass along [`BATCH`] rows turned on their side.
+fn box_columns(
+    source: &[[u32; BATCH]],
+    output: &mut [[u32; BATCH]],
+    radius: usize,
+    divider: Divider,
+) {
+    let last = source.len() - 1;
+    let (mut red_blue, mut alpha_green) = ([0u32; BATCH], [0u32; BATCH]);
+    // The window at position 0: its left half repeats the first pixel.
+    let zero = [0; BATCH];
+    for position in 0..=radius * 2 {
+        let entering = &source[position.saturating_sub(radius).min(last)];
+        for lane in 0..BATCH {
+            let (rb, ag) = (&mut red_blue[lane], &mut alpha_green[lane]);
+            slide(rb, ag, entering[lane], zero[lane]);
+        }
     }
+    for (position, output) in output.iter_mut().enumerate() {
+        let entering = &source[(position + radius + 1).min(last)];
+        let leaving = &source[position.saturating_sub(radius)];
+        for lane in 0..BATCH {
+            let (rb, ag) = (&mut red_blue[lane], &mut alpha_green[lane]);
+            output[lane] = divider.pack(*ag, *rb);
+            slide(rb, ag, entering[lane], leaving[lane]);
+        }
+    }
+}
+
+/// One box pass along the columns of an image `width` wide, a whole row of
+/// sums at a time so memory is read and written in order.
+fn box_rows(source: &[u32], output: &mut [u32], width: usize, radius: usize, divider: Divider) {
+    let last = source.len() / width - 1;
+    let row = |position: usize| &source[position.min(last) * width..][..width];
+    crate::with_row_scratch(width * 2, |sums| {
+        let (red_blue, alpha_green) = sums.split_at_mut(width);
+        for position in 0..=radius * 2 {
+            let sums = red_blue.iter_mut().zip(alpha_green.iter_mut());
+            for ((rb, ag), &entering) in sums.zip(row(position.saturating_sub(radius))) {
+                slide(rb, ag, entering, 0);
+            }
+        }
+        for (position, output) in output.chunks_exact_mut(width).enumerate() {
+            let entering = row(position + radius + 1);
+            let leaving = row(position.saturating_sub(radius));
+            let sums = red_blue.iter_mut().zip(alpha_green.iter_mut());
+            for (((output, (rb, ag)), &entering), &leaving) in
+                output.iter_mut().zip(sums).zip(entering).zip(leaving)
+            {
+                *output = divider.pack(*ag, *rb);
+                slide(rb, ag, entering, leaving);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2144,19 +2174,107 @@ mod tests {
                 height: 1 + random.next() % (rows - rect.y as u32),
                 ..rect
             };
-            for factor in [1, 2, 4, 16] {
+            for factor in [1, 2, 4] {
                 let mut fast = Vec::new();
                 downsample_region(&source, stride, rect, factor, &mut fast);
                 assert_eq!(fast, reference_downsample(&source, stride, rect, factor));
             }
             let (width, height) = (stride as usize, rows as usize);
-            for radius in [1, 3, 16, 128] {
-                for horizontal in [true, false] {
-                    let mut fast = vec![0; source.len()];
-                    let mut expected = vec![0; source.len()];
-                    box_pass(&source, &mut fast, width, height, radius, horizontal);
-                    reference_box_pass(&source, &mut expected, width, height, radius, horizontal);
-                    assert_eq!(fast, expected, "radius {radius} horizontal {horizontal}");
+            for radius in [1, 3, 16, 64] {
+                let (mut fast, mut scratch) = (source.clone(), Vec::new());
+                box_blur(&mut fast, &mut scratch, width, height, radius);
+                let (mut expected, mut next) = (source.clone(), source.clone());
+                for horizontal in [true, true, true, false, false, false] {
+                    reference_box_pass(&expected, &mut next, width, height, radius, horizontal);
+                    std::mem::swap(&mut expected, &mut next);
+                }
+                assert_eq!(fast, expected, "radius {radius}");
+            }
+        }
+    }
+
+    /// `shaders/glass.frag`'s contrast clamp as it is written there.
+    fn reference_clamp(pixel: u32, side: crate::Side) -> [f32; 3] {
+        let [r, g, b] = [16, 8, 0].map(|shift| ((pixel >> shift) & 255) as f32 / 255.0);
+        let luma = (77.0 * r + 150.0 * g + 29.0 * b) / 256.0;
+        let (t, frost) = match side {
+            crate::Side::Bright => (
+                ((0.78 - luma) / 0.78).clamp(0.0, 1.0) * 0.80,
+                [0.95, 0.96, 0.98],
+            ),
+            crate::Side::Dim => (
+                ((luma - 0.18) / 0.82).clamp(0.0, 1.0) * 0.85,
+                [0.10, 0.11, 0.14],
+            ),
+        };
+        let mix = |channel: f32, frost: f32| (channel * (1.0 - t) + frost * t) * 255.0;
+        [mix(r, frost[0]), mix(g, frost[1]), mix(b, frost[2])]
+    }
+
+    fn assert_near(actual: u32, expected: [f32; 3], tolerance: f32) {
+        for (shift, expected) in [16, 8, 0].into_iter().zip(expected) {
+            let channel = ((actual >> shift) & 255) as f32;
+            assert!(
+                (channel - expected).abs() <= tolerance,
+                "{actual:08x} is not near {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn contrast_clamp_matches_the_shader() {
+        for side in [crate::Side::Bright, crate::Side::Dim] {
+            let steps = || (0..=255u32).step_by(5);
+            for r in steps() {
+                for g in steps() {
+                    let row: Vec<u32> = steps()
+                        .map(|b| 0xff00_0000 | r << 16 | g << 8 | b)
+                        .collect();
+                    let mut clamped = vec![0; row.len()];
+                    ContrastClamp::for_side(side).row(&mut clamped, &row);
+                    for (&clamped, &pixel) in clamped.iter().zip(&row) {
+                        assert_eq!(clamped >> 24, 255);
+                        assert_near(clamped, reference_clamp(pixel, side), 0.55);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clamping the reduced rows shows what clamping every shown pixel does,
+    /// also across the brightness where the clamp sets in.
+    #[test]
+    fn clamping_before_upsampling_looks_the_same() {
+        let (width, height) = (320u32, 200u32);
+        let wallpaper: Vec<u32> = (0..width * height)
+            .map(|i| {
+                let (x, y) = (i % width, i / width);
+                let wave =
+                    |period: f32, at: u32| ((at as f32 / period).sin() * 127.0 + 128.0) as u32;
+                0xff00_0000 | wave(19.0, x) << 16 | wave(23.0, x + y) << 8 | wave(29.0, y)
+            })
+            .collect();
+        let mut cache = GlassCache::default();
+        cache.rebuild(&wallpaper, width, height, 28, 1);
+        let rect = Rect {
+            x: 3,
+            y: 5,
+            width: 301,
+            height: 187,
+        };
+        let draw = |side, cache: &mut GlassCache| {
+            let mut pixels = vec![0; wallpaper.len()];
+            let mut canvas = Canvas::new(&mut pixels, width, height);
+            canvas.set_glass_side(side);
+            canvas.glass_backdrop_from_cache(rect, GlassMask::Rounded { top: 0, bottom: 0 }, cache);
+            drop(canvas);
+            pixels
+        };
+        let plain = draw(None, &mut cache);
+        for side in [crate::Side::Bright, crate::Side::Dim] {
+            for (&clamped, &plain) in draw(Some(side), &mut cache).iter().zip(&plain) {
+                if plain != 0 {
+                    assert_near(clamped, reference_clamp(plain, side), 3.0);
                 }
             }
         }

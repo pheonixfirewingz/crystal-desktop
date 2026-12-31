@@ -1786,6 +1786,7 @@ impl DesktopState {
             height: h,
         };
         let live_blur_regions = self.collect_live_blur_regions();
+        let blur_areas: Vec<Rect> = live_blur_regions.iter().map(|&(_, area)| area).collect();
         let damage = coalesce_damage(std::mem::take(&mut self.pending_damage), w, h);
         let buffer_age = backend.buffer_age();
         let mut labels = std::mem::take(&mut self.labels);
@@ -1857,14 +1858,14 @@ impl DesktopState {
         let partial = painter.is_software();
         let blur_cache = &self.blur_cache;
         let radius = self.effective_blur_radius();
-        let frame_damage = expand_for_blur(damage, &live_blur_regions, w, h, radius, |region| {
+        let frame_damage = expand_for_blur(damage, &blur_areas, w, h, radius, |region| {
             partial && blur_cache.holds_glass(region, radius)
         });
         let damage = if direct_scene && partial && !back_damage.is_empty() {
             let mut combined = frame_damage.clone();
             combined.extend_from_slice(&back_damage);
             let combined = coalesce_damage(combined, w, h);
-            expand_for_blur(combined, &live_blur_regions, w, h, radius, |region| {
+            expand_for_blur(combined, &blur_areas, w, h, radius, |region| {
                 blur_cache.holds_glass(region, radius)
             })
         } else {
@@ -1875,7 +1876,7 @@ impl DesktopState {
             if self.reader_curtain {
                 break;
             }
-            for (clip, first_layer) in self.split_by_cover(*rect, &live_blur_regions) {
+            for (clip, first_layer) in self.split_by_cover(*rect, &live_blur_regions, partial) {
                 painter.set_clip(clip);
                 self.compose(&mut painter, first_layer);
             }
@@ -2222,38 +2223,96 @@ impl DesktopState {
         (buffer.dmabuf.width == w && buffer.dmabuf.height == h).then(|| Arc::clone(buffer))
     }
 
-    /// Splits damage `rect` so the part fully covered by one layer is
-    /// composed from that layer up, skipping the overdraw beneath it (the
-    /// wallpaper, desktop icons, and shadows under a glass window). Returns
+    /// Splits damage `rect` so what windows cover completely is composed from
+    /// the covering layer up, skipping the overdraw beneath it (the
+    /// wallpaper, desktop icons, other windows, and shadows). Returns
     /// `(clip, first_layer)` pieces that together cover `rect` exactly.
-    fn split_by_cover(&self, rect: Rect, live_blur: &[Rect]) -> Vec<(Rect, usize)> {
-        let whole = vec![(rect, 0)];
-        if !self.cover_culling {
-            return whole;
-        }
-        // Live blur reads the pixels under its whole region, so pieces must
-        // not split one; the switcher and lock screen replace the layers entirely.
-        if self.switcher.is_some()
-            || self.lock_screen.is_some()
-            || live_blur
+    /// `live_blur` holds the live blur regions and the layers they are on.
+    /// A GPU draws hidden pixels cheaply and pays for each piece, so only
+    /// `software` splits further than the first cover and around live blur.
+    fn split_by_cover(
+        &self,
+        rect: Rect,
+        live_blur: &[(usize, Rect)],
+        software: bool,
+    ) -> Vec<(Rect, usize)> {
+        let live = || {
+            live_blur
                 .iter()
-                .any(|region| region.intersect(rect).is_some())
-        {
-            return whole;
-        }
-        let area = |r: Rect| u64::from(r.width) * u64::from(r.height);
-        let Some((index, covered)) = (0..self.layers.len()).rev().find_map(|index| {
-            let covered = self.layer_cover(index)?.intersect(rect)?;
-            Some((index, covered))
-        }) else {
-            return whole;
+                .any(|(_, region)| region.intersect(rect).is_some())
         };
-        if index == 0 || area(covered) < 4096 || area(covered) * 4 < area(rect) {
-            return whole;
+        // The switcher and lock screen replace the layers entirely.
+        if !self.cover_culling
+            || self.switcher.is_some()
+            || self.lock_screen.is_some()
+            || (!software && live())
+        {
+            return vec![(rect, 0)];
         }
-        let mut pieces = vec![(covered, index)];
-        pieces.extend(subtract(rect, covered).into_iter().map(|piece| (piece, 0)));
+        let splits = if software { 3 } else { 1 };
+        let mut pieces = Vec::new();
+        // Live blur reads the pixels under its whole region, so no piece may
+        // split one: the rows of `rect` that hold any stay whole.
+        let mut bands: Vec<(i32, i32, usize)> = live_blur
+            .iter()
+            .filter_map(|&(layer, region)| {
+                let rows = region.intersect(rect)?;
+                Some((rows.y, rows.y + rows.height as i32, layer))
+            })
+            .collect();
+        bands.sort_unstable();
+        let rows = |from: i32, to: i32| Rect {
+            y: from,
+            height: (to - from) as u32,
+            ..rect
+        };
+        let mut y = rect.y;
+        let mut bands = bands.into_iter().peekable();
+        while let Some((from, mut to, mut layer)) = bands.next() {
+            while let Some((_, end, other)) = bands.next_if(|next| next.0 <= to) {
+                to = to.max(end);
+                layer = layer.min(other);
+            }
+            if from > y {
+                self.cull_covered(rows(y, from), splits, &mut pieces);
+            }
+            // Each region in it is still drawn, to keep its held blur.
+            let band = rows(from, to);
+            let base = (1..layer).rev().find(|&index| {
+                self.layer_cover(index)
+                    .is_some_and(|cover| contains(cover, band))
+            });
+            pieces.push((band, base.unwrap_or(0)));
+            y = to;
+        }
+        let bottom = rect.y + rect.height as i32;
+        if bottom > y {
+            self.cull_covered(rows(y, bottom), splits, &mut pieces);
+        }
         pieces
+    }
+
+    /// Adds the pieces of `rect`, which holds no live blur: a large part one
+    /// layer covers starts at that layer, and the rest is split again, up to
+    /// `splits` times.
+    fn cull_covered(&self, rect: Rect, splits: u32, pieces: &mut Vec<(Rect, usize)>) {
+        let area = |r: Rect| u64::from(r.width) * u64::from(r.height);
+        let cover = (1..self.layers.len())
+            .rev()
+            .filter(|_| splits > 0)
+            .find_map(|index| {
+                let covered = self.layer_cover(index)?.intersect(rect)?;
+                (area(covered) >= 4096 && area(covered) * 4 >= area(rect))
+                    .then_some((covered, index))
+            });
+        let Some((covered, index)) = cover else {
+            pieces.push((rect, 0));
+            return;
+        };
+        pieces.push((covered, index));
+        for rest in subtract(rect, covered) {
+            self.cull_covered(rest, splits - 1, pieces);
+        }
     }
 
     /// The rectangle a layer paints completely, whatever lies beneath:
@@ -2342,7 +2401,7 @@ impl DesktopState {
     /// [`GlassCache`] (either the cache is absent or another non-wallpaper
     /// layer lies underneath), because live ¼-scale blur reads neighboring
     /// framebuffer pixels and must recompose whole when touched by damage.
-    fn collect_live_blur_regions(&self) -> Vec<Rect> {
+    fn collect_live_blur_regions(&self) -> Vec<(usize, Rect)> {
         if !self.blur_enabled
             || self.blur_radius == 0
             || self.switcher.is_some()
@@ -2380,7 +2439,7 @@ impl DesktopState {
                             self.output_scale_120,
                         )
                     {
-                        regions.push(titlebar);
+                        regions.push((idx, titlebar));
                     }
                 }
             } else if matches!(
@@ -2396,7 +2455,7 @@ impl DesktopState {
                         self.output_scale_120,
                     ))
             {
-                regions.push(bounds);
+                regions.push((idx, bounds));
             }
             for region in layer.glass_regions.iter() {
                 let global = Rect {
@@ -2414,7 +2473,7 @@ impl DesktopState {
                             self.output_scale_120,
                         ))
                 {
-                    regions.push(clipped);
+                    regions.push((idx, clipped));
                 }
             }
         }
@@ -2428,7 +2487,7 @@ impl DesktopState {
                     self.output_scale_120,
                 )
             {
-                regions.push(pill);
+                regions.push((self.layers.len(), pill));
             }
         }
         regions
@@ -5458,7 +5517,8 @@ mod tests {
                         width: 120,
                         height: 60
                     },
-                    &[]
+                    &[],
+                    true
                 )
                 .len()
                 > 1
@@ -5472,7 +5532,8 @@ mod tests {
                         width: 110,
                         height: 90
                     },
-                    &[]
+                    &[],
+                    true
                 )
                 .len()
                 > 1
@@ -5514,6 +5575,135 @@ mod tests {
         fn move_cursor(&mut self, x: i32, y: i32) {
             self.moves.push((x, y));
         }
+    }
+
+    /// Stacks of glass and opaque windows, moved and redrawn at random, show
+    /// the same pixels with and without culling.
+    #[test]
+    fn cover_culling_changes_no_pixel_of_random_stacks() {
+        let (w, h) = (360u32, 260u32);
+        let mut state = 0x9e37_79b9u32;
+        let mut random = |limit: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % limit
+        };
+        let wallpaper: Arc<[u32]> = (0..w * h)
+            .map(|i| 0xff00_0000 | (i.wrapping_mul(2_654_435_761) >> 8))
+            .collect();
+        let mut split = 0;
+        for _ in 0..12 {
+            let mut layers = vec![SurfaceLayer {
+                client_id: 1,
+                surface_id: 1,
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                pixels: Arc::clone(&wallpaper),
+                kind: LayerKind::Wallpaper,
+                argb: false,
+                decoration: None,
+                glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
+                buffer_transform: BufferTransform::NORMAL,
+                buffer_size: None,
+                scale_buffer: false,
+                color: None,
+                alpha_multiplier: u32::MAX,
+                hints: Default::default(),
+            }];
+            for id in 0..2 + random(4) {
+                let glass = random(2) == 0;
+                let (width, height) = (90 + random(200), 70 + random(140));
+                let fill = if glass { 0x3010_1010 } else { 0xff20_6040 };
+                layers.push(SurfaceLayer {
+                    client_id: 10 + u64::from(id),
+                    x: random(w) as i32 - 60,
+                    y: random(h) as i32 - 20,
+                    width,
+                    height,
+                    pixels: vec![fill + id; (width * height) as usize].into(),
+                    kind: LayerKind::Application,
+                    argb: glass,
+                    decoration: Some(DecorationMetadata {
+                        focused: id == 0,
+                        maximized: random(4) == 0,
+                        buffer_size: Some((width, height)),
+                        ..DecorationMetadata::default()
+                    }),
+                    glass_regions: if glass {
+                        Arc::from([GlassRegion {
+                            rect: Rect {
+                                x: 0,
+                                y: 0,
+                                width,
+                                height,
+                            },
+                            radius: random(10),
+                            kind: GlassKind::Read,
+                        }])
+                    } else {
+                        Arc::from([])
+                    },
+                    ..layers[0].clone()
+                });
+            }
+            let mut sides = [true, false].map(|culling| {
+                let mut desktop = DesktopState::new(w, h);
+                desktop.cover_culling = culling;
+                desktop.set_blur_radius(16);
+                (desktop, HeadlessBackend::new(w, h).unwrap())
+            });
+            for step in 0..14 {
+                let index = 1 + random(layers.len() as u32 - 1) as usize;
+                let layer = &mut layers[index];
+                if random(3) == 0 {
+                    let y = random(layer.height - 8);
+                    let mut pixels = layer.pixels.to_vec();
+                    let row = (y * layer.width) as usize;
+                    pixels[row..row + 8 * layer.width as usize]
+                        .fill(if layer.argb { 0x8040_3020 } else { 0xff90_3020 } + step);
+                    layer.pixels = pixels.into();
+                    layer.history = layer.history.after(Rect {
+                        x: 0,
+                        y: y as i32,
+                        width: layer.width,
+                        height: 8,
+                    });
+                } else {
+                    layer.x += random(31) as i32 - 15;
+                    layer.y += random(31) as i32 - 15;
+                }
+                for (desktop, backend) in &mut sides {
+                    desktop.set_layers(layers.clone());
+                    desktop.render(backend).unwrap();
+                }
+                let screen = Rect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                };
+                let desktop = &sides[0].0;
+                let pieces =
+                    desktop.split_by_cover(screen, &desktop.collect_live_blur_regions(), true);
+                let area = |r: Rect| u64::from(r.width) * u64::from(r.height);
+                let total: u64 = pieces.iter().map(|&(piece, _)| area(piece)).sum();
+                assert_eq!(total, area(screen));
+                split += usize::from(pieces.iter().any(|&(_, first)| first > 0));
+                let [culled, plain] = &mut sides;
+                assert!(
+                    culled.1.framebuffer() == plain.1.framebuffer(),
+                    "step {step} with {} layers",
+                    layers.len()
+                );
+            }
+        }
+        assert!(split > 40, "culling hardly ran: {split}");
     }
 
     #[test]

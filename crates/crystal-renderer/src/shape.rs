@@ -2,6 +2,7 @@
 //! set built on them (window controls, layout diagrams, the Crystal logo, cursor).
 //! Icons are drawn at any size, so Crystal ships no icon bitmaps.
 
+use crate::coverage::len2;
 use crate::{Canvas, Rect, over, scale_argb};
 use std::f32::consts::PI;
 
@@ -22,7 +23,7 @@ impl Canvas<'_> {
                     continue;
                 }
                 let index = y as usize * self.width as usize + x as usize;
-                let source = scale_argb(color, (coverage * 255.0).round() as u8);
+                let source = scale_argb(color, (coverage * 255.0 + 0.5) as u8);
                 pixels[index] = over(source, pixels[index]);
             }
         }
@@ -31,7 +32,7 @@ impl Canvas<'_> {
 
     pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
         self.fill_sdf(bounds_around(cx, cy, radius + 1.0), color, |x, y| {
-            (x - cx).hypot(y - cy) - radius
+            len2(x - cx, y - cy) - radius
         });
     }
 
@@ -69,13 +70,13 @@ impl Canvas<'_> {
                 angle += 2.0 * PI;
             }
             if angle <= arc.1 {
-                (dx.hypot(dy) - radius).abs() - half
+                (len2(dx, dy) - radius).abs() - half
             } else {
                 // Round caps at both ends.
                 let end = |a: f32| (cx + radius * a.cos(), cy + radius * a.sin());
                 let (ax, ay) = end(arc.0);
                 let (bx, by) = end(arc.1);
-                (x - ax).hypot(y - ay).min((x - bx).hypot(y - by)) - half
+                len2(x - ax, y - ay).min(len2(x - bx, y - by)) - half
             }
         });
     }
@@ -120,7 +121,7 @@ fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     } else {
         ((pax * bax + pay * bay) / length).clamp(0.0, 1.0)
     };
-    (pax - bax * h).hypot(pay - bay * h)
+    len2(pax - bax * h, pay - bay * h)
 }
 
 /// Signed distance to a simple polygon (negative inside).

@@ -30,8 +30,8 @@ mod theme;
 mod wallpaper;
 pub use bidi::BaseDirection;
 pub(crate) use blend::{
-    Divider, LANES, bilinear_mix, bilinear_sample, interpolate_argb, lerp_pixel, lerp_row, mix,
-    over_span, scale_argb, with_row_scratch,
+    Divider, LANES, ROUND, bilinear_mix, bilinear_sample, interpolate_argb, lerp_pixel, lerp_row,
+    mix, over_span, round_byte, scale_argb, with_row_scratch,
 };
 pub use blend::{over, rgba};
 pub use blur_cache::BlurCache;

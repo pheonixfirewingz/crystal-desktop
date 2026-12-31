@@ -1351,6 +1351,11 @@ fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
     assert!(!shell.banner_mapped);
     assert!(sw_cx.closed().contains(&BANNER));
 
+    // Let the closing panel finish fading out, however fast this ran.
+    let faded = Instant::now() + Duration::from_secs(1);
+    shell.on_deadline(faded, &mut sw_cx);
+    assert!(shell.next_frame.is_none());
+
     // Resizing back to desktop closes the status strip and places the desktop taskbar with no dock slide.
     let mut desk_cx = UpdateCx::detached(TASKBAR);
     shell

@@ -196,27 +196,33 @@ pub(crate) fn with_row_scratch<R>(len: usize, f: impl FnOnce(&mut [u32]) -> R) -
 }
 
 /// Rounded division by a fixed `count` as a multiply and shift: exactly
-/// `(value + count / 2) / count` for every channel sum of up to 256
-/// `count`s, without a hardware divide per channel.
+/// `(value + count / 2) / count` for every channel sum of up to 255
+/// `count`s, without a hardware divide per channel. The multiplier fits 16
+/// bits, so vector units without a wide multiply (SSE2) keep up.
 #[derive(Clone, Copy)]
 pub(crate) struct Divider {
     half: u32,
-    multiplier: u64,
+    multiplier: u16,
+    shift: u32,
 }
 
 impl Divider {
-    /// `count` must be below 4096 (the exactness bound, see the test).
+    /// The largest count for which every sum divides exactly (see the test).
+    pub(crate) const MAX: u32 = 185;
+
     pub(crate) fn new(count: u32) -> Self {
-        debug_assert!((1..4096).contains(&count));
+        debug_assert!((1..=Self::MAX).contains(&count));
+        let shift = 16 + count.ilog2() - u32::from(count.is_power_of_two());
         Self {
             half: count / 2,
-            multiplier: (1u64 << 32).div_ceil(u64::from(count)),
+            multiplier: (1u32 << shift).div_ceil(count) as u16,
+            shift,
         }
     }
 
     #[inline]
     pub(crate) fn average(self, sum: u32) -> u32 {
-        ((u64::from(sum + self.half) * self.multiplier) >> 32) as u32
+        ((sum + self.half) * u32::from(self.multiplier)) >> self.shift
     }
 
     /// Packs the averages of channel sums held two per word, alpha/red
@@ -230,6 +236,17 @@ impl Divider {
             | (self.average(alpha_green & 0xffff) << 8)
             | self.average(red_blue & 0xffff)
     }
+}
+
+/// Added to a small `f32`, leaves it rounded to the nearest whole number in
+/// the lowest bits (1.5 × 2²³). Unlike an `as` cast, which must saturate and
+/// catch NaN, it lets a pixel loop vectorize.
+pub(crate) const ROUND: f32 = 12_582_912.0;
+
+/// `value`, within `-0.5..255.5`, to the nearest whole number.
+#[inline(always)]
+pub(crate) fn round_byte(value: f32) -> u32 {
+    (value + ROUND).to_bits() & 255
 }
 
 /// The red/blue (or alpha/green) channel pair of a pixel, one per 16-bit lane.
@@ -277,74 +294,98 @@ pub(crate) fn over_saturating(src: u32, dst: u32) -> u32 {
 }
 
 /// Pixels per span class in [`over_span`] and [`window_span`].
-const SPAN_CHUNK: usize = 8;
+const SPAN_CHUNK: usize = 16;
 
-/// `over` of each `source` pixel onto `destination`, chunk by chunk:
-/// all-zero chunks are skipped and all-opaque chunks copied, which is
-/// exactly what `over` produces for them, so only translucent chunks pay
-/// for the blend. Window content, icons, and panels are mostly one or the
-/// other.
-#[inline]
-pub(crate) fn over_span(destination: &mut [u32], source: &[u32]) {
-    let mut destination_chunks = destination.chunks_exact_mut(SPAN_CHUNK);
-    let mut source_chunks = source.chunks_exact(SPAN_CHUNK);
-    for (destination, source) in (&mut destination_chunks).zip(&mut source_chunks) {
-        let (any, all) = source.iter().fold((0u32, u32::MAX), |(any, all), &pixel| {
+/// What a chunk of source pixels does to the pixels beneath.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Span {
+    /// Nothing: fully transparent.
+    Skip,
+    /// Replaces them: fully opaque.
+    Copy,
+    Blend,
+}
+
+/// Classes `source` chunk by chunk and calls `draw` on each run of one
+/// class. Only translucent runs then pay for the blend, and as long loops
+/// rather than eight pixels at a time, which the compiler unrolls to scalar
+/// code instead of vectorizing.
+#[inline(always)]
+fn for_spans(
+    destination: &mut [u32],
+    source: &[u32],
+    transparent: impl Fn(u32) -> bool,
+    blend: impl Fn(&mut [u32], &[u32]),
+) {
+    let length = destination.len().min(source.len());
+    let (destination, source) = (&mut destination[..length], &source[..length]);
+    let class = |chunk: &[u32]| {
+        let (any, all) = chunk.iter().fold((0u32, u32::MAX), |(any, all), &pixel| {
             (any | pixel, all & pixel)
         });
-        if any == 0 {
-            continue;
+        if transparent(any) {
+            Span::Skip
+        } else if all >> 24 == 255 {
+            Span::Copy
+        } else {
+            Span::Blend
         }
-        if all >> 24 == 255 {
-            destination.copy_from_slice(source);
-            continue;
-        }
-        for (pixel, &source) in destination.iter_mut().zip(source) {
-            *pixel = over(source, *pixel);
+    };
+    let mut draw = |span: Span, from: usize, to: usize| match span {
+        Span::Skip => {}
+        Span::Copy => destination[from..to].copy_from_slice(&source[from..to]),
+        Span::Blend => blend(&mut destination[from..to], &source[from..to]),
+    };
+    let (chunks, rest) = source.as_chunks::<SPAN_CHUNK>();
+    let (mut run, mut from) = (Span::Skip, 0);
+    for (index, chunk) in chunks.iter().enumerate() {
+        let next = class(chunk);
+        if next != run {
+            draw(run, from, index * SPAN_CHUNK);
+            (run, from) = (next, index * SPAN_CHUNK);
         }
     }
-    for (pixel, &source) in destination_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(source_chunks.remainder())
-    {
-        *pixel = over(source, *pixel);
+    let end = chunks.len() * SPAN_CHUNK;
+    draw(run, from, end);
+    if !rest.is_empty() {
+        draw(class(rest), end, length);
     }
+}
+
+/// `over` of each `source` pixel onto `destination`: transparent runs are
+/// skipped and opaque runs copied, which is exactly what `over` produces for
+/// them. Window content, icons, and panels are mostly one or the other.
+#[inline]
+pub(crate) fn over_span(destination: &mut [u32], source: &[u32]) {
+    for_spans(
+        destination,
+        source,
+        |any| any == 0,
+        |destination, source| {
+            for (pixel, &source) in destination.iter_mut().zip(source) {
+                *pixel = over(source, *pixel);
+            }
+        },
+    );
 }
 
 /// Like [`over_span`] for ARGB window content, which leaves pixels with
 /// zero alpha out entirely, whatever their colour channels hold.
 #[inline]
 pub(crate) fn window_span(destination: &mut [u32], source: &[u32]) {
-    let mut destination_chunks = destination.chunks_exact_mut(SPAN_CHUNK);
-    let mut source_chunks = source.chunks_exact(SPAN_CHUNK);
-    for (destination, source) in (&mut destination_chunks).zip(&mut source_chunks) {
-        let (any, all) = source.iter().fold((0u32, u32::MAX), |(any, all), &pixel| {
-            (any | pixel, all & pixel)
-        });
-        if any >> 24 == 0 {
-            continue;
-        }
-        if all >> 24 == 255 {
-            destination.copy_from_slice(source);
-            continue;
-        }
-        for (pixel, &source) in destination.iter_mut().zip(source) {
-            // Zero out RGB when alpha is 0 so `over_saturating(0, dst) == dst`
-            // without a branch, letting the chunk auto-vectorize.
-            let masked = if source >> 24 == 0 { 0 } else { source };
-            *pixel = over_saturating(masked, *pixel);
-        }
-    }
-    for (pixel, &source) in destination_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(source_chunks.remainder())
-    {
-        if source >> 24 != 0 {
-            *pixel = over_saturating(source, *pixel);
-        }
-    }
+    for_spans(
+        destination,
+        source,
+        |any| any >> 24 == 0,
+        |destination, source| {
+            for (pixel, &source) in destination.iter_mut().zip(source) {
+                // Zero out RGB when alpha is 0 so `over_saturating(0, dst) == dst`
+                // without a branch, letting the run vectorize.
+                let masked = if source >> 24 == 0 { 0 } else { source };
+                *pixel = over_saturating(masked, *pixel);
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -354,7 +395,7 @@ mod tests {
 
     #[test]
     fn divider_matches_rounded_division() {
-        for count in (1..=260).chain([1023, 2048, 4095]) {
+        for count in 1..=Divider::MAX {
             let divider = Divider::new(count);
             for sum in 0..=255 * count {
                 assert_eq!(
