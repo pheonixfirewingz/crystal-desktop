@@ -10,6 +10,7 @@
 //! to their glyph on a plain card on software renderers. Every thumbnail
 //! and buffer reference is freed when the view closes.
 
+use crate::inner::HeldPixels;
 use crate::phone::{CardDmabuf, SceneCard, SceneText, SceneWorkspace, SwitcherScene, app_name};
 use crate::wm::{FRAME_INTERVAL, WindowId, ease_out};
 use crystal_renderer::{Rect, Theme};
@@ -65,7 +66,7 @@ pub struct WindowSource<'a> {
     pub id: WindowId,
     pub app_id: &'a str,
     pub title: &'a str,
-    pub pixels: &'a Arc<[u32]>,
+    pub pixels: HeldPixels,
     pub buffer_size: (u32, u32),
     pub argb: bool,
     pub dmabuf: Option<CardDmabuf>,
@@ -84,7 +85,7 @@ struct Thumb {
     frame: Rect,
     /// The committed frame the thumbnail came from; a different one means
     /// the window drew since.
-    source: Arc<[u32]>,
+    source: HeldPixels,
     source_size: (u32, u32),
     argb: bool,
     dmabuf: Option<CardDmabuf>,
@@ -105,7 +106,7 @@ impl Thumb {
             name: app_name(window.app_id, window.title),
             workspace: window.workspace,
             frame: window.frame,
-            source: Arc::clone(window.pixels),
+            source: window.pixels.clone(),
             source_size: window.buffer_size,
             argb: window.argb,
             dmabuf: window.dmabuf.clone(),
@@ -138,9 +139,9 @@ impl Thumb {
             }
             changed = true;
         }
-        if !Arc::ptr_eq(&self.source, window.pixels) || self.source_size != window.buffer_size {
+        if !self.source.same(&window.pixels) || self.source_size != window.buffer_size {
             let resized = self.source_size != window.buffer_size;
-            self.source = Arc::clone(window.pixels);
+            self.source = window.pixels.clone();
             self.source_size = window.buffer_size;
             self.argb = window.argb;
             // A new frame is cut by `recut`, at most every
@@ -190,18 +191,20 @@ impl Thumb {
         self.size = size;
         self.stale = false;
         let (width, height) = self.source_size;
-        self.pixels = if self.dmabuf.is_some()
-            || size.0 == 0
-            || size.1 == 0
-            || width == 0
-            || height == 0
-            || self.source.len() != width as usize * height as usize
-        {
-            Arc::from(Vec::new())
-        } else {
-            crystal_renderer::scale_pixels(&self.source, width, height, size.0, size.1, self.argb)
-                .into()
-        };
+        self.pixels =
+            if self.dmabuf.is_some() || size.0 == 0 || size.1 == 0 || width == 0 || height == 0 {
+                Arc::from(Vec::new())
+            } else {
+                let source = self.source.whole();
+                if source.len() == width as usize * height as usize {
+                    crystal_renderer::scale_pixels(
+                        &source, width, height, size.0, size.1, self.argb,
+                    )
+                    .into()
+                } else {
+                    Arc::from(Vec::new())
+                }
+            };
     }
 
     /// The window's aspect as width over height.
@@ -1304,7 +1307,7 @@ mod tests {
                     id: (i as u64 + 1, 1),
                     app_id: ["crystal.onyx", "crystal.lattice", "org.mozilla.firefox"][i % 3],
                     title: ["Terminal", "Files", "Mozilla Firefox"][i % 3],
-                    pixels,
+                    pixels: HeldPixels::Whole(Arc::clone(pixels)),
                     buffer_size: (64, 40),
                     argb: false,
                     dmabuf: None,
@@ -1585,7 +1588,7 @@ mod tests {
                     id: (1, 1),
                     app_id: "crystal.onyx",
                     title: "GPU Window",
-                    pixels: &empty,
+                    pixels: HeldPixels::Whole(Arc::clone(&empty)),
                     buffer_size: (640, 400),
                     argb: false,
                     dmabuf: Some(CardDmabuf {
@@ -1610,7 +1613,7 @@ mod tests {
                     id: (2, 1),
                     app_id: "crystal.lattice",
                     title: "SHM Window",
-                    pixels: &shm,
+                    pixels: HeldPixels::Whole(Arc::clone(&shm)),
                     buffer_size: (64, 40),
                     argb: false,
                     dmabuf: None,

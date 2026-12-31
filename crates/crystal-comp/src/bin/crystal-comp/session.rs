@@ -18,7 +18,9 @@ use crate::supervise::{
     spawn_debug_apps, spawn_desktop, with_exit_notifier,
 };
 use crystal_comp::a11y::ConsumerKind;
-use crystal_comp::desktop::{Backend, DebugSnapshot, DesktopState, InputEvent, PresentedFrame};
+use crystal_comp::desktop::{
+    Backend, DamageHistory, DebugSnapshot, DesktopState, InputEvent, PresentedFrame,
+};
 use crystal_comp::inner::{InnerServer, SurfaceKind};
 use crystal_renderer::color::ColorFilter;
 use crystal_sys::fd::{AsFd, OwnedFd};
@@ -89,6 +91,9 @@ pub(super) struct Session<'a, B: Backend> {
     /// a newer commit stay held until the flip away from the previous frame
     /// finishes).
     layers_generation: u64,
+    /// Idle windows shown from the GPU's copy alone: `(client, surface)` and
+    /// the commit it must hold.
+    packed_layers: Vec<(u64, u32, DamageHistory)>,
     presented_generation: u64,
     capture_quiet_until: Option<Instant>,
     drag_frame: i32,
@@ -540,6 +545,7 @@ impl<'a, B: Backend> Session<'a, B> {
             surfaces_changed: true,
             last_lock_key: None,
             layers_generation: 0,
+            packed_layers: Vec::new(),
             presented_generation: 0,
             capture_quiet_until: None,
             drag_frame: 0,
@@ -1410,6 +1416,13 @@ impl<'a, B: Backend> Session<'a, B> {
         self.desktop.set_client_cursor(self.inner.client_cursor());
         let capture_waiting =
             options.capture.is_some() && self.scenario.capture == Capture::Waiting;
+        // The GPU lost an idle window's only unpacked copy (it fell back to
+        // software): hand the pixels over again.
+        let backend = &self.backend;
+        self.surfaces_changed |= !self.packed_layers.is_empty() && !self.heads.is_single();
+        self.surfaces_changed |= self.packed_layers.iter().any(|(client, surface, history)| {
+            !backend.has_uploaded_surface(*client, *surface, history)
+        });
         if !(self.inner.take_wakeup() || self.surfaces_changed || capture_waiting) {
             self.inner.set_theme(self.desktop.theme_wire());
             self.publish_surface_themes();
@@ -1480,6 +1493,29 @@ impl<'a, B: Backend> Session<'a, B> {
                 .ready(inner, &surfaces, self.shell.enabled, logical_output_height)
         {
             self.scenario.capture = Capture::Ready;
+        }
+        self.packed_layers.clear();
+        for surface in &mut surfaces {
+            if surface.packed.is_none() {
+                continue;
+            }
+            let id = (surface.client_id, surface.surface_id);
+            // A window drawn scaled (a phone swipe) is cut from its pixels,
+            // and other displays' renderers have their own copies.
+            if surface.scaled
+                || !self.heads.is_single()
+                || !self
+                    .backend
+                    .has_uploaded_surface(id.0, id.1, &surface.history)
+            {
+                surface.pixels = inner
+                    .unpack_window(id, surface.history.commit)
+                    .or_else(|| surface.packed.as_ref().map(|packed| packed.unpack()))
+                    .unwrap_or_default();
+            } else {
+                self.packed_layers
+                    .push((id.0, id.1, surface.history.clone()));
+            }
         }
         let debug = inner.debug_state();
         if !options.deterministic && self.config.current().wallpaper_schedule.enabled {

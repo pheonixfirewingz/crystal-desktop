@@ -2739,6 +2739,66 @@ mod tests {
         }
     }
 
+    /// An idle window's pixels are packed away: the frames it is in stay the
+    /// same, and so do those after it draws part of itself again.
+    #[test]
+    fn packed_windows_look_the_same() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (640, 400);
+        let frames = |pack: bool| {
+            let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+            gpu.add_offscreen_target().unwrap();
+            let mut backend = OffscreenBackend::new(gpu);
+            let mut desktop = DesktopState::new(w, h);
+            let mut layers = scene(w, h, 200);
+            let full = |layer: &SurfaceLayer| Rect {
+                x: 0,
+                y: 0,
+                width: layer.width,
+                height: layer.height,
+            };
+            for layer in &mut layers {
+                layer.history = DamageHistory::default().after(full(layer));
+            }
+            let front = layers.len() - 1;
+            let whole = Arc::clone(&layers[front].pixels);
+            let mut shown = Vec::new();
+            let mut render = |layers: &[SurfaceLayer]| {
+                desktop.set_layers(layers.to_vec());
+                desktop.render(&mut backend).unwrap();
+                shown.push(backend.gpu.read_target(0).unwrap());
+                let window = &layers[front];
+                backend.has_uploaded_surface(window.client_id, 1, &window.history)
+            };
+            assert!(render(&layers), "the GPU has the window");
+            if pack {
+                layers[front].pixels = Arc::from([]);
+            }
+            assert!(render(&layers));
+            layers[front].x += 40;
+            assert!(render(&layers), "moved while packed");
+            // It draws again: whole pixels, a little damage.
+            let mut pixels = whole.to_vec();
+            pixels[..20].fill(0xff00_ff00);
+            layers[front].pixels = pixels.into();
+            layers[front].history = layers[front].history.after(Rect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 1,
+            });
+            assert!(render(&layers));
+            shown
+        };
+        assert!(frames(true) == frames(false));
+    }
+
     /// A dma-buf window shown in the switcher or overview is sampled live on
     /// the GPU even when it is not in the active workspace's layers.
     #[test]

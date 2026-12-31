@@ -3,9 +3,9 @@
 use super::buffer::{MAX_DAMAGE_EXTENT, SparePixels};
 use super::dispatch::{apply_toplevel_icon, transient_of, xdg_toplevel_of};
 use super::{
-    ClientContext, InputHub, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput, SurfaceKind,
-    SurfaceList, SurfaceRole, SurfaceSnapshot, SyncobjRelease, anchor_subsurface, content_rect,
-    discard_feedback, error, follow_anchors, input_method, next_serial, object_error,
+    ClientContext, HeldPixels, InputHub, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput,
+    SurfaceKind, SurfaceList, SurfaceRole, SurfaceSnapshot, SyncobjRelease, anchor_subsurface,
+    content_rect, discard_feedback, error, follow_anchors, input_method, next_serial, object_error,
     protocol_error, protocol_error_code, publish_cursor, queue_input, read_buffer_rows,
     read_transformed_shm, read_trimmed, read_viewport_shm, read_whole, set_keyboard_focus,
     settle_resize, shown_input_region, union_damage, unmap_surface,
@@ -1225,6 +1225,7 @@ pub(super) fn commit_buffer(
         ..
     } = details;
     let (buf_w, buf_h) = (layout.buf.2, layout.buf.3);
+    let packs = context.gpu.packs_idle_windows();
     let mut surfaces = context.shared.locked();
     let mut input = context.input.locked();
     let id = (context.client_id, surface_id);
@@ -1311,6 +1312,7 @@ pub(super) fn commit_buffer(
             BufferTransform::NORMAL
         },
         pixel_bounds,
+        packed: None,
         dmabuf,
         client_decorated,
         icon: if is_xdg_toplevel {
@@ -1329,6 +1331,12 @@ pub(super) fn commit_buffer(
         jelly: crate::jelly::JellyWarp::NONE,
         anchor: None,
     };
+    let held = if kind == SurfaceKind::Application && packs {
+        snapshot.pixels.len()
+    } else {
+        0
+    };
+    context.idle_windows.drew(surface_id, held, Instant::now());
     let inserted = if let Some(old) = surfaces
         .iter_mut()
         .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
@@ -1662,8 +1670,16 @@ fn read_contents(
         .iter()
         .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
         .filter(|s| same_origin && s.buffer_size == (buf_w, buf_h))
-        .map(|s| (Arc::clone(&s.pixels), s.history.clone(), s.pixel_bounds));
+        .map(|s| (s.held_pixels(), s.history.clone(), s.pixel_bounds));
     let damaged = combined_damage.and_then(|rect| rect.intersect(full));
+    // Unpacked without the lock, and only when some of it is kept.
+    let previous = previous.map(|(pixels, history, bounds)| {
+        let pixels = match pixels {
+            HeldPixels::Packed(_) if damaged == Some(full) => Arc::from([]),
+            pixels => pixels.whole(),
+        };
+        (pixels, history, bounds)
+    });
     // The desktop-icon layer covers the output but is almost all
     // transparent: only its drawn part is kept.
     let trim = vp_source.is_none()

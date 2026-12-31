@@ -239,6 +239,44 @@ fn input_config(settings: &crate::desktop::InputSettings) -> InputConfig {
     }
 }
 
+/// Leaves a fast mouse's reports in the kernel for a moment. Gaming mice
+/// report up to 8000 times a second and each report would wake the session,
+/// while the pointer changes at most once per refresh of the display.
+#[derive(Default)]
+struct MotionRest {
+    last: Option<Instant>,
+    until: Option<Instant>,
+}
+
+impl MotionRest {
+    /// How long input stays unread: under a refresh even at 144 Hz.
+    const REST: Duration = Duration::from_millis(6);
+    /// Reports closer together than this come from a fast mouse. Ordinary
+    /// ones (125 Hz) are never delayed.
+    const FAST: Duration = Duration::from_millis(3);
+
+    /// A read brought `reports` motion reports and nothing else.
+    fn moved(&mut self, reports: usize, now: Instant) {
+        let fast = reports > 1
+            || self
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) < Self::FAST);
+        self.last = Some(now);
+        self.until = fast.then(|| now + Self::REST);
+    }
+
+    /// Anything else happened, or a game wants every report.
+    fn stop(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Time until input is read again; `None` when it is read at once.
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        let left = self.until?.saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+}
+
 /// One display: its connector and CRTC, its frames, and its own
 /// renderer, pacing, colour, and cursor plane.
 struct Head {
@@ -337,6 +375,7 @@ pub struct DrmBackend {
     /// A client locked the pointer: motion moves nothing and is reported
     /// only as [`InputEvent::PointerDelta`].
     pointer_locked: bool,
+    motion_rest: MotionRest,
     /// A client confined the pointer to these output rectangles.
     pointer_confinement: Option<Arc<[Rect]>>,
     last_typing: Option<Instant>,
@@ -547,6 +586,7 @@ impl DrmBackend {
             hotplug,
             gpu_device,
             pointer_locked: false,
+            motion_rest: MotionRest::default(),
             pointer_confinement: None,
             card,
             fenced_flips: true,
@@ -1250,6 +1290,7 @@ impl DrmBackend {
         let now = Instant::now();
         let mut keys = Vec::new();
         let mut frame = Frame::default();
+        let mut motion_reports = 0;
         match &mut self.input {
             InputSource::Session(session) => {
                 let mut seat_events = Vec::new();
@@ -1262,6 +1303,7 @@ impl DrmBackend {
                         SeatEvent::PointerMotion { dx, dy } => {
                             frame.motion.0 += dx;
                             frame.motion.1 += dy;
+                            motion_reports += 1;
                         }
                         SeatEvent::PointerButton { button, pressed } => {
                             frame
@@ -1344,6 +1386,17 @@ impl DrmBackend {
             return;
         }
         let active = !keys.is_empty() || !frame.events.is_empty() || frame.motion != (0.0, 0.0);
+        if active {
+            if motion_reports > 0
+                && keys.is_empty()
+                && frame.events.is_empty()
+                && !self.pointer_locked
+            {
+                self.motion_rest.moved(motion_reports, now);
+            } else {
+                self.motion_rest.stop();
+            }
+        }
         if active && !self.lid_closed {
             self.idle.activity(now);
             if self.blanked {
@@ -2445,7 +2498,7 @@ impl Backend for DrmBackend {
         // libinput) instead of waking for another session's typing.
         match &self.input {
             InputSource::Session(session) => {
-                if self.session_active {
+                if self.session_active && self.motion_rest.remaining(Instant::now()).is_none() {
                     fds.push(session.as_fd());
                 }
             }
@@ -2470,7 +2523,8 @@ impl Backend for DrmBackend {
             .motor
             .deadline()
             .map(|at| at.saturating_duration_since(Instant::now()));
-        idle.into_iter().chain(motor).min()
+        let rest = self.motion_rest.remaining(Instant::now());
+        idle.into_iter().chain(motor).chain(rest).min()
     }
 
     fn has_buffered_work(&self) -> bool {
@@ -2852,6 +2906,33 @@ fn keymap_from_text(text: &str) -> io::Result<Keymap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_fast_mouse_is_left_unread() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // 125 Hz: every report is read as it comes.
+        let mut rest = MotionRest::default();
+        for report in 0..10 {
+            rest.moved(1, at(report * 8));
+            assert_eq!(rest.remaining(at(report * 8)), None);
+        }
+        // 1000 Hz: the second report starts a rest, and the batch waiting
+        // after it the next one.
+        let mut rest = MotionRest::default();
+        rest.moved(1, at(0));
+        assert_eq!(rest.remaining(at(0)), None);
+        rest.moved(1, at(1));
+        assert_eq!(rest.remaining(at(1)), Some(MotionRest::REST));
+        assert_eq!(rest.remaining(at(7)), None);
+        rest.moved(6, at(7));
+        assert_eq!(rest.remaining(at(8)), Some(Duration::from_millis(5)));
+        // It stopped: nothing is left waiting, and a click ends a rest.
+        assert_eq!(rest.remaining(at(60)), None);
+        rest.moved(6, at(61));
+        rest.stop();
+        assert_eq!(rest.remaining(at(61)), None);
+    }
 
     #[test]
     fn refresh_follows_the_content() {

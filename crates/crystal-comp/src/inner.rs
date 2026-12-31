@@ -2,6 +2,8 @@
 use crate::a11y::{self, A11yConn, A11yHub, ConsumerKind, SharedHub};
 use crate::desktop::{ClientBuffer, ClientCursor, DamageHistory, InputEvent, ScrollSource};
 use crate::overview::{AltTab, Overview};
+pub use packed::{HeldPixels, PackedPixels};
+
 use crate::phone::{self, Switcher, SwitcherScene};
 use crate::sync::{Locked, Tracked};
 use crate::wm::{
@@ -47,6 +49,7 @@ mod foreign;
 mod globals;
 mod input;
 mod input_method;
+mod packed;
 mod presentation_hints;
 mod registry;
 mod seat;
@@ -1088,6 +1091,9 @@ pub struct SurfaceSnapshot {
     /// the client drew (the desktop-icon layer); the rest is transparent.
     /// `None`: `pixels` is the whole surface.
     pub pixel_bounds: Option<Rect>,
+    /// What `pixels` held, packed since the window went idle; `pixels` is
+    /// empty then.
+    pub packed: Option<Arc<PackedPixels>>,
     /// The client draws its own title bar and borders: Crystal adds no
     /// frame, and its content rectangle is the whole window.
     pub client_decorated: bool,
@@ -1110,6 +1116,16 @@ pub struct SurfaceSnapshot {
     /// For a subsurface: the window it belongs to. It moves, stacks, and
     /// hides with that window.
     pub anchor: Option<SubsurfaceAnchor>,
+}
+
+impl SurfaceSnapshot {
+    /// The surface's pixels as held: packed when the window is idle.
+    pub fn held_pixels(&self) -> HeldPixels {
+        self.packed.as_ref().map_or_else(
+            || HeldPixels::Whole(Arc::clone(&self.pixels)),
+            |packed| HeldPixels::Packed(Arc::clone(packed)),
+        )
+    }
 }
 
 /// Where a subsurface sits on the surface at the root of its tree (a
@@ -1418,6 +1434,20 @@ impl InnerServer {
         {
             surface.pixels = Arc::from([]);
         }
+    }
+
+    /// Unpacks an idle window's pixels for a renderer that needs them, and
+    /// keeps them so until the window draws again. Returns them unless the
+    /// window has moved on from `commit`.
+    pub fn unpack_window(&self, id: (u64, u32), commit: u64) -> Option<Arc<[u32]>> {
+        let mut surfaces = self.surfaces.locked();
+        let surface = surfaces
+            .iter_mut()
+            .find(|s| (s.client_id, s.surface_id) == id && s.history.commit == commit)?;
+        if let Some(packed) = surface.packed.take() {
+            surface.pixels = packed.unpack();
+        }
+        Some(Arc::clone(&surface.pixels))
     }
 
     pub fn display_name(&self) -> &str {
@@ -5597,6 +5627,15 @@ struct GpuShared {
     head_colors: Arc<Mutex<Vec<(String, OutputDescription)>>>,
 }
 
+impl GpuShared {
+    /// Whether idle windows are held packed. The software renderer draws
+    /// from the pixels, and with several displays each GPU renderer needs
+    /// them for a window that reaches its screen.
+    fn packs_idle_windows(&self) -> bool {
+        self.dmabuf.locked().is_some() && self.heads.locked().heads.len() <= 1
+    }
+}
+
 /// A display as clients see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HeadState {
@@ -5701,6 +5740,42 @@ struct Buffer {
 type CursorImage = (Arc<[u32]>, u32, u32, u32);
 
 type SyncobjRelease = (Arc<crystal_sys::drm::SyncobjTimeline>, u64);
+
+/// Packs the pixels of this client's windows that stopped drawing.
+fn pack_idle_windows(context: &mut ClientContext) {
+    while let Some(surface_id) = context.idle_windows.take_idle(Instant::now()) {
+        if !context.gpu.packs_idle_windows() {
+            continue;
+        }
+        let id = (context.client_id, surface_id);
+        let found = context
+            .shared
+            .locked()
+            .iter()
+            .find(|s| (s.client_id, s.surface_id) == id)
+            .filter(|s| s.kind == SurfaceKind::Application && s.pixel_bounds.is_none())
+            .map(|s| (Arc::clone(&s.pixels), s.buffer_size.0));
+        // Packed without the lock: only this thread replaces the pixels.
+        let Some((pixels, width)) = found else {
+            continue;
+        };
+        let Some(packed) = PackedPixels::new(&pixels, width as usize) else {
+            continue;
+        };
+        if let Some(surface) = context
+            .shared
+            .locked()
+            .iter_mut()
+            .find(|s| (s.client_id, s.surface_id) == id)
+        {
+            surface.pixels = Arc::from([]);
+            surface.packed = Some(Arc::new(packed));
+        }
+        // The compositor drops its reference too.
+        drop(pixels);
+        context.bell.ring_compositor();
+    }
+}
 
 struct ClientContext {
     client_id: u64,
@@ -5809,6 +5884,8 @@ struct ClientContext {
     /// partial-damage updates when uniquely owned. Only surfaces that keep
     /// drawing have one.
     spare_pixels: HashMap<u32, buffer::SparePixels>,
+    /// Windows whose pixels are packed once they stop drawing.
+    idle_windows: packed::IdleWindows,
     held_input: events::HeldInput,
     /// The surface under the pointer, for motion coordinates.
     pointer_surface: Option<u32>,
@@ -5983,6 +6060,7 @@ impl ClientSlot {
             window_geometry: HashMap::new(),
             surface_offsets: HashMap::new(),
             spare_pixels: HashMap::new(),
+            idle_windows: packed::IdleWindows::default(),
             held_input: events::HeldInput::default(),
             pointer_surface: None,
             cursor_images: HashMap::new(),
@@ -6076,6 +6154,7 @@ impl ClientSlot {
             .chain(self.context.fifo.deadline())
             // The recycled pixels of a surface that stopped drawing.
             .chain(buffer::spares_deadline(&self.context.spare_pixels))
+            .chain(self.context.idle_windows.deadline())
             .min()
     }
 
@@ -6088,6 +6167,7 @@ impl ClientSlot {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.connection.flush()?;
             buffer::drop_unused_spares(&mut self.context.spare_pixels, Instant::now());
+            pack_idle_windows(&mut self.context);
             // A secret this client copied is withdrawn when its time is up.
             if self
                 .context

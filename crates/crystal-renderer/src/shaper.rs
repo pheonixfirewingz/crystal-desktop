@@ -11,7 +11,7 @@ use ttf_parser::gpos::{PairAdjustment, PositioningSubtable, SingleAdjustment, Va
 use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable};
 use ttf_parser::opentype_layout::{
     ChainedContextLookup, ContextLookup, Coverage, LayoutTable, Lookup, LookupFlags,
-    SequenceLookupRecord,
+    LookupSubtable, SequenceLookupRecord,
 };
 use ttf_parser::{Face, GlyphId, LazyArray16, Tag};
 
@@ -213,8 +213,130 @@ impl GlyphInfo {
     }
 }
 
-/// Shapes a single-font, single-script, single-direction run of glyphs using
-/// OpenType GSUB, GPOS, and GDEF tables, returning glyphs in visual LTR order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableKind {
+    Gsub,
+    Gpos,
+}
+
+/// Lookups to run, in order, each with the glyph mask it needs.
+type Lookups = std::rc::Rc<[(u16, u32)]>;
+
+/// What shaping learns about one face and keeps: the lookups each script
+/// runs, and which of their subtables can start at a glyph. Fonts carry
+/// hundreds of contextual rules and a letter starts few of them, so a run
+/// parses only those instead of every rule at every glyph.
+#[derive(Default)]
+pub struct ShapeCache {
+    lookups: Vec<((TableKind, Script, bool), Lookups)>,
+    /// `(key, starts)`, one slot per key hash; a collision overwrites.
+    /// Allocated on first use.
+    starts: Vec<(u32, Starts)>,
+}
+
+/// Subtables of one lookup whose first glyph can be a given glyph: one bit
+/// each, the last standing for that subtable and all after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Starts(u32);
+
+impl Starts {
+    const LAST: u16 = 31;
+
+    fn of<'a, T: LookupSubtable<'a>>(
+        lookup: &Lookup<'a>,
+        glyph: GlyphId,
+        coverage: impl Fn(&T) -> Coverage<'a>,
+    ) -> Self {
+        let mut starts = 0;
+        for (index, subtable) in (0u16..).zip(lookup.subtables.into_iter::<T>()) {
+            if coverage(&subtable).contains(glyph) {
+                starts |= 1 << index.min(Self::LAST);
+            }
+        }
+        Self(starts)
+    }
+
+    fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    /// The marked subtables, in order.
+    fn subtables<'a, T: LookupSubtable<'a>>(self, lookup: &Lookup<'a>) -> impl Iterator<Item = T> {
+        let subtables = lookup.subtables;
+        let end = if self.0 >> Self::LAST == 0 {
+            Self::LAST.min(subtables.len())
+        } else {
+            subtables.len()
+        };
+        (0..end)
+            .filter(move |&index| self.0 >> index.min(Self::LAST) & 1 != 0)
+            .map_while(move |index| subtables.get(index))
+    }
+}
+
+impl ShapeCache {
+    /// Slots of `starts` as a power of two: 16 KiB, room for a script's
+    /// letters in every lookup a UI font runs.
+    const SLOT_BITS: u32 = 11;
+    /// Scripts and styles whose lookups are kept.
+    const MAX_LOOKUPS: usize = 16;
+
+    fn lookups(
+        &mut self,
+        key: (TableKind, Script, bool),
+        collect: impl FnOnce() -> Vec<(u16, u32)>,
+    ) -> Lookups {
+        if let Some((_, lookups)) = self.lookups.iter().find(|(kept, _)| *kept == key) {
+            return Lookups::clone(lookups);
+        }
+        let lookups = Lookups::from(collect());
+        if self.lookups.len() == Self::MAX_LOOKUPS {
+            self.lookups.clear();
+        }
+        self.lookups.push((key, Lookups::clone(&lookups)));
+        lookups
+    }
+
+    fn gsub_starts(&mut self, index: u16, lookup: &Lookup<'_>, glyph: GlyphId) -> Starts {
+        self.starts(TableKind::Gsub, index, glyph, || {
+            Starts::of(lookup, glyph, SubstitutionSubtable::coverage)
+        })
+    }
+
+    fn gpos_starts(&mut self, index: u16, lookup: &Lookup<'_>, glyph: GlyphId) -> Starts {
+        self.starts(TableKind::Gpos, index, glyph, || {
+            Starts::of(lookup, glyph, PositioningSubtable::coverage)
+        })
+    }
+
+    fn starts(
+        &mut self,
+        table: TableKind,
+        lookup: u16,
+        glyph: GlyphId,
+        find: impl FnOnce() -> Starts,
+    ) -> Starts {
+        // No font has this many lookups; one that does goes without.
+        if lookup >= 1 << 14 {
+            return find();
+        }
+        // The top bit keeps every key apart from an empty slot's zero.
+        let key = 1 << 31
+            | u32::from(table == TableKind::Gpos) << 30
+            | u32::from(lookup) << 16
+            | u32::from(glyph.0);
+        if self.starts.is_empty() {
+            self.starts = vec![(0, Starts::default()); 1 << Self::SLOT_BITS];
+        }
+        let slot = key.wrapping_mul(0x9E37_79B1) >> (u32::BITS - Self::SLOT_BITS);
+        let slot = &mut self.starts[slot as usize];
+        if slot.0 != key {
+            *slot = (key, find());
+        }
+        slot.1
+    }
+}
+
 /// Lookup applications one `shape_run` may make: a factor of its length,
 /// with a floor, like HarfBuzz's `max_ops`. Nested contextual lookups in a
 /// hostile font cannot fan out past it; once spent, the remaining lookups
@@ -235,8 +357,12 @@ fn spend_op() -> bool {
     })
 }
 
+/// Shapes a single-font, single-script, single-direction run of glyphs using
+/// OpenType GSUB, GPOS, and GDEF tables, returning glyphs in visual LTR order.
+/// `cache` must only ever be used with this one face.
 pub fn shape_run(
     face: &Face<'_>,
+    cache: &mut ShapeCache,
     inputs: &[ShapeInput],
     script: Script,
     is_rtl: bool,
@@ -317,10 +443,14 @@ pub fn shape_run(
     }
 
     if let Some(gsub) = face.tables().gsub {
-        let lookups = collect_lookups(&gsub, script, &active_features, tabular);
-        for (lookup_idx, req_mask) in lookups {
+        let key = (TableKind::Gsub, script, tabular);
+        let lookups = cache.lookups(key, || {
+            collect_lookups(&gsub, script, &active_features, tabular)
+        });
+        for &(lookup_idx, req_mask) in lookups.iter() {
             apply_gsub_lookup(
                 face,
+                cache,
                 &gsub,
                 lookup_idx,
                 req_mask,
@@ -362,9 +492,12 @@ pub fn shape_run(
         if script == Script::Arabic {
             gpos_features.insert(0, (*b"mset", MASK_GLOBAL));
         }
-        let lookups = collect_lookups(&gpos, script, &gpos_features, false);
-        for (lookup_idx, req_mask) in lookups {
-            if apply_gpos_lookup(face, &gpos, lookup_idx, req_mask, &mut buf, 0) {
+        let key = (TableKind::Gpos, script, false);
+        let lookups = cache.lookups(key, || {
+            collect_lookups(&gpos, script, &gpos_features, false)
+        });
+        for &(lookup_idx, req_mask) in lookups.iter() {
+            if apply_gpos_lookup(face, cache, &gpos, lookup_idx, req_mask, &mut buf, 0) {
                 gpos_used_kern = true;
             }
         }
@@ -556,6 +689,10 @@ fn should_skip(
     flags: LookupFlags,
     filter_set: Option<u16>,
 ) -> bool {
+    // Bit 0 is only the direction: the others name glyphs to skip.
+    if flags.0 & !1 == 0 {
+        return false;
+    }
     let Some(gdef) = face.tables().gdef else {
         return false;
     };
@@ -627,6 +764,7 @@ fn prev_non_skipped(
 )]
 fn apply_gsub_lookup(
     face: &Face<'_>,
+    cache: &mut ShapeCache,
     gsub: &LayoutTable<'_>,
     lookup_idx: u16,
     req_mask: u32,
@@ -641,6 +779,14 @@ fn apply_gsub_lookup(
     let Some(lookup) = gsub.lookups.get(lookup_idx) else {
         return;
     };
+    // Most lookups touch none of a run's glyphs: only a glyph that starts one
+    // can bring in another that does.
+    if !buf
+        .iter()
+        .any(|g| cache.gsub_starts(lookup_idx, &lookup, g.glyph_id).any())
+    {
+        return;
+    }
     let is_reverse = lookup
         .subtables
         .into_iter::<SubstitutionSubtable<'_>>()
@@ -651,21 +797,24 @@ fn apply_gsub_lookup(
         let mut i = buf.len();
         while i > 0 {
             i -= 1;
-            if buf[i].mask & req_mask == 0 {
-                continue;
-            }
-            if should_skip(
-                face,
-                buf[i].glyph_id,
-                lookup.flags,
-                lookup.mark_filtering_set,
-            ) {
+            let starts = cache.gsub_starts(lookup_idx, &lookup, buf[i].glyph_id);
+            if buf[i].mask & req_mask == 0
+                || !starts.any()
+                || should_skip(
+                    face,
+                    buf[i].glyph_id,
+                    lookup.flags,
+                    lookup.mark_filtering_set,
+                )
+            {
                 continue;
             }
             let _ = apply_gsub_at(
                 face,
+                cache,
                 gsub,
                 &lookup,
+                starts,
                 i,
                 req_mask,
                 buf,
@@ -677,7 +826,9 @@ fn apply_gsub_lookup(
     } else {
         let mut i = 0;
         while i < buf.len() {
+            let starts = cache.gsub_starts(lookup_idx, &lookup, buf[i].glyph_id);
             if buf[i].mask & req_mask == 0
+                || !starts.any()
                 || should_skip(
                     face,
                     buf[i].glyph_id,
@@ -690,8 +841,10 @@ fn apply_gsub_lookup(
             }
             let advance = apply_gsub_at(
                 face,
+                cache,
                 gsub,
                 &lookup,
+                starts,
                 i,
                 req_mask,
                 buf,
@@ -710,8 +863,10 @@ fn apply_gsub_lookup(
 )]
 fn apply_gsub_at(
     face: &Face<'_>,
+    cache: &mut ShapeCache,
     gsub: &LayoutTable<'_>,
     lookup: &Lookup<'_>,
+    starts: Starts,
     pos: usize,
     req_mask: u32,
     buf: &mut Vec<GlyphInfo>,
@@ -724,7 +879,7 @@ fn apply_gsub_at(
     }
     let flags = lookup.flags;
     let filter_set = lookup.mark_filtering_set;
-    for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
+    for subtable in starts.subtables::<SubstitutionSubtable<'_>>(lookup) {
         match subtable {
             SubstitutionSubtable::Single(single) => {
                 let g = buf[pos].glyph_id;
@@ -832,6 +987,7 @@ fn apply_gsub_at(
                     let len = matched.len().max(1);
                     apply_gsub_nested(
                         face,
+                        cache,
                         gsub,
                         matched.as_mut_slice(),
                         records,
@@ -851,6 +1007,7 @@ fn apply_gsub_at(
                     let len = matched.len().max(1);
                     apply_gsub_nested(
                         face,
+                        cache,
                         gsub,
                         matched.as_mut_slice(),
                         records,
@@ -897,6 +1054,7 @@ fn apply_gsub_at(
 )]
 fn apply_gsub_nested(
     face: &Face<'_>,
+    cache: &mut ShapeCache,
     gsub: &LayoutTable<'_>,
     positions: &mut [usize],
     records: LazyArray16<'_, SequenceLookupRecord>,
@@ -918,11 +1076,21 @@ fn apply_gsub_nested(
         let Some(nested_lookup) = gsub.lookups.get(rec.lookup_list_index) else {
             continue;
         };
+        let starts = cache.gsub_starts(
+            rec.lookup_list_index,
+            &nested_lookup,
+            buf[target_pos].glyph_id,
+        );
+        if !starts.any() {
+            continue;
+        }
         let old_len = buf.len();
         let _ = apply_gsub_at(
             face,
+            cache,
             gsub,
             &nested_lookup,
+            starts,
             target_pos,
             req_mask,
             buf,
@@ -945,6 +1113,7 @@ fn apply_gsub_nested(
 
 fn apply_gpos_lookup(
     face: &Face<'_>,
+    cache: &mut ShapeCache,
     gpos: &LayoutTable<'_>,
     lookup_idx: u16,
     req_mask: u32,
@@ -960,7 +1129,9 @@ fn apply_gpos_lookup(
     let mut adjusted_pair = false;
     let mut i = 0;
     while i < buf.len() {
+        let starts = cache.gpos_starts(lookup_idx, &lookup, buf[i].glyph_id);
         if buf[i].mask & req_mask == 0
+            || !starts.any()
             || should_skip(
                 face,
                 buf[i].glyph_id,
@@ -971,7 +1142,7 @@ fn apply_gpos_lookup(
             i += 1;
             continue;
         }
-        let (step, pair) = apply_gpos_at(face, gpos, &lookup, i, buf, depth);
+        let (step, pair) = apply_gpos_at(face, cache, gpos, &lookup, starts, i, buf, depth);
         adjusted_pair |= pair;
         i += step.max(1);
     }
@@ -984,10 +1155,16 @@ fn apply_value_record(g: &mut GlyphInfo, rec: ValueRecord<'_>) {
     g.x_advance += i32::from(rec.x_advance);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "OpenType GSUB/GPOS lookup evaluator passes face, buffers, and cursor state directly"
+)]
 fn apply_gpos_at(
     face: &Face<'_>,
+    cache: &mut ShapeCache,
     gpos: &LayoutTable<'_>,
     lookup: &Lookup<'_>,
+    starts: Starts,
     pos: usize,
     buf: &mut [GlyphInfo],
     depth: u8,
@@ -997,7 +1174,7 @@ fn apply_gpos_at(
     }
     let flags = lookup.flags;
     let filter_set = lookup.mark_filtering_set;
-    for subtable in lookup.subtables.into_iter::<PositioningSubtable<'_>>() {
+    for subtable in starts.subtables::<PositioningSubtable<'_>>(lookup) {
         match subtable {
             PositioningSubtable::Single(single) => {
                 let g = buf[pos].glyph_id;
@@ -1123,8 +1300,21 @@ fn apply_gpos_at(
                         if let Some(&target_pos) = matched.as_slice().get(seq_idx)
                             && let Some(nested) = gpos.lookups.get(rec.lookup_list_index)
                         {
-                            let (_, p) =
-                                apply_gpos_at(face, gpos, &nested, target_pos, buf, depth + 1);
+                            let starts = cache.gpos_starts(
+                                rec.lookup_list_index,
+                                &nested,
+                                buf[target_pos].glyph_id,
+                            );
+                            let (_, p) = apply_gpos_at(
+                                face,
+                                cache,
+                                gpos,
+                                &nested,
+                                starts,
+                                target_pos,
+                                buf,
+                                depth + 1,
+                            );
                             pair |= p;
                         }
                     }
@@ -1141,8 +1331,21 @@ fn apply_gpos_at(
                         if let Some(&target_pos) = matched.as_slice().get(seq_idx)
                             && let Some(nested) = gpos.lookups.get(rec.lookup_list_index)
                         {
-                            let (_, p) =
-                                apply_gpos_at(face, gpos, &nested, target_pos, buf, depth + 1);
+                            let starts = cache.gpos_starts(
+                                rec.lookup_list_index,
+                                &nested,
+                                buf[target_pos].glyph_id,
+                            );
+                            let (_, p) = apply_gpos_at(
+                                face,
+                                cache,
+                                gpos,
+                                &nested,
+                                starts,
+                                target_pos,
+                                buf,
+                                depth + 1,
+                            );
                             pair |= p;
                         }
                     }
@@ -1960,10 +2163,17 @@ mod tests {
                         cluster: i as u32,
                     })
                     .collect();
-                shape_run(&face, &inputs, Script::Common, false, false)
-                    .iter()
-                    .map(|glyph| glyph.glyph_id.0)
-                    .collect()
+                shape_run(
+                    &face,
+                    &mut ShapeCache::default(),
+                    &inputs,
+                    Script::Common,
+                    false,
+                    false,
+                )
+                .iter()
+                .map(|glyph| glyph.glyph_id.0)
+                .collect()
             };
             assert_eq!(shape("abc"), [4, 2, 3], "chained {chained}");
             assert_eq!(shape("cabc"), [3, 4, 2, 3], "chained {chained}");

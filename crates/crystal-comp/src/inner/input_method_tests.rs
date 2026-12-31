@@ -201,6 +201,7 @@ pub(super) fn snapshot(client: u64, surface: u32, x: i32, y: i32) -> SurfaceSnap
         source_offset: (0, 0),
         buffer_transform: crate::desktop::BufferTransform::NORMAL,
         pixel_bounds: None,
+        packed: None,
         client_decorated: false,
         icon: None,
         input_region: None,

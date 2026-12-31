@@ -5,7 +5,7 @@ use crate::system::{
     parse_disk_stats, parse_drm_uevent, parse_loadavg, parse_memory, parse_net_stats,
     parse_per_cpu_times, parse_process_stat, parse_stat_counters, parse_uptime,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -17,8 +17,12 @@ fn invalid(what: &str) -> io::Error {
 /// Reads a small procfs/sysfs text file into a reusable `String` buffer without
 /// reallocating on every call.
 fn read_into_string(path: &Path, buf: &mut String) -> io::Result<()> {
+    /// More than any file sampled here holds.
+    const MAX: u64 = 1 << 20;
     buf.clear();
-    std::fs::File::open(path)?.read_to_string(buf)?;
+    // `take` also spares `File`'s size and position queries, which `/proc`
+    // answers with nothing useful.
+    std::fs::File::open(path)?.take(MAX).read_to_string(buf)?;
     Ok(())
 }
 
@@ -172,8 +176,8 @@ fn proc_dirs() -> io::Result<impl Iterator<Item = (u32, std::path::PathBuf)>> {
 /// process sharing its pages exits).
 const ROLLUP_MAX_AGE: u32 = 30;
 
-/// A process's last `smaps_rollup` result, kept while `status` shows the
-/// same resident anonymous and shared memory.
+/// A process's last `smaps_rollup` result and the resident anonymous and
+/// shared memory `status` showed then.
 #[derive(Clone, Copy)]
 struct Rollup {
     resident: (u64, u64),
@@ -187,8 +191,10 @@ static ROLLUPS: Mutex<Option<HashMap<u32, Rollup>>> = Mutex::new(None);
 
 /// Private memory of one own process (see `parse_private_kib`).
 /// `smaps_rollup` walks every mapping under the process's mmap lock, so it
-/// is read only when `status` (cheap) shows the resident memory changed, or
-/// every [`ROLLUP_MAX_AGE`] samples; otherwise the last result is reused.
+/// is read only when `status` (cheap) shows the resident memory moved by a
+/// sixteenth or more, or every [`ROLLUP_MAX_AGE`] samples. Smaller changes
+/// are added to the last result: pages a running process gains or drops are
+/// nearly always its own.
 fn own_private_kib(
     pid: u32,
     path: &Path,
@@ -205,10 +211,15 @@ fn own_private_kib(
             .unwrap_or(0)
     };
     let resident = (kib("RssAnon:"), kib("RssShmem:"));
+    let total = |(anon, shared): (u64, u64)| anon.saturating_add(shared);
     if let Some(&rollup) = last.get(&pid)
-        && rollup.resident == resident
+        && total(resident).abs_diff(total(rollup.resident)) <= total(rollup.resident) / 16
         && rollup.age < ROLLUP_MAX_AGE
     {
+        let private_kib = rollup
+            .private_kib
+            .saturating_add(total(resident))
+            .saturating_sub(total(rollup.resident));
         next.insert(
             pid,
             Rollup {
@@ -216,7 +227,7 @@ fn own_private_kib(
                 ..rollup
             },
         );
-        return Some(rollup.private_kib);
+        return Some(private_kib);
     }
     let read = read_into_string(&path.join("smaps_rollup"), buf).is_ok();
     let private_kib = crate::system::parse_private_kib(read.then_some(buf.as_str()), status)?;
@@ -265,6 +276,25 @@ struct Proc<'a> {
     cmdline: &'a [u8],
 }
 
+/// Pids that were kernel threads at the last walk, and how many walks there
+/// were. Most of `/proc` is kernel threads, which stay that for life, so each
+/// is looked at again only every [`Facts::REFRESH`] walks (its pid could
+/// name a program by then). Rebuilt on every walk from the pids it saw.
+#[derive(Default)]
+struct KernelThreads {
+    pids: HashSet<u32>,
+    walks: u32,
+}
+
+impl KernelThreads {
+    /// Whether `pid` can be passed over in this walk.
+    fn skip(&self, pid: u32) -> bool {
+        self.pids.contains(&pid) && !self.walks.wrapping_add(pid).is_multiple_of(Facts::REFRESH)
+    }
+}
+
+static KERNEL_THREADS: Mutex<Option<KernelThreads>> = Mutex::new(None);
+
 /// Walks `/proc` and collects what `each` makes of every process that has
 /// memory (not a kernel thread); with `own_only`, only the calling user's.
 /// Bounded: a walk never reads more than `MAX_PROCESSES` entries, and
@@ -281,14 +311,28 @@ fn walk_processes<T>(
     let mut rollup_buf = String::with_capacity(1024);
     let mut cmd_bytes = Vec::with_capacity(256);
     let (last, mut next) = take_rollups();
+    let known = KERNEL_THREADS
+        .lock()
+        .ok()
+        .and_then(|mut known| known.take())
+        .unwrap_or_default();
+    let mut kernel = KernelThreads {
+        pids: HashSet::with_capacity(known.pids.len()),
+        walks: known.walks.wrapping_add(1),
+    };
 
     for (pid, path) in proc_dirs()? {
+        if known.skip(pid) {
+            kernel.pids.insert(pid);
+            continue;
+        }
         if read_into_string(&path.join("status"), &mut status_buf).is_err() {
             continue;
         }
         let field = |key: &str| status_buf.lines().find_map(|line| line.strip_prefix(key));
         // Kernel threads have no VmRSS line.
         if field("VmRSS:").is_none() {
+            kernel.pids.insert(pid);
             continue;
         }
         // Real UID first.
@@ -335,6 +379,9 @@ fn walk_processes<T>(
         }
     }
     keep_rollups(next);
+    if let Ok(mut known) = KERNEL_THREADS.lock() {
+        *known = Some(kernel);
+    }
     Ok(list)
 }
 
@@ -378,19 +425,37 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
     let mut io_buf = String::with_capacity(256);
     let mut cgroup_buf = String::with_capacity(128);
     let mut own_gpu_kib = 0;
+    let mut last = FACTS
+        .lock()
+        .ok()
+        .and_then(|mut facts| facts.take())
+        .unwrap_or_default();
+    let mut next = HashMap::with_capacity(last.len());
 
     let list = walk_processes(false, |p| {
-        let gpu_kib = if p.own {
-            process_gpu_kib(p.path, &mut cgroup_buf)
-        } else {
-            0
-        };
+        let mut facts = last
+            .remove(&p.pid)
+            .filter(|facts| facts.start_ticks == p.stat.start_ticks)
+            .unwrap_or_else(|| Facts {
+                start_ticks: p.stat.start_ticks,
+                ..Facts::default()
+            });
+        if facts.due(p.pid) {
+            if p.own {
+                find_gpu_fds(p.path, &mut facts.gpu_fds);
+            }
+            facts.cgroup.clear();
+            if read_into_string(&p.path.join("cgroup"), &mut cgroup_buf).is_ok() {
+                facts
+                    .cgroup
+                    .push_str(parse_cgroup_path(&cgroup_buf).unwrap_or(""));
+            }
+        }
+        facts.samples = facts.samples.wrapping_add(1);
+        let gpu_kib = gpu_fds_kib(p.path, &facts.gpu_fds, &mut cgroup_buf);
         own_gpu_kib += gpu_kib;
-        let cgroup = if read_into_string(&p.path.join("cgroup"), &mut cgroup_buf).is_ok() {
-            parse_cgroup_path(&cgroup_buf).unwrap_or("").to_owned()
-        } else {
-            String::new()
-        };
+        let cgroup = facts.cgroup.clone();
+        next.insert(p.pid, facts);
         let (read_bytes, write_bytes) =
             if p.own && read_into_string(&p.path.join("io"), &mut io_buf).is_ok() {
                 let mut r = 0;
@@ -432,6 +497,9 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             start_ticks,
         })
     })?;
+    if let Ok(mut facts) = FACTS.lock() {
+        *facts = Some(next);
+    }
     if let Ok(mut last) = LAST_GPU_KIB.lock() {
         *last = Some((std::time::Instant::now(), own_gpu_kib));
     }
@@ -453,18 +521,63 @@ const GPU_TOTAL_REUSE: std::time::Duration = std::time::Duration::from_millis(90
 /// user's processes it found.
 static LAST_GPU_KIB: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
 
-/// GPU memory of the process at `/proc/<pid>` (`path`), from the fdinfo of
-/// its open `/dev/dri` descriptors; connections opened more than once
-/// (the same client id) count once. `buf` is scratch.
-fn process_gpu_kib(path: &Path, buf: &mut String) -> u64 {
+/// What rarely changes in a process's life, kept between
+/// [`detailed_processes`] samples: listing every open file of every process
+/// to find the few GPU connections costs more than all the rest.
+#[derive(Default)]
+struct Facts {
+    /// Tells a reused pid apart.
+    start_ticks: u64,
+    /// Samples this process was in.
+    samples: u32,
+    cgroup: String,
+    /// Descriptors open on a `/dev/dri` node.
+    gpu_fds: Vec<u32>,
+}
+
+impl Facts {
+    /// Samples a new process is read in full: programs open the GPU, and
+    /// service managers move them to their cgroup, right after starting.
+    const SETTLING: u32 = 5;
+    /// Samples between full reads after that.
+    const REFRESH: u32 = 10;
+
+    /// Whether this sample reads process `pid` in full. Different pids are
+    /// due in different samples, so the cost is spread out.
+    fn due(&self, pid: u32) -> bool {
+        self.samples < Self::SETTLING
+            || self.samples.wrapping_add(pid).is_multiple_of(Self::REFRESH)
+    }
+}
+
+/// The last sample's [`Facts`] by pid. Rebuilt on every sample from the
+/// processes it saw, so it holds at most [`MAX_PROCESSES`] entries.
+static FACTS: Mutex<Option<HashMap<u32, Facts>>> = Mutex::new(None);
+
+/// Lists the descriptors the process at `/proc/<pid>` (`path`) has open on
+/// a `/dev/dri` node.
+fn find_gpu_fds(path: &Path, found: &mut Vec<u32>) {
+    found.clear();
     let Ok(fds) = std::fs::read_dir(path.join("fd")) else {
-        return 0;
+        return;
     };
-    let mut clients: Vec<(u64, u64)> = Vec::new();
     for fd in fds.flatten().take(MAX_FDS_SCANNED) {
-        let is_gpu =
-            std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with("/dev/dri/"));
-        if !is_gpu || read_into_string(&path.join("fdinfo").join(fd.file_name()), buf).is_err() {
+        if std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with("/dev/dri/"))
+            && let Some(number) = fd.file_name().to_str().and_then(|name| name.parse().ok())
+        {
+            found.push(number);
+        }
+    }
+}
+
+/// GPU memory behind descriptors `fds` of the process at `/proc/<pid>`
+/// (`path`), from their fdinfo; connections opened more than once (the same
+/// client id) count once, and descriptors since closed or reused for
+/// something else not at all. `buf` is scratch.
+fn gpu_fds_kib(path: &Path, fds: &[u32], buf: &mut String) -> u64 {
+    let mut clients: Vec<(u64, u64)> = Vec::new();
+    for fd in fds {
+        if read_into_string(&path.join(format!("fdinfo/{fd}")), buf).is_err() {
             continue;
         }
         if let Some((client, kib)) = crate::system::drm_client_gpu_kib(buf)
@@ -486,6 +599,7 @@ pub fn gpu_memory_kib() -> io::Result<u64> {
     let uid = super::process::user_id().to_string();
     let mut status = String::with_capacity(2048);
     let mut scratch = String::with_capacity(512);
+    let mut fds = Vec::new();
     let mut total = 0;
     for entry in std::fs::read_dir("/proc")?.flatten() {
         if entry
@@ -503,7 +617,8 @@ pub fn gpu_memory_kib() -> io::Result<u64> {
                 .and_then(|uids| uids.split_whitespace().next())
                 == Some(uid.as_str());
         if own {
-            total += process_gpu_kib(&path, &mut scratch);
+            find_gpu_fds(&path, &mut fds);
+            total += gpu_fds_kib(&path, &fds, &mut scratch);
         }
     }
     Ok(total)
@@ -840,6 +955,35 @@ mod tests {
     use super::{format_cmdline, is_appimage_fuse_helper, max_cpu_freq_mhz};
 
     #[test]
+    fn a_process_is_read_in_full_while_new_and_then_every_tenth_sample() {
+        use super::Facts;
+        let due = |pid| {
+            (0..100)
+                .filter(|&samples| {
+                    Facts {
+                        samples,
+                        ..Facts::default()
+                    }
+                    .due(pid)
+                })
+                .collect::<Vec<u32>>()
+        };
+        assert_eq!(due(3)[..7], [0, 1, 2, 3, 4, 7, 17]);
+        assert_eq!(due(4)[..7], [0, 1, 2, 3, 4, 6, 16]);
+        // This process: found now, and gone from the list with the process.
+        let me = std::process::id();
+        for _ in 0..2 {
+            let list = super::detailed_processes().unwrap();
+            let own = list.iter().find(|process| process.pid == me).unwrap();
+            let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+            assert_eq!(
+                own.cgroup,
+                super::parse_cgroup_path(&cgroup).unwrap_or_default()
+            );
+        }
+    }
+
+    #[test]
     fn smaps_rollup_is_read_again_only_when_resident_memory_changes() {
         use super::{ROLLUP_MAX_AGE, own_private_kib};
         use std::collections::HashMap;
@@ -862,7 +1006,11 @@ mod tests {
         rollup(200);
         let (kib, mut last) = sample(&status(500), &last, &mut buf);
         assert_eq!(kib, Some(100));
-        // Changed status: read again.
+        // A small change is added, from the same base every time.
+        for (anon, private) in [(520, 120), (490, 90)] {
+            assert_eq!(sample(&status(anon), &last, &mut buf).0, Some(private));
+        }
+        // A large change: read again.
         let (kib, next) = sample(&status(600), &last, &mut buf);
         assert_eq!(kib, Some(200));
         // A stale entry is refreshed even when status stays the same.

@@ -5,7 +5,7 @@
 use crate::bidi::{self, BaseDirection};
 use crate::color_glyph::{self, ColorGlyphBitmap};
 use crate::path::{AlphaMask, Path, PathFiller, Transform2D};
-use crate::shaper::{self, Script, ShapeInput};
+use crate::shaper::{self, Script, ShapeCache, ShapeInput};
 use crate::{Canvas, Lru, Rect};
 use std::cell::RefCell;
 use std::io;
@@ -224,6 +224,8 @@ impl FontMeasure {
         let mut extents: Vec<Option<(i32, i32, bool)>> = vec![None; bounds.len() - 1];
         if pixel_size > 0 {
             SoftwareFont::shape_text(
+                &mut ShapeCaches::default(),
+                FontFace::Ui,
                 &primary,
                 &self.fallbacks,
                 &shaped,
@@ -486,6 +488,28 @@ fn face_has_color_tables(face: &Face<'_>) -> bool {
     face.tables().colr.is_some() || face.tables().cbdt.is_some() || face.tables().sbix.is_some()
 }
 
+/// One [`ShapeCache`] per face shaped so far. Faces never change under a
+/// [`SoftwareFont`]: fallbacks are only appended.
+#[derive(Default)]
+struct ShapeCaches(Vec<((FontFace, u16), ShapeCache)>);
+
+impl ShapeCaches {
+    /// The cache of fallback `font_index`, or of `face` when it is 0.
+    fn of(&mut self, face: FontFace, font_index: u16) -> &mut ShapeCache {
+        let key = if font_index == 0 {
+            (face, 0)
+        } else {
+            (FontFace::Ui, font_index)
+        };
+        let index = self.0.iter().position(|(kept, _)| *kept == key);
+        let index = index.unwrap_or_else(|| {
+            self.0.push((key, ShapeCache::default()));
+            self.0.len() - 1
+        });
+        &mut self.0[index].1
+    }
+}
+
 /// Software font rasterizer supporting UI, monospace, italic, and multi-font
 /// fallback chains with BiDi, complex script shaping, color emoji, and a
 /// shared bounded LRU glyph cache.
@@ -495,6 +519,8 @@ pub struct SoftwareFont {
     fallbacks: Arc<Vec<FallbackSlot>>,
     cache: GlyphCache,
     runs: RefCell<Lru<RunKey, TextRun>>,
+    /// Shaping knowledge of the primary faces and of the fallbacks.
+    shaping: RefCell<ShapeCaches>,
     raw_path: Path,
     filler: PathFiller,
     mask_scratch: AlphaMask,
@@ -538,6 +564,7 @@ impl SoftwareFont {
             fallbacks: Arc::new(Vec::new()),
             cache: GlyphCache::new(GLYPH_CACHE_BUDGET),
             runs: RefCell::new(Lru::new(RUN_CACHE_BUDGET)),
+            shaping: RefCell::default(),
             raw_path: Path::new(),
             filler: PathFiller::new(),
             mask_scratch: AlphaMask::default(),
@@ -842,6 +869,8 @@ impl SoftwareFont {
 
         let mut glyphs = Vec::with_capacity(text.len());
         let (x, rtl) = Self::shape_text(
+            &mut self.shaping.borrow_mut(),
+            face,
             &primary,
             &self.fallbacks,
             text,
@@ -867,7 +896,13 @@ impl SoftwareFont {
     /// BiDi reordering, itemizing, fallback and shaping of one line. Hands
     /// each positioned glyph and its source byte offset to `sink`, and
     /// returns the pen width and whether the paragraph is right-to-left.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "text layout/draw hot path: flat parameters avoid a per-call options struct"
+    )]
     fn shape_text(
+        shaping: &mut ShapeCaches,
+        face: FontFace,
         primary: &Face<'_>,
         fallbacks: &[FallbackSlot],
         text: &str,
@@ -962,6 +997,7 @@ impl SoftwareFont {
                     };
                     if let Some(parsed) = parsed {
                         Self::shape_and_emit(
+                            shaping.of(face, fi),
                             parsed,
                             fi,
                             pixel_size,
@@ -998,6 +1034,7 @@ impl SoftwareFont {
                 };
                 if let Some(parsed) = parsed {
                     Self::shape_and_emit(
+                        shaping.of(face, fi),
                         parsed,
                         fi,
                         pixel_size,
@@ -1020,6 +1057,7 @@ impl SoftwareFont {
         reason = "text layout/draw hot path: flat parameters avoid a per-call options struct"
     )]
     fn shape_and_emit(
+        shaping: &mut ShapeCache,
         parsed: &Face<'_>,
         font_index: u16,
         pixel_size: u16,
@@ -1031,7 +1069,7 @@ impl SoftwareFont {
         sink: &mut impl FnMut(PositionedGlyph, u32, bool),
     ) {
         let scale = f32::from(pixel_size) / f32::from(parsed.units_per_em().max(1));
-        let shaped = shaper::shape_run(parsed, inputs, script, is_rtl, tabular);
+        let shaped = shaper::shape_run(parsed, shaping, inputs, script, is_rtl, tabular);
         for g in shaped {
             let mut advance = (g.x_advance as f32 * scale).round() as i32;
             // Bitmap-only emoji fonts (CBDT/sbix) may omit hmtx advances for some glyphs.

@@ -8,6 +8,7 @@
 //! fly-up of a closing card.
 
 use crate::desktop::{ClientBuffer, DamageHistory, SurfaceColor};
+use crate::inner::HeldPixels;
 use crate::wm::{FRAME_INTERVAL, WindowId, ease_out};
 use crystal_renderer::{Rect, Theme};
 use std::sync::Arc;
@@ -97,7 +98,7 @@ pub struct CardSource<'a> {
     pub id: WindowId,
     pub app_id: &'a str,
     pub title: &'a str,
-    pub pixels: &'a [u32],
+    pub pixels: HeldPixels,
     pub buffer_size: (u32, u32),
     pub argb: bool,
     pub dmabuf: Option<CardDmabuf>,
@@ -653,18 +654,15 @@ fn snapshot(app: &CardSource<'_>, area: Rect, size: (u32, u32)) -> Vec<u32> {
     let (buffer_width, buffer_height) = app.buffer_size;
     let width = buffer_width.min(area.width);
     let height = buffer_height.min(area.height);
-    if width == 0
-        || height == 0
-        || app.pixels.len() != buffer_width as usize * buffer_height as usize
-    {
+    let pixels = app.pixels.whole();
+    if width == 0 || height == 0 || pixels.len() != buffer_width as usize * buffer_height as usize {
         return vec![0xff00_0000; size.0 as usize * size.1 as usize];
     }
     let cropped: Vec<u32>;
     let source = if (width, height) == (buffer_width, buffer_height) {
-        app.pixels
+        &pixels[..]
     } else {
-        cropped = app
-            .pixels
+        cropped = pixels
             .chunks_exact(buffer_width as usize)
             .take(height as usize)
             .flat_map(|row| &row[..width as usize])
@@ -687,13 +685,13 @@ mod tests {
         height: 784,
     };
 
-    fn sources(pixels: &[u32], count: u32) -> Vec<CardSource<'_>> {
+    fn sources(pixels: &[u32], count: u32) -> Vec<CardSource<'static>> {
         (0..count)
             .map(|index| CardSource {
                 id: (index as u64 + 1, 1),
                 app_id: "crystal.onyx",
                 title: "Onyx",
-                pixels,
+                pixels: HeldPixels::Whole(pixels.into()),
                 buffer_size: (390, 784),
                 argb: false,
                 dmabuf: None,
