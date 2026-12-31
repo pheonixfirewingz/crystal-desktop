@@ -1,8 +1,10 @@
-//! The software canvas: clipped, damage-tracked drawing into a pixel buffer.
+//! The software canvas: clipped drawing into a pixel buffer.
 
-use crate::blend::{bilinear_mix, bilinear_sample, gamma_lut, over_saturating, window_span};
+use crate::blend::{
+    GammaLut, bilinear_mix, bilinear_sample, gamma_lut, over_saturating, window_span,
+};
 use crate::coverage::{
-    CornerMask, RoundedAxes, erfc_approx, len2, rounded_coverage, rounded_distance_corners,
+    CornerMask, RoundedAxes, clamped_distance_corners, erfc_approx, len2, rounded_coverage,
 };
 use crate::path::{self, CornerRadii, InnerStroke, Path, Transform2D};
 use crate::pixels::Pixels;
@@ -11,104 +13,140 @@ use crate::{
     with_row_scratch,
 };
 
-const INLINE_DAMAGE_CAP: usize = 16;
-const EMPTY_RECT: Rect = Rect {
-    x: 0,
-    y: 0,
-    width: 0,
-    height: 0,
-};
+/// Pairs of text colour and backdrop a [`GlyphBlend`] remembers.
+const GLYPH_TABLES: usize = 8;
+/// No blended pixel: a channel cannot exceed the alpha.
+const UNKNOWN: u32 = 0x00ff_ffff;
 
-/// Pixel values a [`GlyphBlend`] tells apart, a power of two.
-const GLYPH_BLEND_PIXELS: usize = 4;
-
-/// Linear-light blending of one text colour, remembering its results: the
-/// edges of a line's glyphs are the same few coverages over the same few
-/// backdrop pixels, and working one out takes a dozen float operations.
+/// Linear-light blending of text, remembering its results: a line's glyphs
+/// have the same few hundred coverages over one flat backdrop, and working
+/// one out takes a dozen float operations.
 struct GlyphBlend {
-    color: u32,
-    /// Per backdrop pixel and coverage, the backdrop pixel (upper half) and
-    /// the blended one; 0 when unknown.
-    results: Vec<u64>,
+    /// The colour and backdrop of each table.
+    keys: [(u32, u32); GLYPH_TABLES],
+    /// Per table, the blended pixel at each coverage, or [`UNKNOWN`]. Empty
+    /// until text is first drawn.
+    tables: Vec<[u32; 256]>,
+    last: usize,
+    /// The table the next new pair replaces.
+    next: usize,
 }
 
 thread_local! {
     static GLYPH_BLEND: std::cell::RefCell<GlyphBlend> = const {
         std::cell::RefCell::new(GlyphBlend {
-            color: 0,
-            results: Vec::new(),
+            keys: [(0, 0); GLYPH_TABLES],
+            tables: Vec::new(),
+            last: 0,
+            next: 0,
         })
     };
 }
 
 impl GlyphBlend {
-    fn set_color(&mut self, color: u32) {
-        if self.color != color || self.results.is_empty() {
-            self.color = color;
-            self.results.clear();
-            self.results.resize(GLYPH_BLEND_PIXELS * 256, 0);
+    /// The table of `color` over `under`.
+    fn table(&mut self, color: u32, under: u32) -> &mut [u32; 256] {
+        if self.tables.is_empty() {
+            self.tables.resize(GLYPH_TABLES, [UNKNOWN; 256]);
         }
-    }
-
-    /// The colour at `coverage` over `under`.
-    #[inline]
-    fn over(&mut self, under: u32, coverage: u8) -> u32 {
-        // Neighbouring gradient rows differ in the low bits of a channel.
-        let slot = (under ^ (under >> 8) ^ (under >> 16)) as usize % GLYPH_BLEND_PIXELS;
-        let entry = &mut self.results[slot * 256 + usize::from(coverage)];
-        if (*entry >> 32) as u32 == under && *entry != 0 {
-            return *entry as u32;
+        let key = (color, under);
+        if self.keys[self.last] != key {
+            self.last = self
+                .keys
+                .iter()
+                .position(|&kept| kept == key)
+                .unwrap_or_else(|| {
+                    let slot = self.next;
+                    self.next = (slot + 1) % GLYPH_TABLES;
+                    self.keys[slot] = key;
+                    self.tables[slot] = [UNKNOWN; 256];
+                    slot
+                });
         }
-        let blended = blend_linear(self.color, under, coverage);
-        *entry = (u64::from(under) << 32) | u64::from(blended);
-        blended
+        &mut self.tables[self.last]
     }
 }
 
-/// Blends premultiplied `color` at `coverage` over `under` in linear light.
-fn blend_linear(color: u32, under: u32, coverage: u8) -> u32 {
-    let lut = gamma_lut();
-    let sa = color >> 24;
-    if sa == 0 {
-        return under;
-    }
-    let unpremultiply = |pixel: u32, alpha: u32| {
-        [16, 8, 0].map(|shift| {
-            let channel = (pixel >> shift) & 255;
-            if alpha == 255 {
-                channel
-            } else {
-                ((channel * 255 + alpha / 2) / alpha).min(255)
-            }
+/// A premultiplied text colour, ready to blend in linear light.
+struct Ink {
+    lut: &'static GammaLut,
+    color: u32,
+    linear: [f32; 3],
+    alpha: f32,
+}
+
+/// The channels of `pixel` before they were multiplied by `alpha`.
+#[inline]
+fn unpremultiply(pixel: u32, alpha: u32) -> [usize; 3] {
+    [16, 8, 0].map(|shift| {
+        let channel = (pixel >> shift) & 255;
+        if alpha == 255 {
+            channel as usize
+        } else {
+            ((channel * 255 + alpha / 2) / alpha).min(255) as usize
+        }
+    })
+}
+
+impl Ink {
+    /// `None` for a transparent colour.
+    fn new(color: u32) -> Option<Self> {
+        let alpha = color >> 24;
+        let lut = gamma_lut();
+        (alpha != 0).then(|| Self {
+            lut,
+            color,
+            linear: unpremultiply(color, alpha).map(|channel| lut.to_linear[channel]),
+            alpha: alpha as f32 / 255.0,
         })
-    };
-    let premultiply = |[red, green, blue]: [u32; 3], alpha: u32| {
-        let channel = |value: u32| (value * alpha + 127) / 255;
-        (alpha << 24) | (channel(red) << 16) | (channel(green) << 8) | channel(blue)
-    };
-    let source = unpremultiply(color, sa);
-    let alpha = (f32::from(coverage) / 255.0) * (sa as f32 / 255.0);
-    let da = under >> 24;
-    if da == 0 {
-        return premultiply(source, (alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32);
     }
-    let linear = |rgb: [u32; 3]| rgb.map(|channel| lut.to_linear[channel as usize]);
-    let (from, to) = (linear(unpremultiply(under, da)), linear(source));
-    let inv = 1.0 - alpha;
-    if da == 255 {
-        let [red, green, blue] =
-            [0, 1, 2].map(|i| u32::from(lut.srgb(to[i] * alpha + from[i] * inv)));
-        return 0xff00_0000 | (red << 16) | (green << 8) | blue;
+
+    /// The colour at `coverage` over `under`, exactly either at the ends.
+    #[inline]
+    fn over(&self, under: u32, coverage: u8) -> u32 {
+        if coverage == 0 {
+            return under;
+        }
+        if coverage == 255 && self.color >> 24 == 255 {
+            return self.color;
+        }
+        self.blend(under, coverage)
     }
-    let da = da as f32 / 255.0;
-    let out_alpha = alpha + da * inv;
-    if out_alpha <= 0.0 {
-        return 0;
+
+    #[inline]
+    fn blend(&self, under: u32, coverage: u8) -> u32 {
+        let premultiply = |[red, green, blue]: [u32; 3], alpha: u32| {
+            let channel = |value: u32| (value * alpha + 127) / 255;
+            (alpha << 24) | (channel(red) << 16) | (channel(green) << 8) | channel(blue)
+        };
+        let alpha = (f32::from(coverage) / 255.0) * self.alpha;
+        let da = under >> 24;
+        if da == 0 {
+            let source = unpremultiply(self.color, self.color >> 24).map(|channel| channel as u32);
+            return premultiply(source, (alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32);
+        }
+        let from = unpremultiply(under, da).map(|channel| self.lut.to_linear[channel]);
+        let to = self.linear;
+        let inv = 1.0 - alpha;
+        if da == 255 {
+            let [red, green, blue] =
+                [0, 1, 2].map(|i| u32::from(self.lut.srgb(to[i] * alpha + from[i] * inv)));
+            return 0xff00_0000 | (red << 16) | (green << 8) | blue;
+        }
+        let da = da as f32 / 255.0;
+        let out_alpha = alpha + da * inv;
+        if out_alpha <= 0.0 {
+            return 0;
+        }
+        let inv_out = 1.0 / out_alpha;
+        let rgb = [0, 1, 2].map(|i| {
+            u32::from(
+                self.lut
+                    .srgb((to[i] * alpha + from[i] * da * inv) * inv_out),
+            )
+        });
+        premultiply(rgb, (out_alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32)
     }
-    let inv_out = 1.0 / out_alpha;
-    let rgb =
-        [0, 1, 2].map(|i| u32::from(lut.srgb((to[i] * alpha + from[i] * da * inv) * inv_out)));
-    premultiply(rgb, (out_alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32)
 }
 
 /// Shapes with fewer rows or columns than this between their corners are
@@ -150,9 +188,6 @@ pub struct Canvas<'a> {
     /// opposing-brightness backdrop pixels so text on this [`crate::Side`]
     /// stays WCAG AA legible over any underlying window.
     pub(crate) glass_side: Option<crate::Side>,
-    pub(crate) damage_inline: [Rect; INLINE_DAMAGE_CAP],
-    pub(crate) damage_len: usize,
-    pub(crate) damage_overflow: Vec<Rect>,
 }
 
 impl std::fmt::Debug for Canvas<'_> {
@@ -162,7 +197,6 @@ impl std::fmt::Debug for Canvas<'_> {
             .field("height", &self.height)
             .field("clip", &self.clip)
             .field("opacity", &self.opacity)
-            .field("damage_len", &self.damage().len())
             .finish()
     }
 }
@@ -194,29 +228,7 @@ impl<'a> Canvas<'a> {
             },
             opacity: 255,
             glass_side: None,
-            damage_inline: [EMPTY_RECT; INLINE_DAMAGE_CAP],
-            damage_len: 0,
-            damage_overflow: Vec::new(),
         }
-    }
-    pub(crate) fn push_damage(&mut self, rect: Rect) {
-        if self.damage_overflow.is_empty() {
-            if self.damage_len < INLINE_DAMAGE_CAP {
-                self.damage_inline[self.damage_len] = rect;
-                self.damage_len += 1;
-            } else {
-                self.damage_overflow.reserve(INLINE_DAMAGE_CAP * 2);
-                self.damage_overflow.extend_from_slice(&self.damage_inline);
-                self.damage_overflow.push(rect);
-            }
-        } else {
-            self.damage_overflow.push(rect);
-        }
-    }
-    #[cfg(test)]
-    pub fn clear_damage(&mut self) {
-        self.damage_len = 0;
-        self.damage_overflow.clear();
     }
     /// Restricts every following operation to `rect` (within the canvas).
     /// Compositors redraw only damaged regions this way.
@@ -281,7 +293,6 @@ impl<'a> Canvas<'a> {
                 *pixel = over(scale_argb(source | opaque, opacity), *pixel);
             }
         }
-        self.push_damage(target);
     }
     /// The canvas size in pixels.
     pub fn size(&self) -> (u32, u32) {
@@ -328,7 +339,6 @@ impl<'a> Canvas<'a> {
             return;
         };
         self.fill_area(r, argb);
-        self.push_damage(r);
     }
     /// Evaluates a built-in procedural wallpaper mapped over `bounds` directly
     /// into the clipped damage area without requiring a full-screen pixel
@@ -338,7 +348,6 @@ impl<'a> Canvas<'a> {
             return;
         };
         preset.fill_rect(self.pixels.area(target), self.width, bounds, target);
-        self.push_damage(target);
     }
 
     /// Fills `area` (inside the clip).
@@ -359,7 +368,6 @@ impl<'a> Canvas<'a> {
             return;
         };
         self.blend_area(r, src);
-        self.push_damage(r);
     }
     /// Blends `src` over `area` (inside the clip).
     fn blend_area(&mut self, area: Rect, src: u32) {
@@ -397,9 +405,9 @@ impl<'a> Canvas<'a> {
         color: u32,
         row_color: Option<&dyn Fn(i32) -> u32>,
     ) {
-        let Some(visible) = rect.intersect(self.clip) else {
+        if rect.intersect(self.clip).is_none() {
             return;
-        };
+        }
         let (top, middle, bottom) = corner_bands(rect, radii);
         let path_band = |canvas: &mut Self| {
             path::with_scratch(|path, filler| {
@@ -412,8 +420,6 @@ impl<'a> Canvas<'a> {
                 }
             });
         };
-        // One damage entry for the shape, not one per band.
-        let (damage_len, overflow) = (self.damage_len, self.damage_overflow.len());
         if let Some(middle) = middle.intersect(self.clip) {
             match row_color {
                 None => self.blend_area(middle, color),
@@ -422,12 +428,6 @@ impl<'a> Canvas<'a> {
         }
         self.within(top, path_band);
         self.within(bottom, path_band);
-        if overflow == 0 && self.damage_overflow.is_empty() {
-            self.damage_len = damage_len;
-        } else if overflow > 0 {
-            self.damage_overflow.truncate(overflow);
-        }
-        self.push_damage(visible);
     }
     /// Blends `row_color(y)` over each row of `area` (inside the clip).
     fn blend_rows(&mut self, area: Rect, row_color: impl Fn(i32) -> u32) {
@@ -469,7 +469,6 @@ impl<'a> Canvas<'a> {
             ..
         } = cache;
         entries[&key].upsample_into(pixels, self.width, target, columns, lines);
-        self.push_damage(target);
     }
     /// Fills `path` using non-zero winding and analytical scanline coverage,
     /// clipped to the current damage clip.
@@ -638,7 +637,6 @@ impl<'a> Canvas<'a> {
                 over_row(line, colors);
             }
         });
-        self.push_damage(target);
     }
     /// Draws a Gaussian drop shadow with per-corner `radii`, `blur`, `spread`,
     /// and `offset` outside `rect`, leaving the interior of `rect` untouched.
@@ -718,12 +716,12 @@ impl<'a> Canvas<'a> {
         // Coverage of one pixel; 0 leaves it alone.
         let coverage_at = |x: i32, y: i32| -> u8 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d_rect = rounded_distance_corners(rect, rect_radii, px, py);
+            let d_rect = clamped_distance_corners(rect, rect_radii, px, py);
             let outside = (d_rect + 0.5).clamp(0.0, 1.0);
             if outside <= 0.0 {
                 return 0;
             }
-            let d_shape = rounded_distance_corners(shape, shape_radii, px, py);
+            let d_shape = clamped_distance_corners(shape, shape_radii, px, py);
             if d_shape >= blur as f32 {
                 return 0;
             }
@@ -759,13 +757,21 @@ impl<'a> Canvas<'a> {
             |x: i32| (x < rect.x || x >= right(rect)) && (x < shape.x || x >= right(shape));
         let beyond =
             |y: i32| (y < rect.y || y >= bottom(rect)) && (y < shape.y || y >= bottom(shape));
-        // Column coverages beside the shapes, `UNKNOWN` until first needed.
-        const UNKNOWN: u32 = u32::MAX;
+        // Column coverages beside the shapes, `UNCOUNTED` until first needed.
+        const UNCOUNTED: u32 = u32::MAX;
+        // With the same corners left and right and no sideways offset, a row
+        // reads the same from both ends.
+        let mirrored = offset.0 == 0
+            && [rect_radii, shape_radii]
+                .iter()
+                .all(|r| r.top_left == r.top_right && r.bottom_left == r.bottom_right);
+        let mirror = i64::from(rect.x) * 2 + i64::from(rect.width) - 1;
         let target_left = target.x;
         let target_right = target.x + target.width as i32;
         let pixels = self.pixels.area(target);
-        with_row_scratch(target.width as usize, |by_column| {
-            by_column.fill(UNKNOWN);
+        with_row_scratch(target.width as usize * 2, |by_column| {
+            by_column.fill(UNCOUNTED);
+            let (by_column, this_row) = by_column.split_at_mut(target.width as usize);
             for y in target.y..target.y + target.height as i32 {
                 let row = y as usize * self.width as usize;
                 let (raw_skip_start, raw_skip_end) = inside.full_span(y);
@@ -774,6 +780,20 @@ impl<'a> Canvas<'a> {
                 let in_row_band = row_band.contains(&y);
                 let row_coverage = (beyond(y) && !column_band.is_empty())
                     .then(|| coverage_at(column_band.start, y));
+
+                let mut coverage_in_row = |x: i32| {
+                    if !mirrored {
+                        return coverage_at(x, y);
+                    }
+                    let twin = mirror - i64::from(x);
+                    let coverage = if (i64::from(target_left)..i64::from(x)).contains(&twin) {
+                        this_row[(twin - i64::from(target_left)) as usize] as u8
+                    } else {
+                        coverage_at(x, y)
+                    };
+                    this_row[(x - target_left) as usize] = u32::from(coverage);
+                    coverage
+                };
 
                 // Split each row around `[skip_start, skip_end)` so the interior
                 // of `rect` costs zero iterations.
@@ -786,7 +806,7 @@ impl<'a> Canvas<'a> {
                         let band_start = column_band.start.clamp(seg_start, seg_end);
                         let band_end = column_band.end.clamp(band_start, seg_end);
                         for x in seg_start..band_start {
-                            let c = coverage_at(x, y);
+                            let c = coverage_in_row(x);
                             if c != 0 {
                                 let index = row + x as usize;
                                 pixels[index] = over(scale_argb(color, c), pixels[index]);
@@ -799,7 +819,7 @@ impl<'a> Canvas<'a> {
                             over_color(line, src);
                         }
                         for x in band_end..seg_end {
-                            let c = coverage_at(x, y);
+                            let c = coverage_in_row(x);
                             if c != 0 {
                                 let index = row + x as usize;
                                 pixels[index] = over(scale_argb(color, c), pixels[index]);
@@ -809,12 +829,12 @@ impl<'a> Canvas<'a> {
                         for x in seg_start..seg_end {
                             let coverage = if beside(x) {
                                 let slot = &mut by_column[(x - target_left) as usize];
-                                if *slot == UNKNOWN {
+                                if *slot == UNCOUNTED {
                                     *slot = u32::from(coverage_at(x, y));
                                 }
                                 *slot as u8
                             } else {
-                                coverage_at(x, y)
+                                coverage_in_row(x)
                             };
                             if coverage != 0 {
                                 let index = row + x as usize;
@@ -823,7 +843,7 @@ impl<'a> Canvas<'a> {
                         }
                     } else {
                         for x in seg_start..seg_end {
-                            let coverage = coverage_at(x, y);
+                            let coverage = coverage_in_row(x);
                             if coverage != 0 {
                                 let index = row + x as usize;
                                 pixels[index] = over(scale_argb(color, coverage), pixels[index]);
@@ -833,14 +853,6 @@ impl<'a> Canvas<'a> {
                 }
             }
         });
-        self.push_damage(target);
-    }
-    pub fn damage(&self) -> &[Rect] {
-        if self.damage_overflow.is_empty() {
-            &self.damage_inline[..self.damage_len]
-        } else {
-            &self.damage_overflow
-        }
     }
     /// Blends an 8-bit coverage `mask` (`width`×`height`) at `(x, y)` with a
     /// premultiplied ARGB `color`, clipped to the current damage clip.
@@ -868,7 +880,6 @@ impl<'a> Canvas<'a> {
                 *pixel = over(scale_argb(color, coverage), *pixel);
             }
         }
-        self.push_damage(target);
     }
     /// Blends an 8-bit coverage `mask` (`width`×`height`) at `(x, y)` with
     /// premultiplied ARGB `color` using gamma-correct linear-light blending,
@@ -885,10 +896,9 @@ impl<'a> Canvas<'a> {
         if width == 0 || height == 0 || mask.len() != width as usize * height as usize {
             return;
         }
-        let sa = (color >> 24) & 255;
-        if sa == 0 {
+        let Some(ink) = Ink::new(color) else {
             return;
-        }
+        };
         let Some(target) = self.clipped(x, y, width, height) else {
             return;
         };
@@ -896,26 +906,34 @@ impl<'a> Canvas<'a> {
         let src_y = (i64::from(target.y) - i64::from(y)) as usize;
         let stride = self.width as usize;
         let pixels = self.pixels.area(target);
+        let span = target.width as usize;
+        // A glyph's corner is backdrop, and nearly always all of it is.
+        let under = pixels[target.y as usize * stride + target.x as usize];
         GLYPH_BLEND.with_borrow_mut(|blend| {
-            blend.set_color(color);
+            let table = blend.table(color, under);
             for row in 0..target.height as usize {
                 let m_row = (src_y + row) * width as usize + src_x;
                 let p_row = (target.y as usize + row) * stride + target.x as usize;
-                let span = target.width as usize;
-                let coverages = &mask[m_row..m_row + span];
-                for (pixel, &coverage) in pixels[p_row..p_row + span].iter_mut().zip(coverages) {
-                    if coverage == 0 {
-                        continue;
-                    }
-                    *pixel = if coverage == 255 && sa == 255 {
-                        color
+                // No tests for the coverages 0 and 255: they would be
+                // mispredicted at the edges of every stem.
+                for (pixel, &coverage) in pixels[p_row..p_row + span]
+                    .iter_mut()
+                    .zip(&mask[m_row..m_row + span])
+                {
+                    let known = &mut table[usize::from(coverage)];
+                    if *pixel != under {
+                        if coverage != 0 {
+                            *pixel = ink.over(*pixel, coverage);
+                        }
+                    } else if *known != UNKNOWN {
+                        *pixel = *known;
                     } else {
-                        blend.over(*pixel, coverage)
-                    };
+                        *known = ink.over(under, coverage);
+                        *pixel = *known;
+                    }
                 }
             }
         });
-        self.push_damage(target);
     }
     pub fn blit_xrgb(&mut self, x: i32, y: i32, width: u32, height: u32, source: &[u32]) {
         if source.len() != width as usize * height as usize {
@@ -941,7 +959,6 @@ impl<'a> Canvas<'a> {
                 *pixel = source | 0xff00_0000;
             }
         }
-        self.push_damage(target);
     }
     /// Blits window content of `buffer_width × buffer_height` into a frame content
     /// area of `width × height` (used while a window glides before its buffer
@@ -1077,7 +1094,6 @@ impl<'a> Canvas<'a> {
                 };
             }
         }
-        self.push_damage(target);
     }
     pub fn blit_argb(&mut self, x: i32, y: i32, width: u32, height: u32, source: &[u32]) {
         if source.len() != width as usize * height as usize {
@@ -1098,7 +1114,6 @@ impl<'a> Canvas<'a> {
             let dst = (target.y as usize + row) * self.width as usize + target.x as usize;
             over_span(&mut pixels[dst..dst + span], &source[src..src + span]);
         }
-        self.push_damage(target);
     }
 
     /// Draws premultiplied ARGB `source` into the `target_width`×
@@ -1152,7 +1167,6 @@ impl<'a> Canvas<'a> {
                 pixels[index] = over(sampled, pixels[index]);
             }
         }
-        self.push_damage(target);
     }
 
     #[expect(
@@ -1203,7 +1217,6 @@ impl<'a> Canvas<'a> {
                 pixels[index] = over(sampled, pixels[index]);
             }
         }
-        self.push_damage(target);
     }
 
     /// Draws `source` (`source_width`×`source_height`) scaled into the
@@ -1360,7 +1373,6 @@ impl<'a> Canvas<'a> {
             }
             draw_corner(dst_row, inner_end..target_right);
         }
-        self.push_damage(target);
     }
 }
 
@@ -1392,16 +1404,12 @@ fn intersect_i64(x0: i64, y0: i64, x1: i64, y1: i64, clip: Rect) -> Option<Rect>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coverage::rounded_distance;
+    use crate::coverage::{rounded_distance, rounded_distance_corners};
 
-    /// A remembered blend is the one that would be worked out again, also
-    /// when backdrops and colours alternate.
+    /// Remembered blends are the ones that would be worked out again, also
+    /// when backdrops change under a glyph and colours alternate.
     #[test]
     fn remembered_glyph_blends_match_fresh_ones() {
-        let mut blend = GlyphBlend {
-            color: 0,
-            results: Vec::new(),
-        };
         let unders = [
             0,
             0xff10_2030,
@@ -1410,16 +1418,34 @@ mod tests {
             0x0100_0000,
             0xffff_ffff,
         ];
+        let mask: Vec<u8> = (0..=255).collect();
         for color in [0xffff_ffff, 0xff00_0000, 0x8040_2010, 0xffff_ffff] {
-            blend.set_color(color);
-            for round in 0..2u32 {
-                for coverage in 1..=255u8 {
-                    for under in unders {
-                        assert_eq!(
-                            blend.over(under, coverage),
-                            blend_linear(color, under, coverage),
-                            "{color:#x} over {under:#x} at {coverage}, round {round}"
-                        );
+            for (first, &under) in unders.iter().enumerate() {
+                for mixed in [false, true] {
+                    let backdrop: Vec<u32> = (0..256usize)
+                        .map(|i| {
+                            if mixed {
+                                unders[(first + i / 3) % unders.len()]
+                            } else {
+                                under
+                            }
+                        })
+                        .collect();
+                    for round in 0..2 {
+                        let mut pixels = backdrop.clone();
+                        Canvas::new(&mut pixels, 16, 16)
+                            .blit_mask_gamma(0, 0, 16, 16, &mask, color);
+                        for (i, (&drawn, &under)) in pixels.iter().zip(&backdrop).enumerate() {
+                            let expected = match i {
+                                0 => under,
+                                255 if color >> 24 == 255 => color,
+                                _ => Ink::new(color).unwrap().blend(under, i as u8),
+                            };
+                            assert_eq!(
+                                drawn, expected,
+                                "{color:#x} over {under:#x} at {i}, round {round}"
+                            );
+                        }
                     }
                 }
             }
@@ -1711,13 +1737,7 @@ mod tests {
                                 Some(0x80_40_40_40),
                             ),
                         }
-                        let damage = canvas.damage().to_vec();
-                        let mut h = hash(&pixels);
-                        for rect in damage {
-                            h = h.wrapping_mul(31)
-                                ^ hash(&[rect.x as u32, rect.y as u32, rect.width, rect.height]);
-                        }
-                        hashes.push(h);
+                        hashes.push(hash(&pixels));
                     }
                 }
             }
@@ -1727,11 +1747,11 @@ mod tests {
             digest = digest.rotate_left(7) ^ h;
         }
         assert_eq!(hashes.len(), 324);
-        assert_eq!(digest, 0x48c5_476a_0d47_dbbc);
+        assert_eq!(digest, 0xe4b4_1da2_2bcf_5395);
     }
 
     #[test]
-    fn clips_and_tracks_exact_damage() {
+    fn fill_is_clipped() {
         let mut p = vec![0; 16];
         let mut c = Canvas::new(&mut p, 4, 4);
         c.fill(
@@ -1742,15 +1762,6 @@ mod tests {
                 height: 2,
             },
             0xff010203,
-        );
-        assert_eq!(
-            c.damage(),
-            &[Rect {
-                x: 0,
-                y: 1,
-                width: 2,
-                height: 2
-            }]
         );
         assert_eq!(p.iter().filter(|p| **p != 0).count(), 4);
     }
@@ -1875,26 +1886,6 @@ mod tests {
             &mut cache,
         );
         assert_eq!(cache.hits(), 1);
-    }
-
-    #[test]
-    fn damage_spills_past_inline_capacity_without_losing_rects() {
-        let mut pixels = vec![0u32; 64];
-        let mut canvas = Canvas::new(&mut pixels, 8, 8);
-        for i in 0..20 {
-            canvas.fill(
-                Rect {
-                    x: i % 8,
-                    y: i / 8,
-                    width: 1,
-                    height: 1,
-                },
-                0xff00_00ff,
-            );
-        }
-        assert_eq!(canvas.damage().len(), 20);
-        canvas.clear_damage();
-        assert!(canvas.damage().is_empty());
     }
 
     /// A small deterministic generator for the fast-path equivalence tests.
@@ -2046,7 +2037,7 @@ mod tests {
     fn shadow_spread_matches_the_per_pixel_reference() {
         let mut random = Lcg(11);
         let (width, height) = (96u32, 80u32);
-        for _ in 0..150 {
+        for round in 0..300 {
             let rect = Rect {
                 x: random.below(60) as i32 - 10,
                 y: random.below(50) as i32 - 10,
@@ -2058,10 +2049,16 @@ mod tests {
                 1 => random.below(30) as f32,
                 _ => random.below(80) as f32 / 4.0,
             };
-            let radii = CornerRadii::new(radius(), radius(), radius(), radius());
+            let mut radii = CornerRadii::new(radius(), radius(), radius(), radius());
             let blur = 1 + random.below(40);
             let spread = random.below(25) as i32 - 12;
-            let offset = (random.below(21) as i32 - 10, random.below(21) as i32 - 10);
+            let mut offset = (random.below(21) as i32 - 10, random.below(21) as i32 - 10);
+            if round % 2 == 0 {
+                // The same left and right: drawn from one half.
+                radii.top_right = radii.top_left;
+                radii.bottom_right = radii.bottom_left;
+                offset.0 = 0;
+            }
             let clip = Rect {
                 x: random.below(40) as i32,
                 y: random.below(40) as i32,

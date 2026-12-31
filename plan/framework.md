@@ -96,6 +96,7 @@ No raw Vulkan/GL handles exist outside `crystal-sys`; external apps (Firefox, mp
   - Rasterized by `crystal-renderer` into a 2 MB glyph atlas.
 - **Layout:** Shaped, BiDi-ordered runs with kerning, word wrap (keeps interior spaces/tabs, drops break whitespace), line clamp, grapheme-boundary ellipsis/long-word breaks (binary search), and `tnum` tabular digits where present. Pre-layout sizing (menus, tooltips) uses `text::view_text_width`.
 - **Editors (`TextField`, `TextArea`):** Carets and selections follow `FontMeasure::caret_stops` (one per grapheme, RTL/complex-script safe); line-number gutter counts from a cached anchor; clipboard via `crystal_ui::client`; word/line motion; 100-edit undo.
+  - Wrapped rows are kept (256, by where they start), so scrolling and typing wrap only new or changed text; an edit repaints only the rows it changed.
   - `TextField::password` keeps no undo, rejects IME composition even while shown, zeroes freed buffers, and moves into `SecretString` via `take_secret` without copying.
   - `node_with(fn(EditorPointer) -> Msg)` wires press/drag (and wheel for multi-line).
   - `FieldBox` draws the single-line frame (`Window2` fill, `Edge`→`Accent` focus border, optional leading icon, placeholder; used by `prompt_field`).

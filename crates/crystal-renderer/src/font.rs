@@ -171,6 +171,28 @@ impl std::fmt::Debug for FontBytes {
 pub struct FontMeasure {
     ui: FontBytes,
     fallbacks: Arc<Vec<FallbackSlot>>,
+    ascii: Arc<OnceLock<AsciiAdvances>>,
+}
+
+/// The glyph and unscaled advance of each ASCII character of the UI face:
+/// wrapping a document looks up every character it passes.
+#[derive(Debug)]
+struct AsciiAdvances {
+    glyphs: [Option<(GlyphId, u16)>; 128],
+    /// Whether the face has a `kern` table to ask about each pair.
+    kerned: bool,
+}
+
+impl AsciiAdvances {
+    fn new(face: &Face<'_>) -> Self {
+        Self {
+            glyphs: std::array::from_fn(|code| {
+                let glyph = face.glyph_index(char::from(code as u8))?;
+                Some((glyph, face.glyph_hor_advance(glyph).unwrap_or(0)))
+            }),
+            kerned: face.tables().kern.is_some(),
+        }
+    }
 }
 
 /// Characters drawn as part of the emoji before them: joiners, variation
@@ -315,6 +337,7 @@ impl FontMeasure {
         pixel_size: u16,
     ) -> impl Iterator<Item = (usize, i32)> + 'a {
         let face = Face::parse(&self.ui, 0).expect("validated font");
+        let ascii = self.ascii.get_or_init(|| AsciiAdvances::new(&face));
         let scale = f32::from(pixel_size) / f32::from(face.units_per_em());
         let mut fallback_faces = FaceCache::default();
         let mut previous = None;
@@ -336,13 +359,18 @@ impl FontMeasure {
                 '\r' | '\n' => (' ', 0),
                 _ => (ch, 1),
             };
-            if let Some(glyph) = face.glyph_index(character) {
+            let found = match ascii.glyphs.get(character as usize) {
+                Some(&known) => known,
+                None => face
+                    .glyph_index(character)
+                    .map(|glyph| (glyph, face.glyph_hor_advance(glyph).unwrap_or(0))),
+            };
+            if let Some((glyph, advance)) = found {
                 for _ in 0..count {
-                    if let Some(left) = previous {
+                    if let Some(left) = previous.filter(|_| ascii.kerned) {
                         width += kerning(&face, left, glyph, scale);
                     }
-                    width += (f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * scale).round()
-                        as i32;
+                    width += (f32::from(advance) * scale).round() as i32;
                     previous = Some(glyph);
                 }
                 return (end, width);
@@ -542,6 +570,7 @@ impl SoftwareFont {
         FontMeasure {
             ui: self.ui.clone(),
             fallbacks: Arc::clone(&self.fallbacks),
+            ascii: Arc::default(),
         }
     }
 

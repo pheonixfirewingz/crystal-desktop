@@ -27,7 +27,6 @@ impl Canvas<'_> {
                 pixels[index] = over(source, pixels[index]);
             }
         }
-        self.push_damage(target);
     }
 
     pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {

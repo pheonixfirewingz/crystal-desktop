@@ -6,6 +6,7 @@
 //! payload plus [`Lru::ENTRY_OVERHEAD`], and the cache never holds more than
 //! its budget.
 
+use crate::FastHash;
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -21,7 +22,7 @@ struct Node<K, V> {
 pub struct Lru<K, V> {
     nodes: Vec<Option<Node<K, V>>>,
     free: Vec<usize>,
-    index: HashMap<K, usize>,
+    index: HashMap<K, usize, FastHash>,
     head: Option<usize>,
     tail: Option<usize>,
     bytes: usize,
@@ -49,7 +50,7 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
         Self {
             nodes: Vec::new(),
             free: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::default(),
             head: None,
             tail: None,
             bytes: 0,

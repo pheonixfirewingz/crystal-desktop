@@ -612,7 +612,6 @@ impl Canvas<'_> {
                 },
             );
         }
-        self.push_damage(area);
     }
 
     /// Composites the pre-blurred ¼-scale wallpaper `cache` inside `rect` and
@@ -678,7 +677,6 @@ impl Canvas<'_> {
             );
         }
         *hits += 1;
-        self.push_damage(target);
     }
 }
 
@@ -2277,7 +2275,6 @@ mod tests {
             let mut canvas = Canvas::new(&mut pixels, width, height);
             canvas.set_glass_side(side);
             canvas.glass_backdrop_from_cache(rect, GlassMask::Rounded { top: 0, bottom: 0 }, cache);
-            drop(canvas);
             pixels
         };
         let plain = draw(None, &mut cache);

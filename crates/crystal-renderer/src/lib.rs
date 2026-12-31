@@ -12,6 +12,7 @@ mod decoration;
 mod font;
 mod glass;
 mod grapheme;
+mod hash;
 mod image;
 mod jpeg;
 pub use jpeg::{JpegImage, decode_jpeg_reduced, jpeg_size};
@@ -50,6 +51,7 @@ pub use glass::{
     GlassRegion, MAX_GLASS_REGIONS,
 };
 pub use grapheme::{grapheme_boundaries, prev_grapheme_boundary};
+pub use hash::{FastHash, FastHasher};
 pub use image::{
     ArgbImage, Frame, decode_png, downscale_argb_box, encode_png, frame_delay, open_png,
     scale_argb_contain, scale_argb_cover, scale_pixels,

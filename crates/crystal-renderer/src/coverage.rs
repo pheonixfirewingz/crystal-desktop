@@ -158,6 +158,7 @@ pub(crate) fn rounded_distance(rect: Rect, radius: u32, x: f32, y: f32) -> f32 {
     len2(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - radius
 }
 
+#[cfg(test)]
 pub(crate) fn rounded_distance_corners(rect: Rect, radii: CornerRadii, x: f32, y: f32) -> f32 {
     clamped_distance_corners(
         rect,

@@ -804,7 +804,7 @@ impl<Msg> RetainedNode<Msg> {
 pub struct Tree<Msg> {
     pub(crate) nodes: Vec<Option<RetainedNode<Msg>>>,
     free: Vec<usize>,
-    id_to_index: HashMap<WidgetId, usize>,
+    id_to_index: HashMap<WidgetId, usize, crystal_renderer::FastHash>,
     pub(crate) root: Option<usize>,
     pub(crate) pending_damage: Vec<Rect>,
     pub(crate) measure_reuses: u64,
@@ -825,7 +825,7 @@ impl<Msg> Tree<Msg> {
         Self {
             nodes: Vec::new(),
             free: Vec::new(),
-            id_to_index: HashMap::new(),
+            id_to_index: HashMap::default(),
             root: None,
             pending_damage: Vec::new(),
             measure_reuses: 0,

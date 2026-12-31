@@ -744,7 +744,6 @@ impl PathFiller {
                 }
             });
         });
-        canvas.push_damage(bounds);
     }
 
     /// Makes the pixels inside `path` transparent (`destination-out`):
@@ -787,7 +786,6 @@ impl PathFiller {
                 }
             });
         });
-        canvas.push_damage(bounds);
     }
 
     fn prepare(

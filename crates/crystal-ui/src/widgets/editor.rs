@@ -57,6 +57,9 @@ pub(crate) fn input_field() -> Option<TextArea> {
 
 const HISTORY_STEPS: usize = 100;
 const CHECKPOINT_ROWS: usize = 128;
+/// Wrapped rows remembered: those from the checkpoint before the visible
+/// ones, which every scroll step and frame walks again. A power of two.
+const KEPT_ROWS: usize = 256;
 // Width alone cannot bound a run of zero-advance characters.
 const MAX_ROW_BYTES: usize = 4096;
 const MAX_SEARCH_MATCHES: usize = 10_000;
@@ -145,11 +148,50 @@ struct Metrics {
     inset: (i32, i32),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Line {
     start: usize,
     end: usize,
     next: usize,
+}
+
+/// The rows after an edit as they were before it.
+#[derive(Debug, Default)]
+struct RowsBelow {
+    /// `(row, start)`, downwards.
+    starts: Vec<(usize, usize)>,
+    /// The text's last row, if it was reached.
+    last: Option<usize>,
+}
+
+/// Every place the caret can stand in a line: byte offset and x.
+type CaretStops = Vec<(usize, i32)>;
+
+/// A row [`State::line`] worked out before.
+#[derive(Clone, Copy, Debug)]
+struct KeptRow {
+    line: Line,
+    /// The row is the same while the text before this offset is.
+    read: usize,
+    /// The x of its first and last caret stop, once a selection asked.
+    ends: Option<(i32, i32)>,
+}
+
+impl KeptRow {
+    /// Where the row beginning at `start` is kept.
+    fn slot(start: usize) -> usize {
+        ((start as u32).wrapping_mul(0x9e37_79b1) >> 16) as usize % KEPT_ROWS
+    }
+
+    const NONE: Self = Self {
+        line: Line {
+            start: usize::MAX,
+            end: 0,
+            next: 0,
+        },
+        read: 0,
+        ends: None,
+    };
 }
 
 impl Line {
@@ -178,10 +220,18 @@ struct State {
     history_bytes: usize,
     metrics: Option<Metrics>,
     checkpoints: Vec<usize>,
+    /// Rows wrapped before, by the hash of their start. Empty until a row of
+    /// a multi-line text is wrapped.
+    kept_rows: Vec<KeptRow>,
+    /// The caret stops of the two lines last asked for, the later one first:
+    /// those a selection begins and ends on.
+    caret_stops: [Option<(Line, CaretStops)>; 2],
     top: usize,
     left: i32,
     revision: u64,
-    dirty_row: Option<usize>,
+    /// Rows changed since they were last painted; the end is `usize::MAX`
+    /// when everything below moved.
+    dirty_rows: Option<Range<usize>>,
     caret_rect: Option<Rect>,
     /// The caret in the surface's logical coordinates, for the input
     /// method's popup.
@@ -201,9 +251,9 @@ struct State {
     /// `top` when the overlay scrollbar was last built; a change reveals it.
     bar_top: usize,
     bar_activity: u64,
-    /// Total wrapped rows, keyed by `(revision, wrap width)`. Counted only
-    /// when the view scrolls, never per keystroke.
-    bar_rows: Option<(u64, i32, usize)>,
+    /// Total wrapped rows. Counted only when the view scrolls, and kept by
+    /// edits that leave it.
+    bar_rows: Option<usize>,
     /// `(byte offset, newlines before it)` from the last gutter paint. Edits
     /// shift it, so each paint counts only from here to the first visible
     /// line, not from the start of the document.
@@ -228,10 +278,12 @@ impl State {
             history_bytes: 0,
             metrics: None,
             checkpoints: vec![0],
+            kept_rows: Vec::new(),
+            caret_stops: [None, None],
             top: 0,
             left: 0,
             revision: 0,
-            dirty_row: None,
+            dirty_rows: None,
             caret_rect: None,
             caret_surface: None,
             preedit: None,
@@ -269,36 +321,61 @@ impl State {
     /// Total wrapped rows. Reuses the row checkpoints, so after one walk only
     /// the rows past the last edit are re-wrapped.
     fn total_rows(&mut self) -> usize {
-        let width = self.metrics.as_ref().map_or(0, |m| m.width);
-        if let Some((revision, w, rows)) = self.bar_rows
-            && revision == self.revision
-            && w == width
-        {
+        if let Some(rows) = self.bar_rows {
             return rows;
         }
         let rows = self.row(usize::MAX).0 + 1;
-        self.bar_rows = Some((self.revision, width, rows));
+        self.bar_rows = Some(rows);
         rows
     }
 
-    fn line(&self, start: usize) -> Line {
-        let tail = &self.text[start..];
+    /// The visual row that begins at `start`.
+    fn line(&mut self, start: usize) -> Line {
         if !self.multiline {
-            return Line {
-                start,
-                end: self.text.len(),
-                next: self.text.len() + 1,
-            };
+            return self.last_line(start);
         }
+        if self.kept_rows.is_empty() {
+            self.kept_rows.resize(KEPT_ROWS, KeptRow::NONE);
+        }
+        let slot = KeptRow::slot(start);
+        let kept = self.kept_rows[slot].line;
+        if kept.start == start {
+            return kept;
+        }
+        let (line, read) = self.wrap(start);
+        self.kept_rows[slot] = KeptRow {
+            line,
+            read,
+            ends: None,
+        };
+        line
+    }
+
+    fn last_line(&self, start: usize) -> Line {
+        Line {
+            start,
+            end: self.text.len(),
+            next: self.text.len() + 1,
+        }
+    }
+
+    /// The row from `start` and the end of the text it depends on, which is
+    /// past the text's end for the last row.
+    fn wrap(&self, start: usize) -> (Line, usize) {
+        let tail = &self.text[start..];
         if let Some(newline) = ["\n", "\r\n"]
             .into_iter()
             .find(|prefix| tail.starts_with(prefix))
         {
-            return Line {
-                start,
-                end: start,
-                next: start + newline.len(),
-            };
+            let next = start + newline.len();
+            return (
+                Line {
+                    start,
+                    end: start,
+                    next,
+                },
+                next,
+            );
         }
         let mut last_fit = 0;
         let mut word_break = 0;
@@ -315,15 +392,18 @@ impl State {
                         } else {
                             1
                         };
-                    return Line { start, end, next };
+                    return (Line { start, end, next }, next);
                 }
                 if (width > m.width || offset > MAX_ROW_BYTES) && last_fit > 0 {
                     let end = start + if word_break > 0 { word_break } else { last_fit };
-                    return Line {
-                        start,
-                        end,
-                        next: end,
-                    };
+                    return (
+                        Line {
+                            start,
+                            end,
+                            next: end,
+                        },
+                        start + offset,
+                    );
                 }
                 last_fit = offset;
                 if ch.is_whitespace() {
@@ -331,11 +411,15 @@ impl State {
                 }
             }
         }
-        Line {
-            start,
-            end: self.text.len(),
-            next: self.text.len() + 1,
-        }
+        (self.last_line(start), usize::MAX)
+    }
+
+    /// Forgets every wrapped row: the width or font changed.
+    fn rewrap(&mut self) {
+        self.checkpoints.truncate(1);
+        self.kept_rows.clear();
+        self.bar_rows = None;
+        self.caret_stops = [None, None];
     }
 
     fn visit_next(&mut self, row: usize, line: Line) {
@@ -395,7 +479,7 @@ impl State {
     /// `(byte offset into the line, x)` for each caret stop on `line`, from
     /// the shaped, BiDi-ordered line as drawn. Masked text is one bullet a
     /// character.
-    fn line_stops(&self, line: Line) -> Vec<(usize, i32)> {
+    fn line_stops(&self, line: Line) -> CaretStops {
         let Some(m) = &self.metrics else {
             return vec![(0, 0)];
         };
@@ -420,9 +504,38 @@ impl State {
     }
 
     /// The caret's x for `offset` on `line`.
-    fn x(&self, line: Line, offset: usize) -> i32 {
-        let offset = offset.clamp(line.start, line.end);
-        Self::stop_x(&self.line_stops(line), offset - line.start)
+    fn x(&mut self, line: Line, offset: usize) -> i32 {
+        let offset = offset.clamp(line.start, line.end) - line.start;
+        let known = |kept: &Option<(Line, _)>| kept.as_ref().is_some_and(|kept| kept.0 == line);
+        if !known(&self.caret_stops[0]) {
+            self.caret_stops.swap(0, 1);
+            if !known(&self.caret_stops[0]) {
+                self.caret_stops[0] = Some((line, self.line_stops(line)));
+            }
+        }
+        self.caret_stops[0]
+            .as_ref()
+            .map_or(0, |(_, stops)| Self::stop_x(stops, offset))
+    }
+
+    /// The x of both ends of `line`, for a selection that covers it.
+    fn line_ends(&mut self, line: Line) -> (i32, i32) {
+        let slot = KeptRow::slot(line.start);
+        let kept = self.kept_rows.get(slot).filter(|kept| kept.line == line);
+        if let Some(ends) = kept.and_then(|kept| kept.ends) {
+            return ends;
+        }
+        let stops = self.line_stops(line);
+        let ends = (
+            Self::stop_x(&stops, 0),
+            Self::stop_x(&stops, line.end - line.start),
+        );
+        if let Some(kept) = self.kept_rows.get_mut(slot)
+            && kept.line == line
+        {
+            kept.ends = Some(ends);
+        }
+        ends
     }
 
     /// The caret stop on `line` nearest to `target`.
@@ -451,10 +564,10 @@ impl State {
             .min(row)
             .max((row + 1).saturating_sub(self.visible_rows()));
         if !self.multiline
-            && let Some(metrics) = &self.metrics
+            && let Some(width) = self.metrics.as_ref().map(|metrics| metrics.width)
         {
             let x = self.x(line, self.selection.caret);
-            self.left = self.left.min(x).max(x - metrics.width + 1);
+            self.left = self.left.min(x).max(x - width + 1);
         }
     }
 
@@ -507,6 +620,58 @@ impl State {
         true
     }
 
+    /// The first rows below `row` that begin at or after `offset`, up to a
+    /// screenful.
+    fn rows_below(&mut self, mut row: usize, offset: usize) -> RowsBelow {
+        let mut below = RowsBelow::default();
+        if !self.multiline || self.metrics.is_none() {
+            return below;
+        }
+        let mut line = self.row(row).1;
+        for _ in 0..=self.visible_rows().min(KEPT_ROWS / 2) {
+            if line.is_last(self.text.len()) {
+                below.last = Some(row);
+                break;
+            }
+            row += 1;
+            line = self.line(line.next);
+            if line.start >= offset {
+                below.starts.push((row, line.start));
+            }
+        }
+        below
+    }
+
+    /// Wraps on from row `first` after an edit until a row begins where the
+    /// same one `below` the edit was `moved` to, or both texts end: from
+    /// there on every row is as before.
+    fn meets(
+        &mut self,
+        first: usize,
+        below: &RowsBelow,
+        moved: impl Fn(usize) -> usize,
+    ) -> Option<usize> {
+        let last = below.last.or(below.starts.last().map(|&(row, _)| row))?;
+        let (mut row, mut line) = self.row(first);
+        let mut starts = below.starts.iter().peekable();
+        while row <= last {
+            if line.is_last(self.text.len()) {
+                return (below.last == Some(row)).then_some(row + 1);
+            }
+            row += 1;
+            self.visit_next(row, line);
+            line = self.line(line.next);
+            while starts.next_if(|&&(old, _)| old < row).is_some() {}
+            if starts
+                .peek()
+                .is_some_and(|&&(old, start)| old == row && moved(start) == line.start)
+            {
+                return Some(row);
+            }
+        }
+        None
+    }
+
     fn apply(&mut self, change: &Change, reverse: bool) {
         let (removed, inserted, selection) = if reverse {
             (&change.inserted, &change.removed, change.before)
@@ -514,8 +679,8 @@ impl State {
             (&change.removed, &change.inserted, change.after)
         };
         let start = change.offset;
-        let row = self.line_at(start).0.saturating_sub(1);
-        self.dirty_row = Some(self.dirty_row.map_or(row, |old| old.min(row)));
+        let row = self.line_at(start).0;
+        let below = self.rows_below(row, start + removed.len());
 
         let next_len = self.text.len() - removed.len() + inserted.len();
         if self.text.capacity() < next_len {
@@ -541,7 +706,30 @@ impl State {
         }
         // A word may now fit on the preceding visual row.
         let keep = self.checkpoints.partition_point(|&offset| offset < start);
-        self.checkpoints.truncate(keep.saturating_sub(1).max(1));
+        let later = self.checkpoints.split_off(keep.saturating_sub(1).max(1));
+        for row in &mut self.kept_rows {
+            if row.read > start {
+                *row = KeptRow::NONE;
+            }
+        }
+        self.caret_stops = [None, None];
+        let first = row.saturating_sub(1);
+        let moved = |offset: usize| offset - removed.len() + inserted.len();
+        let end = self.meets(first, &below, moved);
+        if end.is_some() {
+            // Further down only the offsets changed.
+            let known = self.checkpoints.len();
+            let first = keep.saturating_sub(1).max(1);
+            let later = later.into_iter().skip(known - first);
+            self.checkpoints.extend(later.map(moved));
+        } else {
+            self.bar_rows = None;
+        }
+        let dirty = first..end.unwrap_or(usize::MAX);
+        self.dirty_rows = Some(match self.dirty_rows.take() {
+            Some(old) => old.start.min(dirty.start)..old.end.max(dirty.end),
+            None => dirty,
+        });
         if let Some((at, n)) = self.newline_anchor
             && start < at
         {
@@ -843,6 +1031,7 @@ impl TextArea {
         if state.line_numbers != enabled {
             state.line_numbers = enabled;
             state.metrics = None;
+            state.rewrap();
             state.highlight_version = state.highlight_version.wrapping_add(1);
         }
     }
@@ -1351,6 +1540,7 @@ impl TextField {
         {
             let mut state = field.0.state();
             state.masked = true;
+            state.caret_stops = [None, None];
             state.secret = true;
         }
         field
@@ -1369,7 +1559,7 @@ impl TextField {
                 }
                 state.selection = Selection::default();
                 state.newline_anchor = None;
-                state.checkpoints.truncate(1);
+                state.rewrap();
             }
         }
         self
@@ -1380,6 +1570,7 @@ impl TextField {
         let mut state = self.0.state();
         if state.masked != masked {
             state.masked = masked;
+            state.caret_stops = [None, None];
             state.revision = state.revision.wrapping_add(1);
         }
     }
@@ -1404,7 +1595,7 @@ impl TextField {
         state.redo.clear();
         state.history_bytes = 0;
         state.selection = Selection::default();
-        state.checkpoints.truncate(1);
+        state.rewrap();
         state.newline_anchor = None;
         state.revision = state.revision.wrapping_add(1);
         std::mem::take(&mut state.text)
@@ -1607,7 +1798,12 @@ impl CustomWidget for EditorPaint {
             }
         };
         if self.revision != next.revision {
-            damage_rows(state.dirty_row.unwrap_or(next.viewport.0), None);
+            let dirty = state.dirty_rows.clone();
+            let dirty = dirty.unwrap_or(next.viewport.0..usize::MAX);
+            damage_rows(
+                dirty.start,
+                Some(dirty.end).filter(|&end| end != usize::MAX),
+            );
         }
         if self.revision != next.revision
             || self.selection != next.selection
@@ -1660,7 +1856,7 @@ impl CustomWidget for EditorPaint {
         let mut state = self.editor.state();
         // Coalesced input may change state while the current tree waits for
         // presentation. Build geometry only for the current viewport.
-        state.dirty_row = None;
+        state.dirty_rows = None;
         let full = scale.to_physical_rect(rect);
         let size = scale.to_physical_u32(13.5 * theme.text_scale()).max(1) as u16;
         let line_height = scale.to_physical_i32(21.6 * theme.text_scale()).max(1);
@@ -1703,7 +1899,7 @@ impl CustomWidget for EditorPaint {
                 height,
                 inset,
             });
-            state.checkpoints.truncate(1);
+            state.rewrap();
             state.row_hint = None;
             state.reveal();
         }
@@ -1819,23 +2015,17 @@ impl CustomWidget for EditorPaint {
             }
             if let Some(tclip) = text_clip {
                 canvas.set_clip(tclip);
-                // Shaped once per line, only when something is highlighted.
-                let mut stops: Option<Vec<(usize, i32)>> = None;
-                let mut stop_x = |state: &State, offset: usize| {
-                    let stops = stops.get_or_insert_with(|| state.line_stops(line));
-                    State::stop_x(stops, offset.clamp(line.start, line.end) - line.start)
-                };
                 if !state.highlights.is_empty() {
                     let first_hl = state.highlights.partition_point(|r| r.end <= line.start);
-                    for (offset_idx, hl) in state.highlights[first_hl..].iter().enumerate() {
+                    for index in first_hl..state.highlights.len() {
+                        let hl = state.highlights[index].clone();
                         if hl.start >= line.next {
                             break;
                         }
-                        let a = stop_x(&state, hl.start);
-                        let b = stop_x(&state, hl.end);
+                        let (a, b) = (state.x(line, hl.start), state.x(line, hl.end));
                         let (start, end) = (a.min(b), a.max(b));
                         if end > start {
-                            let is_active = state.active_highlight == Some(first_hl + offset_idx);
+                            let is_active = state.active_highlight == Some(index);
                             let alpha = if is_active { 0.55 } else { 0.25 };
                             canvas.blend(
                                 crystal_renderer::Rect {
@@ -1850,8 +2040,11 @@ impl CustomWidget for EditorPaint {
                     }
                 }
                 if selection.start < line.next && selection.end > line.start {
-                    let a = stop_x(&state, selection.start);
-                    let b = stop_x(&state, selection.end);
+                    let (a, b) = if selection.start <= line.start && selection.end >= line.end {
+                        state.line_ends(line)
+                    } else {
+                        (state.x(line, selection.start), state.x(line, selection.end))
+                    };
                     let (start, mut end) = (a.min(b), a.max(b));
                     if line.next > line.end && selection.end > line.end {
                         end += 4;
@@ -2102,9 +2295,10 @@ mod tests {
             EditorPointer::Scroll(1),
         ));
         {
-            let state = field.0.state();
+            let mut state = field.0.state();
             let line = state.line(0);
-            let end = state.x(line, state.text.len());
+            let end = state.text.len();
+            let end = state.x(line, end);
             // Every bullet has the same advance, whatever the character.
             let two = state.x(line, "pä".len());
             assert!(end > 0 && two * 4 == end);
@@ -2230,6 +2424,91 @@ mod tests {
         set_steady_caret(false);
         editor.set_focus(false);
         assert_eq!(editor.deadline(), None);
+    }
+
+    /// What an edit keeps of the wrapped rows is what wrapping everything
+    /// again gives, and rows it does not call dirty look as before.
+    #[test]
+    fn edits_rewrap_only_what_changed() {
+        let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
+            return;
+        };
+        let mut seed = 5u32;
+        let mut next = move |below: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % below
+        };
+        let words = [
+            "a",
+            "wrapped ",
+            "\n",
+            "\r\n",
+            "é",
+            " ",
+            "longer-word",
+            "\n\n",
+            "\t",
+        ];
+        let mut text = String::new();
+        while text.len() < 6000 {
+            text.push_str(words[next(words.len())]);
+        }
+        let editor = TextArea::new(text, 1 << 20);
+        let mut surface = crate::HeadlessSurface::new(200, 150, Scale::ONE, font);
+        surface.render_node(editor.node(
+            EditorPointer::Press,
+            EditorPointer::Drag,
+            EditorPointer::Scroll(-3),
+            EditorPointer::Scroll(3),
+        ));
+        let mut state = editor.0.lock().unwrap();
+        let rows = |state: &mut State| {
+            let mut line = state.line(0);
+            let mut rows = vec![line];
+            while !line.is_last(state.text.len()) {
+                line = state.line(line.next);
+                rows.push(line);
+            }
+            rows
+        };
+        let texts = |state: &mut State| -> Vec<String> {
+            let rows = rows(state);
+            rows.iter()
+                .map(|line| state.text[line.start..line.end].to_owned())
+                .collect()
+        };
+        let mut bounded = 0;
+        for round in 0..150 {
+            state.total_rows();
+            let before = texts(&mut state);
+            state.dirty_rows = None;
+            for _ in 0..1 + round % 2 {
+                let boundary = |state: &State, at: usize| state.text.floor_char_boundary(at);
+                let len = state.text.len();
+                let from = if next(8) == 0 { len } else { next(len + 1) };
+                let start = boundary(&state, from);
+                let end = boundary(&state, (start + next(3) * next(12)).min(len)).max(start);
+                let inserted = words[next(words.len())];
+                state.replace(start..end, if next(3) == 0 { "" } else { inserted });
+            }
+            let known = (state.checkpoints.clone(), state.bar_rows);
+            let after = texts(&mut state);
+            state.rewrap();
+            assert_eq!(after, texts(&mut state), "round {round}");
+            let total = state.total_rows();
+            assert_eq!(known.1.unwrap_or(total), total, "round {round}");
+            assert_eq!(known.0, state.checkpoints[..known.0.len()], "round {round}");
+            if let Some(dirty) = state.dirty_rows.clone() {
+                assert_eq!(before[..dirty.start], after[..dirty.start], "round {round}");
+                if dirty.end != usize::MAX {
+                    bounded += 1;
+                    assert_eq!(before.len(), after.len(), "round {round}");
+                    let end = dirty.end.min(after.len());
+                    assert_eq!(before[end..], after[end..], "round {round}");
+                }
+            }
+        }
+        assert!(bounded > 30, "{bounded}");
     }
 
     #[test]

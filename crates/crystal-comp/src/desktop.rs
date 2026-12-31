@@ -1849,7 +1849,6 @@ impl DesktopState {
             Ok(Some(grown)) => coalesce_damage(grown, w, h),
             Ok(None) => damage,
             Err(error) => {
-                drop(painter);
                 backend.renderer_failed(error)?;
                 self.invalidate_full();
                 return Ok(false);
@@ -2013,7 +2012,6 @@ impl DesktopState {
                 );
             }
         }
-        drop(painter);
         self.labels = labels;
         self.blur_cache.end_frame(&damage);
         let text_time = compose_started.elapsed() - compose_time;
