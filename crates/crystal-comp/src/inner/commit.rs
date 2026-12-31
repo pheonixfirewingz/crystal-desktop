@@ -2,13 +2,14 @@
 
 use super::buffer::{MAX_DAMAGE_EXTENT, SparePixels};
 use super::dispatch::{apply_toplevel_icon, transient_of, xdg_toplevel_of};
+use super::packed::MIN_PIXELS;
 use super::{
-    ClientContext, HeldPixels, InputHub, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput,
-    SurfaceKind, SurfaceList, SurfaceRole, SurfaceSnapshot, SyncobjRelease, anchor_subsurface,
-    content_rect, discard_feedback, error, follow_anchors, input_method, next_serial, object_error,
-    protocol_error, protocol_error_code, publish_cursor, queue_input, read_buffer_rows,
-    read_transformed_shm, read_trimmed, read_viewport_shm, read_whole, set_keyboard_focus,
-    settle_resize, shown_input_region, union_damage, unmap_surface,
+    ClientContext, HeldPixels, InputHub, MAX_BUFFER_BYTES, Object, PatchedPixels, PositionerState,
+    RoutedInput, SurfaceKind, SurfaceList, SurfaceRole, SurfaceSnapshot, SyncobjRelease,
+    anchor_subsurface, content_rect, discard_feedback, error, follow_anchors, input_method,
+    next_serial, object_error, protocol_error, protocol_error_code, publish_cursor, queue_input,
+    read_buffer_rows, read_transformed_shm, read_trimmed, read_viewport_shm, read_whole,
+    set_keyboard_focus, settle_resize, shown_input_region, union_damage, unmap_surface,
 };
 use crate::desktop::{BufferTransform, ClientBuffer, DamageHistory};
 use crate::sync::Locked;
@@ -1094,6 +1095,16 @@ struct Attached<'a> {
     argb: bool,
 }
 
+/// A surface's contents after a commit.
+struct Contents {
+    pixels: Arc<[u32]>,
+    /// See [`SurfaceSnapshot::packed`].
+    packed: Option<HeldPixels>,
+    history: DamageHistory,
+    /// See [`SurfaceSnapshot::pixel_bounds`].
+    bounds: Option<Rect>,
+}
+
 /// Where a committed buffer's shown part lies, in the turned buffer's
 /// pixels (see [`BufferTransform`]).
 struct BufferLayout {
@@ -1189,8 +1200,12 @@ pub(super) fn commit_buffer(
         role,
         context,
     )?;
-    let (pixels, history, pixel_bounds) =
-        read_contents(&attached, &layout, surface_id, role, context)?;
+    let Contents {
+        pixels,
+        packed,
+        history,
+        bounds: pixel_bounds,
+    } = read_contents(&attached, &layout, surface_id, role, context)?;
     let details = role_details(objects, role, context);
     let (width, height) = (layout.crop.width, layout.crop.height);
     let Placement {
@@ -1312,7 +1327,7 @@ pub(super) fn commit_buffer(
             BufferTransform::NORMAL
         },
         pixel_bounds,
-        packed: None,
+        packed,
         dmabuf,
         client_decorated,
         icon: if is_xdg_toplevel {
@@ -1332,7 +1347,8 @@ pub(super) fn commit_buffer(
         anchor: None,
     };
     let held = if kind == SurfaceKind::Application && packs {
-        snapshot.pixels.len()
+        let patched = snapshot.packed.as_ref().and_then(HeldPixels::patched);
+        patched.map_or(snapshot.pixels.len(), |patched| patched.len())
     } else {
         0
     };
@@ -1642,7 +1658,7 @@ fn read_contents(
     surface_id: u32,
     role: Option<SurfaceRole>,
     context: &mut ClientContext,
-) -> io::Result<(Arc<[u32]>, DamageHistory, Option<Rect>)> {
+) -> io::Result<Contents> {
     let (shm, single_pixel, argb) = (attached.shm, attached.single_pixel, attached.argb);
     let BufferLayout {
         transform,
@@ -1672,10 +1688,64 @@ fn read_contents(
         .filter(|s| same_origin && s.buffer_size == (buf_w, buf_h))
         .map(|s| (s.held_pixels(), s.history.clone(), s.pixel_bounds));
     let damaged = combined_damage.and_then(|rect| rect.intersect(full));
-    // Unpacked without the lock, and only when some of it is kept.
+    let scrolled = context
+        .surface_index
+        .scrolled
+        .take_if(|(id, _)| *id == surface_id)
+        .and_then(|(_, scrolled)| scrolled.within((buf_x, buf_y), (buf_w, buf_h)));
+    // One scrolled frame between others (a fling too fast to move pixels) is
+    // not worth changing how the window is held: that costs a new buffer.
+    let scrolling = &mut context.surface_index.scrolling;
+    let scrolls_on = if scrolled.is_some() {
+        !scrolling.insert(surface_id)
+    } else {
+        scrolling.remove(&surface_id);
+        false
+    };
+    let plain = shm.is_some() && transform == 0 && vp_source.is_none();
+    // A commit without damage changes nothing visible.
+    if let Some((held, history, None)) = &previous
+        && plain
+        && damaged.is_none()
+        && !matches!(held, HeldPixels::Whole(_))
+    {
+        return Ok(Contents {
+            pixels: Arc::from([]),
+            packed: Some(held.clone()),
+            history: history.clone(),
+            bounds: None,
+        });
+    }
+    // The GPU draws a scrolling window from its own copy and what changed.
+    if let (Some(buffer), Some((held, history, None)), Some(rect)) = (shm, &previous, damaged)
+        && plain
+        && matches!(role, Some(SurfaceRole::Xdg(_)))
+        && buf_w as usize * buf_h as usize >= MIN_PIXELS
+        && (scrolls_on || matches!(held, HeldPixels::Patched(_)))
+        && context.gpu.packs_idle_windows()
+        && let Some((patched, history)) = PatchedPixels::after_commit(
+            buffer,
+            read_shape.1,
+            (buf_w, buf_h),
+            (held, history),
+            rect,
+            scrolled.clone(),
+        )?
+    {
+        context.spare_pixels.remove(&surface_id);
+        return Ok(Contents {
+            pixels: Arc::from([]),
+            packed: Some(HeldPixels::Patched(patched)),
+            history,
+            bounds: None,
+        });
+    }
+    // Made whole without the lock, and only when some of it is kept.
     let previous = previous.map(|(pixels, history, bounds)| {
         let pixels = match pixels {
             HeldPixels::Packed(_) if damaged == Some(full) => Arc::from([]),
+            // Reading the client's buffer whole is less work.
+            HeldPixels::Patched(_) if shm.is_some() => Arc::from([]),
             pixels => pixels.whole(),
         };
         (pixels, history, bounds)
@@ -1691,7 +1761,7 @@ fn read_contents(
         .map(SparePixels::into_parts)
         .unzip();
     let spare = spare.flatten();
-    Ok(match (shm, single_pixel, previous) {
+    let (pixels, history, bounds) = match (shm, single_pixel, previous) {
         (Some(buffer), None, _) if transform != 0 && vp_source.is_none() => {
             let pixels = read_transformed_shm(
                 buffer,
@@ -1727,7 +1797,7 @@ fn read_contents(
                 .filter(|(_, _, bounds)| bounds.is_none())
                 .map(|(pixels, history, _)| (pixels, history));
             let (pixels, history, next_spare) =
-                read_whole(shm, read_shape, full, damaged, previous, spare)?;
+                read_whole(shm, read_shape, full, damaged, scrolled, previous, spare)?;
             if shm.is_some() && !is_wallpaper {
                 let spare = SparePixels::after_commit(last_commit, next_spare, Instant::now());
                 if spare.has_frame() {
@@ -1740,6 +1810,12 @@ fn read_contents(
             (pixels, history, None)
         }
         (Some(_), Some(_), _) => unreachable!("a buffer is never both SHM and single-pixel"),
+    };
+    Ok(Contents {
+        pixels,
+        packed: None,
+        history,
+        bounds,
     })
 }
 

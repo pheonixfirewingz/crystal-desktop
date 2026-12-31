@@ -901,6 +901,16 @@ pub struct BufferImageCopy {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct ImageCopy {
+    pub srcSubresource: ImageSubresourceLayers,
+    pub srcOffset: Offset3D,
+    pub dstSubresource: ImageSubresourceLayers,
+    pub dstOffset: Offset3D,
+    pub extent: Extent3D,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct Offset2D {
     pub x: i32,
     pub y: i32,
@@ -1110,6 +1120,7 @@ entry_points!(DeviceFns {
     vkCmdPipelineBarrier: fn(
         CommandBuffer, Flags, Flags, Flags, u32, *const c_void, u32, *const c_void, u32, *const ImageMemoryBarrier,
     );
+    vkCmdCopyImage: fn(CommandBuffer, Image, u32, Image, u32, u32, *const ImageCopy);
     vkCmdCopyBufferToImage: fn(CommandBuffer, Buffer, Image, u32, u32, *const BufferImageCopy);
     vkCmdCopyImageToBuffer: fn(CommandBuffer, Image, u32, Buffer, u32, *const BufferImageCopy);
     vkCmdBeginRendering: fn(CommandBuffer, *const RenderingInfo);
@@ -1181,6 +1192,7 @@ mod tests {
         assert_eq!(size_of::<SubmitInfo>(), 72);
         assert_eq!(size_of::<ImageMemoryBarrier>(), 72);
         assert_eq!(size_of::<BufferImageCopy>(), 56);
+        assert_eq!(size_of::<ImageCopy>(), 68);
         assert_eq!(size_of::<RenderingAttachmentInfo>(), 72);
         assert_eq!(size_of::<RenderingInfo>(), 72);
         assert_eq!(size_of::<ClearAttachment>(), 24);

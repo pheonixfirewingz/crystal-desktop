@@ -21,7 +21,7 @@ use crystal_comp::a11y::ConsumerKind;
 use crystal_comp::desktop::{
     Backend, DamageHistory, DebugSnapshot, DesktopState, InputEvent, PresentedFrame,
 };
-use crystal_comp::inner::{InnerServer, SurfaceKind};
+use crystal_comp::inner::{HeldPixels, InnerServer, SurfaceKind};
 use crystal_renderer::color::ColorFilter;
 use crystal_sys::fd::{AsFd, OwnedFd};
 use crystal_sys::poll::PollFd;
@@ -93,7 +93,7 @@ pub(super) struct Session<'a, B: Backend> {
     layers_generation: u64,
     /// Idle windows shown from the GPU's copy alone: `(client, surface)` and
     /// the commit it must hold.
-    packed_layers: Vec<(u64, u32, DamageHistory)>,
+    packed_layers: Vec<(u64, u32, DamageHistory, HeldPixels)>,
     presented_generation: u64,
     capture_quiet_until: Option<Instant>,
     drag_frame: i32,
@@ -356,6 +356,19 @@ fn launch(launched: &mut Vec<(Child, Option<OwnedFd>)>, mut command: Command, wh
         Ok(child) => launched.push(with_exit_notifier(child)),
         Err(error) => eprintln!("failed to launch {what}: {error}"),
     }
+}
+
+/// Whether the renderer can draw a window at `history` without its pixels.
+fn gpu_has<B: Backend>(
+    backend: &B,
+    (client, surface): (u64, u32),
+    history: &DamageHistory,
+    held: &HeldPixels,
+) -> bool {
+    held.patched().map_or_else(
+        || backend.has_uploaded_surface(client, surface, history),
+        |patched| backend.can_patch_surface(client, surface, &patched),
+    )
 }
 
 fn remaining(at: Instant) -> Duration {
@@ -1420,9 +1433,12 @@ impl<'a, B: Backend> Session<'a, B> {
         // software): hand the pixels over again.
         let backend = &self.backend;
         self.surfaces_changed |= !self.packed_layers.is_empty() && !self.heads.is_single();
-        self.surfaces_changed |= self.packed_layers.iter().any(|(client, surface, history)| {
-            !backend.has_uploaded_surface(*client, *surface, history)
-        });
+        self.surfaces_changed |=
+            self.packed_layers
+                .iter()
+                .any(|(client, surface, history, held)| {
+                    !gpu_has(backend, (*client, *surface), history, held)
+                });
         if !(self.inner.take_wakeup() || self.surfaces_changed || capture_waiting) {
             self.inner.set_theme(self.desktop.theme_wire());
             self.publish_surface_themes();
@@ -1496,25 +1512,22 @@ impl<'a, B: Backend> Session<'a, B> {
         }
         self.packed_layers.clear();
         for surface in &mut surfaces {
-            if surface.packed.is_none() {
+            let Some(held) = &surface.packed else {
                 continue;
-            }
+            };
             let id = (surface.client_id, surface.surface_id);
             // A window drawn scaled (a phone swipe) is cut from its pixels,
             // and other displays' renderers have their own copies.
             if surface.scaled
                 || !self.heads.is_single()
-                || !self
-                    .backend
-                    .has_uploaded_surface(id.0, id.1, &surface.history)
+                || !gpu_has(&self.backend, id, &surface.history, held)
             {
                 surface.pixels = inner
                     .unpack_window(id, surface.history.commit)
-                    .or_else(|| surface.packed.as_ref().map(|packed| packed.unpack()))
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| held.whole());
             } else {
                 self.packed_layers
-                    .push((id.0, id.1, surface.history.clone()));
+                    .push((id.0, id.1, surface.history.clone(), held.clone()));
             }
         }
         let debug = inner.debug_state();

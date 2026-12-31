@@ -55,7 +55,7 @@ use anim::{Animator, MotionPolicy};
 pub use client::{InputMethodEvent, SurfaceId, SurfaceRoleSpec, SurfaceSpec, WireArg};
 use client::{RuntimeEvent, WaylandRuntime};
 use crystal_config::ConfigError;
-use crystal_renderer::{Canvas, GlassRegion, Tokens};
+use crystal_renderer::{Canvas, GlassRegion, ScrolledPixels, Tokens};
 use crystal_sys::fd::BorrowedFd;
 pub use event::Breakpoint;
 use event::{InputState, Key, KeyEvent, KeyRepeat, LongPress, Modifiers, PointerButton};
@@ -858,6 +858,8 @@ pub struct RenderedFrame {
     pub height: u32,
     pub damage: Vec<crystal_renderer::Rect>,
     pub glass_regions_changed: bool,
+    /// Set if the frame is the last one moved; `damage` still covers it all.
+    pub scrolled: Option<ScrolledPixels>,
 }
 
 /// Retained state for a single surface (tree, theme, input, animations, pixel
@@ -1145,11 +1147,11 @@ impl<Msg> SurfaceState<Msg> {
             // make its untouched pages resident.
             let clear = !(zeroed && bg == 0);
             if let Some(shift) = &shift {
-                shift.move_pixels(pixels, w as usize);
+                shift.move_in(pixels, w as usize);
             }
             let drawn = shift
                 .as_ref()
-                .map_or(self.damage.as_slice(), |shift| &shift.damage);
+                .map_or(self.damage.as_slice(), |shift| &shift.changed);
             for &dmg in drawn {
                 let mut paint = |canvas: &mut Canvas<'_>| {
                     paint_tree(
@@ -1196,6 +1198,7 @@ impl<Msg> SurfaceState<Msg> {
             height: self.viewport_px.1,
             damage: damage_rects,
             glass_regions_changed,
+            scrolled: shift,
         }
     }
 }

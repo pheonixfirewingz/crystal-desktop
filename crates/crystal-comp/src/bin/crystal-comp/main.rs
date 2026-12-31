@@ -12,7 +12,7 @@ use crystal_comp::desktop::{
     Backend, HeadlessBackend, LayerKind, PresentedFrame, SurfaceLayer, render_desktop,
 };
 use crystal_comp::drm::{DrmBackend, RendererChoice};
-use crystal_comp::inner::{InnerServer, SurfaceKind, SurfaceSnapshot};
+use crystal_comp::inner::{HeldPixels, InnerServer, SurfaceKind, SurfaceSnapshot};
 use crystal_comp::nested::NestedBackend;
 use options::{Options, parse_options};
 use scenario::write_capture;
@@ -322,6 +322,11 @@ fn layer(surface: SurfaceSnapshot, scale_120: u32) -> SurfaceLayer {
             )
         };
     SurfaceLayer {
+        patched: surface
+            .packed
+            .as_ref()
+            .and_then(HeldPixels::patched)
+            .filter(|_| surface.pixels.is_empty()),
         client_id: surface.client_id,
         surface_id: surface.surface_id,
         x,

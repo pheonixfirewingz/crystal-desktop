@@ -2320,6 +2320,18 @@ impl Backend for DrmBackend {
             .is_some_and(|gpu| gpu.has_uploaded((client, surface), history))
     }
 
+    fn can_patch_surface(
+        &self,
+        client: u64,
+        surface: u32,
+        pixels: &crate::inner::PatchedPixels,
+    ) -> bool {
+        self.head
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.can_patch((client, surface), pixels))
+    }
+
     fn read_uploaded_surface(&mut self, client: u64, surface: u32) -> Option<Vec<u32>> {
         let primary = if self.current == 0 {
             &self.head
@@ -2330,7 +2342,9 @@ impl Backend for DrmBackend {
     }
 
     fn trim_uploads(&mut self, now: Instant) -> Option<Instant> {
-        self.gpu_device.as_ref()?.trim_uploads(now)
+        // Every painter shares the device, so any of them trims its buffers.
+        let heads = std::iter::once(&mut self.head).chain(self.parked.iter_mut().flatten());
+        heads.filter_map(|head| head.gpu.as_mut()?.trim(now)).min()
     }
 
     fn try_direct_scanout(&mut self, buffer: &Arc<ClientBuffer>, _: Duration) -> io::Result<bool> {

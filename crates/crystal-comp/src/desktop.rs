@@ -1,3 +1,4 @@
+use crate::inner::PatchedPixels;
 use crate::lock::LockView;
 use crate::paint::{Mask, Painter, hash};
 use crate::phone::{self, SwitcherScene};
@@ -135,6 +136,9 @@ pub struct SurfaceLayer {
     pub width: u32,
     pub height: u32,
     pub pixels: Arc<[u32]>,
+    /// What `pixels` held, as changes to earlier pixels, while the window
+    /// scrolls; `pixels` is empty then. Only the GPU renderer can draw it.
+    pub patched: Option<Arc<PatchedPixels>>,
     pub kind: LayerKind,
     pub argb: bool,
     pub decoration: Option<DecorationMetadata>,
@@ -4836,6 +4840,11 @@ pub trait Backend {
     fn has_uploaded_surface(&self, _client: u64, _surface: u32, _history: &DamageHistory) -> bool {
         false
     }
+    /// Whether the renderer can draw `pixels` from what it holds for
+    /// `(client, surface)`.
+    fn can_patch_surface(&self, _client: u64, _surface: u32, _pixels: &PatchedPixels) -> bool {
+        false
+    }
     /// Reads back the pixels the primary's GPU renderer holds for
     /// `(client, surface)` (blocking): for a head connected after the CPU
     /// copy was released. `None` without a GPU renderer or such a texture.
@@ -5301,6 +5310,7 @@ mod tests {
         let mut desktop = DesktopState::new(64, 64);
         let mut layers = vec![
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 1,
                 x: 0,
@@ -5323,6 +5333,7 @@ mod tests {
                 hints: Default::default(),
             },
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 2,
                 x: 0,
@@ -5412,6 +5423,7 @@ mod tests {
             }]);
             let layer = |client_id, kind, x, y, width, height, pixels: Vec<u32>, argb, glass| {
                 SurfaceLayer {
+                    patched: None,
                     client_id,
                     surface_id: 1,
                     x,
@@ -5593,6 +5605,7 @@ mod tests {
         let mut split = 0;
         for _ in 0..12 {
             let mut layers = vec![SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 1,
                 x: 0,
@@ -5783,6 +5796,7 @@ mod tests {
             .collect::<Vec<_>>();
         vec![
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 1,
                 x: 0,
@@ -5805,6 +5819,7 @@ mod tests {
                 hints: Default::default(),
             },
             SurfaceLayer {
+                patched: None,
                 client_id: 2,
                 surface_id: 1,
                 x: 40,
@@ -5830,6 +5845,7 @@ mod tests {
                 hints: Default::default(),
             },
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 2,
                 x: 0,
@@ -5876,6 +5892,7 @@ mod tests {
         let layers = |pixels: Arc<[u32]>, history: DamageHistory| {
             vec![
                 SurfaceLayer {
+                    patched: None,
                     client_id: 1,
                     surface_id: 1,
                     x: 40,
@@ -5902,6 +5919,7 @@ mod tests {
                     hints: Default::default(),
                 },
                 SurfaceLayer {
+                    patched: None,
                     client_id: 2,
                     surface_id: 2,
                     x: 100,
@@ -6055,6 +6073,7 @@ mod tests {
         let mut desktop = DesktopState::new(200, 200);
         let wallpaper = solid_wallpaper(200, 200, 0xff10_2030);
         let window = |pixels: Arc<[u32]>, history: DamageHistory| SurfaceLayer {
+            patched: None,
             client_id: 2,
             surface_id: 1,
             x: 40,
@@ -6120,6 +6139,7 @@ mod tests {
             desktop.set_layers(vec![
                 solid_wallpaper(200, 200, 0xff10_2030),
                 SurfaceLayer {
+                    patched: None,
                     client_id: 2,
                     surface_id: 1,
                     x: 40,
@@ -6160,6 +6180,7 @@ mod tests {
 
     fn solid_wallpaper(width: u32, height: u32, color: u32) -> SurfaceLayer {
         SurfaceLayer {
+            patched: None,
             client_id: 1,
             surface_id: 1,
             x: 0,
@@ -6206,6 +6227,7 @@ mod tests {
         let mut desktop = DesktopState::new(64, 64);
         desktop.set_kiosk_mode(true);
         desktop.set_layers(vec![SurfaceLayer {
+            patched: None,
             client_id: 2,
             surface_id: 1,
             x: 16,
@@ -6237,6 +6259,7 @@ mod tests {
     #[test]
     fn panel_brightness_is_measured_only_when_it_can_change() {
         let layer = |surface_id: u32, kind: LayerKind, area: Rect, color: u32| SurfaceLayer {
+            patched: None,
             client_id: 1,
             surface_id,
             x: area.x,
@@ -6298,6 +6321,7 @@ mod tests {
                           height: u32,
                           color: u32| {
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id,
                 x,
@@ -6322,6 +6346,7 @@ mod tests {
         };
         desktop.set_layers(vec![
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 1,
                 x: 0,
@@ -6360,6 +6385,7 @@ mod tests {
         let mut split = DesktopState::new(100, 100);
         split.set_layers(vec![
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 1,
                 x: 0,
@@ -6429,6 +6455,7 @@ mod tests {
         // Only wallpaper underneath -> uses GlassCache, zero BlurCache hits.
         desktop.set_layers(vec![
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 1,
                 x: 0,
@@ -6451,6 +6478,7 @@ mod tests {
                 hints: Default::default(),
             },
             SurfaceLayer {
+                patched: None,
                 client_id: 2,
                 surface_id: 2,
                 x: 32,
@@ -6486,6 +6514,7 @@ mod tests {
         icons[70 * 128 + 40..70 * 128 + 56].fill(0xffff_ffff);
         desktop.set_layers(vec![
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 1,
                 x: 0,
@@ -6508,6 +6537,7 @@ mod tests {
                 hints: Default::default(),
             },
             SurfaceLayer {
+                patched: None,
                 client_id: 4,
                 surface_id: 4,
                 x: 0,
@@ -6530,6 +6560,7 @@ mod tests {
                 hints: Default::default(),
             },
             SurfaceLayer {
+                patched: None,
                 client_id: 2,
                 surface_id: 2,
                 x: 32,
@@ -6560,6 +6591,7 @@ mod tests {
         // Place an application window underneath the overlay -> falls back to live ¼-scale blur.
         desktop.set_layers(vec![
             SurfaceLayer {
+                patched: None,
                 client_id: 1,
                 surface_id: 1,
                 x: 0,
@@ -6582,6 +6614,7 @@ mod tests {
                 hints: Default::default(),
             },
             SurfaceLayer {
+                patched: None,
                 client_id: 3,
                 surface_id: 3,
                 x: 16,
@@ -6604,6 +6637,7 @@ mod tests {
                 hints: Default::default(),
             },
             SurfaceLayer {
+                patched: None,
                 client_id: 2,
                 surface_id: 2,
                 x: 32,
@@ -6638,6 +6672,7 @@ mod tests {
         let mut layers = vec![
             solid_wallpaper(1280, 720, 0xffd0_d8e8),
             SurfaceLayer {
+                patched: None,
                 client_id: 2,
                 surface_id: 1,
                 x: 160,
@@ -6709,6 +6744,7 @@ mod tests {
         let wp = solid_wallpaper(390, 844, 0xff22_3344);
         let app_pixels: Arc<[u32]> = vec![0xffaa_2222; 390 * 784].into();
         let make_app = |pixels: Arc<[u32]>| SurfaceLayer {
+            patched: None,
             client_id: 2,
             surface_id: 1,
             x: 0,
@@ -6791,6 +6827,7 @@ mod tests {
         desktop.set_accent(Some(0x00ff_0000));
         desktop.set_blur_enabled(false);
         desktop.set_layers(vec![SurfaceLayer {
+            patched: None,
             client_id: 1,
             surface_id: 1,
             x: 0,
@@ -6852,6 +6889,7 @@ mod tests {
         let mut desktop = DesktopState::new(390, 844);
         let wp = solid_wallpaper(390, 844, 0xff22_3344);
         let app = SurfaceLayer {
+            patched: None,
             client_id: 2,
             surface_id: 1,
             x: 0,
@@ -6966,6 +7004,7 @@ mod tests {
             }],
         }));
         let fullscreen = SurfaceLayer {
+            patched: None,
             client_id: 2,
             surface_id: 1,
             x: 0,
@@ -7134,6 +7173,7 @@ mod tests {
     #[test]
     fn titles_are_hidden_where_a_higher_window_covers_them() {
         let window = |x, y| SurfaceLayer {
+            patched: None,
             client_id: 2,
             surface_id: 1,
             x,
@@ -7186,6 +7226,7 @@ mod tests {
             }
         }
         let split_wp = SurfaceLayer {
+            patched: None,
             client_id: 1,
             surface_id: 1,
             x: 0,
@@ -7220,6 +7261,7 @@ mod tests {
 
         // Adding a window or changing blur/accent must not rebuild the wallpaper luma grid.
         let app = SurfaceLayer {
+            patched: None,
             client_id: 2,
             surface_id: 1,
             x: 10,
@@ -7266,6 +7308,7 @@ mod tests {
         // Legacy 1x application buffer (100x80) scaled to physical 150x120.
         let red = 0xffff_2233;
         let app = SurfaceLayer {
+            patched: None,
             client_id: 2,
             surface_id: 1,
             x: 90,
@@ -7486,6 +7529,7 @@ mod tests {
         let win_color = 0xffe0_5030;
         let (w, h) = (320u32, 240u32);
         let win_layer = |jelly: crate::jelly::JellyWarp| SurfaceLayer {
+            patched: None,
             client_id: 1,
             surface_id: 1,
             x: 100,

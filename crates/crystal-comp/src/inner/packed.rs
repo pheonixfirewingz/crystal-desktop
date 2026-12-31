@@ -6,6 +6,7 @@
 //! mostly flat colour and repeat from row to row, so the reserve shrinks to
 //! about a tenth.
 
+use super::patched::PatchedPixels;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 /// than a clock's second or a pause in typing, so work never waits for it.
 const IDLE: Duration = Duration::from_secs(10);
 /// Smaller windows are not worth waking for (1 MiB).
-const MIN_PIXELS: usize = 1 << 18;
+pub(super) const MIN_PIXELS: usize = 1 << 18;
 
 /// The top two bits of a code word say what follows; the rest count pixels.
 const COUNT: u32 = (1 << 30) - 1;
@@ -60,14 +61,24 @@ impl PackedPixels {
 pub enum HeldPixels {
     Whole(Arc<[u32]>),
     Packed(Arc<PackedPixels>),
+    /// While the window scrolls.
+    Patched(Arc<PatchedPixels>),
 }
 
 impl HeldPixels {
-    /// The pixels, unpacked for the caller alone when they are packed.
+    /// The pixels, made whole for the caller alone when they are not.
     pub fn whole(&self) -> Arc<[u32]> {
         match self {
             Self::Whole(pixels) => Arc::clone(pixels),
             Self::Packed(packed) => packed.unpack(),
+            Self::Patched(patched) => patched.whole(),
+        }
+    }
+
+    pub fn patched(&self) -> Option<Arc<PatchedPixels>> {
+        match self {
+            Self::Patched(patched) => Some(Arc::clone(patched)),
+            Self::Whole(_) | Self::Packed(_) => None,
         }
     }
 
@@ -76,10 +87,20 @@ impl HeldPixels {
         match (self, other) {
             (Self::Whole(a), Self::Whole(b)) => Arc::ptr_eq(a, b),
             (Self::Packed(a), Self::Packed(b)) => Arc::ptr_eq(a, b),
+            (Self::Patched(a), Self::Patched(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
 }
+
+impl PartialEq for HeldPixels {
+    /// See [`Self::same`].
+    fn eq(&self, other: &Self) -> bool {
+        self.same(other)
+    }
+}
+
+impl Eq for HeldPixels {}
 
 /// `pixels` as code words, or `None` once they take `limit` or more.
 fn pack(pixels: &[u32], width: usize, limit: usize) -> Option<Vec<u32>> {

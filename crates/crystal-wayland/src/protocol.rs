@@ -172,6 +172,14 @@ pub const GLASS_REQUESTS: &[(u16, &str)] = &[
 ];
 pub const GLASS_EVENTS: &[(u16, &str)] = &[];
 
+pub const CRYSTAL_SCROLL_VERSION: u32 = 1;
+pub const SCROLL_REQ_SCROLLED: u16 = 0;
+pub const SCROLL_REQ_DESTROY: u16 = 1;
+pub const SCROLL_REQUESTS: &[(u16, &str)] = &[
+    (SCROLL_REQ_SCROLLED, "scrolled"),
+    (SCROLL_REQ_DESTROY, "destroy"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +208,13 @@ mod tests {
                 CRYSTAL_GLASS_VERSION,
                 GLASS_REQUESTS,
                 GLASS_EVENTS,
+            ),
+            (
+                "crystal_scroll_v1.xml",
+                "crystal_scroll_v1",
+                CRYSTAL_SCROLL_VERSION,
+                SCROLL_REQUESTS,
+                &[],
             ),
         ] {
             let xml = std::fs::read_to_string(root.join(file)).unwrap();

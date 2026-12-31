@@ -2,7 +2,7 @@
 
 use super::Buffer;
 use crate::desktop::DamageHistory;
-use crystal_renderer::Rect;
+use crystal_renderer::{Rect, ScrolledPixels};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -51,6 +51,49 @@ pub(super) fn read_buffer_rows(
 
 /// A committed SHM pixel buffer paired with its damage history.
 pub(super) type PixelFrame = (Arc<[u32]>, DamageHistory);
+
+/// Reads the pixels of `scrolled`'s narrow rectangles that the client packed
+/// together, to the start of `pixels`. Returns how many rectangles that was.
+pub(super) fn read_packed(
+    buffer: &Buffer,
+    scrolled: &ScrolledPixels,
+    pixels: &mut [u32],
+) -> io::Result<usize> {
+    let Some(at) = scrolled.packed else {
+        return Ok(0);
+    };
+    let narrow = scrolled.narrow(buffer.width);
+    let len = pixels_of(narrow);
+    if len > 0 {
+        let row = len * 4;
+        crystal_sys::shm::read_pixel_rows(
+            &buffer.file,
+            u64::from(at),
+            row,
+            &mut pixels[..len],
+            len,
+            len,
+        )?;
+    }
+    Ok(narrow.len())
+}
+
+/// How many pixels `rects` have together.
+pub(super) fn pixels_of(rects: &[Rect]) -> usize {
+    rects
+        .iter()
+        .map(|rect| rect.width as usize * rect.height as usize)
+        .sum()
+}
+
+/// The damage of a scrolled commit: all it says, whatever the client sent.
+pub(super) fn scrolled_damage(damage: Rect, scrolled: &ScrolledPixels) -> Rect {
+    scrolled
+        .changed
+        .iter()
+        .copied()
+        .fold(union_damage(damage, scrolled.area), union_damage)
+}
 
 /// How long after a commit a surface still counts as drawing steadily: longer
 /// than a blinking cursor pauses, but not a seconds clock, which would then
@@ -106,12 +149,14 @@ pub(super) fn spares_deadline(spares: &HashMap<u32, SparePixels>) -> Option<Inst
 
 /// Pixels, damage history, and optional recycled spare buffer of a committed
 /// buffer kept whole: `full` is the cropped buffer. Without `shm` (a dma-buf)
-/// only the damage is kept.
+/// only the damage is kept. With `scrolled`, the last pixels are moved and
+/// only what it says changed is read.
 pub(super) fn read_whole(
     shm: Option<&Buffer>,
     read_shape: (usize, (usize, usize)),
     full: Rect,
     damaged: Option<Rect>,
+    scrolled: Option<ScrolledPixels>,
     previous: Option<PixelFrame>,
     mut spare: Option<PixelFrame>,
 ) -> io::Result<(Arc<[u32]>, DamageHistory, Option<PixelFrame>)> {
@@ -135,16 +180,41 @@ pub(super) fn read_whole(
         }
         (Some(buffer), Some((mut old, history)), Some(rect)) if old.len() == len => {
             debug_assert!(buffer.size >= len * 4);
+            let rect = scrolled
+                .as_ref()
+                .map_or(rect, |scrolled| scrolled_damage(rect, scrolled));
+            let read = |pixels: &mut [u32]| {
+                let mut changed = scrolled
+                    .as_ref()
+                    .map_or(std::slice::from_ref(&rect), |scrolled| &scrolled.changed);
+                if let Some(scrolled) = &scrolled {
+                    let mut packed = vec![0; pixels_of(scrolled.narrow(buffer.width))];
+                    let count = read_packed(buffer, scrolled, &mut packed)?;
+                    let mut rest = &packed[..];
+                    for &rect in &changed[..count] {
+                        let (piece, after) = rest.split_at(pixels_of(&[rect]));
+                        copy_rect(piece, rect, pixels, full, rect);
+                        rest = after;
+                    }
+                    changed = &changed[count..];
+                }
+                changed.iter().try_for_each(|rect| {
+                    read_buffer_rows(
+                        buffer,
+                        pixels,
+                        read_shape,
+                        rect.y as usize..(rect.y as usize + rect.height as usize),
+                        rect.x as usize..(rect.x as usize + rect.width as usize),
+                    )
+                })
+            };
             // If no other snapshot holds `old`, update it in place without
             // allocating or retaining a second full-size spare buffer.
             if let Some(target) = Arc::get_mut(&mut old) {
-                read_buffer_rows(
-                    buffer,
-                    target,
-                    read_shape,
-                    rect.y as usize..(rect.y as usize + rect.height as usize),
-                    rect.x as usize..(rect.x as usize + rect.width as usize),
-                )?;
+                if let Some(scrolled) = &scrolled {
+                    scrolled.move_in(target, width as usize);
+                }
+                read(target)?;
                 return Ok((old, history.after(rect), None));
             }
             let mut pixels = if let Some((mut reused, spare_history)) =
@@ -154,24 +224,23 @@ pub(super) fn read_whole(
                 // What the spare missed, but not what is read next anyway.
                 let missed = history.since(&spare_history).unwrap_or(full);
                 if let Some(missed) = missed.intersect(full) {
-                    for part in missed.around(rect) {
+                    // A scroll needs what lies around the moved area too.
+                    let replaced = scrolled.as_ref().map_or(rect, |scrolled| scrolled.area);
+                    for part in missed.around(replaced) {
                         copy_rect(&old, full, target, full, part);
                     }
                 }
                 reused
-            } else if rect == full {
+            } else if rect == full && scrolled.is_none() {
                 vec![0u32; len].into()
             } else {
                 Arc::from(&old[..])
             };
             let target = Arc::get_mut(&mut pixels).expect("destination pixels are unique");
-            read_buffer_rows(
-                buffer,
-                target,
-                read_shape,
-                rect.y as usize..(rect.y as usize + rect.height as usize),
-                rect.x as usize..(rect.x as usize + rect.width as usize),
-            )?;
+            if let Some(scrolled) = &scrolled {
+                scrolled.copy(&old, target, width as usize);
+            }
+            read(target)?;
             let next_history = history.after(rect);
             (pixels, next_history, Some((old, history)))
         }
@@ -524,7 +593,7 @@ mod tests {
         };
         write(&client);
         let (mut pixels, mut history, mut spare) =
-            read_whole(Some(&buffer), shape, full, Some(full), None, None).unwrap();
+            read_whole(Some(&buffer), shape, full, Some(full), None, None, None).unwrap();
         let areas = [
             rect(0, 0, 16, 4),
             rect(3, 2, 6, 6),
@@ -550,6 +619,7 @@ mod tests {
                 shape,
                 full,
                 Some(area),
+                None,
                 Some((pixels, history)),
                 spare,
             )
@@ -558,5 +628,85 @@ mod tests {
             drop(shown);
         }
         assert!(reused > 10);
+    }
+
+    /// A scrolled commit is read as the last one moved, both in place and
+    /// into a recycled copy, among commits that did not scroll.
+    #[test]
+    fn a_scrolled_commit_matches_the_client() {
+        let (width, height) = (24u32, 20u32);
+        let full = rect(0, 0, width, height);
+        let len = (width * height) as usize;
+        let file = crystal_sys::shm::memfd("scrolled").unwrap();
+        file.set_len(len as u64 * 4).unwrap();
+        let buffer = Buffer {
+            file: Arc::new(file),
+            offset: 0,
+            width,
+            height,
+            stride: width as usize * 4,
+            size: len * 4,
+            argb: true,
+        };
+        let shape = (width as usize, (0, 0));
+        let mut client: Vec<u32> = (0..len as u32).collect();
+        let write = |client: &[u32]| {
+            let bytes: Vec<u8> = client.iter().flat_map(|p| p.to_ne_bytes()).collect();
+            buffer.file.write_all_at(&bytes, 0).unwrap();
+        };
+        write(&client);
+        let (mut pixels, mut history, mut spare) =
+            read_whole(Some(&buffer), shape, full, Some(full), None, None, None).unwrap();
+        let area = rect(3, 2, 18, 15);
+        for step in 0..60u32 {
+            let by = [(0, 2), (0, -3), (0, 0), (4, 0), (-1, -1), (0, 6)][step as usize % 6];
+            let fill = |client: &mut [u32], part: Rect, value: u32| {
+                for y in part.y..part.y + part.height as i32 {
+                    for x in part.x..part.x + part.width as i32 {
+                        client[(y * width as i32 + x) as usize] = value + (y * 64 + x) as u32;
+                    }
+                }
+            };
+            let value = (step + 1) * 10_000;
+            let before = history.clone();
+            // Something beside the area changed too.
+            let mut changed = vec![rect(0, step as i32 % 20, 2, 1)];
+            let scrolled = (by != (0, 0)).then(|| {
+                let mut scrolled = ScrolledPixels {
+                    area,
+                    by,
+                    changed: Vec::new(),
+                    packed: None,
+                };
+                changed.extend(area.around(scrolled.target().unwrap()));
+                changed.retain(|part| part.width > 0 && part.height > 0);
+                scrolled.move_in(&mut client, width as usize);
+                scrolled.changed = changed.clone();
+                scrolled
+            });
+            for &part in &changed {
+                fill(&mut client, part, value);
+            }
+            write(&client);
+            let was_scrolled = scrolled.is_some();
+            let damage = if was_scrolled { area } else { changed[0] };
+            // Two in three frames are still shown when the next one comes.
+            let shown = (step % 3 != 0).then(|| Arc::clone(&pixels));
+            (pixels, history, spare) = read_whole(
+                Some(&buffer),
+                shape,
+                full,
+                Some(damage),
+                scrolled,
+                Some((pixels, history)),
+                spare,
+            )
+            .unwrap();
+            assert!(pixels[..] == client[..], "step {step}");
+            // The damage covers what is beside the area, whatever was sent.
+            let damage = history.since(&before).unwrap();
+            assert_eq!(damage.intersect(changed[0]), Some(changed[0]));
+            drop(shown);
+        }
     }
 }

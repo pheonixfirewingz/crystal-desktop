@@ -17,8 +17,8 @@ use super::{
 use crate::desktop::ClientBuffer;
 use crate::sync::Locked;
 use crate::wm;
-use crystal_renderer::GlassRegion;
 use crystal_renderer::icon::CursorShape;
+use crystal_renderer::{GlassRegion, ScrolledPixels};
 use crystal_sys::fd::{AsFd, OwnedFd};
 use crystal_wayland::{Arguments, Connection, Message, Reader};
 use std::collections::HashMap;
@@ -635,6 +635,26 @@ pub(super) fn dispatch(
                 connection.unregister_interface(message.sender_id);
             }
             _ => return Err(protocol_error("invalid crystal_glass_v1 opcode")),
+        },
+        Object::CrystalScroll => match message.opcode {
+            protocol::SCROLL_REQ_SCROLLED => {
+                let mut reader = Reader::new(&message.body);
+                let surface = reader.uint()?;
+                let scrolled = ScrolledPixels::decode(reader.array()?)
+                    .ok_or_else(|| protocol_error("invalid crystal_scroll_v1 scroll array"))?;
+                if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                    return Err(protocol_error("scroll target is not a surface"));
+                }
+                context
+                    .surface_index
+                    .pending_scrolled
+                    .insert(surface, scrolled);
+            }
+            protocol::SCROLL_REQ_DESTROY => {
+                objects.remove(&message.sender_id);
+                connection.unregister_interface(message.sender_id);
+            }
+            _ => return Err(protocol_error("invalid crystal_scroll_v1 opcode")),
         },
         Object::LinuxDmabuf { .. }
         | Object::DmabufParams { .. }

@@ -12,10 +12,10 @@ use crate::layout::{Axis, ContainerKind, PanelBoxProps};
 use crate::theme::{Theme, WidgetGlass};
 use crate::tree::{NodeKind, Tree, WidgetId};
 use crate::widgets::scrollbar::SCROLLBAR_HIT_WIDTH;
-use crystal_renderer::Rect as PxRect;
+use crystal_renderer::{MAX_SCROLLED_PIECES, Rect as PxRect, ScrolledPixels};
 
-/// Pieces drawn after a move; a frame that needs more draws the whole view.
-const MAX_PIECES: usize = 32;
+/// A frame that draws more pieces after a move draws the whole view.
+const MAX_PIECES: usize = MAX_SCROLLED_PIECES;
 
 #[cfg(test)]
 thread_local! {
@@ -37,41 +37,6 @@ pub(crate) struct ScrollMove {
     pub(crate) by: Option<(i32, i32)>,
     /// Something else happened: draw the whole view.
     pub(crate) spoiled: bool,
-}
-
-/// How to draw a scrolled frame from the last one.
-#[derive(Debug)]
-pub(crate) struct ScrollPlan {
-    /// The part of the view that shows.
-    area: PxRect,
-    by: (i32, i32),
-    /// What to draw after the move, without overlaps.
-    pub(crate) damage: Vec<PxRect>,
-}
-
-impl ScrollPlan {
-    /// Moves the content in `pixels`, rows of `stride`.
-    pub(crate) fn move_pixels(&self, pixels: &mut [u32], stride: usize) {
-        #[cfg(test)]
-        MOVES.set(MOVES.get() + 1);
-        let (dx, dy) = self.by;
-        // What of the area comes from inside the area.
-        let Some(to) = self.area.intersect(moved(self.area, self.by)) else {
-            return;
-        };
-        let mut copy = |y: i32| {
-            let from = (y - dy) as usize * stride + (to.x - dx) as usize;
-            let start = y as usize * stride + to.x as usize;
-            pixels.copy_within(from..from + to.width as usize, start);
-        };
-        let rows = to.y..to.y + to.height as i32;
-        // Never over a row that is still to be read.
-        if dy > 0 {
-            rows.rev().for_each(&mut copy);
-        } else {
-            rows.for_each(&mut copy);
-        }
-    }
 }
 
 fn moved(rect: PxRect, (dx, dy): (i32, i32)) -> PxRect {
@@ -106,7 +71,7 @@ pub(crate) fn plan<Msg>(
     theme: &Theme,
     scale: Scale,
     bounds: PxRect,
-) -> Option<ScrollPlan> {
+) -> Option<ScrolledPixels> {
     let by = scroll.by.filter(|_| !scroll.spoiled)?;
     let view = tree.index_of(scroll.view)?;
     let node = tree.node(view)?;
@@ -166,10 +131,16 @@ pub(crate) fn plan<Msg>(
         .filter_map(|rect| rect.intersect(area))
         .map(area_of)
         .sum();
-    (damage.len() <= MAX_PIECES && drawn * 4 < area_of(area) * 3).then_some(ScrollPlan {
+    if damage.len() > MAX_PIECES || drawn * 4 >= area_of(area) * 3 {
+        return None;
+    }
+    #[cfg(test)]
+    MOVES.set(MOVES.get() + 1);
+    Some(ScrolledPixels {
         area,
         by,
-        damage,
+        changed: damage,
+        packed: None,
     })
 }
 

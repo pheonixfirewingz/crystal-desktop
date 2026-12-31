@@ -56,6 +56,7 @@ pub(super) fn surface_commit(
     context: &mut ClientContext,
 ) -> io::Result<()> {
     let constraints = fifo::take(context, surface);
+    let scrolled = context.surface_index.pending_scrolled.remove(&surface);
     if synchronized(objects, surface) {
         let pending = take_pending(objects, context, surface);
         let cached = match context.cached_commits.remove(&surface) {
@@ -72,7 +73,13 @@ pub(super) fn surface_commit(
         let pending = take_pending(objects, context, surface);
         return fifo::queue(connection, objects, context, surface, pending, constraints);
     }
-    apply_unqueued(connection, objects, surface, context)?;
+    // Only true of the commit right before, not of one still cached.
+    context.surface_index.scrolled = scrolled
+        .filter(|_| !context.cached_commits.contains_key(&surface))
+        .map(|scrolled| (surface, scrolled));
+    let applied = apply_unqueued(connection, objects, surface, context);
+    context.surface_index.scrolled = None;
+    applied?;
     fifo::applied(context, surface, &constraints);
     Ok(())
 }

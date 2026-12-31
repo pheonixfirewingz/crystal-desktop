@@ -1642,6 +1642,16 @@ pub mod gpu {
         }
     }
 
+    /// A part of one image copied into another.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CopiedPart {
+        /// Its top left corner in the source.
+        pub from: (u32, u32),
+        /// Its top left corner in the target.
+        pub to: (u32, u32),
+        pub size: (u32, u32),
+    }
+
     /// How a pipeline writes into its target.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Blend {
@@ -4152,6 +4162,8 @@ mod parity {
             let _: fn(&b::gpu::Image) -> crate::gpu::Format = b::gpu::Image::format;
             let _: fn(&mut b::gpu::Frame, &b::gpu::Image, u32, u32, u32, u32, &[u32], usize) -> io::Result<()> =
                 b::gpu::Frame::upload;
+            let _: fn(&mut b::gpu::Frame, &b::gpu::Image, &b::gpu::Image, &[crate::gpu::CopiedPart]) -> io::Result<bool> =
+                b::gpu::Frame::copy_parts;
             let _: fn(&mut b::gpu::Frame, &b::gpu::Image) = b::gpu::Frame::prepare_sample;
             let _: fn(&mut b::gpu::Frame, &b::gpu::Image, (i32, i32, u32, u32), Option<[f32; 4]>) =
                 b::gpu::Frame::render;

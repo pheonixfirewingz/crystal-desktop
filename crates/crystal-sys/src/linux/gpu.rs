@@ -15,7 +15,7 @@
 //!   still use is deferred until that frame's fence has signalled.
 
 use super::vk;
-use crate::gpu::{Blend, Dmabuf, DmabufPlane, DmabufRef, Format};
+use crate::gpu::{Blend, CopiedPart, Dmabuf, DmabufPlane, DmabufRef, Format};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_void};
 use std::io;
@@ -2272,6 +2272,137 @@ impl Frame {
         Ok(())
     }
 
+    /// Copies parts of the image `from` into `to`, another one like it. Runs
+    /// before the frame's drawing, in order with its uploads. Returns
+    /// `false`, having done nothing, if the frame already drew with either.
+    pub fn copy_parts(
+        &mut self,
+        from: &Image,
+        to: &Image,
+        parts: &[CopiedPart],
+    ) -> io::Result<bool> {
+        let inside = |image: &Image, (x, y): (u32, u32), (width, height): (u32, u32)| {
+            x.checked_add(width).is_some_and(|end| end <= image.width())
+                && y.checked_add(height)
+                    .is_some_and(|end| end <= image.height())
+        };
+        if Rc::ptr_eq(&from.state, &to.state)
+            || from.format() != to.format()
+            || !parts
+                .iter()
+                .all(|part| inside(from, part.from, part.size) && inside(to, part.to, part.size))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vulkan: copy outside the image",
+            ));
+        }
+        let serial = self.inner().serial.get();
+        let source = &from.state;
+        let ready =
+            |state: &ImageState| state.ownership == Ownership::Owned && state.used.get() != serial;
+        if !ready(source) || !ready(&to.state) || source.layout.get() == vk::LAYOUT_UNDEFINED {
+            return Ok(false);
+        }
+        self.stage(&to.state)?;
+        // Uploaded to earlier in this frame, or as the last frame left it;
+        // it goes back to that.
+        let layout = if source.staged.get() == serial {
+            vk::LAYOUT_TRANSFER_DST
+        } else {
+            source.layout.get()
+        };
+        let regions: Vec<vk::ImageCopy> = parts
+            .iter()
+            .filter(|part| part.size.0 > 0 && part.size.1 > 0)
+            .map(|part| {
+                let offset = |(x, y): (u32, u32)| vk::Offset3D {
+                    x: x as i32,
+                    y: y as i32,
+                    z: 0,
+                };
+                vk::ImageCopy {
+                    srcSubresource: color_layers(),
+                    srcOffset: offset(part.from),
+                    dstSubresource: color_layers(),
+                    dstOffset: offset(part.to),
+                    extent: vk::Extent3D {
+                        width: part.size.0,
+                        height: part.size.1,
+                        depth: 1,
+                    },
+                }
+            })
+            .collect();
+        if regions.is_empty() {
+            return Ok(true);
+        }
+        let read = (vk::STAGE_TRANSFER, vk::ACCESS_TRANSFER_READ);
+        self.setup_barrier(
+            source,
+            (layout, vk::LAYOUT_TRANSFER_SRC),
+            full_scope(),
+            read,
+        );
+        // SAFETY: the parts were checked to lie inside both images, which
+        // `stage` and the barrier moved to these layouts.
+        unsafe {
+            (self.inner().fns.vkCmdCopyImage)(
+                self.setup,
+                source.image,
+                vk::LAYOUT_TRANSFER_SRC,
+                to.state.image,
+                vk::LAYOUT_TRANSFER_DST,
+                regions.len() as u32,
+                regions.as_ptr(),
+            );
+        }
+        self.setup_barrier(
+            source,
+            (vk::LAYOUT_TRANSFER_SRC, layout),
+            (vk::STAGE_TRANSFER, 0),
+            full_scope(),
+        );
+        Ok(true)
+    }
+
+    /// Records a layout transition in the open setup commands.
+    fn setup_barrier(
+        &self,
+        state: &ImageState,
+        (old, new): (u32, u32),
+        (src_stage, src_access): (u32, u32),
+        (dst_stage, dst_access): (u32, u32),
+    ) {
+        let barrier = vk::ImageMemoryBarrier {
+            sType: vk::ST_IMAGE_MEMORY_BARRIER,
+            pNext: ptr::null(),
+            srcAccessMask: src_access,
+            dstAccessMask: dst_access,
+            oldLayout: old,
+            newLayout: new,
+            srcQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
+            dstQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
+            image: state.image,
+            subresourceRange: color_range(),
+        };
+        // SAFETY: recording into the open setup buffer.
+        unsafe {
+            (self.inner().fns.vkCmdPipelineBarrier)(
+                self.setup,
+                src_stage,
+                dst_stage,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &barrier,
+            );
+        }
+    }
+
     fn end_upload_inline(
         &mut self,
         resume: Option<Rendering>,
@@ -3182,6 +3313,58 @@ mod tests {
             device.scanout_modifiers(Format::Xrgb8888),
             device.texture_modifiers(Format::Argb8888)
         );
+    }
+
+    #[test]
+    fn parts_copy_between_images() {
+        let Some(device) = device() else {
+            return;
+        };
+        let (w, h) = (70u32, 50u32);
+        let mut front = device.create_image(w, h, Format::Argb8888).unwrap();
+        let mut back = device.create_image(w, h, Format::Argb8888).unwrap();
+        let mut expected: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | (i * 977)).collect();
+        let mut frame = device.begin_frame().unwrap();
+        frame
+            .upload(&front, 0, 0, w, h, &expected, w as usize)
+            .unwrap();
+        // Rows 10 to 40 move up, first in the frame that uploaded them; the
+        // others stay. An upload after the copy lands on top.
+        for step in 0..4u32 {
+            let whole_rows = |from, to, rows| CopiedPart {
+                from: (0, from),
+                to: (0, to),
+                size: (w, rows),
+            };
+            let parts = [
+                whole_rows(0, 0, 10),
+                whole_rows(13, 10, 27),
+                whole_rows(37, 37, 3),
+                whole_rows(40, 40, 10),
+            ];
+            assert!(frame.copy_parts(&front, &back, &parts).unwrap());
+            frame.upload(&back, 5, 20, 2, 1, &[step, 7], 2).unwrap();
+            std::mem::swap(&mut front, &mut back);
+            if step % 2 == 1 {
+                drop(frame.submit().unwrap());
+                frame = device.begin_frame().unwrap();
+            }
+            let width = w as usize;
+            expected.copy_within(13 * width..40 * width, 10 * width);
+            expected[20 * width + 5] = step;
+            expected[20 * width + 6] = 7;
+        }
+        drop(frame);
+        assert!(device.read_pixels(&front).unwrap() == expected);
+
+        let mut frame = device.begin_frame().unwrap();
+        let outside = CopiedPart {
+            from: (0, 0),
+            to: (0, 1),
+            size: (w, h),
+        };
+        assert!(frame.copy_parts(&front, &back, &[outside]).is_err());
+        assert!(frame.copy_parts(&front, &front, &[]).is_err());
     }
 
     #[test]

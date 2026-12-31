@@ -1,7 +1,7 @@
 //! Wayland client runtime behind [`crate::run`]: one connection, many surfaces,
 //! shared-memory and dmabuf buffers, clipboard, drag and drop, and text input.
 use crate::geom::DamageList;
-use crystal_renderer::{GlassRegion, Rect, Tokens};
+use crystal_renderer::{GlassRegion, Rect, ScrolledPixels, Tokens};
 use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection, Reader};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -68,7 +68,8 @@ const INPUT_METHOD_MANAGER: u32 = 28;
 const INPUT_METHOD: u32 = 29;
 const VIRTUAL_KEYBOARD_MANAGER: u32 = 30;
 const VIRTUAL_KEYBOARD: u32 = 31;
-const FIRST_DYNAMIC_ID: u32 = 32;
+const CRYSTAL_SCROLL: u32 = 32;
+const FIRST_DYNAMIC_ID: u32 = 33;
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const MAX_KEYMAP_BYTES: usize = 1 << 20;
 /// App sources [`WaylandRuntime::wait`] watches beside the Wayland socket,
@@ -448,6 +449,11 @@ impl WaitResult {
     }
 }
 
+/// A pool has room for this share of its buffer after it, for the changed
+/// pixels of a scrolled frame ([`ScrolledPixels::packed`]). It takes memory
+/// only once used.
+const PACKED_SHARE: usize = 8;
+
 struct ShmSlot {
     pool_id: u32,
     buffer_id: u32,
@@ -460,6 +466,29 @@ struct ShmSlot {
     pending_sync: DamageList,
     /// Never painted: the memfd is all zeros and none of it is resident.
     zeroed: bool,
+}
+
+impl ShmSlot {
+    /// Copies the pixels of `scrolled`'s narrow pieces together after the
+    /// buffer, if they fit.
+    fn pack(&mut self, scrolled: &mut ScrolledPixels) {
+        scrolled.narrow_first(self.width);
+        let width = self.width as usize;
+        let len = width * self.height as usize;
+        let (buffer, mut room) = self.mapping.pixels_mut().split_at_mut(len);
+        for rect in scrolled.narrow(self.width) {
+            for y in rect.y as usize..rect.y as usize + rect.height as usize {
+                let start = y * width + rect.x as usize;
+                let row = &buffer[start..start + rect.width as usize];
+                let Some((target, rest)) = room.split_at_mut_checked(row.len()) else {
+                    return;
+                };
+                target.copy_from_slice(row);
+                room = rest;
+            }
+        }
+        scrolled.packed = u32::try_from(len * 4).ok();
+    }
 }
 
 /// `pixel` (premultiplied ARGB) with every channel scaled by `alpha`/255.
@@ -525,6 +554,7 @@ pub struct WaylandRuntime {
     last_pointer_button_serial: u32,
     crystal_theme: bool,
     crystal_glass: bool,
+    crystal_scroll: bool,
     crystal_shell: bool,
     tokens: Tokens,
     compact: Option<bool>,
@@ -759,6 +789,16 @@ impl WaylandRuntime {
                 CRYSTAL_GLASS,
             )?;
         }
+        let crystal_scroll = globals.contains_key("crystal_scroll_v1");
+        if crystal_scroll {
+            bind(
+                &mut connection,
+                &globals,
+                "crystal_scroll_v1",
+                protocol::CRYSTAL_SCROLL_VERSION,
+                CRYSTAL_SCROLL,
+            )?;
+        }
         let a11y = globals.contains_key("crystal_a11y_provider_v1");
         if a11y {
             bind(
@@ -890,6 +930,7 @@ impl WaylandRuntime {
             last_pointer_button_serial: 0,
             crystal_theme,
             crystal_glass,
+            crystal_scroll,
             crystal_shell,
             tokens: Tokens::default(),
             compact: None,
@@ -1745,7 +1786,8 @@ impl WaylandRuntime {
             }
             let pool_id = self.allocate_id();
             let new_buf_id = self.allocate_id();
-            let byte_len = width as usize * height as usize * 4;
+            let pixels = width as usize * height as usize;
+            let byte_len = (pixels + pixels / PACKED_SHARE) * 4;
             let file = crystal_sys::shm::memfd("crystal-ui-slot")?;
             file.set_len(byte_len as u64)?;
             let mapping = crystal_sys::shm::Mapping::new(file.as_fd(), byte_len, 0)?;
@@ -1826,7 +1868,7 @@ impl WaylandRuntime {
         let slot = self.ensure_slot(id, index, width, height, argb)?;
         let stale = std::mem::take(&mut slot.pending_sync);
         let zeroed = std::mem::replace(&mut slot.zeroed, false);
-        let pixels = slot.mapping.pixels_mut();
+        let pixels = &mut slot.mapping.pixels_mut()[..width as usize * height as usize];
         Ok(Some((index, paint(pixels, stale, zeroed))))
     }
 
@@ -1835,6 +1877,7 @@ impl WaylandRuntime {
         id: SurfaceId,
         index: usize,
         damage: &[Rect],
+        mut scrolled: Option<ScrolledPixels>,
     ) -> io::Result<()> {
         let (wl_surface, buffer, buf_w, buf_h) = {
             let surface = self.surface_mut(id)?;
@@ -1846,12 +1889,24 @@ impl WaylandRuntime {
             surface.last_presented_slot = index;
             let buffer = slot.buffer_id;
             let (buf_w, buf_h) = (slot.width, slot.height);
+            if let Some(scrolled) = &mut scrolled {
+                slot.pack(scrolled);
+            }
             if let Some(other) = &mut surface.slots[1 - index] {
                 other.pending_sync.extend(damage.iter().copied());
             }
             (wl_surface, buffer, buf_w, buf_h)
         };
         self.apply_surface_scale(id, buf_w, buf_h)?;
+        if let Some(scrolled) = scrolled.filter(|_| self.crystal_scroll) {
+            self.connection.send(
+                CRYSTAL_SCROLL,
+                protocol::SCROLL_REQ_SCROLLED,
+                Arguments::new()
+                    .object(wl_surface)
+                    .array(&scrolled.encode()),
+            )?;
+        }
         self.commit_slot(id, wl_surface, buffer, damage)
     }
 

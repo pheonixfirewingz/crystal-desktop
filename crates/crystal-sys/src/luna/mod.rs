@@ -1371,7 +1371,7 @@ pub mod alsa {
 }
 
 pub mod gpu {
-    use crate::gpu::{Blend, Dmabuf, DmabufRef, Format};
+    use crate::gpu::{Blend, CopiedPart, Dmabuf, DmabufRef, Format};
     use std::io;
     use std::os::fd::OwnedFd;
 
@@ -1506,6 +1506,15 @@ pub mod gpu {
             pixels: &[u32],
             stride: usize,
         ) -> io::Result<()> {
+            luna_gap!("GPU transfer commands")
+        }
+
+        pub fn copy_parts(
+            &mut self,
+            from: &Image,
+            to: &Image,
+            parts: &[CopiedPart],
+        ) -> io::Result<bool> {
             luna_gap!("GPU transfer commands")
         }
 

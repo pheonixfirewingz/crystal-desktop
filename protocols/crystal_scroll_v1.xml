@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="crystal_scroll_v1">
+  <copyright>
+    Crystal Desktop scrolled-frame protocol (GPL-3.0-or-later).
+  </copyright>
+  <interface name="crystal_scroll_v1" version="1">
+    <description summary="tell a scrolled frame as the last one moved">
+      Lets a client say that the next commit of a surface shows the buffer
+      of its previous commit with one area moved, so the compositor can move
+      its own copy instead of reading the area again.
+      The compositor may ignore it, so the client still damages everything
+      that changed, the whole moved area included.
+    </description>
+    <request name="scrolled">
+      <description summary="the next commit moves a part of the last one">
+        The array holds native-endian 32-bit integers, in buffer pixels:
+          area [x, y, width, height], distance [dx, dy], packed, and up to
+          32 changed rectangles [x, y, width, height].
+        The new buffer equals the last one, except that the pixels of area
+        moved by the distance, clipped to area, and that the changed
+        rectangles (which cover what the move uncovered) have new contents.
+        Changed rectangles narrower than a quarter of the buffer come first.
+        Unless packed is -1, their pixels are also in the buffer's pool,
+        packed bytes from its start: all rows of the first, then of the
+        second, and so on, without gaps. They are then read from there.
+        It applies to the next wl_surface.commit only.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="scroll" type="array"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>

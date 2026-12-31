@@ -1,6 +1,6 @@
 use crate::sync::Locked;
 /// Globals every client sees (the shell and dma-buf add one each).
-const PUBLIC_GLOBALS: usize = 51;
+const PUBLIC_GLOBALS: usize = 52;
 /// Globals added when the GPU renderer is active (`zwp_linux_dmabuf_v1` and
 /// `frog_color_management_factory_v1`).
 const GPU_GLOBALS: usize = 2;
@@ -92,17 +92,18 @@ fn desktop_layer_keeps_only_its_drawn_part() {
 fn read_whole_handles_dmabuf_and_freed_pixels() {
     let full = rect(0, 0, 40, 30);
     let shape = (40, (0, 0));
-    let (pixels, history, spare) = read_whole(None, shape, full, None, None, None).unwrap();
+    let (pixels, history, spare) = read_whole(None, shape, full, None, None, None, None).unwrap();
     assert!(pixels.is_empty());
     let buffer = trim_buffer(&[(0, 0), (39, 29)]);
     let previous = Some((pixels, history));
     let damage = Some(rect(5, 5, 2, 2));
-    let (pixels, ..) = read_whole(Some(&buffer), shape, full, damage, previous, spare).unwrap();
+    let (pixels, ..) =
+        read_whole(Some(&buffer), shape, full, damage, None, previous, spare).unwrap();
     assert_eq!(pixels.len(), 40 * 30);
     assert_eq!((pixels[0], pixels[1], pixels[40 * 30 - 1]), (1, 0, 1200));
 
     let first = trim_buffer(&[(1, 1)]);
-    let (_, history, _) = read_whole(Some(&first), shape, full, None, None, None).unwrap();
+    let (_, history, _) = read_whole(Some(&first), shape, full, None, None, None, None).unwrap();
     let freed: Arc<[u32]> = Arc::from([]);
     let second = trim_buffer(&[(2, 2)]);
     let (pixels, next, _) = read_whole(
@@ -110,6 +111,7 @@ fn read_whole_handles_dmabuf_and_freed_pixels() {
         shape,
         full,
         Some(full),
+        None,
         Some((freed, history.clone())),
         None,
     )
@@ -4958,6 +4960,147 @@ fn crystal_glass_sets_and_validates_regions() {
         .unwrap();
     let res = thread.join().unwrap();
     assert!(res.is_err());
+}
+
+#[test]
+fn crystal_scroll_moves_the_last_commit() {
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let surfaces = Arc::new(Mutex::new(SurfaceList::default()));
+    let server_surfaces = Arc::clone(&surfaces);
+    let thread = std::thread::spawn(move || {
+        serve_client(
+            server_stream,
+            22,
+            false,
+            ClientShared {
+                bell: Arc::default(),
+                surfaces: server_surfaces,
+                presentation: Arc::new(AtomicU64::new(0)),
+                keymap: Arc::new(Mutex::new(None)),
+                output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                output_scale_120: Arc::new(AtomicU32::new(120)),
+                input: Arc::new(Mutex::new(InputHub::default())),
+                clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
+                theme: Arc::default(),
+                gpu: GpuShared::default(),
+                a11y: Arc::default(),
+                sandbox: Arc::default(),
+                pending_clients: Arc::default(),
+            },
+        )
+    });
+    let mut client = Connection::from_stream(client_stream).unwrap();
+    client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+    let mut globals = HashMap::new();
+    for _ in 0..PUBLIC_GLOBALS {
+        let msg = client.receive().unwrap();
+        let mut r = Reader::new(&msg.body);
+        let id = r.uint().unwrap();
+        globals.insert(r.string().unwrap().to_owned(), id);
+    }
+    for (iface, id, version) in [
+        ("wl_compositor", 3, 4),
+        ("wl_shm", 4, 1),
+        ("crystal_scroll_v1", 5, protocol::CRYSTAL_SCROLL_VERSION),
+    ] {
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(globals[iface])
+                    .string(iface)
+                    .uint(version)
+                    .new_id(id),
+            )
+            .unwrap();
+    }
+    client.send(3, 0, Arguments::new().new_id(6)).unwrap();
+    let file = memfd().unwrap();
+    // Four rows of four pixels, each row one value.
+    let write = |rows: [u32; 4]| {
+        let bytes: Vec<u8> = rows
+            .iter()
+            .flat_map(|row| [row.to_ne_bytes(); 4])
+            .flatten()
+            .collect();
+        crystal_sys::fs::FileExt::write_all_at(&file, &bytes, 0).unwrap();
+    };
+    write([1, 2, 3, 4]);
+    client
+        .send_fd(4, 0, Arguments::new().new_id(7).int(64), file.as_fd())
+        .unwrap();
+    let buffer = Arguments::new()
+        .new_id(8)
+        .int(0)
+        .int(4)
+        .int(4)
+        .int(16)
+        .uint(0);
+    client.send(7, 0, buffer).unwrap();
+    let mut sync = 9;
+    let mut commit = |client: &mut Connection, attach: bool| {
+        if attach {
+            client
+                .send(6, 1, Arguments::new().object(8).int(0).int(0))
+                .unwrap();
+            client
+                .send(6, 9, Arguments::new().int(0).int(0).int(4).int(4))
+                .unwrap();
+        }
+        client.send(6, 6, Arguments::new()).unwrap();
+        client.send(1, 0, Arguments::new().new_id(sync)).unwrap();
+        while client.receive().unwrap().sender_id != sync {}
+        sync += 1;
+        let surfaces = surfaces.locked();
+        [0, 4, 8, 12].map(|start| {
+            let row = &surfaces[0].pixels[start..start + 4];
+            assert!(row.iter().all(|&pixel| pixel == row[0]));
+            row[0]
+        })
+    };
+    let scroll = |client: &mut Connection| {
+        let row = |y, height| Rect {
+            x: 0,
+            y,
+            width: 4,
+            height,
+        };
+        let scrolled = crystal_renderer::ScrolledPixels {
+            area: row(0, 4),
+            by: (0, -1),
+            changed: vec![row(3, 1)],
+            packed: None,
+        };
+        client
+            .send(
+                5,
+                protocol::SCROLL_REQ_SCROLLED,
+                Arguments::new().object(6).array(&scrolled.encode()),
+            )
+            .unwrap();
+    };
+    assert_eq!(commit(&mut client, true), [1, 2, 3, 4]);
+    // Only the changed row is read: the others say where they came from.
+    write([91, 92, 93, 94]);
+    scroll(&mut client);
+    assert_eq!(commit(&mut client, true), [2, 3, 4, 94]);
+    // It was true of that commit only.
+    assert_eq!(commit(&mut client, true), [91, 92, 93, 94]);
+    write([5, 6, 7, 8]);
+    scroll(&mut client);
+    assert_eq!(commit(&mut client, false), [91, 92, 93, 94]);
+    assert_eq!(commit(&mut client, true), [5, 6, 7, 8]);
+
+    client
+        .send(
+            5,
+            protocol::SCROLL_REQ_SCROLLED,
+            Arguments::new().object(6).array(&[1, 2, 3]),
+        )
+        .unwrap();
+    assert!(thread.join().unwrap().is_err());
 }
 
 #[test]

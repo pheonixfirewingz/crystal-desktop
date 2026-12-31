@@ -1135,7 +1135,8 @@ impl<A: App> Runner<A> {
                 self.runtime.a11y_set_private(sid)?;
             }
             if !frame.damage.is_empty() {
-                self.runtime.present_shm(sid, slot, &frame.damage)?;
+                self.runtime
+                    .present_shm(sid, slot, &frame.damage, frame.scrolled)?;
                 st.frame_pending = true;
                 st.next_frame = Some(now + anim::frame_interval());
                 if let Some(stats) = &self.stats {

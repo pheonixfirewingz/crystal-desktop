@@ -3,6 +3,7 @@ use crate::a11y::{self, A11yConn, A11yHub, ConsumerKind, SharedHub};
 use crate::desktop::{ClientBuffer, ClientCursor, DamageHistory, InputEvent, ScrollSource};
 use crate::overview::{AltTab, Overview};
 pub use packed::{HeldPixels, PackedPixels};
+pub use patched::PatchedPixels;
 
 use crate::phone::{self, Switcher, SwitcherScene};
 use crate::sync::{Locked, Tracked};
@@ -50,6 +51,7 @@ mod globals;
 mod input;
 mod input_method;
 mod packed;
+pub(crate) mod patched;
 mod presentation_hints;
 mod registry;
 mod seat;
@@ -183,6 +185,7 @@ const GLOBAL_COLOR_REPRESENTATION: u32 = 54;
 const GLOBAL_POINTER_GESTURES: u32 = 55;
 const GLOBAL_TABLET_MANAGER: u32 = 56;
 const GLOBAL_CAPTURE_LAUNCHER: u32 = 57;
+const GLOBAL_CRYSTAL_SCROLL: u32 = 60;
 /// `crystal_a11y_bridge_v1`: only on the `crystal-atspi` connection.
 const GLOBAL_A11Y_BRIDGE: u32 = 58;
 /// `crystal_agent_launcher_v1`: an AI client's `crystal-agent` asks for an
@@ -1091,9 +1094,9 @@ pub struct SurfaceSnapshot {
     /// the client drew (the desktop-icon layer); the rest is transparent.
     /// `None`: `pixels` is the whole surface.
     pub pixel_bounds: Option<Rect>,
-    /// What `pixels` held, packed since the window went idle; `pixels` is
-    /// empty then.
-    pub packed: Option<Arc<PackedPixels>>,
+    /// What `pixels` held, packed since the window went idle or patched
+    /// while it scrolls; `pixels` is empty then.
+    pub packed: Option<HeldPixels>,
     /// The client draws its own title bar and borders: Crystal adds no
     /// frame, and its content rectangle is the whole window.
     pub client_decorated: bool,
@@ -1121,10 +1124,9 @@ pub struct SurfaceSnapshot {
 impl SurfaceSnapshot {
     /// The surface's pixels as held: packed when the window is idle.
     pub fn held_pixels(&self) -> HeldPixels {
-        self.packed.as_ref().map_or_else(
-            || HeldPixels::Whole(Arc::clone(&self.pixels)),
-            |packed| HeldPixels::Packed(Arc::clone(packed)),
-        )
+        self.packed
+            .clone()
+            .unwrap_or_else(|| HeldPixels::Whole(Arc::clone(&self.pixels)))
     }
 }
 
@@ -1436,8 +1438,8 @@ impl InnerServer {
         }
     }
 
-    /// Unpacks an idle window's pixels for a renderer that needs them, and
-    /// keeps them so until the window draws again. Returns them unless the
+    /// Makes a window's pixels whole for a renderer that needs them so, and
+    /// keeps them until the window draws again. Returns them unless the
     /// window has moved on from `commit`.
     pub fn unpack_window(&self, id: (u64, u32), commit: u64) -> Option<Arc<[u32]>> {
         let mut surfaces = self.surfaces.locked();
@@ -1445,7 +1447,7 @@ impl InnerServer {
             .iter_mut()
             .find(|s| (s.client_id, s.surface_id) == id && s.history.commit == commit)?;
         if let Some(packed) = surface.packed.take() {
-            surface.pixels = packed.unpack();
+            surface.pixels = packed.whole();
         }
         Some(Arc::clone(&surface.pixels))
     }
@@ -4945,6 +4947,7 @@ enum Object {
         last_layout: Option<bool>,
     },
     CrystalGlass,
+    CrystalScroll,
     /// `crystal_capture_v1`, bound only on a compositor-made capture
     /// connection.
     CrystalCapture,
@@ -5272,6 +5275,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::CrystalShell { .. } => "crystal_shell_v1",
         Object::CrystalTheme { .. } => "crystal_theme_v1",
         Object::CrystalGlass => "crystal_glass_v1",
+        Object::CrystalScroll => "crystal_scroll_v1",
         Object::CrystalCapture => "crystal_capture_v1",
         Object::CaptureLauncher => "crystal_capture_launcher_v1",
         Object::AgentLauncher { .. } => "crystal_agent_launcher_v1",
@@ -5754,11 +5758,12 @@ fn pack_idle_windows(context: &mut ClientContext) {
             .iter()
             .find(|s| (s.client_id, s.surface_id) == id)
             .filter(|s| s.kind == SurfaceKind::Application && s.pixel_bounds.is_none())
-            .map(|s| (Arc::clone(&s.pixels), s.buffer_size.0));
+            .map(|s| (s.held_pixels(), s.buffer_size.0));
         // Packed without the lock: only this thread replaces the pixels.
-        let Some((pixels, width)) = found else {
+        let Some((held, width)) = found else {
             continue;
         };
+        let pixels = held.whole();
         let Some(packed) = PackedPixels::new(&pixels, width as usize) else {
             continue;
         };
@@ -5769,10 +5774,10 @@ fn pack_idle_windows(context: &mut ClientContext) {
             .find(|s| (s.client_id, s.surface_id) == id)
         {
             surface.pixels = Arc::from([]);
-            surface.packed = Some(Arc::new(packed));
+            surface.packed = Some(HeldPixels::Packed(Arc::new(packed)));
         }
         // The compositor drops its reference too.
-        drop(pixels);
+        drop((held, pixels));
         context.bell.ring_compositor();
     }
 }

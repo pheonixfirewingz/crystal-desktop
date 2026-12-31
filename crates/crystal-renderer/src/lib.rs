@@ -23,6 +23,7 @@ mod path;
 mod picture;
 mod pixels;
 mod rect;
+mod scrolled;
 mod shape;
 mod shaper;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -63,6 +64,7 @@ pub use picture::{
     picture_size,
 };
 pub use rect::Rect;
+pub use scrolled::{MAX_SCROLLED_PIECES, ScrolledPixels};
 pub use shape::icon;
 pub use theme::{
     ACCENT_PRESETS, AccentPreset, GlassElevation, Side, Theme, ThemeWire, Tokens, pick_side,

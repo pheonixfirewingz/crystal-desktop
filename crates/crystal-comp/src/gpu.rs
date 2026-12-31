@@ -32,15 +32,17 @@
 use crate::desktop::{
     ClientBuffer, ColorPrimaries, DamageHistory, SurfaceColor, SurfaceLayer, Transfer,
 };
+use crate::inner::PatchedPixels;
 use crate::paint::Mask;
 use crate::view::ScreenView;
 use crystal_renderer::color::ColorFilter;
-use crystal_renderer::{Canvas, CornerRadii, GlassCache, Rect};
+use crystal_renderer::{Canvas, CornerRadii, GlassCache, Rect, ScrolledPixels};
 use crystal_sys::fd::{AsFd, OwnedFd};
-use crystal_sys::gpu::{Blend, Device, Dmabuf, Format, Frame, Image, Pipeline};
+use crystal_sys::gpu::{Blend, CopiedPart, Device, Dmabuf, Format, Frame, Image, Pipeline};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 const QUAD: &[u8] = include_bytes!("../shaders/quad.vert.spv");
 const SOLID: &[u8] = include_bytes!("../shaders/solid.frag.spv");
@@ -235,8 +237,47 @@ fn radii4(radii: CornerRadii) -> [f32; 4] {
     ]
 }
 
+/// How long the second texture of a scrolling window is kept for its next
+/// step.
+const SCROLL_TEXTURE_LIFETIME: Duration = Duration::from_millis(750);
+
+/// Copies the texture `from`, moved as `scrolled` says, into `to`: the GPU
+/// does in one pass what the CPU would upload again. Returns whether it
+/// could.
+fn move_texture(
+    frame: &mut Frame,
+    from: &Image,
+    to: &Image,
+    scrolled: &ScrolledPixels,
+) -> io::Result<bool> {
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width: from.width(),
+        height: from.height(),
+    };
+    let part = |rect: Rect, by: (i32, i32)| CopiedPart {
+        from: ((rect.x - by.0) as u32, (rect.y - by.1) as u32),
+        to: (rect.x as u32, rect.y as u32),
+        size: (rect.width, rect.height),
+    };
+    // What the move uncovers is drawn anew, but by the client's word only:
+    // it gets its own old pixels, never what the texture's memory held.
+    let still = full.around(scrolled.area).into_iter();
+    let parts: Vec<CopiedPart> = still
+        .chain(scrolled.uncovered())
+        .filter(|rect| rect.width > 0 && rect.height > 0)
+        .map(|rect| part(rect, (0, 0)))
+        .chain(scrolled.target().map(|rect| part(rect, scrolled.by)))
+        .collect();
+    frame.copy_parts(from, to, &parts)
+}
+
 struct SurfaceTexture {
     image: Image,
+    /// While the window scrolls: another as large, and when it was last
+    /// used. Each step copies one into the other.
+    other: Option<(Image, Instant)>,
     history: DamageHistory,
     /// Address of the pixels last uploaded (identity only, never read).
     pixels: usize,
@@ -959,6 +1000,10 @@ impl GpuPainter {
             if width == 0 || height == 0 {
                 continue;
             }
+            if let Some(patched) = &layer.patched {
+                self.sync_patched(frame, key, patched, &layer.history)?;
+                continue;
+            }
             if layer.pixels.is_empty() {
                 if let Some(surface) = self.surfaces.get_mut(&key)
                     && (surface.image.width(), surface.image.height()) == (width, height)
@@ -983,6 +1028,7 @@ impl GpuPainter {
                     key,
                     SurfaceTexture {
                         image,
+                        other: None,
                         history: layer.history.clone(),
                         pixels: address,
                         seen: self.serial,
@@ -1022,6 +1068,108 @@ impl GpuPainter {
             surface.pixels = address;
         }
         Ok(())
+    }
+
+    /// Brings a scrolling window's texture up to date from the pixels it
+    /// holds and what changed since.
+    fn sync_patched(
+        &mut self,
+        frame: &mut Frame,
+        key: (u64, u32),
+        patched: &PatchedPixels,
+        history: &DamageHistory,
+    ) -> io::Result<()> {
+        let content = self.fresh_content();
+        let (width, height) = patched.size();
+        let patches = self
+            .surfaces
+            .get(&key)
+            .filter(|surface| (surface.image.width(), surface.image.height()) == (width, height))
+            .and_then(|surface| patched.since(&surface.history));
+        let (Some(patches), Some(surface)) = (patches, self.surfaces.get_mut(&key)) else {
+            // The renderer was asked before (`can_patch`), so this is rare.
+            let image = self.device.create_image(width, height, Format::Argb8888)?;
+            let whole = patched.whole();
+            frame.upload(&image, 0, 0, width, height, &whole, width as usize)?;
+            self.surfaces.insert(
+                key,
+                SurfaceTexture {
+                    image,
+                    other: None,
+                    history: history.clone(),
+                    pixels: 0,
+                    seen: self.serial,
+                    content,
+                },
+            );
+            return Ok(());
+        };
+        surface.seen = self.serial;
+        if patches.is_empty() {
+            return Ok(());
+        }
+        for patch in patches {
+            if patch.scrolled.by != (0, 0) {
+                let other = match surface.other.take() {
+                    Some((other, _)) => other,
+                    None => self.device.create_image(width, height, Format::Argb8888)?,
+                };
+                if !move_texture(frame, &surface.image, &other, &patch.scrolled)? {
+                    return Err(io::Error::other("gpu: a window was drawn before it moved"));
+                }
+                let before = std::mem::replace(&mut surface.image, other);
+                surface.other = Some((before, Instant::now()));
+            }
+            for (rect, pixels) in patch.pieces() {
+                frame.upload(
+                    &surface.image,
+                    rect.x as u32,
+                    rect.y as u32,
+                    rect.width,
+                    rect.height,
+                    pixels,
+                    rect.width as usize,
+                )?;
+            }
+        }
+        surface.history = history.clone();
+        surface.pixels = 0;
+        surface.content = content;
+        Ok(())
+    }
+
+    /// Whether [`Self::has_uploaded`] some contents that `patched` changed.
+    pub fn can_patch(&self, key: (u64, u32), patched: &PatchedPixels) -> bool {
+        self.surfaces.get(&key).is_some_and(|surface| {
+            (surface.image.width(), surface.image.height()) == patched.size()
+                && patched.since(&surface.history).is_some()
+        })
+    }
+
+    /// Releases the second textures of windows that stopped scrolling, and
+    /// upload buffers. Returns when to call it again, or `None` when nothing
+    /// is held.
+    pub fn trim(&mut self, now: Instant) -> Option<Instant> {
+        let (mut next, mut released) = (None, false);
+        for surface in self.surfaces.values_mut() {
+            let due = |used: Instant| used + SCROLL_TEXTURE_LIFETIME;
+            if surface
+                .other
+                .take_if(|(_, used)| due(*used) <= now)
+                .is_some()
+            {
+                released = true;
+            }
+            let at = surface.other.as_ref().map(|(_, used)| due(*used));
+            next = [next, at].into_iter().flatten().min();
+        }
+        if released {
+            self.device.release_completed();
+        }
+        [next, self.device.trim_uploads(now)]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Imports a client dma-buf the first time it is seen and makes this
@@ -2214,11 +2362,14 @@ impl crate::desktop::Backend for OffscreenBackend {
     fn has_uploaded_surface(&self, client: u64, surface: u32, history: &DamageHistory) -> bool {
         self.painter_ref().has_uploaded((client, surface), history)
     }
+    fn can_patch_surface(&self, client: u64, surface: u32, pixels: &PatchedPixels) -> bool {
+        self.painter_ref().can_patch((client, surface), pixels)
+    }
     fn read_uploaded_surface(&mut self, client: u64, surface: u32) -> Option<Vec<u32>> {
         self.gpu.read_surface((client, surface))
     }
     fn trim_uploads(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
-        self.gpu.device().trim_uploads(now)
+        self.gpu.trim(now)
     }
     fn present(&mut self, _: &[Rect], _: std::time::Duration) -> io::Result<()> {
         self.last_wait = std::time::Duration::ZERO;
@@ -2289,6 +2440,7 @@ mod tests {
         glass: Vec<GlassRegion>,
     ) -> SurfaceLayer {
         SurfaceLayer {
+            patched: None,
             client_id,
             surface_id: 1,
             x: rect.x,
@@ -2741,6 +2893,81 @@ mod tests {
 
     /// An idle window's pixels are packed away: the frames it is in stay the
     /// same, and so do those after it draws part of itself again.
+    /// A window handed over as what changed looks as if it had been
+    /// uploaded whole, also when some of its frames were never drawn.
+    #[test]
+    fn patched_windows_look_the_same() {
+        use crate::inner::{HeldPixels, patched::tests::Client};
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (900, 700);
+        let size = (780u32, 520u32);
+        let frames = |patch: bool| {
+            let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+            gpu.add_offscreen_target().unwrap();
+            let mut backend = OffscreenBackend::new(gpu);
+            let mut desktop = DesktopState::new(w, h);
+            let mut layers = scene_with_front(w, h, 60, size);
+            // Below the panel.
+            let front = layers.len() - 2;
+            let mut client = Client::new(size, 3);
+            let mut held = HeldPixels::Whole(client.pixels.clone().into());
+            let mut history = DamageHistory::default().after(client.full());
+            layers[front].pixels = held.whole();
+            layers[front].history = history.clone();
+            let key = (layers[front].client_id, layers[front].surface_id);
+            desktop.set_layers(layers.clone());
+            desktop.render(&mut backend).unwrap();
+            let mut shown = Vec::new();
+            for step in 0..40 {
+                let (patched, next) = client.commit(&held, &history, step % 4 != 3).unwrap();
+                history = next;
+                layers[front].history = history.clone();
+                if patch {
+                    layers[front].pixels = Arc::from([]);
+                    layers[front].patched = Some(Arc::clone(&patched));
+                } else {
+                    layers[front].pixels = client.pixels.clone().into();
+                }
+                held = HeldPixels::Patched(Arc::clone(&patched));
+                if step % 7 >= 5 {
+                    continue;
+                }
+                if patch {
+                    assert!(
+                        backend.can_patch_surface(key.0, key.1, &patched),
+                        "step {step}"
+                    );
+                }
+                desktop.set_layers(layers.clone());
+                desktop.render(&mut backend).unwrap();
+                shown.push(backend.gpu.read_target(0).unwrap());
+                let texture = backend.gpu.read_surface(key).unwrap();
+                assert!(texture == client.pixels, "step {step}, patched {patch}");
+            }
+            // The second texture goes soon after the last step.
+            let now = Instant::now();
+            assert_eq!(backend.trim_uploads(now).is_some(), patch);
+            assert_eq!(backend.trim_uploads(now + SCROLL_TEXTURE_LIFETIME), None);
+            // A renderer that lost its texture asks for the window whole.
+            backend.gpu.surfaces.clear();
+            if let HeldPixels::Patched(patched) = &held {
+                assert!(!backend.can_patch_surface(key.0, key.1, patched));
+            }
+            layers[front].x += 1;
+            desktop.set_layers(layers);
+            desktop.render(&mut backend).unwrap();
+            assert!(backend.gpu.read_surface(key).unwrap() == client.pixels);
+            shown
+        };
+        assert!(frames(true) == frames(false));
+    }
+
     #[test]
     fn packed_windows_look_the_same() {
         let device = match Device::open(None, false) {
@@ -2825,6 +3052,7 @@ mod tests {
         desktop.set_blur_enabled(false);
         // Only the wallpaper is in layers (the window is on another workspace).
         desktop.set_layers(vec![SurfaceLayer {
+            patched: None,
             client_id: 1,
             surface_id: 1,
             x: 0,
@@ -3914,6 +4142,7 @@ mod bench {
 
     fn layer(id: u64, kind: LayerKind, rect: Rect, color: u32, glass: bool) -> SurfaceLayer {
         SurfaceLayer {
+            patched: None,
             client_id: id,
             surface_id: 1,
             x: rect.x,

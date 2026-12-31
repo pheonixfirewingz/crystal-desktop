@@ -8,9 +8,9 @@ use super::{
     union_damage, unpack_size, with_a11y,
 };
 use crate::sync::Locked;
-use crystal_renderer::Rect;
+use crystal_renderer::{Rect, ScrolledPixels};
 use crystal_wayland::{Arguments, Connection, Message, Reader};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -29,6 +29,12 @@ pub(super) struct SurfaceIndex {
     pub(super) syncobjs: HashMap<u32, u32>,
     pub(super) pending_opaque: HashMap<u32, Option<InputRegion>>,
     pub(super) opaque: HashMap<u32, InputRegion>,
+    /// What `crystal_scroll_v1` said about each surface's next commit.
+    pub(super) pending_scrolled: HashMap<u32, ScrolledPixels>,
+    /// The surface now committing and what was said about it.
+    pub(super) scrolled: Option<(u32, ScrolledPixels)>,
+    /// The surfaces whose last commit scrolled.
+    pub(super) scrolling: HashSet<u32>,
 }
 
 impl SurfaceIndex {
@@ -47,6 +53,8 @@ impl SurfaceIndex {
         self.syncobjs.remove(&surface);
         self.pending_opaque.remove(&surface);
         self.opaque.remove(&surface);
+        self.pending_scrolled.remove(&surface);
+        self.scrolling.remove(&surface);
     }
 }
 
