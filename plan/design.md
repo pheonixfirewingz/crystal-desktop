@@ -175,7 +175,7 @@ No top bar (saves 32px and a surface); clock and status live in the taskbar, not
   - **Print (`Screenshot`):** Screen / Window / Region + delay (now, 3s, 5s) → frozen-frame editor (Pen/Box in red, Undo, Copy `image/png`, Save to `~/Pictures/Screenshots` with non-overwriting `(2)` suffix).
   - **Portal (`--portal`, root-owned `xdg-desktop-portal` only):** `Screenshot`, `PickColor` (clicked pixel only), `ScreenCast` (PipeWire `Video/Source` via GStreamer `pipewiresink`; prompts run off the D-Bus loop).
   - **Recording (`--record`):** GStreamer VP8/WebM else H.264/MP4 to `~/Videos`, taskbar stop icon, 30s finish timeout.
-- **Energy:** ScreenCast sends frames only on compositor redraw (≤15 fps, next-change flag; still screen wakes neither process). Recording requests 15 fps with changed-only flag (unchanged skips read-back/copy).
+- **Energy:** ScreenCast sends frames only on compositor redraw (≤15 fps, next-change flag; still screen wakes neither process). Recording requests 15 fps with changed-only flag (unchanged skips read-back/copy). Frames go from the compositor's memory file into GStreamer's pipe (1 MiB, read in 1 MiB blocks) without a copy in `crystal-capture`: two files in turn, 16 MiB at 1080p instead of one file and a heap copy.
 
 ## Input Methods, Emoji Picker & Other Apps' Look
 

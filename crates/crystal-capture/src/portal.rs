@@ -105,7 +105,7 @@ fn screenshot(app: String, interactive: bool) -> io::Result<Done> {
             _ => return Ok(Done::answer(CANCELLED)),
         }
     } else {
-        frame
+        Arc::new(frame)
     };
     let uri = file_uri(&crate::save(&frame)?);
     Ok(Done {

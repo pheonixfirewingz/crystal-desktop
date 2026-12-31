@@ -889,6 +889,13 @@ pub mod pipe {
         Ok((reader, writer))
     }
 
+    pub fn set_capacity(pipe: BorrowedFd<'_>, bytes: usize) -> io::Result<()> {
+        let bytes = i32::try_from(bytes).unwrap_or(i32::MAX) as usize;
+        // SAFETY: F_SETPIPE_SZ takes only an integer argument on a live descriptor.
+        unsafe { ffi::fcntl(pipe.as_raw_fd(), ffi::F_SETPIPE_SZ, bytes) }?;
+        Ok(())
+    }
+
     pub(super) fn set_nonblocking(fd: i32) -> io::Result<()> {
         // SAFETY: F_GETFL/F_SETFL take only integer arguments on a live descriptor.
         let flags = unsafe { ffi::fcntl(fd, ffi::F_GETFL, 0) }?;

@@ -27,66 +27,59 @@ const EVT_WINDOWS_DONE: u16 = 2;
 const MAX_SIDE: u32 = 8192;
 
 /// One frame: premultiplied ARGB.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u32>,
+pub use crystal_renderer::ArgbImage as Frame;
+
+/// The part of the frame inside `(x, y, width, height)`, clamped to
+/// the frame and at least one pixel.
+pub fn crop(frame: &Frame, x: i32, y: i32, width: u32, height: u32) -> Frame {
+    let expected = (frame.width as usize).saturating_mul(frame.height as usize);
+    if frame.width == 0 || frame.height == 0 || frame.pixels.len() < expected {
+        return Frame {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+    }
+    // `max(0)` makes the casts lossless; the origin stays on the frame.
+    let x0 = (x.max(0) as u32).min(frame.width.saturating_sub(1));
+    let y0 = (y.max(0) as u32).min(frame.height.saturating_sub(1));
+    let x1 = x0.saturating_add(width).min(frame.width);
+    let y1 = y0.saturating_add(height).min(frame.height);
+    let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for row in y0..y0 + h {
+        let start = (row * frame.width + x0) as usize;
+        pixels.extend_from_slice(&frame.pixels[start..start + w as usize]);
+    }
+    Frame {
+        width: w,
+        height: h,
+        pixels,
+    }
 }
 
-impl Frame {
-    /// The part of the frame inside `(x, y, width, height)`, clamped to
-    /// the frame and at least one pixel.
-    pub fn crop(&self, x: i32, y: i32, width: u32, height: u32) -> Frame {
-        let expected = (self.width as usize).saturating_mul(self.height as usize);
-        if self.width == 0 || self.height == 0 || self.pixels.len() < expected {
-            return Frame {
-                width: 0,
-                height: 0,
-                pixels: Vec::new(),
-            };
-        }
-        // `max(0)` makes the casts lossless; the origin stays on the frame.
-        let x0 = (x.max(0) as u32).min(self.width.saturating_sub(1));
-        let y0 = (y.max(0) as u32).min(self.height.saturating_sub(1));
-        let x1 = x0.saturating_add(width).min(self.width);
-        let y1 = y0.saturating_add(height).min(self.height);
-        let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
-        let mut pixels = Vec::with_capacity((w * h) as usize);
-        for row in y0..y0 + h {
-            let start = (row * self.width + x0) as usize;
-            pixels.extend_from_slice(&self.pixels[start..start + w as usize]);
-        }
-        Frame {
-            width: w,
-            height: h,
-            pixels,
-        }
-    }
+/// The frame encoded as a PNG file.
+pub fn png(frame: &Frame) -> io::Result<Vec<u8>> {
+    crystal_renderer::encode_png(frame.width, frame.height, &frame.pixels)
+}
 
-    /// The frame encoded as a PNG file.
-    pub fn png(&self) -> io::Result<Vec<u8>> {
-        crystal_renderer::encode_png(self.width, self.height, &self.pixels)
+/// The colour at `(x, y)` as 0–1 sRGB, unpremultiplied; `None` outside
+/// the frame.
+pub fn colour(frame: &Frame, x: u32, y: u32) -> Option<(f64, f64, f64)> {
+    if x >= frame.width || y >= frame.height {
+        return None;
     }
-
-    /// The colour at `(x, y)` as 0–1 sRGB, unpremultiplied; `None` outside
-    /// the frame.
-    pub fn colour(&self, x: u32, y: u32) -> Option<(f64, f64, f64)> {
-        if x >= self.width || y >= self.height {
-            return None;
+    let pixel = *frame.pixels.get((y * frame.width + x) as usize)?;
+    let alpha = (pixel >> 24) & 0xff;
+    let channel = |shift: u32| {
+        let value = (pixel >> shift) & 0xff;
+        if alpha == 0 {
+            0.0
+        } else {
+            (f64::from(value) * 255.0 / f64::from(alpha)).min(255.0) / 255.0
         }
-        let pixel = *self.pixels.get((y * self.width + x) as usize)?;
-        let alpha = (pixel >> 24) & 0xff;
-        let channel = |shift: u32| {
-            let value = (pixel >> shift) & 0xff;
-            if alpha == 0 {
-                0.0
-            } else {
-                (f64::from(value) * 255.0 / f64::from(alpha)).min(255.0) / 255.0
-            }
-        };
-        Some((channel(16), channel(8), channel(0)))
-    }
+    };
+    Some((channel(16), channel(8), channel(0)))
 }
 
 /// A window on the current workspace, in logical pixels.
@@ -207,19 +200,10 @@ pub(crate) fn receive(
 /// One frame of the whole screen.
 pub fn frame() -> io::Result<Frame> {
     let mut grabber = Grabber::open()?;
-    let mut bytes = Vec::new();
-    let (width, height) = grabber
-        .next(false, &mut bytes)?
+    let size = grabber
+        .next(false)?
         .ok_or_else(|| io::Error::other("the compositor sent no frame"))?;
-    let pixels = bytes
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes([px[0], px[1], px[2], px[3]]))
-        .collect();
-    Ok(Frame {
-        width,
-        height,
-        pixels,
-    })
+    grabber.read(size)
 }
 
 const FLAG_CHANGED_ONLY: u32 = 1;
@@ -229,11 +213,19 @@ const FLAG_NEXT_CHANGE: u32 = 2;
 const STATUS_OK: u32 = 0;
 const STATUS_UNCHANGED: u32 = 2;
 
-/// Frames one after another on one connection and one memory file, for
-/// streams and recordings.
+/// The frame's size comes before its pixels in the memory file.
+const HEADER: u64 = 8;
+
+/// Frames one after another on one connection, for streams and recordings.
+///
+/// They stay in memory files, two in turn: [`Grabber::send`] hands a
+/// frame's pages to a pipe without copying them, so the frame after it goes
+/// into the other file and never changes pages still waiting in the pipe.
 pub struct Grabber {
     session: Session,
-    file: std::fs::File,
+    files: [std::fs::File; 2],
+    /// Which of `files` holds the last frame.
+    current: usize,
     next_id: u32,
 }
 
@@ -241,25 +233,24 @@ impl Grabber {
     pub fn open() -> io::Result<Self> {
         Ok(Self {
             session: Session::open()?,
-            file: crystal_sys::shm::memfd("crystal-capture")?,
+            files: [
+                crystal_sys::shm::memfd("crystal-capture")?,
+                crystal_sys::shm::memfd("crystal-capture")?,
+            ],
+            current: 0,
             next_id: 1,
         })
     }
 
-    /// The next frame as little-endian BGRA bytes in `bytes`, and its size;
-    /// `None` when `changed_only` and nothing was drawn since the last one
-    /// (then `bytes` still holds that one, and nothing was copied).
-    pub fn next(
-        &mut self,
-        changed_only: bool,
-        bytes: &mut Vec<u8>,
-    ) -> io::Result<Option<(u32, u32)>> {
+    /// Gets the next frame; returns its size, or `None` when `changed_only`
+    /// and nothing was drawn since the last one, which is then kept.
+    pub fn next(&mut self, changed_only: bool) -> io::Result<Option<(u32, u32)>> {
         let flags = if changed_only { FLAG_CHANGED_ONLY } else { 0 };
         let id = self.request(flags)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let message = receive(&mut self.session.connection, deadline)?;
-            if let Some(done) = self.done(&message, id, bytes)? {
+            if let Some(done) = self.done(&message, id)? {
                 return Ok(done);
             }
         }
@@ -269,11 +260,7 @@ impl Grabber {
     /// as long as the screen stays still: the compositor holds the request
     /// until then, so a still screen wakes neither process. `Ok(None)` when
     /// `stop` is rung first.
-    pub fn next_change(
-        &mut self,
-        bytes: &mut Vec<u8>,
-        stop: &Waker,
-    ) -> io::Result<Option<(u32, u32)>> {
+    pub fn next_change(&mut self, stop: &Waker) -> io::Result<Option<(u32, u32)>> {
         let mut id = self.request(FLAG_CHANGED_ONLY | FLAG_NEXT_CHANGE)?;
         loop {
             if !self.session.connection.has_buffered_message() {
@@ -292,7 +279,7 @@ impl Grabber {
             let Some(message) = self.session.connection.try_receive()? else {
                 continue;
             };
-            match self.done(&message, id, bytes)? {
+            match self.done(&message, id)? {
                 Some(Some(size)) => return Ok(Some(size)),
                 // Too many requests were held: ask again.
                 Some(None) => id = self.request(FLAG_CHANGED_ONLY | FLAG_NEXT_CHANGE)?,
@@ -309,19 +296,18 @@ impl Grabber {
             CAPTURE,
             REQ_CAPTURE,
             Arguments::new().uint(id).uint(flags),
-            self.file.as_fd(),
+            self.files[1 - self.current].as_fd(),
         )?;
         Ok(id)
     }
 
     /// For the `done` of request `id`: `Some(None)` unchanged, or
-    /// `Some(Some(size))` with the frame read into `bytes`. `None` for any
-    /// other message.
+    /// `Some(Some(size))` with the frame in the current file. `None` for
+    /// any other message.
     fn done(
         &mut self,
         message: &crystal_wayland::Message,
         id: u32,
-        bytes: &mut Vec<u8>,
     ) -> io::Result<Option<Option<(u32, u32)>>> {
         if message.sender_id != CAPTURE || message.opcode != EVT_DONE {
             return Ok(None);
@@ -339,7 +325,10 @@ impl Grabber {
         match status {
             STATUS_UNCHANGED => Ok(Some(None)),
             STATUS_OK => {
-                read_bytes(&mut self.file, width, height, bytes)?;
+                if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "bad frame size"));
+                }
+                self.current = 1 - self.current;
                 Ok(Some(Some((width, height))))
             }
             _ => Err(io::Error::other(
@@ -347,23 +336,41 @@ impl Grabber {
             )),
         }
     }
-}
 
-fn read_bytes(
-    file: &mut std::fs::File,
-    width: u32,
-    height: u32,
-    bytes: &mut Vec<u8>,
-) -> io::Result<()> {
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad frame size"));
+    /// The last frame, of the size it was announced with.
+    fn read(&self, (width, height): (u32, u32)) -> io::Result<Frame> {
+        let columns = width as usize;
+        let mut pixels = vec![0; columns * height as usize];
+        crystal_sys::shm::read_pixel_rows(
+            &self.files[self.current],
+            HEADER,
+            columns * 4,
+            &mut pixels,
+            columns,
+            columns,
+        )?;
+        Ok(Frame {
+            width,
+            height,
+            pixels,
+        })
     }
-    file.seek(SeekFrom::Start(0))?;
-    let mut header = [0u8; 8];
-    file.read_exact(&mut header)?;
-    // Filled in place: one buffer for the whole stream.
-    bytes.resize((width * height * 4) as usize, 0);
-    file.read_exact(bytes)
+
+    /// Writes the last frame to `pipe` as BGRA bytes. Its pages go into the
+    /// pipe as they are where the system can do that.
+    pub fn send(
+        &self,
+        (width, height): (u32, u32),
+        pipe: &mut std::process::ChildStdin,
+    ) -> io::Result<()> {
+        let length = u64::from(width) * u64::from(height) * 4;
+        let mut file = &self.files[self.current];
+        file.seek(SeekFrom::Start(HEADER))?;
+        if io::copy(&mut file.take(length), pipe)? != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
 }
 
 /// The windows on the current workspace and the output scale (×120).
@@ -405,20 +412,20 @@ mod tests {
             height: 2,
             pixels: vec![0xff00_0000, 0xffff_0000, 0x8080_0000, 1, 2, 3],
         };
-        let part = frame.crop(1, 0, 5, 1);
+        let part = crop(&frame, 1, 0, 5, 1);
         assert_eq!((part.width, part.height), (2, 1));
         assert_eq!(part.pixels, vec![0xffff_0000, 0x8080_0000]);
-        assert_eq!(frame.colour(1, 0), Some((1.0, 0.0, 0.0)));
-        assert_eq!(frame.colour(2, 0).unwrap().0, 1.0, "unpremultiplied");
-        assert_eq!(frame.colour(9, 9), None);
+        assert_eq!(colour(&frame, 1, 0), Some((1.0, 0.0, 0.0)));
+        assert_eq!(colour(&frame, 2, 0).unwrap().0, 1.0, "unpremultiplied");
+        assert_eq!(colour(&frame, 9, 9), None);
         assert_eq!(
-            frame.colour(3, 0),
+            colour(&frame, 3, 0),
             None,
             "past the row end, not the next row"
         );
-        assert_eq!(frame.crop(1, 1, u32::MAX, u32::MAX).pixels, vec![2, 3]);
+        assert_eq!(crop(&frame, 1, 1, u32::MAX, u32::MAX).pixels, vec![2, 3]);
         assert_eq!(
-            frame.crop(3, 2, 4, 4).pixels,
+            crop(&frame, 3, 2, 4, 4).pixels,
             vec![3],
             "origin past the end"
         );
@@ -427,12 +434,63 @@ mod tests {
             height: 0,
             pixels: Vec::new(),
         };
-        assert_eq!(empty.crop(0, 0, 10, 10), empty);
+        assert_eq!(crop(&empty, 0, 0, 10, 10), empty);
         let zero_h = Frame {
             width: 4,
             height: 0,
             pixels: Vec::new(),
         };
-        assert_eq!(zero_h.crop(0, 0, 2, 2), empty);
+        assert_eq!(crop(&zero_h, 0, 0, 2, 2), empty);
+    }
+
+    /// Frames reach a slow reader whole and in order, though the next one
+    /// is drawn while the last is still in the pipe.
+    #[test]
+    fn frames_go_through_the_pipe_unchanged() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let (ours, _theirs) = crystal_sys::net::UnixStream::pair().unwrap();
+        let mut grabber = Grabber {
+            session: Session {
+                connection: Connection::from_stream(ours).unwrap(),
+            },
+            files: std::array::from_fn(|_| crystal_sys::shm::memfd("test").unwrap()),
+            current: 0,
+            next_id: 1,
+        };
+        let size = (640, 480);
+        let mut reader = Command::new("sh")
+            .args(["-c", "sleep 0.1; exec cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = reader.stdin.take().unwrap();
+        crystal_sys::pipe::set_capacity(stdin.as_fd(), 1 << 20).unwrap();
+        let mut stdout = reader.stdout.take().unwrap();
+        let received = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes).unwrap()
+        });
+        for frame in 1..=6u8 {
+            // The compositor's part: into the file that is not current.
+            let mut file = &grabber.files[1 - grabber.current];
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(&[0; HEADER as usize]).unwrap();
+            file.write_all(&vec![frame; 640 * 480 * 4]).unwrap();
+            grabber.current = 1 - grabber.current;
+            assert_eq!(
+                grabber.read(size).unwrap().pixels[7],
+                u32::from_ne_bytes([frame; 4])
+            );
+            grabber.send(size, &mut stdin).unwrap();
+        }
+        drop(stdin);
+        let bytes = received.join().unwrap();
+        assert!(reader.wait().unwrap().success());
+        assert_eq!(bytes.len(), 6 * 640 * 480 * 4);
+        for (frame, bytes) in (1..=6u8).zip(bytes.chunks(640 * 480 * 4)) {
+            assert!(bytes.iter().all(|&byte| byte == frame), "frame {frame}");
+        }
     }
 }

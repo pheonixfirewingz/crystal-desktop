@@ -18,7 +18,8 @@ pub mod graph;
 pub mod icon;
 pub mod icon_button;
 pub mod label;
-pub mod menu;
+mod markup;
+mod menu;
 pub mod notification;
 pub mod overlays;
 pub mod picture;
@@ -54,6 +55,7 @@ pub use graph::LineGraph;
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonVariant};
 pub use label::Label;
+pub use markup::{Mark, MarkShape, Markup};
 pub use menu::{
     ActionSheet, CONTEXT_MENU_MIN_WIDTH, ContextMenu, MenuAction, MenuAnchor, MenuEvent, MenuItem,
     MenuResult, MenuSpec, MenuState,

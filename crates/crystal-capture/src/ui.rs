@@ -3,7 +3,7 @@
 //! shows the frozen frame to pick a region, a window, or a colour, and to
 //! annotate before copying or saving.
 
-use crate::grab::{Frame, Window};
+use crate::grab::{self, Frame, Window};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point, Size};
 use crystal_ui::icon::IconName;
@@ -11,7 +11,7 @@ use crystal_ui::layout::{Align, Column, Justify, Row};
 use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{Button, Icon, Label, Thumbnail, pill_button};
+use crystal_ui::widgets::{Button, Icon, Label, Mark, MarkShape, Markup, pill_button};
 use crystal_ui::{App, Redraw, UpdateCx, ViewCx};
 use std::sync::Arc;
 
@@ -243,25 +243,26 @@ pub enum Outcome {
     #[default]
     Cancelled,
     /// The image the user kept (annotated), for the portal to save.
-    Image(Frame),
+    Image(Arc<Frame>),
     Colour((f64, f64, f64)),
     /// Saved or copied already (the Print key).
     Kept,
 }
 
-/// A mark in frame pixels.
-#[derive(Clone, Debug, PartialEq)]
-enum Mark {
-    Stroke(Vec<(f32, f32)>),
-    Box((f32, f32), (f32, f32)),
-}
-
+/// The pen's and the box tool's colour and width, in frame pixels.
 const MARK: u32 = 0xffe5_483e;
+const MARK_WIDTH: f32 = 4.0;
+/// What is being picked: windows, or the region.
+const PICK: u32 = 0xff2f_7cf0;
+const PICK_WIDTH: f32 = 3.0;
+/// Points in one stroke, and marks in all.
+const MAX_POINTS: usize = 4096;
+const MAX_MARKS: usize = 256;
 /// Room around the image for the bar, in points.
 const BAR: f32 = 56.0;
 
 pub struct Editor {
-    frame: Frame,
+    frame: Arc<Frame>,
     mode: Mode,
     windows: Vec<Window>,
     /// Frame pixels per logical point of the compositor's output.
@@ -269,11 +270,10 @@ pub struct Editor {
     /// The part kept: `(x, y, width, height)` in frame pixels.
     crop: Option<(i32, i32, u32, u32)>,
     selection: Option<((f32, f32), (f32, f32))>,
-    marks: Vec<Mark>,
-    drawing: Option<Mark>,
+    marks: Vec<Arc<Mark>>,
+    drawing: Option<Arc<Mark>>,
     tool: Tool,
     viewport: Size,
-    preview: Option<Arc<Thumbnail>>,
     /// Copy and Save are offered (`Local`), or Share (`Caller`).
     delivery: Delivery,
     status: Option<String>,
@@ -290,7 +290,7 @@ impl Editor {
     ) -> Self {
         let crop = (mode == Mode::Annotate).then_some((0, 0, frame.width, frame.height));
         Self {
-            frame,
+            frame: Arc::new(frame),
             mode,
             windows,
             output_scale,
@@ -300,7 +300,6 @@ impl Editor {
             drawing: None,
             tool: Tool::Pen,
             viewport: Size::new(1024.0, 700.0),
-            preview: None,
             delivery,
             status: None,
             outcome: Outcome::Cancelled,
@@ -328,62 +327,58 @@ impl Editor {
         (x as f32 + point.x / fit, y as f32 + point.y / fit)
     }
 
-    fn rebuild(&mut self) {
-        let (x, y, w, h) = self.shown();
-        let mut image = self.frame.crop(x, y, w, h);
-        let offset = (x as f32, y as f32);
+    /// Everything drawn over the frame, in frame pixels.
+    fn overlay(&self) -> Vec<Arc<Mark>> {
+        let pick = |a, b| {
+            Arc::new(Mark {
+                shape: MarkShape::Box(a, b),
+                color: PICK,
+                width: PICK_WIDTH,
+            })
+        };
+        let mut overlay = Vec::new();
         match self.mode {
             Mode::PickWindow => {
-                for window in &self.windows {
-                    let s = self.output_scale;
-                    outline(
-                        &mut image,
-                        (window.x as f32 * s, window.y as f32 * s),
+                let s = self.output_scale;
+                overlay.extend(self.windows.iter().map(|window| {
+                    let (x, y) = (window.x as f32, window.y as f32);
+                    pick(
+                        (x * s, y * s),
                         (
-                            (window.x as f32 + window.width as f32) * s,
-                            (window.y as f32 + window.height as f32) * s,
+                            (x + window.width as f32) * s,
+                            (y + window.height as f32) * s,
                         ),
-                        0xff2f_7cf0,
-                        3.0,
-                    );
-                }
+                    )
+                }));
             }
-            Mode::PickRegion => {
-                if let Some((a, b)) = self.selection {
-                    outline(&mut image, a, b, 0xff2f_7cf0, 3.0);
-                }
-            }
+            Mode::PickRegion => overlay.extend(self.selection.map(|(a, b)| pick(a, b))),
             Mode::Annotate | Mode::PickColour => {}
         }
-        for mark in self.marks.iter().chain(self.drawing.as_ref()) {
-            draw_mark(&mut image, mark, offset);
-        }
-        let fit = self.fit();
-        let target = ((w as f32 * fit * 2.0) as u32).clamp(1, w);
-        let target_h = ((h as f32 * fit * 2.0) as u32).clamp(1, h);
-        let argb = crystal_renderer::ArgbImage {
-            width: image.width,
-            height: image.height,
-            pixels: image.pixels,
-        };
-        self.preview = Some(Arc::new(Thumbnail::from_image(&argb, target, target_h)));
+        overlay.extend(self.marks.iter().chain(&self.drawing).cloned());
+        overlay
     }
 
     /// The kept image with its marks drawn at full resolution.
-    fn result(&self) -> Frame {
+    fn result(&self) -> Arc<Frame> {
         let (x, y, w, h) = self.shown();
-        let mut image = self.frame.crop(x, y, w, h);
-        for mark in &self.marks {
-            draw_mark(&mut image, mark, (x as f32, y as f32));
+        let whole = (x, y, w, h) == (0, 0, self.frame.width, self.frame.height);
+        if whole && self.marks.is_empty() {
+            return Arc::clone(&self.frame);
         }
-        image
+        let mut image = grab::crop(&self.frame, x, y, w, h);
+        let mut canvas =
+            crystal_renderer::Canvas::new(&mut image.pixels, image.width, image.height);
+        for mark in &self.marks {
+            mark.draw(&mut canvas, (-x as f32, -y as f32), 1.0);
+        }
+        Arc::new(image)
     }
 
     fn picked(&mut self, at: (f32, f32)) {
         match self.mode {
             Mode::PickColour => {
                 let (x, y) = (at.0.max(0.0) as u32, at.1.max(0.0) as u32);
-                if let Some(colour) = self.frame.colour(x, y) {
+                if let Some(colour) = grab::colour(&self.frame, x, y) {
                     self.outcome = Outcome::Colour(colour);
                 }
             }
@@ -409,52 +404,8 @@ impl Editor {
     }
 }
 
-/// A rectangle outline from `a` to `b` (any corners), `width` pixels wide.
-fn outline(image: &mut Frame, a: (f32, f32), b: (f32, f32), colour: u32, width: f32) {
-    let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
-    let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
-    line(image, (x0, y0), (x1, y0), colour, width);
-    line(image, (x1, y0), (x1, y1), colour, width);
-    line(image, (x1, y1), (x0, y1), colour, width);
-    line(image, (x0, y1), (x0, y0), colour, width);
-}
-
-/// A straight line of `width` pixels, by stamping squares along it.
-fn line(image: &mut Frame, a: (f32, f32), b: (f32, f32), colour: u32, width: f32) {
-    let steps = (b.0 - a.0).abs().max((b.1 - a.1).abs()).ceil().max(1.0) as u32;
-    let half = (width / 2.0).max(0.5);
-    for step in 0..=steps {
-        let t = step as f32 / steps as f32;
-        let (cx, cy) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-        let (x0, x1) = ((cx - half).floor() as i64, (cx + half).ceil() as i64);
-        let (y0, y1) = ((cy - half).floor() as i64, (cy + half).ceil() as i64);
-        for y in y0.max(0)..y1.min(i64::from(image.height)) {
-            for x in x0.max(0)..x1.min(i64::from(image.width)) {
-                image.pixels[(y as u32 * image.width + x as u32) as usize] = colour;
-            }
-        }
-    }
-}
-
-fn draw_mark(image: &mut Frame, mark: &Mark, offset: (f32, f32)) {
-    let at = |p: (f32, f32)| (p.0 - offset.0, p.1 - offset.1);
-    match mark {
-        Mark::Stroke(points) => {
-            for pair in points.windows(2) {
-                line(image, at(pair[0]), at(pair[1]), MARK, 4.0);
-            }
-        }
-        Mark::Box(a, b) => outline(image, at(*a), at(*b), MARK, 4.0),
-    }
-}
-
 impl App for Editor {
     type Msg = Msg;
-
-    fn init(&mut self, _: &mut UpdateCx) -> Redraw {
-        self.rebuild();
-        Redraw::View
-    }
 
     fn on_configure(
         &mut self,
@@ -464,10 +415,7 @@ impl App for Editor {
         _: &crystal_ui::text::TextEngine,
         _: &mut UpdateCx,
     ) -> Redraw {
-        if self.viewport != size {
-            self.viewport = size;
-            self.rebuild();
-        }
+        self.viewport = size;
         Redraw::View
     }
 
@@ -519,16 +467,18 @@ impl App for Editor {
         ));
         let (_, _, w, h) = self.shown();
         let fit = self.fit();
-        let image = match &self.preview {
-            Some(preview) => preview
-                .node(0.0)
-                .width_px(w as f32 * fit)
-                .height_px(h as f32 * fit)
-                .on_pointer_down(Msg::Down)
-                .on_pointer_drag(Msg::Drag)
-                .on_pointer_up(Msg::Up),
-            None => Node::column(Vec::new()),
-        };
+        let image = Markup {
+            image: Arc::clone(&self.frame),
+            crop: self.shown(),
+            marks: self.overlay(),
+            description: "The screenshot",
+        }
+        .node()
+        .width_px(w as f32 * fit)
+        .height_px(h as f32 * fit)
+        .on_pointer_down(Msg::Down)
+        .on_pointer_drag(Msg::Drag)
+        .on_pointer_up(Msg::Up);
         Column::new(vec![
             Row::new(bar)
                 .with_gap(8.0)
@@ -558,10 +508,14 @@ impl App for Editor {
                 match self.mode {
                     Mode::PickRegion => self.selection = Some((at, at)),
                     Mode::Annotate => {
-                        self.drawing = Some(match self.tool {
-                            Tool::Pen => Mark::Stroke(vec![at]),
-                            Tool::Box => Mark::Box(at, at),
-                        })
+                        self.drawing = Some(Arc::new(Mark {
+                            shape: match self.tool {
+                                Tool::Pen => MarkShape::Stroke(vec![at]),
+                                Tool::Box => MarkShape::Box(at, at),
+                            },
+                            color: MARK,
+                            width: MARK_WIDTH,
+                        }));
                     }
                     Mode::PickColour | Mode::PickWindow => {
                         self.picked(at);
@@ -574,11 +528,18 @@ impl App for Editor {
             }
             Msg::Drag(point) => {
                 let at = self.to_frame(point);
-                match (&mut self.selection, &mut self.drawing) {
-                    (Some((_, end)), _) if self.mode == Mode::PickRegion => *end = at,
-                    (_, Some(Mark::Stroke(points))) if points.len() < 4096 => points.push(at),
-                    (_, Some(Mark::Box(_, end))) => *end = at,
-                    _ => return Redraw::None,
+                if self.mode == Mode::PickRegion
+                    && let Some((_, end)) = &mut self.selection
+                {
+                    *end = at;
+                } else if let Some(drawing) = &mut self.drawing {
+                    match &mut Arc::make_mut(drawing).shape {
+                        MarkShape::Stroke(points) if points.len() < MAX_POINTS => points.push(at),
+                        MarkShape::Stroke(_) => return Redraw::None,
+                        MarkShape::Box(_, end) => *end = at,
+                    }
+                } else {
+                    return Redraw::None;
                 }
             }
             Msg::Up(_) => {
@@ -592,7 +553,7 @@ impl App for Editor {
                         self.mode = Mode::Annotate;
                     }
                 } else if let Some(mark) = self.drawing.take()
-                    && self.marks.len() < 256
+                    && self.marks.len() < MAX_MARKS
                 {
                     self.marks.push(mark);
                 }
@@ -601,7 +562,7 @@ impl App for Editor {
             Msg::Undo => {
                 self.marks.pop();
             }
-            Msg::Copy => match self.result().png() {
+            Msg::Copy => match grab::png(&self.result()) {
                 Ok(png) => {
                     cx.set_clipboard_data(vec!["image/png".into()], png);
                     self.status = Some("Copied".into());
@@ -630,7 +591,6 @@ impl App for Editor {
             }
             _ => return Redraw::None,
         }
-        self.rebuild();
         Redraw::View
     }
 
@@ -665,17 +625,29 @@ mod tests {
         }
     }
 
+    /// A frame with nothing drawn on it is kept as it is, not copied, and
+    /// marks land where they were drawn, inside the crop.
     #[test]
-    fn marks_draw_inside_the_image() {
-        let mut image = frame();
-        draw_mark(&mut image, &Mark::Box((2.0, 2.0), (10.0, 8.0)), (0.0, 0.0));
-        assert_eq!(image.pixels[(2 * 40 + 5) as usize], MARK);
-        // Off-image strokes are clipped, not a panic.
-        draw_mark(
-            &mut image,
-            &Mark::Stroke(vec![(-50.0, -5.0), (90.0, 70.0)]),
-            (0.0, 0.0),
-        );
+    fn the_result_is_the_crop_with_its_marks() {
+        let mut editor = Editor::new(frame(), Mode::Annotate, Vec::new(), 1.0, Delivery::Local);
+        assert!(Arc::ptr_eq(&editor.result(), &editor.frame));
+        let mark = |shape| {
+            Arc::new(Mark {
+                shape,
+                color: MARK,
+                width: MARK_WIDTH,
+            })
+        };
+        editor.marks = vec![
+            mark(MarkShape::Box((12.0, 12.0), (20.0, 18.0))),
+            // Off the image: clipped, not a panic.
+            mark(MarkShape::Stroke(vec![(-50.0, -5.0), (90.0, 70.0)])),
+        ];
+        editor.crop = Some((10, 10, 20, 10));
+        let result = editor.result();
+        assert_eq!((result.width, result.height), (20, 10));
+        assert_eq!(result.pixels[2 * 20 + 5], MARK);
+        assert_eq!(editor.frame.pixels[12 * 40 + 15], 0xff00_0000);
     }
 
     #[test]

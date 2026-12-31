@@ -1240,6 +1240,13 @@ pub mod pipe {
         crate::platform::pipe::nonblocking_read_pipe()
     }
 
+    /// Lets `pipe` (either end) hold up to about `bytes` before its writer
+    /// waits, so large data takes few wakeups. A limit the system refuses
+    /// is an error and leaves the pipe as it was.
+    pub fn set_capacity(pipe: crate::fd::BorrowedFd<'_>, bytes: usize) -> io::Result<()> {
+        crate::platform::pipe::set_capacity(pipe, bytes)
+    }
+
     /// A pipe or socket another process handed over, written without ever
     /// blocking, whatever that process does to its own copy of the
     /// descriptor. [`PeerWriter::new`] gives any other descriptor back.
@@ -3942,6 +3949,7 @@ mod parity {
             let _: fn(&File) -> io::Result<()> = b::shm::seal;
             let _: fn(&File) -> io::Result<bool> = b::shm::is_sealed;
             let _: fn() -> io::Result<(File, File)> = b::pipe::nonblocking_read_pipe;
+            let _: fn(BorrowedFd<'_>, usize) -> io::Result<()> = b::pipe::set_capacity;
             let _: fn(OwnedFd) -> Result<b::pipe::PeerWriter, OwnedFd> = b::pipe::PeerWriter::new;
             let _: fn(&b::pipe::PeerWriter, &[u8]) -> io::Result<usize> =
                 b::pipe::PeerWriter::write;

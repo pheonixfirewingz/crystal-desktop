@@ -315,6 +315,10 @@ pub mod pipe {
         luna_gap!("OBJECT_CREATE(create_kind::PIPE) plus a nonblocking FILE_STATUS flag")
     }
 
+    pub fn set_capacity(pipe: crate::fd::BorrowedFd<'_>, bytes: usize) -> io::Result<()> {
+        luna_gap!("a settable buffer size on a PIPE object")
+    }
+
     pub struct PeerWriter {
         _private: (),
     }

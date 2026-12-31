@@ -88,6 +88,7 @@ No raw Vulkan/GL handles exist outside `crystal-sys`; external apps (Firefox, mp
 - Logical pixels, converted to physical at paint time in whole and quarter steps only.
 - Containers: `Row`, `Column` (gap, padding, align, justify, grow), `Grid` (fixed columns or auto-fill with min width), `Stack` (overlay), `Scroll` (one axis).
 - Builders: `Node::row`/`Node::column` for defaults; `Row::new(children).with_gap(8.0)….node()` (or `Column`) for custom props.
+- `Markup` (screenshot editor): part of an image scaled to the node with strokes and boxes over it. It samples the image straight into the damage and keeps no scaled copy; a longer stroke repaints only its new end.
 - Two-pass `measure(constraints) -> Size` → `arrange(rect)`, cached per node and invalidated only on dirty nodes and their ancestors.
 - `Breakpoint::Compact` activates below 640 logical px.
 

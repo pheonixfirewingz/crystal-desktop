@@ -64,7 +64,7 @@ pub fn save(frame: &grab::Frame) -> std::io::Result<PathBuf> {
         &dir,
         &format!("Screenshot {}", local_stamp()),
         "png",
-        &frame.png()?,
+        &grab::png(frame)?,
     )
 }
 
@@ -176,9 +176,6 @@ struct EditorRun<'a>(&'a mut Editor);
 
 impl crystal_ui::App for EditorRun<'_> {
     type Msg = ui::Msg;
-    fn init(&mut self, cx: &mut crystal_ui::UpdateCx) -> crystal_ui::Redraw {
-        self.0.init(cx)
-    }
     fn on_configure(
         &mut self,
         surface: crystal_ui::SurfaceId,

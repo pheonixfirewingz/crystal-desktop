@@ -264,7 +264,8 @@ pub fn open_png(path: &std::path::Path) -> io::Result<ArgbImage> {
     decode_png(std::io::BufReader::new(std::fs::File::open(path)?))
 }
 
-/// Encodes premultiplied ARGB pixels (`0xAARRGGBB`) as a straight-alpha RGBA8 PNG.
+/// Encodes premultiplied ARGB pixels (`0xAARRGGBB`) as a PNG: RGB when every
+/// pixel is opaque, which is smaller and quicker, else straight-alpha RGBA.
 pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> io::Result<Vec<u8>> {
     let count = (width as usize)
         .checked_mul(height as usize)
@@ -275,34 +276,45 @@ pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> io::Result<Vec<u8>
             "PNG pixel buffer does not match dimensions",
         ));
     }
-    let mut rgba = Vec::with_capacity(count * 4);
-    for &pixel in pixels {
-        let a = (pixel >> 24) & 0xff;
-        let (r, g, b) = if a == 0 {
-            (0, 0, 0)
-        } else if a == 255 {
-            ((pixel >> 16) & 0xff, (pixel >> 8) & 0xff, pixel & 0xff)
-        } else {
-            let unpremul = |c: u32| ((c * 255 + a / 2) / a).min(255);
-            (
-                unpremul((pixel >> 16) & 0xff),
-                unpremul((pixel >> 8) & 0xff),
-                unpremul(pixel & 0xff),
-            )
-        };
-        rgba.extend_from_slice(&[r as u8, g as u8, b as u8, a as u8]);
-    }
+    let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+    let opaque = pixels.iter().all(|pixel| pixel >> 24 == 0xff);
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_color(if opaque {
+        png::ColorType::Rgb
+    } else {
+        png::ColorType::Rgba
+    });
     encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    writer
-        .write_image_data(&rgba)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    drop(writer);
+    let mut writer = encoder.write_header().map_err(invalid)?;
+    // Row by row: no second copy of the picture.
+    let mut stream = writer.stream_writer().map_err(invalid)?;
+    let mut line = Vec::with_capacity(width as usize * 4);
+    for row in pixels.chunks_exact(width as usize) {
+        line.clear();
+        if opaque {
+            line.extend(row.iter().flat_map(|pixel| {
+                let [b, g, r, _] = pixel.to_le_bytes();
+                [r, g, b]
+            }));
+        } else {
+            line.extend(row.iter().flat_map(|&pixel| {
+                let [b, g, r, a] = pixel.to_le_bytes();
+                let unpremul = |c: u8| match a {
+                    0 => 0,
+                    255 => c,
+                    _ => {
+                        let a = u32::from(a);
+                        ((u32::from(c) * 255 + a / 2) / a).min(255) as u8
+                    }
+                };
+                [unpremul(r), unpremul(g), unpremul(b), a]
+            }));
+        }
+        io::Write::write_all(&mut stream, &line)?;
+    }
+    stream.finish().map_err(invalid)?;
+    writer.finish().map_err(invalid)?;
     Ok(out)
 }
 
@@ -578,5 +590,24 @@ mod apng_tests {
         // Too long for the pixel budget: the first frame alone.
         let decoded = decode_png_frames(&data, 2).unwrap();
         assert_eq!(decoded.frames.len(), 1);
+    }
+
+    /// Opaque pictures and those with alpha come back as they were, to
+    /// what 8-bit straight alpha can hold.
+    #[test]
+    fn encoded_pictures_decode_to_the_same_pixels() {
+        let (width, height) = (37, 23);
+        let opaque: Vec<u32> = (0..width * height)
+            .map(|i: u32| 0xff00_0000 | i.wrapping_mul(2_654_435_761) >> 8)
+            .collect();
+        let mut clear = opaque.clone();
+        clear[5] = 0;
+        clear[6] = 0x8040_0020;
+        for pixels in [opaque, clear] {
+            let png = encode_png(width, height, &pixels).unwrap();
+            let image = decode_png(io::Cursor::new(png)).unwrap();
+            assert_eq!((image.width, image.height), (width, height));
+            assert_eq!(image.pixels, pixels);
+        }
     }
 }

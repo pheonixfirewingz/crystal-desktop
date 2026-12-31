@@ -8,12 +8,13 @@
 //! screen wakes nothing. A recording needs a steady rate for its timing, so
 //! it asks [`RATE`] times a second; a frame the compositor did not redraw
 //! is neither read back nor copied (`changed_only`), and the last one is
-//! written again. Nothing runs once the stream stops.
+//! written again. Frames go to GStreamer without a copy in this process
+//! ([`Grabber::send`]). Nothing runs once the stream stops.
 
 use crate::grab::Grabber;
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::{PollFd, Waker};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -22,6 +23,9 @@ use std::time::{Duration, Instant};
 
 /// Frames per second recorded, and the most a share sends.
 pub const RATE: u32 = 15;
+/// Most of a frame the pipe into GStreamer holds, and what GStreamer reads
+/// at once: each time the pipe fills or empties, a process wakes.
+const PIPE_BYTES: u32 = 1 << 20;
 /// How long a recording may make no progress (its file not growing) while it
 /// is finished before its encoder counts as stuck and is killed. A busy
 /// machine gets as long as it needs: only a kill loses the recording.
@@ -110,6 +114,7 @@ fn pipeline_args(width: u32, height: u32, sink: &Sink<'_>) -> Vec<String> {
         "-e".into(),
         "fdsrc".into(),
         "fd=0".into(),
+        format!("blocksize={PIPE_BYTES}"),
         "!".into(),
         "rawvideoparse".into(),
         format!("width={width}"),
@@ -170,10 +175,10 @@ impl Stream {
             )
         })?;
         let mut grabber = Grabber::open()?;
-        let mut bytes = Vec::new();
-        let (width, height) = grabber
-            .next(false, &mut bytes)?
+        let size = grabber
+            .next(false)?
             .ok_or_else(|| io::Error::other("the compositor sent no frame"))?;
+        let (width, height) = size;
         let args = pipeline_args(width, height, &sink);
         let stop = Arc::new(Waker::new()?);
         let ended = Arc::new(Waker::new()?);
@@ -187,6 +192,12 @@ impl Stream {
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("no GStreamer input"))?;
+        // Never more than a frame, so the pipe is past a frame when the next
+        // one is in it ([`Grabber`]). Refused, it works as it is.
+        let frame_bytes = width.saturating_mul(height).saturating_mul(4);
+        if frame_bytes >= PIPE_BYTES {
+            let _ = crystal_sys::pipe::set_capacity(stdin.as_fd(), PIPE_BYTES as usize);
+        }
         let (pump_stop, pump_ended) = (Arc::clone(&stop), Arc::clone(&ended));
         let on_damage = matches!(sink, Sink::PipeWire(_));
         let spawned = std::thread::Builder::new()
@@ -195,7 +206,7 @@ impl Stream {
                 let interval = Duration::from_secs(1) / RATE;
                 let mut next = Instant::now();
                 loop {
-                    if stdin.write_all(&bytes).is_err() {
+                    if grabber.send(size, &mut stdin).is_err() {
                         break;
                     }
                     next += interval;
@@ -213,23 +224,23 @@ impl Stream {
                     }
                     let frame = if on_damage {
                         // Sleeps until the compositor draws, or a stop.
-                        match grabber.next_change(&mut bytes, &pump_stop) {
+                        match grabber.next_change(&pump_stop) {
                             Ok(None) => break,
-                            Ok(Some(size)) => {
+                            Ok(Some(drawn)) => {
                                 // A share's next frame is due a full
                                 // interval after this one, not after the
                                 // last one sent long ago.
                                 next = next.max(Instant::now());
-                                Ok(Some(size))
+                                Ok(Some(drawn))
                             }
                             Err(error) => Err(error),
                         }
                     } else {
-                        grabber.next(true, &mut bytes)
+                        grabber.next(true)
                     };
                     match frame {
                         Ok(None) => {}
-                        Ok(Some(size)) if size == (width, height) => {}
+                        Ok(Some(drawn)) if drawn == size => {}
                         // The output changed size or went away.
                         _ => break,
                     }
@@ -353,6 +364,7 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn pipelines_name_their_sink() {
