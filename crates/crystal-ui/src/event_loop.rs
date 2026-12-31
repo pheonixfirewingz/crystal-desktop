@@ -142,10 +142,7 @@ impl<A: App> Runner<A> {
             st.apply_tokens(initial_tokens);
             self.look.apply(&mut st);
             st.set_output_breakpoint(initial_breakpoint);
-            if matches!(
-                spec.role,
-                SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. } | SurfaceRoleSpec::InputPopup
-            ) {
+            if spec.role.sizes_itself() {
                 st.configure(phys_w, phys_h, scale);
             }
             self.surfaces.insert(id, st);
@@ -1636,10 +1633,7 @@ fn process_surface_actions<Msg>(
                     st.apply_tokens(tokens);
                     look.apply(&mut st);
                     st.set_output_breakpoint(output_breakpoint);
-                    if matches!(
-                        spec.role,
-                        SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. }
-                    ) {
+                    if spec.role.sizes_itself() {
                         st.configure(pw, ph, scale);
                     }
                     e.insert(st);

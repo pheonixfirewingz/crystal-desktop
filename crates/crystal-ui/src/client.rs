@@ -139,6 +139,17 @@ pub enum SurfaceRoleSpec {
     InputPopup,
 }
 
+impl SurfaceRoleSpec {
+    /// Whether the surface is drawn at the size it was asked for, with no
+    /// configure from the compositor to wait for.
+    pub(crate) fn sizes_itself(&self) -> bool {
+        match self {
+            Self::Raw | Self::Shell { .. } | Self::InputPopup => true,
+            Self::Toplevel { .. } | Self::Popup { .. } => false,
+        }
+    }
+}
+
 /// One argument of a raw protocol request sent with
 /// [`WaylandRuntime::shell_request`]. `Surface` names a runtime surface and
 /// is sent as its `wl_surface` object.
@@ -3410,5 +3421,14 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Input popups, like the shell's own surfaces, get no configure: one
+    /// that waited for it would never be drawn.
+    #[test]
+    fn surfaces_without_a_configure_draw_at_once() {
+        assert!(SurfaceRoleSpec::InputPopup.sizes_itself());
+        assert!(SurfaceRoleSpec::Raw.sizes_itself());
+        assert!(!SurfaceSpec::toplevel("", "", (1, 1)).role.sizes_itself());
     }
 }
