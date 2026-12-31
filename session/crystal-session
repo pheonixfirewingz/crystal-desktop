@@ -110,15 +110,25 @@ if command -v xdg-mime >/dev/null 2>&1 \
         || [ -f /usr/share/applications/crystal.lattice.desktop ]; }; then
     xdg-mime default crystal.lattice.desktop inode/directory 2>/dev/null || true
 fi
-# An install built for x86-64-v3 (session/install.sh) would crash with an
-# illegal instruction on an older CPU.
-if [ "$(cat "$bin/cpu-level" 2>/dev/null)" = x86-64-v3 ]; then
+# An install built for a newer x86-64 level (session/install.sh) would crash
+# with an illegal instruction on an older CPU. Keep the flags in step with
+# crystal_level_flags in session/install-common.sh.
+level="$(cat "$bin/cpu-level" 2>/dev/null)"
+v2="cx16 lahf_lm pni popcnt sse4_1 sse4_2 ssse3"
+v3="$v2 abm avx avx2 bmi1 bmi2 f16c fma movbe xsave"
+case "$level" in
+    x86-64-v2) needed="$v2" ;;
+    x86-64-v3) needed="$v3" ;;
+    x86-64-v4) needed="$v3 avx512bw avx512cd avx512dq avx512f avx512vl" ;;
+    *) needed="" ;;
+esac
+if [ -n "$needed" ]; then
     flags=" $(grep -m 1 '^flags' /proc/cpuinfo 2>/dev/null) "
-    for flag in avx avx2 bmi1 bmi2 f16c fma movbe abm xsave; do
+    for flag in $needed; do
         case "$flags" in
             *" $flag "*) ;;
             *)
-                echo "crystal-session: $bin is built for x86-64-v3, but this CPU lacks $flag;" \
+                echo "crystal-session: $bin is built for $level, but this CPU lacks $flag;" \
                     "reinstall with CRYSTAL_CPU_LEVEL=baseline session/install.sh" >&2
                 exit 1
                 ;;

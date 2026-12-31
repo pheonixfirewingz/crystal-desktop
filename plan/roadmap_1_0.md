@@ -45,6 +45,17 @@ Cannot be implemented or verified without the target hardware:
   - Multi-vendor HDR display, touchscreen, and GPU verification (AMD, NVIDIA
     proprietary & NVK, additional HDR panels, Vulkan + software fallback; Intel
     i915 + PDM280UHD HDR10 PQ + YouTube HDR verified live).
+- [ ] **ARM (aarch64): Raspberry Pi 5 Model B first, then phones.** Waiting for
+  an SD card for the Pi, and for phone hardware.
+  - `crystal-sys` builds only on x86-64. Add `src/linux/arch/aarch64.rs`
+    (numbers, `svc`, `ppoll`, `dup3`, `O_NOFOLLOW`) and fix unsigned `c_char`;
+    `PORTING.md` lists every known difference.
+  - NEON pixel vectors in `src/simd/`, timed against the plain loops on the Pi.
+  - The Pi's split display and render nodes (`vc4`/`v3d`) with Vulkan and with
+    the software renderer, 16 KiB pages, and idle power.
+  - Then the phone: portrait panel at about 300%, touch only, power key and
+    blanking, battery budget, modem and sensors through their D-Bus services,
+    and the phone layout ([design.md](design.md)) driven by a finger.
 
 ---
 

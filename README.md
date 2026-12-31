@@ -52,7 +52,7 @@ Engineering rules are in `CLAUDE.md`.
 
 ## Build and run
 
-Needs Linux x86_64 and Rust 1.97.1 stable (Edition 2024).
+Needs Linux x86_64 (ARM is planned) and Rust 1.97.1 stable (Edition 2024).
 
 ```sh
 cargo build --release --workspace

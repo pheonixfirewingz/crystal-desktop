@@ -19,6 +19,8 @@ fn forbidden() -> Vec<(String, &'static str)> {
         (join(&["std", "::os::linux"]), "Linux std extensions"),
         (join(&["std", "::os::fd"]), "raw descriptor types"),
         (join(&["asm", "!"]), "inline assembly"),
+        (join(&["::arch", "::x86"]), "CPU intrinsics"),
+        (join(&["::arch", "::aarch64"]), "CPU intrinsics"),
         (join(&["extern ", "\"C\""]), "foreign function declarations"),
         (
             join(&["extern ", "\"system\""]),
@@ -140,6 +142,7 @@ fn detector_flags_every_forbidden_form() {
         ["use std", "::os::fd::OwnedFd;"].concat(),
         ["use std", "::os::{fd, unix};"].concat(),
         ["unsafe { core::arch::as", "m!(\"nop\") }"].concat(),
+        ["use core::arch", "::x86_64::*;"].concat(),
         ["unsafe extern ", "\"C\" { fn getpid() -> i32; }"].concat(),
         ["#[", "link(name = \"c\")]"].concat(),
     ];

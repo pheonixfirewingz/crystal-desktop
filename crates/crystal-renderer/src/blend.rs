@@ -1,5 +1,6 @@
 //! Premultiplied-ARGB pixel arithmetic.
 
+use crate::vector;
 use std::sync::OnceLock;
 
 /// Premultiplies an RGB color with `alpha` (0–255).
@@ -128,6 +129,8 @@ pub(crate) fn lerp_row(dst: &mut [u32], upper: &[u32], lower: &[u32], f: u32) {
     let n = dst.len();
     let upper = &upper[..n];
     let lower = &lower[..n];
+    let done = vector::lerp_row(dst, upper, lower, f);
+    let (dst, upper, lower) = (&mut dst[done..], &upper[done..], &lower[done..]);
     macro_rules! shift_loop {
         ($expr:expr) => {{
             let combine = $expr;
@@ -218,6 +221,12 @@ impl Divider {
             multiplier: (1u32 << shift).div_ceil(count) as u16,
             shift,
         }
+    }
+
+    /// The same division on vectors; `count` is at least 3.
+    #[inline]
+    pub(crate) fn vector(self) -> vector::Average {
+        vector::Average::new(self.half, self.multiplier, self.shift - 16)
     }
 
     #[inline]
@@ -357,16 +366,27 @@ fn for_spans(
 /// them. Window content, icons, and panels are mostly one or the other.
 #[inline]
 pub(crate) fn over_span(destination: &mut [u32], source: &[u32]) {
-    for_spans(
-        destination,
-        source,
-        |any| any == 0,
-        |destination, source| {
-            for (pixel, &source) in destination.iter_mut().zip(source) {
-                *pixel = over(source, *pixel);
-            }
-        },
-    );
+    for_spans(destination, source, |any| any == 0, over_row);
+}
+
+/// `source` over `destination`, pixel by pixel. Channels stop at 255, so
+/// untrusted pixels brighter than their alpha give the same result anywhere
+/// in a row.
+#[inline]
+pub(crate) fn over_row(destination: &mut [u32], source: &[u32]) {
+    let done = vector::over_row(destination, source);
+    for (pixel, &source) in destination[done..].iter_mut().zip(&source[done..]) {
+        *pixel = over_saturating(source, *pixel);
+    }
+}
+
+/// One premultiplied `color` over `destination`.
+#[inline]
+pub(crate) fn over_color(destination: &mut [u32], color: u32) {
+    let done = vector::over_color(destination, color);
+    for pixel in &mut destination[done..] {
+        *pixel = over(color, *pixel);
+    }
 }
 
 /// Like [`over_span`] for ARGB window content, which leaves pixels with
@@ -378,7 +398,8 @@ pub(crate) fn window_span(destination: &mut [u32], source: &[u32]) {
         source,
         |any| any >> 24 == 0,
         |destination, source| {
-            for (pixel, &source) in destination.iter_mut().zip(source) {
+            let done = vector::over_window_row(destination, source);
+            for (pixel, &source) in destination[done..].iter_mut().zip(&source[done..]) {
                 // Zero out RGB when alpha is 0 so `over_saturating(0, dst) == dst`
                 // without a branch, letting the run vectorize.
                 let masked = if source >> 24 == 0 { 0 } else { source };

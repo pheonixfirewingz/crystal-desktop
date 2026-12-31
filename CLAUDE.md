@@ -76,6 +76,9 @@ The higher priority wins a trade-off. Say so in the change description.
   stub in `luna/` with `luna_gap!`, add to the `parity` test, and document in
   `PORTING.md`. Other crates may not use `std::os`, `extern`, inline asm, or
   `unsafe` (the workspace denies `unsafe_code`; only `crystal-sys` allows it).
+- CPU-specific code: only `crystal-sys` (`src/simd/`, `src/linux/arch/`), one
+  file per CPU, chosen by build flags with no run-time CPU checks. Everything
+  must also work without it: test with `RUSTFLAGS="--cfg crystal_portable"`.
 - The compositor core never branches on the backend. Backend code goes
   behind `crystal_comp::desktop::Backend`.
 - Widgets go in `crystal-ui`, never in an app. Colours come only from the

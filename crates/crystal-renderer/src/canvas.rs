@@ -6,7 +6,10 @@ use crate::coverage::{
 };
 use crate::path::{self, CornerRadii, InnerStroke, Path, Transform2D};
 use crate::pixels::Pixels;
-use crate::{BlurCache, Rect, image, over, over_span, round_byte, scale_argb, with_row_scratch};
+use crate::{
+    BlurCache, Rect, image, over, over_color, over_row, over_span, round_byte, scale_argb,
+    with_row_scratch,
+};
 
 const INLINE_DAMAGE_CAP: usize = 16;
 const EMPTY_RECT: Rect = Rect {
@@ -369,9 +372,7 @@ impl<'a> Canvas<'a> {
                     let pixels = self.pixels.area(part);
                     for y in part.y as usize..part.y as usize + part.height as usize {
                         let start = y * stride + part.x as usize;
-                        for pixel in &mut pixels[start..start + part.width as usize] {
-                            *pixel = over(src, *pixel);
-                        }
+                        over_color(&mut pixels[start..start + part.width as usize], src);
                     }
                 }
             }
@@ -442,9 +443,7 @@ impl<'a> Canvas<'a> {
             } else if color >> 24 == 255 {
                 row.fill(color);
             } else {
-                for pixel in row {
-                    *pixel = over(color, *pixel);
-                }
+                over_color(row, color);
             }
         }
     }
@@ -636,9 +635,7 @@ impl<'a> Canvas<'a> {
                     middle
                 };
                 // `over(0, p) == p` where the shadow does not reach.
-                for (pixel, color) in line.iter_mut().zip(colors) {
-                    *pixel = over(*color, *pixel);
-                }
+                over_row(line, colors);
             }
         });
         self.push_damage(target);
@@ -799,9 +796,7 @@ impl<'a> Canvas<'a> {
                             let src = scale_argb(color, cov);
                             let line =
                                 &mut pixels[row + band_start as usize..row + band_end as usize];
-                            for pixel in line {
-                                *pixel = over(src, *pixel);
-                            }
+                            over_color(line, src);
                         }
                         for x in band_end..seg_end {
                             let c = coverage_at(x, y);
@@ -1046,9 +1041,7 @@ impl<'a> Canvas<'a> {
                 if fallback_color >> 24 == 255 {
                     pixels[start..end].fill(fallback_color);
                 } else if fallback_color >> 24 != 0 {
-                    for pixel in &mut pixels[start..end] {
-                        *pixel = over(fallback_color, *pixel);
-                    }
+                    over_color(&mut pixels[start..end], fallback_color);
                 }
                 continue;
             }

@@ -7,10 +7,11 @@ license.workspace = true
 description = "Crystal's single operating-system boundary (Linux implementation, LunaOS stub)"
 
 # Mirrors [workspace.lints] and additionally declares the LunaOS target_os
-# value so `cfg(target_os = "luna")` is checked instead of warned about.
+# value so `cfg(target_os = "luna")` is checked instead of warned about, and
+# `--cfg crystal_portable`, which builds without vector instructions (simd.rs).
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("luna"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("luna"))', 'cfg(crystal_portable)'] }
 
 [lints.clippy]
 all = "warn"

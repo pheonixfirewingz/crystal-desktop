@@ -1,12 +1,13 @@
 #!/bin/sh
 # Builds a Crystal Linux disk image in distro/mkosi.output/.
 #
-#   distro/build.sh [--profile NAME[,NAME...]] [--cpu-level x86-64-v3]
+#   distro/build.sh [--profile NAME[,NAME...]] [--cpu-level LEVEL]
 #                   [--tree-only DIR] [-- MKOSI_ARGS...]
 #
 #   --profile     optional features: cjk, input-method, printing, nvidia,
 #                 security-keys, network-shares, calendar (mkosi.profiles/)
-#   --cpu-level   build Crystal for x86-64-v3 (default: any x86-64 CPU)
+#   --cpu-level   build Crystal for x86-64-v2, -v3, or -v4 (default: any
+#                 x86-64 CPU)
 #   --tree-only DIR  stop after staging Crystal's files into DIR (for
 #                 tools/push-crystal)
 #
@@ -29,11 +30,15 @@ while [ $# -gt 0 ]; do
         --cpu-level) level="$2"; shift 2 ;;
         --tree-only) tree_only="$2"; shift 2 ;;
         --) shift; break ;;
-        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "build.sh: unknown option: $1" >&2; exit 2 ;;
     esac
 done
-case "$level" in ""|baseline) level="" ;; x86-64-v3) ;; *) echo "build.sh: --cpu-level is baseline or x86-64-v3" >&2; exit 2 ;; esac
+[ "$level" = baseline ] && level=""
+if [ -n "$level" ] && ! crystal_level_flags "$level" >/dev/null; then
+    echo "build.sh: --cpu-level is baseline, x86-64-v2, x86-64-v3, or x86-64-v4" >&2
+    exit 2
+fi
 [ -f "$here/mkosi.key" ] && [ -f "$here/mkosi.crt" ] || {
     echo "build.sh: no image key; run: mkosi -C distro genkey" >&2
     exit 1

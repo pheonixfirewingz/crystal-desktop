@@ -27,11 +27,12 @@ mod shaper;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_font;
 mod theme;
+mod vector;
 mod wallpaper;
 pub use bidi::BaseDirection;
 pub(crate) use blend::{
     Divider, LANES, ROUND, bilinear_mix, bilinear_sample, interpolate_argb, lerp_pixel, lerp_row,
-    mix, over_span, round_byte, scale_argb, with_row_scratch,
+    mix, over_color, over_row, over_span, round_byte, scale_argb, with_row_scratch,
 };
 pub use blend::{over, rgba};
 pub use blur_cache::BlurCache;

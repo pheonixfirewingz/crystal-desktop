@@ -36,6 +36,8 @@ use luna as platform;
 #[cfg(not(any(target_os = "linux", target_os = "luna")))]
 compile_error!("crystal-sys supports only Linux and LunaOS targets");
 
+pub mod simd;
+
 /// Owned and borrowed OS descriptors.
 pub mod fd {
     pub use crate::platform::fd::{

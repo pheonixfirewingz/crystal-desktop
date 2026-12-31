@@ -13,10 +13,12 @@
 #                                       enabled display manager to
 #                                       crystal-greeter.service (sudo)
 #
-# On a CPU with x86-64-v3 (AVX2, FMA, BMI2) the build targets it: software
-# rendering runs about a third faster, with the same pixels. The level is
-# recorded in the install, and crystal-session will not start it on a CPU
-# without it. CRYSTAL_CPU_LEVEL=baseline builds for any x86-64 CPU.
+# The build targets the best x86-64 level this CPU has, up to x86-64-v3
+# (AVX2): software rendering then uses its vector instructions
+# (crates/crystal-sys/src/simd.rs) and draws the same pixels sooner. The
+# level is recorded in the install, and crystal-session will not start it on
+# a CPU without it. CRYSTAL_CPU_LEVEL picks one: baseline (any CPU),
+# x86-64-v2, x86-64-v3, or x86-64-v4 (AVX-512, never picked by itself).
 #
 # This install is user-writable, so the compositor starts no accessibility
 # consumer (screen reader, agent) from it and counts none of its executables
@@ -32,17 +34,17 @@ crystal_parse_install_args "session/install.sh" "$@"
 
 root="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 
-# The x86-64-v3 feature flags as /proc/cpuinfo names them (abm is LZCNT).
-cpu_has_v3() {
-    [ "$(uname -m)" = x86_64 ] || return 1
-    flags=" $(grep -m 1 '^flags' /proc/cpuinfo 2>/dev/null) "
-    for flag in avx avx2 bmi1 bmi2 f16c fma movbe abm xsave; do
-        case "$flags" in *" $flag "*) ;; *) return 1 ;; esac
-    done
-}
 level="${CRYSTAL_CPU_LEVEL:-}"
-[ -z "$level" ] && cpu_has_v3 && level=x86-64-v3
+if [ -z "$level" ]; then
+    for candidate in x86-64-v3 x86-64-v2; do
+        crystal_cpu_has "$candidate" && level="$candidate" && break
+    done
+fi
 [ "$level" = baseline ] && level=""
+if [ -n "$level" ] && ! crystal_cpu_has "$level"; then
+    echo "install.sh: this CPU cannot run a CRYSTAL_CPU_LEVEL=$level build" >&2
+    exit 2
+fi
 if [ -n "$level" ]; then
     # Its own target directory, so development builds are not rebuilt.
     # shellcheck disable=SC2046
@@ -58,7 +60,7 @@ fi
 crystal_install_user "$target" "$level"
 # Release installs run without session logging; use session/debug_install.sh to enable it.
 rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/crystal/debug"
-echo "installed ${level:-baseline x86-64} build to $HOME/.local/lib/crystal and $HOME/.local/bin/crystal-session"
+echo "installed ${level:-baseline $(uname -m)} build to $HOME/.local/lib/crystal and $HOME/.local/bin/crystal-session"
 if [ "$INSTALL_GREETER" -eq 0 ]; then
     echo "note: a user-writable install runs no accessibility consumers (needs a root-owned install, e.g. /usr/lib/crystal)"
 fi

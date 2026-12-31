@@ -13,7 +13,9 @@ To bring Crystal up on a new operating system, implement a backend in
 
 ```
 src/lib.rs       public API: signatures, shared types, docs
-src/linux/       reference implementation (Linux x86_64)
+src/linux/       reference implementation (Linux)
+src/linux/arch/  its system call ABI, one file per CPU architecture
+src/simd/        pixel vectors, one file per CPU family (every OS)
 src/luna/        in-tree stub backend (template checked by `parity`)
 ```
 
@@ -26,6 +28,34 @@ src/luna/        in-tree stub backend (template checked by `parity`)
 4. For capabilities that are not implemented yet, fail loudly (panic with
    `unimplemented!` or return `io::ErrorKind::Unsupported` where callers handle
    graceful degradation) rather than returning fake success.
+
+### Another CPU architecture
+
+Two parts of `crystal-sys` know the CPU. Only x86-64 has both today; aarch64
+(Raspberry Pi 5, phones) is planned (`plan/roadmap_1_0.md`).
+
+**System calls** (`src/linux/arch/<cpu>.rs`, Linux only, required). Copy
+`x86_64.rs` and select the new file at the top of `src/linux/ffi.rs`. For
+aarch64:
+
+- Numbers come from `asm-generic/unistd.h`; the call is `svc 0` with the
+  number in `x8`, arguments in `x0`–`x5`, and the result in `x0`.
+- `poll` and `dup2` do not exist: use `ppoll` (a null signal mask, the
+  timeout as a `timespec`) and `dup3`. `dup3` onto the same descriptor is an
+  error where `dup2` succeeds, and callers rely on `dup2`.
+- `O_NOFOLLOW` is `0o100000`; the x86-64 value means something else there.
+- `c_char` is unsigned, so casts to `i8` pointers do not compile.
+- Check every `#[repr(C)]` layout against the kernel headers; the layout
+  tests name x86-64 but the sizes are the generic 64-bit ones.
+- Kernels with 16 KiB pages exist (Raspberry Pi 5): never assume 4096.
+
+**Pixel vectors** (`src/simd/<cpu>.rs`, every OS, optional). Without a file
+the renderer uses plain loops, which the compiler vectorizes for any CPU.
+With one it draws the same pixels faster. Implement the operations of
+`portable.rs`, select the file in `src/simd.rs`, and run the test there,
+which compares every operation. For NEON, which every aarch64 CPU has:
+`vmulq_u16`, `vaddq_u16`, `vqaddq_u8` (`add_channels`), `vrhaddq_u8`
+(`average`), and `vmull_u8` + `vmlal_u8` + `vrshrn_n_u16` (`mix`).
 
 ### Unix-family vs. native `std`
 

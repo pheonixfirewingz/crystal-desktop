@@ -1,20 +1,34 @@
-//! Raw Linux x86_64 kernel syscall ABI and minimal dynamic-linker/libc FFI.
+//! Raw Linux kernel syscall ABI and minimal dynamic-linker/libc FFI.
 //!
 //! Nothing outside `crate::linux` may name these items. All kernel operations
 //! invoke `syscall` directly with kernel UAPI layouts so `crystal-sys` does not
 //! depend on glibc-specific wrappers or struct layouts across Linux distros.
+//!
+//! What differs between CPU architectures is in `arch/<architecture>.rs`. The
+//! rest is the same on every little-endian 64-bit Linux.
 
 use std::ffi::{c_char, c_void};
 use std::io;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "arch/x86_64.rs"]
+mod arch;
 #[cfg(not(target_arch = "x86_64"))]
-compile_error!("crystal-sys direct Linux syscalls currently support x86_64");
+compile_error!(
+    "crystal-sys has no Linux system calls for this CPU yet: add src/linux/arch/<cpu>.rs \
+     (PORTING.md, Another CPU architecture)"
+);
+#[cfg(target_arch = "x86_64")]
+pub use arch::O_NOFOLLOW;
+#[cfg(target_arch = "x86_64")]
+use arch::*;
+#[cfg(target_arch = "x86_64")]
+pub use arch::{dup2, poll};
 
 pub const AT_FDCWD: i32 = -100;
 pub const O_RDWR: i32 = 2;
 pub const O_NOCTTY: i32 = 0o400;
 pub const O_NONBLOCK: i32 = 0o4_000;
-pub const O_NOFOLLOW: i32 = 0o400_000;
 pub const O_CLOEXEC: i32 = 0o2_000_000;
 pub const F_GETFD: i32 = 1;
 pub const F_GETFL: i32 = 3;
@@ -127,57 +141,6 @@ pub const RTLD_NOW: i32 = 2;
 pub const CLOCK_REALTIME: i32 = 0;
 pub const CLOCK_MONOTONIC: i32 = 1;
 
-// Linux x86_64 syscall numbers (`asm/unistd_64.h`).
-const SYS_WRITE: usize = 1;
-const SYS_CLOSE: usize = 3;
-const SYS_POLL: usize = 7;
-const SYS_MMAP: usize = 9;
-const SYS_MUNMAP: usize = 11;
-const SYS_RT_SIGACTION: usize = 13;
-const SYS_RT_SIGPROCMASK: usize = 14;
-const SYS_IOCTL: usize = 16;
-const SYS_MADVISE: usize = 28;
-const SYS_DUP2: usize = 33;
-const SYS_GETPID: usize = 39;
-const SYS_SOCKET: usize = 41;
-const SYS_SENDMSG: usize = 46;
-const SYS_RECVMSG: usize = 47;
-const SYS_BIND: usize = 49;
-const SYS_SETSOCKOPT: usize = 54;
-const SYS_GETSOCKOPT: usize = 55;
-const SYS_WAIT4: usize = 61;
-const SYS_KILL: usize = 62;
-const SYS_UNAME: usize = 63;
-const SYS_FCNTL: usize = 72;
-const SYS_GETUID: usize = 102;
-const SYS_GETGID: usize = 104;
-const SYS_SETSID: usize = 112;
-const SYS_SETRESUID: usize = 117;
-const SYS_SETRESGID: usize = 119;
-const SYS_GETGROUPS: usize = 115;
-const SYS_SETGROUPS: usize = 116;
-const SYS_CHDIR: usize = 80;
-const SYS_STATFS: usize = 137;
-const SYS_PRCTL: usize = 157;
-const SYS_UNSHARE: usize = 272;
-const SYS_PRLIMIT64: usize = 302;
-const SYS_SCHED_SETAFFINITY: usize = 203;
-const SYS_SCHED_GETAFFINITY: usize = 204;
-const SYS_CLOCK_GETTIME: usize = 228;
-const SYS_INOTIFY_ADD_WATCH: usize = 254;
-const SYS_OPENAT: usize = 257;
-const SYS_SIGNALFD4: usize = 289;
-const SYS_EVENTFD2: usize = 290;
-const SYS_PIPE2: usize = 293;
-const SYS_INOTIFY_INIT1: usize = 294;
-const SYS_PREADV: usize = 295;
-const SYS_SYNCFS: usize = 306;
-const SYS_RENAMEAT2: usize = 316;
-const SYS_GETRANDOM: usize = 318;
-const SYS_MEMFD_CREATE: usize = 319;
-const SYS_PIDFD_OPEN: usize = 434;
-const SYS_PIDFD_SEND_SIGNAL: usize = 424;
-const SYS_CLOSE_RANGE: usize = 436;
 /// `close_range` marks the descriptors close-on-exec instead of closing them.
 pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
@@ -367,147 +330,6 @@ pub fn cvt_i32(ret: isize) -> io::Result<i32> {
     cvt_syscall(ret).map(|v| v as i32)
 }
 
-#[inline(always)]
-unsafe fn syscall0(nr: usize) -> isize {
-    let ret: isize;
-    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-#[inline(always)]
-unsafe fn syscall1(nr: usize, a1: usize) -> isize {
-    let ret: isize;
-    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a1,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-#[inline(always)]
-unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
-    let ret: isize;
-    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-#[inline(always)]
-unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
-    let ret: isize;
-    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-#[inline(always)]
-unsafe fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
-    let ret: isize;
-    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            in("r10") a4,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-#[inline(always)]
-unsafe fn syscall5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
-    let ret: isize;
-    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            in("r10") a4,
-            in("r8") a5,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-#[inline(always)]
-unsafe fn syscall6(
-    nr: usize,
-    a1: usize,
-    a2: usize,
-    a3: usize,
-    a4: usize,
-    a5: usize,
-    a6: usize,
-) -> isize {
-    let ret: isize;
-    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            in("r10") a4,
-            in("r8") a5,
-            in("r9") a6,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
 pub unsafe fn close(fd: i32) -> io::Result<()> {
     // SAFETY: forwarded to `SYS_close`.
     cvt_syscall(unsafe { syscall1(SYS_CLOSE, fd as usize) }).map(|_| ())
@@ -524,11 +346,6 @@ pub unsafe fn openat(dirfd: i32, path: *const c_char, flags: i32, mode: u32) -> 
             mode as usize,
         )
     })
-}
-
-pub unsafe fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> io::Result<usize> {
-    // SAFETY: forwarded to `SYS_poll`.
-    cvt_syscall(unsafe { syscall3(SYS_POLL, fds as usize, count, timeout_ms as isize as usize) })
 }
 
 pub unsafe fn mmap(
@@ -615,11 +432,6 @@ pub unsafe fn rt_sigprocmask(how: i32, set: *const u64, oldset: *mut u64) -> io:
 pub unsafe fn ioctl_raw(fd: i32, request: usize, arg: usize) -> io::Result<i32> {
     // SAFETY: forwarded to `SYS_ioctl`.
     cvt_i32(unsafe { syscall3(SYS_IOCTL, fd as usize, request, arg) })
-}
-
-pub unsafe fn dup2(old: i32, new: i32) -> io::Result<i32> {
-    // SAFETY: forwarded to `SYS_dup2`.
-    cvt_i32(unsafe { syscall2(SYS_DUP2, old as usize, new as usize) })
 }
 
 pub fn getpid() -> i32 {
@@ -938,7 +750,8 @@ pub unsafe fn pidfd_open(pid: u32, flags: u32) -> io::Result<i32> {
     cvt_i32(unsafe { syscall2(SYS_PIDFD_OPEN, pid as usize, flags as usize) })
 }
 
-/// Linux `_IOC` request encoding for x86_64.
+/// Linux `_IOC` request encoding (the same on every architecture but MIPS,
+/// PowerPC, and SPARC).
 pub const fn ioc(direction: usize, kind: u8, number: u8, size: usize) -> usize {
     (direction << 30) | (size << 16) | ((kind as usize) << 8) | number as usize
 }

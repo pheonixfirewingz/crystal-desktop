@@ -125,9 +125,11 @@ installs:
   on VT switch—nodes stay `root:input` 0660. `--system` without the greeter
   installs `71-crystal-input.rules` (seat ACL, known limit: any process of the
   active user can read input). Human accounts get `video`, never `input`.
-- **x86-64-v3:** Builds target `x86-64-v3` into `target/x86-64-v3` when
-  supported (`CRYSTAL_CPU_LEVEL=baseline` overrides); `crystal-session` checks
-  `cpu-level` before launch.
+- **CPU levels:** Builds target the CPU's x86-64 level up to v3 into
+  `target/<level>` (`CRYSTAL_CPU_LEVEL` picks `baseline`, `x86-64-v2`, `-v3`,
+  or `-v4`); `crystal-session` checks `cpu-level` before launch. The level
+  chooses the software renderer's vector code when it is compiled
+  (`crystal-sys/src/simd.rs`); nothing tests the CPU at run time.
 
 ## `crystal-greeter`
 

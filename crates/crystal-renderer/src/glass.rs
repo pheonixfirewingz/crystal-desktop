@@ -10,6 +10,7 @@
 
 use crate::path::{CornerRadii, InnerStroke};
 use crate::theme::rgb_luma;
+use crate::vector;
 use crate::{
     BlurCache, Canvas, Divider, HARD_BLUR_CACHE_ENTRIES, LANES, Rect, interpolate_argb, mix,
     rounded_coverage,
@@ -1675,10 +1676,13 @@ fn box_columns(
             slide(rb, ag, entering[lane], zero[lane]);
         }
     }
+    let vector_divider = divider.vector();
     for (position, output) in output.iter_mut().enumerate() {
         let entering = &source[(position + radius + 1).min(last)];
         let leaving = &source[position.saturating_sub(radius)];
-        for lane in 0..BATCH {
+        let sums = (&mut red_blue[..], &mut alpha_green[..]);
+        let done = vector::box_row(output, sums, entering, leaving, vector_divider);
+        for lane in done..BATCH {
             let (rb, ag) = (&mut red_blue[lane], &mut alpha_green[lane]);
             output[lane] = divider.pack(*ag, *rb);
             slide(rb, ag, entering[lane], leaving[lane]);
@@ -1691,6 +1695,7 @@ fn box_columns(
 fn box_rows(source: &[u32], output: &mut [u32], width: usize, radius: usize, divider: Divider) {
     let last = source.len() / width - 1;
     let row = |position: usize| &source[position.min(last) * width..][..width];
+    let vector_divider = divider.vector();
     crate::with_row_scratch(width * 2, |sums| {
         let (red_blue, alpha_green) = sums.split_at_mut(width);
         for position in 0..=radius * 2 {
@@ -1702,9 +1707,14 @@ fn box_rows(source: &[u32], output: &mut [u32], width: usize, radius: usize, div
         for (position, output) in output.chunks_exact_mut(width).enumerate() {
             let entering = row(position + radius + 1);
             let leaving = row(position.saturating_sub(radius));
-            let sums = red_blue.iter_mut().zip(alpha_green.iter_mut());
-            for (((output, (rb, ag)), &entering), &leaving) in
-                output.iter_mut().zip(sums).zip(entering).zip(leaving)
+            let sums = (&mut *red_blue, &mut *alpha_green);
+            let done = vector::box_row(output, sums, entering, leaving, vector_divider);
+            let sums = red_blue[done..].iter_mut().zip(&mut alpha_green[done..]);
+            for (((output, (rb, ag)), &entering), &leaving) in output[done..]
+                .iter_mut()
+                .zip(sums)
+                .zip(&entering[done..])
+                .zip(&leaving[done..])
             {
                 *output = divider.pack(*ag, *rb);
                 slide(rb, ag, entering, leaving);

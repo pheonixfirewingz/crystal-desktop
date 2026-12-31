@@ -6,7 +6,7 @@
 #
 #   stage-crystal.sh TARGET_DIR LEVEL DEST
 #
-# TARGET_DIR holds the release binaries, LEVEL is "" or "x86-64-v3".
+# TARGET_DIR holds the release binaries, LEVEL is "" or an x86-64 level.
 set -eu
 target="$1"
 level="$2"

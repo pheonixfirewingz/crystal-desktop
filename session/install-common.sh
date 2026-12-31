@@ -54,6 +54,30 @@ crystal_parse_install_args() {
     done
 }
 
+# The /proc/cpuinfo flags a build for an x86-64 level needs (abm is LZCNT, pni
+# is SSE3); fails for a level Crystal does not build. Keep in step with
+# session/crystal-session.
+crystal_level_flags() {
+    v2="cx16 lahf_lm pni popcnt sse4_1 sse4_2 ssse3"
+    v3="$v2 abm avx avx2 bmi1 bmi2 f16c fma movbe xsave"
+    case "$1" in
+        x86-64-v2) echo "$v2" ;;
+        x86-64-v3) echo "$v3" ;;
+        x86-64-v4) echo "$v3 avx512bw avx512cd avx512dq avx512f avx512vl" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Whether this CPU can run a build for the level.
+crystal_cpu_has() {
+    needed="$(crystal_level_flags "$1")" || return 1
+    [ "$(uname -m)" = x86_64 ] || return 1
+    flags=" $(grep -m 1 '^flags' /proc/cpuinfo 2>/dev/null) "
+    for flag in $needed; do
+        case "$flags" in *" $flag "*) ;; *) return 1 ;; esac
+    done
+}
+
 # Installs binaries and session wrappers into the current user's ~/.local.
 crystal_install_user() {
     target="$1"
