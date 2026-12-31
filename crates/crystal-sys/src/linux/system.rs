@@ -26,13 +26,20 @@ fn read_into_string(path: &Path, buf: &mut String) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads at most `limit` bytes from a file into a reusable `Vec<u8>`.
-fn read_into_bytes(path: &Path, buf: &mut Vec<u8>, limit: usize) -> io::Result<()> {
-    buf.clear();
-    std::fs::File::open(path)?
-        .take(limit as u64)
-        .read_to_end(buf)?;
-    Ok(())
+/// Longer than any `/proc/<pid>` file read here.
+const PROC_FILE: usize = 16 << 10;
+
+/// Reads a `/proc/<pid>` file. The kernel hands such a file over whole in
+/// one read when the buffer has room, so there is no second read to find
+/// its end.
+fn read_proc<'a>(path: &Path, buf: &'a mut [u8]) -> io::Result<&'a [u8]> {
+    let read = std::fs::File::open(path)?.read(buf)?;
+    Ok(&buf[..read])
+}
+
+/// [`read_proc`] of a file that is text.
+fn read_proc_text<'a>(path: &Path, buf: &'a mut [u8]) -> io::Result<&'a str> {
+    std::str::from_utf8(read_proc(path, buf)?).map_err(|_| invalid("process file"))
 }
 
 pub fn cpu_times() -> io::Result<CpuTimes> {
@@ -182,12 +189,15 @@ const ROLLUP_MAX_AGE: u32 = 30;
 struct Rollup {
     resident: (u64, u64),
     private_kib: u64,
-    age: u32,
+    /// The process's [`Known::samples`] then.
+    at: u32,
 }
 
-/// The last sample's [`Rollup`]s by pid. Rebuilt on every sample from the
-/// processes it saw, so it holds at most [`MAX_PROCESSES`] entries.
-static ROLLUPS: Mutex<Option<HashMap<u32, Rollup>>> = Mutex::new(None);
+impl Rollup {
+    fn is_old(&self, samples: u32) -> bool {
+        samples.wrapping_sub(self.at) >= ROLLUP_MAX_AGE
+    }
+}
 
 /// Private memory of one own process (see `parse_private_kib`).
 /// `smaps_rollup` walks every mapping under the process's mmap lock, so it
@@ -196,12 +206,11 @@ static ROLLUPS: Mutex<Option<HashMap<u32, Rollup>>> = Mutex::new(None);
 /// are added to the last result: pages a running process gains or drops are
 /// nearly always its own.
 fn own_private_kib(
-    pid: u32,
     path: &Path,
     status: &str,
-    buf: &mut String,
-    last: &HashMap<u32, Rollup>,
-    next: &mut HashMap<u32, Rollup>,
+    buf: &mut [u8],
+    last: &mut Option<Rollup>,
+    samples: u32,
 ) -> Option<u64> {
     let kib = |key: &str| {
         status
@@ -212,53 +221,68 @@ fn own_private_kib(
     };
     let resident = (kib("RssAnon:"), kib("RssShmem:"));
     let total = |(anon, shared): (u64, u64)| anon.saturating_add(shared);
-    if let Some(&rollup) = last.get(&pid)
+    if let Some(rollup) = last
         && total(resident).abs_diff(total(rollup.resident)) <= total(rollup.resident) / 16
-        && rollup.age < ROLLUP_MAX_AGE
+        && !rollup.is_old(samples)
     {
-        let private_kib = rollup
-            .private_kib
-            .saturating_add(total(resident))
-            .saturating_sub(total(rollup.resident));
-        next.insert(
-            pid,
-            Rollup {
-                age: rollup.age + 1,
-                ..rollup
-            },
-        );
-        return Some(private_kib);
-    }
-    let read = read_into_string(&path.join("smaps_rollup"), buf).is_ok();
-    let private_kib = crate::system::parse_private_kib(read.then_some(buf.as_str()), status)?;
-    if read {
-        next.insert(
-            pid,
-            Rollup {
-                resident,
-                private_kib,
-                age: 0,
-            },
+        return Some(
+            rollup
+                .private_kib
+                .saturating_add(total(resident))
+                .saturating_sub(total(rollup.resident)),
         );
     }
+    let read = read_proc_text(&path.join("smaps_rollup"), buf).ok();
+    let private_kib = crate::system::parse_private_kib(read, status)?;
+    *last = read.map(|_| Rollup {
+        resident,
+        private_kib,
+        at: samples,
+    });
     Some(private_kib)
 }
 
-/// Takes the last sample's rollups and an empty map for this one's.
-fn take_rollups() -> (HashMap<u32, Rollup>, HashMap<u32, Rollup>) {
-    let last = ROLLUPS
-        .lock()
-        .ok()
-        .and_then(|mut rollups| rollups.take())
-        .unwrap_or_default();
-    let next = HashMap::with_capacity(last.len());
-    (last, next)
+/// What the last walk found of one process. Most processes do nothing from
+/// one sample to the next, which their `stat` shows; nothing else of them is
+/// read then.
+struct Known {
+    stat: crate::system::ProcessStat,
+    /// Walks this process was in.
+    samples: u32,
+    uid: u32,
+    memory_kib: u64,
+    rollup: Option<Rollup>,
+    /// The start of `cmdline` (at most [`MAX_CMDLINE`] bytes).
+    cmdline: Box<[u8]>,
 }
 
-fn keep_rollups(next: HashMap<u32, Rollup>) {
-    if let Ok(mut rollups) = ROLLUPS.lock() {
-        *rollups = Some(next);
+const MAX_CMDLINE: usize = 256;
+
+impl Known {
+    /// Samples a new process is read in full: programs open the GPU, and
+    /// service managers move them to their cgroup, right after starting.
+    const SETTLING: u32 = 5;
+    /// Samples between full reads after that.
+    const REFRESH: u32 = 10;
+    /// Clock ticks (hundredths of a second) after which a process first seen
+    /// now is past its start.
+    const SETTLED: u64 = 1000;
+
+    /// Whether process `pid` is read in full in its sample number
+    /// `samples`. Different pids are due in different samples, so the cost
+    /// is spread out.
+    fn due(samples: u32, pid: u32) -> bool {
+        samples < Self::SETTLING || samples.wrapping_add(pid).is_multiple_of(Self::REFRESH)
     }
+}
+
+/// The last walk's [`Known`]s by pid. Rebuilt on every walk from the
+/// processes it saw, so it holds at most [`MAX_PROCESSES`] entries.
+static KNOWN: Mutex<Option<HashMap<u32, Known>>> = Mutex::new(None);
+
+/// Clock ticks since the computer started.
+fn uptime_ticks() -> u64 {
+    std::fs::read_to_string("/proc/uptime").map_or(0, |text| parse_uptime(&text) * 100)
 }
 
 /// One process a [`walk_processes`] visits.
@@ -270,15 +294,19 @@ struct Proc<'a> {
     uid: u32,
     /// Whether [`Proc::uid`] is the calling user's.
     own: bool,
+    /// Read again what rarely changes.
+    full: bool,
+    /// It has not run since the last walk.
+    quiet: bool,
     memory_kib: u64,
-    stat: crate::system::ProcessStat,
-    /// The start of `cmdline` (at most 256 bytes); empty when unreadable.
+    stat: &'a crate::system::ProcessStat,
+    /// The start of `cmdline`; empty when unreadable.
     cmdline: &'a [u8],
 }
 
 /// Pids that were kernel threads at the last walk, and how many walks there
 /// were. Most of `/proc` is kernel threads, which stay that for life, so each
-/// is looked at again only every [`Facts::REFRESH`] walks (its pid could
+/// is looked at again only every [`Known::REFRESH`] walks (its pid could
 /// name a program by then). Rebuilt on every walk from the pids it saw.
 #[derive(Default)]
 struct KernelThreads {
@@ -289,7 +317,7 @@ struct KernelThreads {
 impl KernelThreads {
     /// Whether `pid` can be passed over in this walk.
     fn skip(&self, pid: u32) -> bool {
-        self.pids.contains(&pid) && !self.walks.wrapping_add(pid).is_multiple_of(Facts::REFRESH)
+        self.pids.contains(&pid) && !self.walks.wrapping_add(pid).is_multiple_of(Known::REFRESH)
     }
 }
 
@@ -306,11 +334,15 @@ fn walk_processes<T>(
 ) -> io::Result<Vec<T>> {
     let my_uid = super::process::user_id();
     let mut list = Vec::new();
-    let mut status_buf = String::with_capacity(2048);
-    let mut stat_buf = String::with_capacity(512);
-    let mut rollup_buf = String::with_capacity(1024);
-    let mut cmd_bytes = Vec::with_capacity(256);
-    let (last, mut next) = take_rollups();
+    let mut buf = vec![0; PROC_FILE];
+    let mut rollup_buf = vec![0; PROC_FILE];
+    let mut last = KNOWN
+        .lock()
+        .ok()
+        .and_then(|mut known| known.take())
+        .unwrap_or_default();
+    let mut next = HashMap::with_capacity(last.len());
+    let mut uptime = None;
     let known = KERNEL_THREADS
         .lock()
         .ok()
@@ -326,59 +358,99 @@ fn walk_processes<T>(
             kernel.pids.insert(pid);
             continue;
         }
-        if read_into_string(&path.join("status"), &mut status_buf).is_err() {
+        let Some(stat) = read_proc_text(&path.join("stat"), &mut buf)
+            .ok()
+            .and_then(parse_process_stat)
+        else {
             continue;
-        }
-        let field = |key: &str| status_buf.lines().find_map(|line| line.strip_prefix(key));
-        // Kernel threads have no VmRSS line.
-        if field("VmRSS:").is_none() {
-            kernel.pids.insert(pid);
-            continue;
-        }
-        // Real UID first.
-        let uid = field("Uid:")
-            .and_then(|uids| uids.split_whitespace().next())
-            .and_then(|u| u.parse::<u32>().ok())
-            .unwrap_or(0);
+        };
+        let last = last
+            .remove(&pid)
+            .filter(|last| last.stat.start_ticks == stat.start_ticks);
+        let samples = match &last {
+            Some(last) => last.samples.wrapping_add(1),
+            None => {
+                let uptime = *uptime.get_or_insert_with(uptime_ticks);
+                if stat.start_ticks + Known::SETTLED < uptime {
+                    Known::SETTLING
+                } else {
+                    0
+                }
+            }
+        };
+        let full = last.is_none() || Known::due(samples, pid);
+        let quiet = !full
+            && last.as_ref().is_some_and(|last| {
+                last.stat.cpu_ticks == stat.cpu_ticks
+                    && last.stat.resident_pages == stat.resident_pages
+                    && last.stat.name == stat.name
+            });
+        let (uid, memory_kib, rollup) = match &last {
+            Some(last) if quiet => (last.uid, last.memory_kib, last.rollup),
+            _ => {
+                let Ok(status) = read_proc_text(&path.join("status"), &mut buf) else {
+                    continue;
+                };
+                let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+                // Kernel threads have no VmRSS line.
+                if field("VmRSS:").is_none() {
+                    kernel.pids.insert(pid);
+                    continue;
+                }
+                // Real UID first.
+                let uid = field("Uid:")
+                    .and_then(|uids| uids.split_whitespace().next())
+                    .and_then(|u| u.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let mut rollup = last.as_ref().and_then(|last| last.rollup);
+                // Other users' smaps_rollup is unreadable: skip the failing open.
+                let memory_kib = if uid == my_uid {
+                    own_private_kib(&path, status, &mut rollup_buf, &mut rollup, samples)
+                } else {
+                    crate::system::parse_private_kib(None, status)
+                };
+                let Some(memory_kib) = memory_kib else {
+                    continue;
+                };
+                (uid, memory_kib, rollup)
+            }
+        };
+        let cmdline = match last {
+            Some(last) if !full && last.stat.name == stat.name => last.cmdline,
+            _ => read_proc(&path.join("cmdline"), &mut buf[..MAX_CMDLINE])
+                .unwrap_or_default()
+                .into(),
+        };
         let own = uid == my_uid;
-        if own_only && !own {
-            continue;
-        }
-        // Other users' smaps_rollup is unreadable: skip the failing open.
-        let memory_kib = if own {
-            own_private_kib(pid, &path, &status_buf, &mut rollup_buf, &last, &mut next)
-        } else {
-            crate::system::parse_private_kib(None, &status_buf)
-        };
-        let Some(memory_kib) = memory_kib else {
-            continue;
-        };
-        if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
-            continue;
-        }
-        let Some(stat) = parse_process_stat(&stat_buf) else {
-            continue;
-        };
-        if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_err() {
-            cmd_bytes.clear();
-        }
-        let Some(item) = each(Proc {
-            pid,
-            path: &path,
-            uid,
-            own,
-            memory_kib,
+        let now = Known {
             stat,
-            cmdline: &cmd_bytes,
-        }) else {
-            continue;
+            samples,
+            uid,
+            memory_kib,
+            rollup,
+            cmdline,
         };
-        list.push(item);
+        if own || !own_only {
+            list.extend(each(Proc {
+                pid,
+                path: &path,
+                uid,
+                own,
+                full,
+                quiet,
+                memory_kib,
+                stat: &now.stat,
+                cmdline: &now.cmdline,
+            }));
+        }
+        next.insert(pid, now);
         if list.len() == MAX_PROCESSES {
             break;
         }
     }
-    keep_rollups(next);
+    if let Ok(mut known) = KNOWN.lock() {
+        *known = Some(next);
+    }
     if let Ok(mut known) = KERNEL_THREADS.lock() {
         *known = Some(kernel);
     }
@@ -392,7 +464,7 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
     walk_processes(true, |p| {
         (!is_appimage_fuse_helper(p.cmdline)).then_some(ProcessUsage {
             pid: p.pid,
-            name: p.stat.name,
+            name: p.stat.name.clone(),
             cpu_ticks: p.stat.cpu_ticks,
             memory_kib: p.memory_kib,
         })
@@ -422,8 +494,7 @@ fn format_cmdline(bytes: &[u8]) -> String {
 /// Only opens `/proc/<pid>/io` and the descriptor table for the current
 /// user's processes (avoiding hundreds of guaranteed `EACCES` syscalls).
 pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
-    let mut io_buf = String::with_capacity(256);
-    let mut cgroup_buf = String::with_capacity(128);
+    let mut buf = vec![0; PROC_FILE];
     let mut own_gpu_kib = 0;
     let mut last = FACTS
         .lock()
@@ -433,44 +504,44 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
     let mut next = HashMap::with_capacity(last.len());
 
     let list = walk_processes(false, |p| {
-        let mut facts = last
+        let known = last
             .remove(&p.pid)
-            .filter(|facts| facts.start_ticks == p.stat.start_ticks)
-            .unwrap_or_else(|| Facts {
-                start_ticks: p.stat.start_ticks,
-                ..Facts::default()
-            });
-        if facts.due(p.pid) {
-            if p.own {
+            .filter(|facts| facts.start_ticks == p.stat.start_ticks);
+        let new = known.is_none();
+        let mut facts = known.unwrap_or_default();
+        facts.start_ticks = p.stat.start_ticks;
+        if new || p.full {
+            // One that has not run since has opened nothing.
+            if p.own && (new || facts.listed_ticks != p.stat.cpu_ticks) {
                 find_gpu_fds(p.path, &mut facts.gpu_fds);
+                facts.listed_ticks = p.stat.cpu_ticks;
             }
             facts.cgroup.clear();
-            if read_into_string(&p.path.join("cgroup"), &mut cgroup_buf).is_ok() {
+            if let Ok(cgroup) = read_proc_text(&p.path.join("cgroup"), &mut buf) {
                 facts
                     .cgroup
-                    .push_str(parse_cgroup_path(&cgroup_buf).unwrap_or(""));
+                    .push_str(parse_cgroup_path(cgroup).unwrap_or(""));
             }
         }
-        facts.samples = facts.samples.wrapping_add(1);
-        let gpu_kib = gpu_fds_kib(p.path, &facts.gpu_fds, &mut cgroup_buf);
+        if new || !p.quiet {
+            facts.gpu_kib = gpu_fds_kib(p.path, &facts.gpu_fds, &mut buf);
+            if p.own
+                && let Ok(io) = read_proc_text(&p.path.join("io"), &mut buf)
+            {
+                let field = |key: &str| {
+                    io.lines()
+                        .find_map(|line| line.strip_prefix(key))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0)
+                };
+                facts.io_bytes = (field("read_bytes:"), field("write_bytes:"));
+            }
+        }
+        let gpu_kib = facts.gpu_kib;
         own_gpu_kib += gpu_kib;
         let cgroup = facts.cgroup.clone();
+        let (read_bytes, write_bytes) = facts.io_bytes;
         next.insert(p.pid, facts);
-        let (read_bytes, write_bytes) =
-            if p.own && read_into_string(&p.path.join("io"), &mut io_buf).is_ok() {
-                let mut r = 0;
-                let mut w = 0;
-                for line in io_buf.lines() {
-                    if let Some(rest) = line.strip_prefix("read_bytes:") {
-                        r = rest.trim().parse().unwrap_or(0);
-                    } else if let Some(rest) = line.strip_prefix("write_bytes:") {
-                        w = rest.trim().parse().unwrap_or(0);
-                    }
-                }
-                (r, w)
-            } else {
-                (0, 0)
-            };
         let crate::system::ProcessStat {
             name,
             state,
@@ -478,7 +549,8 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             cpu_ticks,
             threads,
             start_ticks,
-        } = p.stat;
+            resident_pages: _,
+        } = p.stat.clone();
         Some(ProcessInfo {
             pid: p.pid,
             ppid,
@@ -521,33 +593,21 @@ const GPU_TOTAL_REUSE: std::time::Duration = std::time::Duration::from_millis(90
 /// user's processes it found.
 static LAST_GPU_KIB: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
 
-/// What rarely changes in a process's life, kept between
-/// [`detailed_processes`] samples: listing every open file of every process
-/// to find the few GPU connections costs more than all the rest.
+/// What the last [`detailed_processes`] found of one process: listing every
+/// open file of every process to find the few GPU connections costs more
+/// than all the rest.
 #[derive(Default)]
 struct Facts {
     /// Tells a reused pid apart.
     start_ticks: u64,
-    /// Samples this process was in.
-    samples: u32,
     cgroup: String,
-    /// Descriptors open on a `/dev/dri` node.
+    /// Descriptors open on a `/dev/dri` node, listed when the process had
+    /// used this much CPU time.
     gpu_fds: Vec<u32>,
-}
-
-impl Facts {
-    /// Samples a new process is read in full: programs open the GPU, and
-    /// service managers move them to their cgroup, right after starting.
-    const SETTLING: u32 = 5;
-    /// Samples between full reads after that.
-    const REFRESH: u32 = 10;
-
-    /// Whether this sample reads process `pid` in full. Different pids are
-    /// due in different samples, so the cost is spread out.
-    fn due(&self, pid: u32) -> bool {
-        self.samples < Self::SETTLING
-            || self.samples.wrapping_add(pid).is_multiple_of(Self::REFRESH)
-    }
+    listed_ticks: u64,
+    gpu_kib: u64,
+    /// Bytes read from and written to disks.
+    io_bytes: (u64, u64),
 }
 
 /// The last sample's [`Facts`] by pid. Rebuilt on every sample from the
@@ -574,13 +634,13 @@ fn find_gpu_fds(path: &Path, found: &mut Vec<u32>) {
 /// (`path`), from their fdinfo; connections opened more than once (the same
 /// client id) count once, and descriptors since closed or reused for
 /// something else not at all. `buf` is scratch.
-fn gpu_fds_kib(path: &Path, fds: &[u32], buf: &mut String) -> u64 {
+fn gpu_fds_kib(path: &Path, fds: &[u32], buf: &mut [u8]) -> u64 {
     let mut clients: Vec<(u64, u64)> = Vec::new();
     for fd in fds {
-        if read_into_string(&path.join(format!("fdinfo/{fd}")), buf).is_err() {
+        let Ok(info) = read_proc_text(&path.join(format!("fdinfo/{fd}")), buf) else {
             continue;
-        }
-        if let Some((client, kib)) = crate::system::drm_client_gpu_kib(buf)
+        };
+        if let Some((client, kib)) = crate::system::drm_client_gpu_kib(info)
             && !clients.iter().any(|(seen, _)| *seen == client)
         {
             clients.push((client, kib));
@@ -598,7 +658,7 @@ pub fn gpu_memory_kib() -> io::Result<u64> {
     }
     let uid = super::process::user_id().to_string();
     let mut status = String::with_capacity(2048);
-    let mut scratch = String::with_capacity(512);
+    let mut scratch = vec![0; PROC_FILE];
     let mut fds = Vec::new();
     let mut total = 0;
     for entry in std::fs::read_dir("/proc")?.flatten() {
@@ -956,16 +1016,9 @@ mod tests {
 
     #[test]
     fn a_process_is_read_in_full_while_new_and_then_every_tenth_sample() {
-        use super::Facts;
         let due = |pid| {
             (0..100)
-                .filter(|&samples| {
-                    Facts {
-                        samples,
-                        ..Facts::default()
-                    }
-                    .due(pid)
-                })
+                .filter(|&samples| super::Known::due(samples, pid))
                 .collect::<Vec<u32>>()
         };
         assert_eq!(due(3)[..7], [0, 1, 2, 3, 4, 7, 17]);
@@ -986,38 +1039,31 @@ mod tests {
     #[test]
     fn smaps_rollup_is_read_again_only_when_resident_memory_changes() {
         use super::{ROLLUP_MAX_AGE, own_private_kib};
-        use std::collections::HashMap;
         let dir = std::env::temp_dir().join(format!("crystal-rollup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let rollup = |anon: u64| {
             std::fs::write(dir.join("smaps_rollup"), format!("Pss_Anon: {anon} kB\n")).unwrap();
         };
         let status = |anon: u64| format!("VmRSS:\t9000 kB\nRssAnon:\t{anon} kB\nRssShmem:\t0 kB\n");
-        let mut buf = String::new();
-        let sample = |status: &str, last: &HashMap<_, _>, buf: &mut String| {
-            let mut next = HashMap::new();
-            let kib = own_private_kib(7, &dir, status, buf, last, &mut next);
-            (kib, next)
+        let mut buf = [0; 256];
+        let mut last = None;
+        let mut sample = |anon: u64, samples: u32| {
+            own_private_kib(&dir, &status(anon), &mut buf, &mut last, samples)
         };
         rollup(100);
-        let (kib, last) = sample(&status(500), &HashMap::new(), &mut buf);
-        assert_eq!(kib, Some(100));
+        assert_eq!(sample(500, 5), Some(100));
         // Unchanged status: the rollup is not read again.
         rollup(200);
-        let (kib, mut last) = sample(&status(500), &last, &mut buf);
-        assert_eq!(kib, Some(100));
+        assert_eq!(sample(500, 6), Some(100));
         // A small change is added, from the same base every time.
-        for (anon, private) in [(520, 120), (490, 90)] {
-            assert_eq!(sample(&status(anon), &last, &mut buf).0, Some(private));
-        }
+        assert_eq!(sample(520, 7), Some(120));
+        assert_eq!(sample(490, 8), Some(90));
         // A large change: read again.
-        let (kib, next) = sample(&status(600), &last, &mut buf);
-        assert_eq!(kib, Some(200));
-        // A stale entry is refreshed even when status stays the same.
-        last.get_mut(&7).unwrap().age = ROLLUP_MAX_AGE;
+        assert_eq!(sample(600, 9), Some(200));
+        // An old one is read again even when status stays the same.
         rollup(300);
-        assert_eq!(sample(&status(500), &last, &mut buf).0, Some(300));
-        assert_eq!(next.len(), 1);
+        assert_eq!(sample(600, 8 + ROLLUP_MAX_AGE), Some(200));
+        assert_eq!(sample(600, 9 + ROLLUP_MAX_AGE), Some(300));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -12,6 +12,7 @@ mod views;
 
 use crate::telemetry::{SampleScope, ServiceList, SortColumn, TelemetryState, UpdateSpeed};
 use crystal_sys::process::ProcessSignal;
+use crystal_sys::system::PowerStat;
 use crystal_ui::apps::{AppEntry, discover_apps};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::config::Settings;
@@ -29,9 +30,12 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const APP_ID: &str = "crystal.quartz";
-/// The poll source of the services `Task`; launched programs take ids
-/// above it.
+/// The poll source of the services `Task`.
 const SERVICES_SOURCE: u32 = 1;
+/// The poll source of the power supply `Task`.
+const POWER_SOURCE: u32 = 2;
+/// Launched programs take ids from here.
+const FIRST_LAUNCHED: u32 = 3;
 /// Launched programs watched for exit at most; older ones are reaped on
 /// the next sample.
 const MAX_WATCHED_CHILDREN: usize = 16;
@@ -226,6 +230,8 @@ pub(crate) struct Quartz {
     next_source_id: u32,
     /// Services being listed off the UI thread.
     services_task: Option<Task<ServiceList>>,
+    /// The power supply being read off the UI thread.
+    power_task: Option<Task<PowerStat>>,
     /// Delete asked to end this process; waiting for the answer.
     confirm_end: Option<u32>,
     window_focused: bool,
@@ -239,11 +245,9 @@ pub(crate) struct Quartz {
 impl Quartz {
     fn new() -> Self {
         let apps = discover_apps();
-        let mut telemetry = TelemetryState::new();
         let now = Instant::now();
-        telemetry.sample(&apps, now, SampleScope::Full);
         let speed = UpdateSpeed::Normal;
-        Self {
+        let mut quartz = Self {
             page: Page::Processes,
             perf_target: PerfTarget::Cpu,
             logical_processors: false,
@@ -252,7 +256,7 @@ impl Quartz {
             selected_pid: None,
             expanded_groups: HashSet::new(),
             speed,
-            telemetry,
+            telemetry: TelemetryState::new(),
             search: TextField::new(String::new()),
             search_focused: false,
             run_dialog: None,
@@ -261,12 +265,27 @@ impl Quartz {
             apps,
             next_sample: speed.interval().map(|d| now + d),
             children: Vec::new(),
-            next_source_id: SERVICES_SOURCE + 1,
+            next_source_id: FIRST_LAUNCHED,
             services_task: None,
+            power_task: None,
             confirm_end: None,
             window_focused: false,
             asleep: false,
             power_saver: false,
+        };
+        quartz.sample(now);
+        quartz
+    }
+
+    /// Samples what the page shows. The power supply can be slow to answer,
+    /// so its state arrives later through [`POWER_SOURCE`].
+    fn sample(&mut self, now: Instant) {
+        self.telemetry.sample(&self.apps, now, self.sample_scope());
+        if self.power_task.is_none() && self.telemetry.ask_power(now) {
+            self.power_task = Task::spawn("quartz-power", || {
+                crystal_sys::system::power_stats().unwrap_or_default()
+            })
+            .ok();
         }
     }
 
@@ -333,7 +352,7 @@ impl Quartz {
                     .then(|| crystal_sys::process::exit_notifier(&child).ok())
                     .flatten();
                 let id = self.next_source_id;
-                self.next_source_id = self.next_source_id.wrapping_add(1).max(SERVICES_SOURCE + 1);
+                self.next_source_id = self.next_source_id.wrapping_add(1).max(FIRST_LAUNCHED);
                 self.children.push(Launched { id, child, exit_fd });
                 self.set_status(format!("Started {program} (PID {pid})"), now);
                 Ok(())
@@ -388,6 +407,9 @@ impl App for Quartz {
         if let Some(task) = &self.services_task {
             set.push(Source::new(SERVICES_SOURCE, task.as_fd()));
         }
+        if let Some(task) = &self.power_task {
+            set.push(Source::new(POWER_SOURCE, task.as_fd()));
+        }
         for launched in &self.children {
             if let Some(fd) = &launched.exit_fd {
                 set.push(Source::new(launched.id, crystal_sys::fd::AsFd::as_fd(fd)));
@@ -404,6 +426,16 @@ impl App for Quartz {
             self.services_task = None;
             self.telemetry.set_services(list);
             return Redraw::View;
+        }
+        if id == POWER_SOURCE {
+            let Some(stat) = self.power_task.as_ref().and_then(Task::take) else {
+                return Redraw::None;
+            };
+            self.power_task = None;
+            let first = self.telemetry.power.status.is_empty();
+            self.telemetry.set_power(&stat, Instant::now());
+            // Later readings are drawn with the next sample.
+            return if first { Redraw::View } else { Redraw::None };
         }
         if let Some(at) = self.children.iter().position(|c| c.id == id) {
             let mut launched = self.children.remove(at);
@@ -429,7 +461,7 @@ impl App for Quartz {
                 if page == Page::Services && !self.telemetry.services_loaded {
                     self.load_services();
                 } else if self.sample_scope() != prev_scope && self.speed != UpdateSpeed::Paused {
-                    self.telemetry.sample(&self.apps, now, self.sample_scope());
+                    self.sample(now);
                     self.schedule_next_sample(now);
                 }
                 Redraw::View
@@ -499,7 +531,7 @@ impl App for Quartz {
                             ProcessSignal::Continue => "Resumed",
                         };
                         self.set_status(format!("{verb} PID {pid}"), now);
-                        self.telemetry.sample(&self.apps, now, self.sample_scope());
+                        self.sample(now);
                         self.schedule_next_sample(now);
                     }
                     Err(err) => {
@@ -531,7 +563,7 @@ impl App for Quartz {
             }
             Msg::RefreshNow => {
                 self.reap_children();
-                self.telemetry.sample(&self.apps, now, self.sample_scope());
+                self.sample(now);
                 if self.page == Page::Services {
                     self.load_services();
                 } else if self.page == Page::Startup {
@@ -577,7 +609,7 @@ impl App for Quartz {
                 match self.launch_command(&cmd, now) {
                     Ok(()) => {
                         self.run_dialog = None;
-                        self.telemetry.sample(&self.apps, now, self.sample_scope());
+                        self.sample(now);
                         self.schedule_next_sample(now);
                     }
                     Err(err) => {
@@ -619,7 +651,7 @@ impl App for Quartz {
         let now = Instant::now();
         let mut redraw = Redraw::None;
         if focused && !was_focused && self.speed != UpdateSpeed::Paused {
-            self.telemetry.sample(&self.apps, now, self.sample_scope());
+            self.sample(now);
             redraw = Redraw::View;
         }
         self.schedule_next_sample(now);
@@ -735,7 +767,7 @@ impl App for Quartz {
                 self.next_sample = None;
                 self.asleep = true;
             } else {
-                self.telemetry.sample(&self.apps, now, self.sample_scope());
+                self.sample(now);
                 self.schedule_next_sample(now);
                 redraw = Redraw::View;
             }
@@ -750,7 +782,7 @@ impl App for Quartz {
         // Shown again: catch up at once, then resume the cadence.
         let now = Instant::now();
         if self.speed.interval().is_some() {
-            self.telemetry.sample(&self.apps, now, self.sample_scope());
+            self.sample(now);
         }
         self.schedule_next_sample(now);
         Redraw::View

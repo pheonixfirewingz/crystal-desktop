@@ -446,8 +446,16 @@ pub struct TelemetryState {
     last_disks: HashMap<String, DiskStat>,
     last_nets: HashMap<String, NetStat>,
     last_gpu_idle: HashMap<String, u64>,
-    last_rapl_uj: Option<u64>,
+    /// The last RAPL reading and when it was taken.
+    last_rapl_uj: Option<(Instant, u64)>,
+    /// When the power supply was last asked for its state.
+    power_asked: Option<Instant>,
 }
+
+/// How often the battery is read. Its answer comes from the laptop's
+/// controller, which can take 70 ms and changes its figures only every few
+/// seconds.
+const POWER_INTERVAL: Duration = Duration::from_secs(5);
 
 impl TelemetryState {
     pub fn new() -> Self {
@@ -484,7 +492,20 @@ impl TelemetryState {
             last_nets: HashMap::new(),
             last_gpu_idle: HashMap::new(),
             last_rapl_uj: None,
+            power_asked: None,
         }
+    }
+
+    /// Whether the power supply is due to be read ([`Self::set_power`]) with
+    /// the sample at `now`, which is noted.
+    pub fn ask_power(&mut self, now: Instant) -> bool {
+        let due = self
+            .power_asked
+            .is_none_or(|asked| now.saturating_duration_since(asked) >= POWER_INTERVAL);
+        if due {
+            self.power_asked = Some(now);
+        }
+        due
     }
 
     /// Takes one bounded telemetry sample for `scope` and advances relevant
@@ -570,10 +591,9 @@ impl TelemetryState {
             }
         }
 
-        // Power & Energy (cheap single sysfs read)
-        if let Ok(raw_power) = crystal_sys::system::power_stats() {
-            self.update_power(&raw_power, elapsed_secs);
-        }
+        let watts = self.power.watts.unwrap_or(0.0);
+        let level = watts / self.power.peak_watts.max(45.0);
+        self.power.history.push(level);
 
         // RAM and GPU memory are separate metrics. An integrated GPU keeps
         // its buffers in RAM, where they count as used (shared memory):
@@ -634,7 +654,23 @@ impl TelemetryState {
                 0.0
             };
             let disk_bps = ((delta_r.saturating_add(delta_w)) as f64 / elapsed_secs) as u64;
-            let (display_name, app_key, kind) = classify_process(p, apps, self.my_uid);
+            // A program's place in the list depends only on its name and
+            // command, which hardly ever change.
+            let known = self
+                .processes
+                .binary_search_by_key(&p.pid, |row| row.pid)
+                .ok()
+                .map(|at| &self.processes[at])
+                .filter(|row| {
+                    row.start_ticks == p.start_ticks
+                        && row.name == p.name
+                        && row.cmdline == p.cmdline
+                        && row.uid == p.uid
+                });
+            let (display_name, app_key, kind) = known.map_or_else(
+                || classify_process(p, apps, self.my_uid),
+                |row| (row.display_name.clone(), row.app_key.clone(), row.kind),
+            );
 
             // Accumulate bounded App History
             if let Some(hist) = self.app_history.get_mut(&display_name) {
@@ -816,14 +852,16 @@ impl TelemetryState {
         self.total_gpu_percent = peak_util;
     }
 
-    fn update_power(&mut self, stat: &PowerStat, elapsed_secs: f64) {
+    /// Takes the state of the power supply read at `now`.
+    pub fn set_power(&mut self, stat: &PowerStat, now: Instant) {
         let rapl_watts = stat.rapl_package_uj.and_then(|uj| {
-            let prev = self.last_rapl_uj?;
+            let (then, prev) = self.last_rapl_uj?;
             let delta = uj.checked_sub(prev)?;
+            let elapsed_secs = now.saturating_duration_since(then).as_secs_f64().max(0.05);
             Some((delta as f64 / 1_000_000.0 / elapsed_secs) as f32)
         });
-        if stat.rapl_package_uj.is_some() {
-            self.last_rapl_uj = stat.rapl_package_uj;
+        if let Some(uj) = stat.rapl_package_uj {
+            self.last_rapl_uj = Some((now, uj));
         }
         let watts = stat.power_mw.map(|mw| mw as f32 / 1000.0).or(rapl_watts);
         if let Some(w) = watts {
@@ -831,10 +869,6 @@ impl TelemetryState {
             self.power.sample_count = self.power.sample_count.saturating_add(1);
             self.power.watts_sum += f64::from(w);
             self.power.avg_watts = (self.power.watts_sum / self.power.sample_count as f64) as f32;
-            let scale_w = self.power.peak_watts.max(45.0);
-            self.power.history.push((w / scale_w).clamp(0.0, 1.0));
-        } else {
-            self.power.history.push(0.0);
         }
         self.power.watts = watts;
         self.power.rapl_watts = rapl_watts;

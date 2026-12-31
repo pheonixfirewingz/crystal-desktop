@@ -3071,51 +3071,46 @@ pub mod system {
 
     /// Looks up a human-readable PCI vendor + device name in `pci.ids` text.
     pub fn lookup_pci_name(pci_ids: &str, vendor: &str, device: &str) -> Option<String> {
-        let mut in_vendor = false;
-        let mut vendor_name = String::new();
-        for line in pci_ids.lines() {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if !line.starts_with('\t') {
-                if in_vendor {
-                    break;
-                }
-                if let Some((id, name)) = line.split_once("  ")
-                    && id.trim().eq_ignore_ascii_case(vendor)
-                {
-                    in_vendor = true;
-                    vendor_name = name.trim().to_owned();
-                }
-            } else if in_vendor && !line.starts_with("\t\t") {
-                let trimmed = line.trim_start_matches('\t');
-                if let Some((id, name)) = trimmed.split_once("  ")
-                    && id.trim().eq_ignore_ascii_case(device)
-                {
-                    let dev_name = name.trim();
-                    let lower = dev_name.to_lowercase();
-                    return Some(
-                        if ["intel", "amd", "nvidia"]
-                            .iter()
-                            .any(|maker| lower.contains(maker))
-                        {
-                            dev_name.to_owned()
-                        } else if vendor_name.contains("Intel") {
-                            format!("Intel {dev_name}")
-                        } else if vendor_name.contains("Advanced Micro Devices") {
-                            format!("AMD {dev_name}")
-                        } else if vendor_name.contains("NVIDIA") {
-                            format!("NVIDIA {dev_name}")
-                        } else if vendor_name.is_empty() {
-                            dev_name.to_owned()
-                        } else {
-                            format!("{vendor_name} {dev_name}")
-                        },
-                    );
-                }
-            }
-        }
-        (!vendor_name.is_empty()).then_some(vendor_name)
+        // The list is over a megabyte: look for the lines, not at each one.
+        // Its identifiers are in lower case.
+        let find = |text: &str, key: &str| text.find(key).map(|at| at + key.len());
+        let vendor = format!("\n{}  ", vendor.to_ascii_lowercase());
+        let start = if pci_ids.starts_with(&vendor[1..]) {
+            vendor.len() - 1
+        } else {
+            find(pci_ids, &vendor)?
+        };
+        let rest = &pci_ids[start..];
+        let (vendor_name, devices) = rest.split_once('\n').unwrap_or((rest, ""));
+        let vendor_name = vendor_name.trim();
+        let end = devices
+            .match_indices('\n')
+            .map(|(at, _)| at + 1)
+            .find(|&at| !devices[at..].starts_with(['\t', '#', '\n']))
+            .unwrap_or(devices.len());
+        let device = format!("\t{}  ", device.to_ascii_lowercase());
+        let Some(dev_name) = devices[..end]
+            .lines()
+            .find_map(|line| line.strip_prefix(&device))
+            .map(str::trim)
+        else {
+            return Some(vendor_name.to_owned());
+        };
+        let lower = dev_name.to_lowercase();
+        let known = ["intel", "amd", "nvidia"];
+        Some(if known.iter().any(|maker| lower.contains(maker)) {
+            dev_name.to_owned()
+        } else if vendor_name.contains("Intel") {
+            format!("Intel {dev_name}")
+        } else if vendor_name.contains("Advanced Micro Devices") {
+            format!("AMD {dev_name}")
+        } else if vendor_name.contains("NVIDIA") {
+            format!("NVIDIA {dev_name}")
+        } else if vendor_name.is_empty() {
+            dev_name.to_owned()
+        } else {
+            format!("{vendor_name} {dev_name}")
+        })
     }
 
     /// Host CPU, kernel, uptime, and scheduling summary.
@@ -3385,6 +3380,8 @@ pub mod system {
         /// with the pid it names one process, even after the pid is reused.
         /// Zero when the record has none.
         pub start_ticks: u64,
+        /// Resident pages, as the kernel last added them up (field 24).
+        pub resident_pages: u64,
     }
 
     /// Parses a `/proc/PID/stat` line. The name is in parentheses and may
@@ -3401,6 +3398,7 @@ pub mod system {
         let stime: u64 = fields.next()?.parse().ok()?;
         let threads: u32 = fields.nth(4).and_then(|s| s.parse().ok()).unwrap_or(1);
         let start_ticks: u64 = fields.nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let resident_pages: u64 = fields.nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         Some(ProcessStat {
             name,
             state: ProcessState::from_proc_char(state_ch),
@@ -3408,6 +3406,7 @@ pub mod system {
             cpu_ticks: utime.saturating_add(stime),
             threads: threads.max(1),
             start_ticks,
+            resident_pages,
         })
     }
 
@@ -3648,7 +3647,7 @@ CommitLimit:    12000000 kB
             assert_eq!(parse_memory(full_meminfo).unwrap().used_kib(), 3_000_000);
             assert_eq!(
                 parse_process_stat(
-                    "42 (Web Content) R 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7 0 98765 1"
+                    "42 (Web Content) R 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7 0 98765 1 77"
                 ),
                 Some(ProcessStat {
                     name: "Web Content".into(),
@@ -3657,8 +3656,20 @@ CommitLimit:    12000000 kB
                     cpu_ticks: 42,
                     threads: 7,
                     start_ticks: 98765,
+                    resident_pages: 77,
                 })
             );
+            let ids = "# IDs\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t46a6  Other\n\
+                8086  Intel Corporation\n\t0001  One\n\t\t8086 46a6  Sub\n\
+                # note\n\t46a6  Alder Lake [Iris Xe]\n\nC 03  Display controller\n\t00ff  No\n";
+            for (vendor, device, name) in [
+                ("8086", "46A6", Some("Intel Alder Lake [Iris Xe]")),
+                ("1002", "46a6", Some("AMD Other")),
+                ("8086", "00ff", Some("Intel Corporation")),
+                ("10de", "46a6", None),
+            ] {
+                assert_eq!(lookup_pci_name(ids, vendor, device).as_deref(), name);
+            }
             let disks = parse_disk_stats(
                 " 259 0 nvme0n1 10 0 200 5 20 0 400 8 0 13 13\n 259 1 nvme0n1p1 1 0 2 0 0 0 0 0 0 0 0\n 7 0 loop0 0 0 0 0 0 0 0 0 0 0 0\n",
             );
