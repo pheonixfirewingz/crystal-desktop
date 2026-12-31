@@ -80,6 +80,12 @@ impl Scale {
         f32::from(self.n120) / 120.0
     }
 
+    /// A whole number of physical pixels as a logical distance.
+    #[inline]
+    pub(crate) fn to_logical_shift(self, (x, y): (i32, i32)) -> (f32, f32) {
+        (x as f32 / self.factor(), y as f32 / self.factor())
+    }
+
     #[inline]
     pub fn to_physical_f32(self, logical: f32) -> f32 {
         logical * self.factor()
@@ -87,7 +93,7 @@ impl Scale {
 
     #[inline]
     pub fn to_physical_i32(self, logical: f32) -> i32 {
-        (logical * self.factor()).round() as i32
+        round_steady(logical * self.factor())
     }
 
     #[inline]
@@ -105,10 +111,10 @@ impl Scale {
     /// never leave 1px seams or overlaps at fractional quarter scales like 1.25x.
     pub fn to_physical_rect(self, rect: Rect) -> crystal_renderer::Rect {
         let s = self.factor();
-        let x0 = (rect.x * s).round() as i32;
-        let y0 = (rect.y * s).round() as i32;
-        let x1 = ((rect.x + rect.width.max(0.0)) * s).round() as i32;
-        let y1 = ((rect.y + rect.height.max(0.0)) * s).round() as i32;
+        let x0 = round_steady(rect.x * s);
+        let y0 = round_steady(rect.y * s);
+        let x1 = round_steady((rect.x + rect.width.max(0.0)) * s);
+        let y1 = round_steady((rect.y + rect.height.max(0.0)) * s);
         crystal_renderer::Rect {
             x: x0,
             y: y0,
@@ -245,6 +251,14 @@ pub struct Rect {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// Rounds to the nearest integer the same way after moving by whole pixels,
+/// also past zero. The limit is a little under one half: many coordinates
+/// lie on halves and quarters, and there the error of a sum would decide.
+#[inline]
+fn round_steady(value: f32) -> i32 {
+    (value + (0.5 + 1.0 / 240.0)).floor() as i32
 }
 
 impl Rect {

@@ -1296,8 +1296,7 @@ impl Lattice {
             }
             Msg::Group(index) => self.collapsed[index] = !self.collapsed[index],
             Msg::Scroll(offset) => {
-                self.scroll = offset;
-                self.reveal = None;
+                self.scroll_to(offset);
             }
             Msg::Layout(layout) => {
                 self.layout = layout;
@@ -1756,6 +1755,11 @@ impl App for Lattice {
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
         self.now = Instant::now();
+        if let Msg::Scroll(offset) = msg
+            && !self.scroll_to(offset)
+        {
+            return Redraw::None;
+        }
         let result = self.handle(msg, cx);
         // Scrolling, resizing, and collapsing move what is on screen.
         self.queue_thumbnails(false);

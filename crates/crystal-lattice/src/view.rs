@@ -614,6 +614,17 @@ impl Lattice {
         )
     }
 
+    /// Scrolls to `offset`. Returns whether other rows show than the view
+    /// was built with; otherwise the built ones only move.
+    pub(crate) fn scroll_to(&mut self, offset: f32) -> bool {
+        let (width, height) = self.page_size();
+        let grid = FileGrid::new(&self.entries, self.layout, width);
+        let (_, before) = self.shown_rows(&grid, height);
+        let revealed = self.reveal.take().is_some();
+        self.scroll = offset;
+        revealed || self.shown_rows(&grid, height).1 != before
+    }
+
     /// The files (indices into the files that follow the folders in
     /// `entries`) the grid builds now, or `None` outside the grid view.
     pub(crate) fn shown_files(&self) -> Option<std::ops::Range<usize>> {

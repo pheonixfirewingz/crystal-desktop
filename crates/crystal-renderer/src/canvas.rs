@@ -2234,3 +2234,86 @@ mod tests {
         assert_ne!(pixels[0], 0xff00_0000);
     }
 }
+
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+
+    /// Damage is drawn in pieces, so a clip must not change what is inside.
+    #[test]
+    fn a_clip_changes_no_pixel_inside_it() {
+        let mut seed = 7u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as u32
+        };
+        let size = (300, 120);
+        let tint = crate::GlassColors {
+            glass_hi: 0x8880_7060,
+            glass: 0x6050_4030,
+            rim: 0x40ff_ffff,
+            edge: 0x30ff_ffff,
+            shade: 0x3000_0000,
+            shadow: Some(0x6000_0000),
+        };
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: size.0,
+            height: size.1,
+        };
+        for round in 0..2000 {
+            let rect = Rect {
+                x: below(40) as i32 - 10,
+                y: below(40) as i32 - 10,
+                width: 20 + below(270),
+                height: 16 + below(90),
+            };
+            let radii = CornerRadii::uniform([0.0, 7.0, 9.5, 16.0][below(4) as usize]);
+            let narrow = below(2) == 0;
+            let clip = Rect {
+                x: below(290) as i32,
+                y: below(110) as i32,
+                width: 1 + below(if narrow { 9 } else { 200 }),
+                height: 1 + below(if narrow { 60 } else { 9 }),
+            }
+            .intersect(whole)
+            .unwrap();
+            let shape = below(7);
+            let background = [0, 0xfff5_f6fa][below(2) as usize];
+            let draw = |clip: Rect| {
+                let mut pixels = vec![0; (size.0 * size.1) as usize];
+                Canvas::draw_over(&mut pixels, size, clip, background, |canvas| {
+                    canvas.set_clip(clip);
+                    match shape {
+                        0 => canvas.glass_tint(rect, radii, tint),
+                        1 => canvas.rounded_fill_corners(rect, radii, 0x8080_4020),
+                        2 => canvas.inner_stroke(rect, radii, InnerStroke::Full, 0x4040_2020),
+                        3 => canvas.rounded_border_corners(rect, radii, 1.5, 0xff40_80ff),
+                        4 => canvas.shadow(rect, 8, 24, (0, 8), 0x6000_0000),
+                        5 => {
+                            canvas.rounded_fill_corners(rect, radii, 0xffc0_4020);
+                            canvas.rounded_erase(rect, radii);
+                        }
+                        _ => canvas.rounded_fill(rect, 11, 0xff80_4020),
+                    }
+                });
+                pixels
+            };
+            let (all, part) = (draw(whole), draw(clip));
+            for y in clip.y as usize..clip.y as usize + clip.height as usize {
+                let row = y * size.0 as usize + clip.x as usize;
+                let row = row..row + clip.width as usize;
+                for (all, part) in all[row.clone()].iter().zip(&part[row]) {
+                    // A path's coverage may round the other way.
+                    let same = (all.to_le_bytes().iter())
+                        .zip(part.to_le_bytes())
+                        .all(|(all, part)| all.abs_diff(part) <= 1);
+                    assert!(same, "round {round} shape {shape}: {all:x} {part:x}");
+                }
+            }
+        }
+    }
+}

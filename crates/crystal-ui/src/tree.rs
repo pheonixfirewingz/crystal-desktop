@@ -9,6 +9,7 @@ use crate::layout::{
     Axis, Column, ColumnProps, ContainerKind, Dimension, Grid, LayoutStyle, PanelBox, Row,
     RowProps, Scroll, Stack,
 };
+use crate::scroll_shift::ScrollMove;
 use crate::text::TextLayout;
 use crate::theme::{Side, WidgetGlass};
 use crate::widgets::scrollbar::{SCROLLBAR_HIT_WIDTH, thumb_rect};
@@ -766,6 +767,39 @@ impl<Msg> RetainedNode<Msg> {
         }
     }
 
+    /// Whether the node draws anything besides its children.
+    pub(crate) fn paints(&self) -> bool {
+        match &self.kind {
+            _ if self.surface != WidgetGlass::None => true,
+            NodeKind::Leaf(_) => true,
+            NodeKind::Container(ContainerKind::Box(props)) => {
+                props.background.is_some()
+                    || props.border.is_some()
+                    || props.press.is_some()
+                    || props.shimmer.is_some()
+            }
+            NodeKind::Container(ContainerKind::Scroll(_)) => true,
+            NodeKind::Container(_) => false,
+        }
+    }
+
+    /// Everything the node and its children may draw in, for skipping it.
+    /// Generous: a child's shadow and focus ring reach out of the node, and
+    /// the ink of a glyph a little out of its line.
+    pub(crate) fn draw_bounds(&self) -> Rect {
+        const INK: f32 = 4.0;
+        const SHADOW: f32 =
+            (GLASS_SHADOW_BLUR as i32 + GLASS_SHADOW_OFFSET.0 + GLASS_SHADOW_OFFSET.1) as f32;
+        let bounds = self.paint_bounds();
+        match &self.kind {
+            _ if bounds.is_empty() => bounds,
+            NodeKind::Leaf(_) => bounds.outset(INK),
+            NodeKind::Container(ContainerKind::Scroll(_)) => bounds,
+            NodeKind::Container(ContainerKind::Box(_)) if self.paints() => bounds,
+            NodeKind::Container(_) => bounds.outset(SHADOW),
+        }
+    }
+
     /// Bounding box in logical pixels covering both the widget and any overflow
     /// chrome (keyboard focus ring or floating glass drop shadow).
     pub fn paint_bounds(&self) -> Rect {
@@ -807,6 +841,9 @@ pub struct Tree<Msg> {
     id_to_index: HashMap<WidgetId, usize, crystal_renderer::FastHash>,
     pub(crate) root: Option<usize>,
     pub(crate) pending_damage: Vec<Rect>,
+    /// Set while the frame may be drawn by moving pixels: the same damage
+    /// without what only scrolled.
+    scroll: Option<ScrollMove>,
     pub(crate) measure_reuses: u64,
     pub(crate) measure_computes: u64,
     /// Bumped whenever reconciliation or focus changes what the tree shows
@@ -828,6 +865,7 @@ impl<Msg> Tree<Msg> {
             id_to_index: HashMap::default(),
             root: None,
             pending_damage: Vec::new(),
+            scroll: None,
             measure_reuses: 0,
             measure_computes: 0,
             semantic_revision: 0,
@@ -874,7 +912,160 @@ impl<Msg> Tree<Msg> {
     pub fn push_damage_rect(&mut self, rect: Rect) {
         if !rect.is_empty() {
             self.pending_damage.push(rect);
+            if let Some(scroll) = &mut self.scroll {
+                scroll.damage.push(rect);
+            }
         }
+    }
+
+    /// Notes that view `idx` is about to scroll.
+    fn note_scroll(&mut self, idx: usize) {
+        let Some(node) = self.node(idx) else {
+            return;
+        };
+        let (view, from) = (node.id, node.state.scroll_arranged_offset);
+        match &mut self.scroll {
+            Some(scroll) => scroll.spoiled |= scroll.view != view,
+            None => {
+                self.scroll = Some(ScrollMove {
+                    view,
+                    from,
+                    damage: self.pending_damage.clone(),
+                    by: None,
+                    spoiled: false,
+                });
+            }
+        }
+    }
+
+    /// Called when a scroll view is arranged at `offset`, before its
+    /// content. Returns whether that is the view [`Self::take_scroll`] will
+    /// report.
+    pub(crate) fn begin_shift(&mut self, idx: usize, offset: f32, scale: Scale) -> bool {
+        let Some(node) = self.node(idx) else {
+            return false;
+        };
+        let (view, rect) = (node.id, node.cached_rect);
+        let vertical = matches!(Self::scroll_axis(node), Some(Axis::Vertical));
+        let Some(scroll) = self.scroll.as_mut().filter(|scroll| scroll.view == view) else {
+            return false;
+        };
+        let pixels = scale.to_physical_f32(scroll.from - offset);
+        let whole = pixels.round();
+        if (pixels - whole).abs() > 0.01 || scroll.by.is_some() {
+            scroll.spoiled = true;
+        }
+        let by = if vertical {
+            (0, whole as i32)
+        } else {
+            (whole as i32, 0)
+        };
+        scroll.by = Some(by);
+        // What changed before now is where the content was.
+        let (dx, dy) = scale.to_logical_shift(by);
+        let stale: Vec<Rect> = scroll
+            .damage
+            .iter()
+            .filter(|damage| damage.intersect(rect).is_some())
+            .map(|damage| Rect::new(damage.x + dx, damage.y + dy, damage.width, damage.height))
+            .collect();
+        scroll.damage.extend(stale);
+        true
+    }
+
+    /// Damages a node arranged from `before` to `after`. In the content of a
+    /// `shifted` view, one that only moved with it is left to the shift.
+    pub(crate) fn push_moved(
+        &mut self,
+        before: Rect,
+        after: Rect,
+        paints: bool,
+        shifted: bool,
+        scale: Scale,
+    ) {
+        if !before.is_empty() {
+            self.pending_damage.push(before);
+        }
+        if !after.is_empty() {
+            self.pending_damage.push(after);
+        }
+        let Some(scroll) = self.scroll.as_mut().filter(|_| paints) else {
+            return;
+        };
+        let mut stale = Rect::ZERO;
+        if let Some(by) = scroll.by.filter(|_| !before.is_empty()) {
+            let (from, to) = (
+                scale.to_physical_rect(before),
+                scale.to_physical_rect(after),
+            );
+            if shifted
+                && (from.x + by.0, from.y + by.1) == (to.x, to.y)
+                && (from.width, from.height) == (to.width, to.height)
+            {
+                return;
+            }
+            // Its old pixels move with the view, also those drawn over it.
+            let (dx, dy) = scale.to_logical_shift(by);
+            stale = Rect::new(before.x + dx, before.y + dy, before.width, before.height);
+        }
+        let changed = [before, stale, after];
+        scroll
+            .damage
+            .extend(changed.iter().filter(|rect| !rect.is_empty()));
+    }
+
+    /// Notes a change that the scrolled frame's damage does not tell.
+    pub(crate) fn spoil_shift(&mut self) {
+        if let Some(scroll) = self.scroll.as_mut().filter(|s| s.by != Some((0, 0))) {
+            scroll.spoiled = true;
+        }
+    }
+
+    /// Damages where a node was. One that `paints` nothing itself leaves the
+    /// scrolled frame's damage to its children.
+    fn push_own_damage(&mut self, bounds: Rect, paints: bool) {
+        if paints {
+            self.push_damage_rect(bounds);
+        } else if !bounds.is_empty() {
+            self.pending_damage.push(bounds);
+        }
+    }
+
+    /// Damages the thumb of the scroll view `idx`: how much of its content
+    /// shows, or which part, changed.
+    pub(crate) fn mark_thumb_moved(&mut self, idx: usize) {
+        if let Some(node) = self.node(idx)
+            && let Some(axis) = Self::scroll_axis(node)
+        {
+            self.push_damage_rect(Self::scrollbar_strip(node.cached_rect, axis));
+        }
+    }
+
+    /// The edge of a scroll view at `rect` that holds its thumb.
+    pub(crate) fn scrollbar_strip(rect: Rect, axis: Axis) -> Rect {
+        match axis {
+            Axis::Vertical => Rect::new(
+                rect.right() - SCROLLBAR_HIT_WIDTH,
+                rect.y,
+                SCROLLBAR_HIT_WIDTH,
+                rect.height,
+            ),
+            Axis::Horizontal => Rect::new(
+                rect.x,
+                rect.bottom() - SCROLLBAR_HIT_WIDTH,
+                rect.width,
+                SCROLLBAR_HIT_WIDTH,
+            ),
+        }
+    }
+
+    /// Whether a view scrolled since the last frame.
+    pub(crate) fn scrolled(&self) -> bool {
+        self.scroll.is_some()
+    }
+
+    pub(crate) fn take_scroll(&mut self) -> Option<ScrollMove> {
+        self.scroll.take()
     }
 
     pub fn take_damage(&mut self) -> Vec<Rect> {
@@ -904,8 +1095,14 @@ impl<Msg> Tree<Msg> {
     /// Marks `idx` and all its ancestors for layout re-evaluation (clearing
     /// cached measurements along the ancestor chain) and paint invalidation.
     pub fn mark_layout_dirty(&mut self, idx: usize) {
+        let bounds = self.mark_layout(idx);
+        self.push_damage_rect(bounds);
+    }
+
+    /// [`Self::mark_layout_dirty`] for the caller to damage what it returns.
+    fn mark_layout(&mut self, idx: usize) -> Rect {
         let Some(node) = self.node_mut(idx) else {
-            return;
+            return Rect::ZERO;
         };
         node.dirty.insert(DirtyFlags::LAYOUT | DirtyFlags::PAINT);
         node.cached_measure = None;
@@ -921,9 +1118,7 @@ impl<Msg> Tree<Msg> {
             parent.cached_measure = None;
             cursor = parent.parent;
         }
-        if !bounds.is_empty() {
-            self.pending_damage.push(bounds);
-        }
+        bounds
     }
 
     /// Marks `idx` for repaint of specific logical `rects` only and propagates
@@ -932,7 +1127,7 @@ impl<Msg> Tree<Msg> {
         let mut any = false;
         for &rect in rects {
             if !rect.is_empty() {
-                self.pending_damage.push(rect);
+                self.push_damage_rect(rect);
                 any = true;
             }
         }
@@ -975,9 +1170,7 @@ impl<Msg> Tree<Msg> {
             parent.dirty.insert(DirtyFlags::SUBTREE_PAINT);
             cursor = parent.parent;
         }
-        if !bounds.is_empty() {
-            self.pending_damage.push(bounds);
-        }
+        self.push_damage_rect(bounds);
     }
 
     /// Marks every retained node paint dirty (e.g. after a `crystal_theme_v1`
@@ -993,9 +1186,7 @@ impl<Msg> Tree<Msg> {
                 }
             }
         }
-        if !root_bounds.is_empty() {
-            self.pending_damage.push(root_bounds);
-        }
+        self.push_damage_rect(root_bounds);
     }
 
     /// Marks every retained node layout + paint dirty (e.g. DPI scale,
@@ -1017,9 +1208,7 @@ impl<Msg> Tree<Msg> {
                 }
             }
         }
-        if !root_bounds.is_empty() {
-            self.pending_damage.push(root_bounds);
-        }
+        self.push_damage_rect(root_bounds);
     }
 
     /// Reconciles a newly built `view()` tree against the retained tree,
@@ -1043,10 +1232,7 @@ impl<Msg> Tree<Msg> {
         for idx in to_remove {
             if let Some(removed) = self.nodes[idx].take() {
                 self.id_to_index.remove(&removed.id);
-                let old_bounds = removed.paint_bounds();
-                if !old_bounds.is_empty() {
-                    self.pending_damage.push(old_bounds);
-                }
+                self.push_own_damage(removed.paint_bounds(), removed.paints());
                 self.free.push(idx);
             }
         }
@@ -1112,6 +1298,12 @@ impl<Msg> Tree<Msg> {
                 new_children.push(child_slot);
             }
             let children_changed = old_children != new_children;
+            if let Some(slot) = self.node(idx)
+                && slot.surface != decl.surface
+            {
+                // A shadow may go, which reaches further than what stays.
+                self.push_damage_rect(slot.paint_bounds());
+            }
 
             let (needs_layout, needs_paint, partial_damage, semantics_changed) = {
                 let slot = self.nodes[idx]
@@ -1232,7 +1424,14 @@ impl<Msg> Tree<Msg> {
             }
 
             if needs_layout {
-                self.mark_layout_dirty(idx);
+                let bounds = self.mark_layout(idx);
+                // The order of a stack's layers shows, though they stay put.
+                let paints = needs_paint
+                    || self.node(idx).is_some_and(|node| {
+                        node.paints()
+                            || matches!(node.kind, NodeKind::Container(ContainerKind::Stack(_)))
+                    });
+                self.push_own_damage(bounds, paints);
             } else if needs_paint {
                 self.mark_paint_dirty(idx);
             } else if !partial_damage.is_empty() {
@@ -1471,7 +1670,11 @@ impl<Msg> Tree<Msg> {
             }
         };
         if changed {
-            self.mark_arrange_dirty(idx);
+            self.note_scroll(idx);
+            let bounds = self.mark_arrange(idx);
+            if !bounds.is_empty() {
+                self.pending_damage.push(bounds);
+            }
         }
         changed
     }
@@ -1557,8 +1760,14 @@ impl<Msg> Tree<Msg> {
     /// Marks `idx` for re-arranging and repaint, keeping every cached
     /// measurement (its size and its ancestors' do not change).
     pub fn mark_arrange_dirty(&mut self, idx: usize) {
+        let bounds = self.mark_arrange(idx);
+        self.push_damage_rect(bounds);
+    }
+
+    /// [`Self::mark_arrange_dirty`] for the caller to damage what it returns.
+    fn mark_arrange(&mut self, idx: usize) -> Rect {
         let Some(node) = self.node_mut(idx) else {
-            return;
+            return Rect::ZERO;
         };
         node.dirty.insert(DirtyFlags::ARRANGE | DirtyFlags::PAINT);
         let bounds = node.paint_bounds();
@@ -1572,9 +1781,7 @@ impl<Msg> Tree<Msg> {
                 .insert(DirtyFlags::SUBTREE_ARRANGE | DirtyFlags::SUBTREE_PAINT);
             cursor = parent.parent;
         }
-        if !bounds.is_empty() {
-            self.pending_damage.push(bounds);
-        }
+        bounds
     }
 
     /// The innermost overflowing `Scroll` container whose scrollbar strip
@@ -1719,21 +1926,10 @@ impl<Msg> Tree<Msg> {
         node.state.scrollbar_hovered = hovered;
         node.state.scrollbar_pressed = pressed;
         let rect = node.cached_rect;
-        let strip = match Self::scroll_axis(node) {
-            Some(Axis::Vertical) => Rect::new(
-                rect.right() - SCROLLBAR_HIT_WIDTH,
-                rect.y,
-                SCROLLBAR_HIT_WIDTH,
-                rect.height,
-            ),
-            Some(Axis::Horizontal) => Rect::new(
-                rect.x,
-                rect.bottom() - SCROLLBAR_HIT_WIDTH,
-                rect.width,
-                SCROLLBAR_HIT_WIDTH,
-            ),
-            None => return,
+        let Some(axis) = Self::scroll_axis(node) else {
+            return;
         };
+        let strip = Self::scrollbar_strip(rect, axis);
         self.mark_paint_dirty_rects(idx, &[strip]);
     }
 

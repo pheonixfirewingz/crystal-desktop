@@ -40,6 +40,7 @@ pub mod outputs;
 pub mod pipewire;
 pub mod pulse;
 pub mod runner;
+mod scroll_shift;
 pub mod sound;
 pub mod task;
 pub mod text;
@@ -1114,9 +1115,14 @@ impl<Msg> SurfaceState<Msg> {
         self.tree.arm_pending_scrollbars(now, self.motion_policy);
         if self.tree.has_layout_dirty() {
             layout_tree(&mut self.tree, viewport, self.scale, bp, text, &self.theme);
+            if self.tree.scrolled() {
+                self.input.sync_after_scroll(&mut self.tree);
+            }
         }
 
         let bounds = self.full_rect_px();
+        let undamaged = self.damage.is_empty();
+        let scroll = self.tree.take_scroll();
         for logical_dmg in self.tree.take_damage() {
             self.damage.push(self.scale.to_physical_rect(logical_dmg));
         }
@@ -1124,6 +1130,12 @@ impl<Msg> SurfaceState<Msg> {
 
         let bg = self.background_pixel();
         let damage_rects = self.damage.as_slice().to_vec();
+        // The pixels can move if they are the last frame's.
+        let shift = scroll
+            .filter(|_| undamaged && stale.is_empty() && !zeroed && self.opacity >= 1.0)
+            .and_then(|scroll| {
+                scroll_shift::plan(&self.tree, scroll, &self.theme, self.scale, bounds)
+            });
         self.damage.extend(stale.as_slice().iter().copied());
         self.damage.clip_to(bounds);
         if !self.damage.as_slice().is_empty() {
@@ -1132,7 +1144,13 @@ impl<Msg> SurfaceState<Msg> {
             // A new buffer is already transparent: clearing it would only
             // make its untouched pages resident.
             let clear = !(zeroed && bg == 0);
-            for &dmg in self.damage.as_slice() {
+            if let Some(shift) = &shift {
+                shift.move_pixels(pixels, w as usize);
+            }
+            let drawn = shift
+                .as_ref()
+                .map_or(self.damage.as_slice(), |shift| &shift.damage);
+            for &dmg in drawn {
                 let mut paint = |canvas: &mut Canvas<'_>| {
                     paint_tree(
                         &mut self.tree,

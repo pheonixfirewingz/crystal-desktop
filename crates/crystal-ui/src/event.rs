@@ -776,7 +776,12 @@ impl InputState {
         self.set_scrollbar_hover(tree, bar);
         let hit = tree.hit_test(pos);
         // The scrollbar strip sits over the content: nothing under it hovers.
-        let hovered = if bar.is_some() { None } else { hit };
+        self.set_hovered(tree, if bar.is_some() { None } else { hit });
+        let region = tree.hover_region(hit);
+        self.set_hover_region(tree, region)
+    }
+
+    fn set_hovered<Msg>(&mut self, tree: &mut Tree<Msg>, hovered: Option<WidgetId>) {
         if hovered != self.hovered {
             if let Some(old) = self.hovered {
                 tree.set_hovered(old, false);
@@ -786,8 +791,19 @@ impl InputState {
                 tree.set_hovered(new, true);
             }
         }
-        let region = tree.hover_region(hit);
-        self.set_hover_region(tree, region)
+    }
+
+    /// Content scrolled under the pointer: hovers what is there now. Hover
+    /// messages wait for the pointer to move.
+    pub(crate) fn sync_after_scroll<Msg>(&mut self, tree: &mut Tree<Msg>) {
+        let held = self.scrollbar_drag.is_some() || self.dragging.is_some();
+        if let Some(pos) = self.pointer.filter(|_| !held) {
+            let hovered = match tree.scrollbar_at(pos) {
+                Some(_) => None,
+                None => tree.hit_test(pos),
+            };
+            self.set_hovered(tree, hovered);
+        }
     }
 
     pub fn pointer_button<Msg: Clone>(

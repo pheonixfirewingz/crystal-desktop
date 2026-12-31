@@ -13,13 +13,8 @@ history lives in git.
 
 ## Actionable Now (Can Build & Test Here)
 
-All other buildable/testable 1.0 items are implemented and verified. Remaining
-work is blocked on target hardware or requires live manual testing below.
-
-- [ ] **Scroll by moving pixels:** when a list scrolls, move what the buffer
-  already holds and draw only the strip that came into view (painting is 63 to
-  88% of an app's CPU while scrolling). Started on `t3/wip-scroll-shift`, does
-  not compile yet. Must match a full repaint in a randomised test, or be dropped.
+All buildable/testable 1.0 items are implemented and verified. Remaining work
+is blocked on target hardware or requires live manual testing below.
 
 ---
 

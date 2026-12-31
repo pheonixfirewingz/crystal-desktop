@@ -561,6 +561,8 @@ struct LayoutCx<'a> {
     breakpoint: Breakpoint,
     text: &'a TextEngine,
     theme: &'a Theme,
+    /// Whether the content of a scrolled view is being arranged.
+    shifted: std::cell::Cell<bool>,
 }
 
 /// Runs cached measure + arrange passes over dirty subtrees of `tree`.
@@ -580,6 +582,7 @@ pub fn layout_tree<Msg: Clone>(
         breakpoint,
         text,
         theme,
+        shifted: std::cell::Cell::new(false),
     };
     let constraints = Constraints::tight(viewport);
     measure_node(tree, root, constraints, &cx);
@@ -609,6 +612,7 @@ pub fn natural_size<Msg: Clone>(
         breakpoint,
         text,
         theme,
+        shifted: std::cell::Cell::new(false),
     };
     let constraints = Constraints::new(Size::new(width, 0.0), Size::new(width, f32::INFINITY));
     measure_node(tree, root, constraints, &cx)
@@ -972,6 +976,9 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
         let dirty = node.dirty.intersects(DirtyFlags::ANY_LAYOUT);
         let rect_changed = node.cached_rect != rect;
         if !dirty && !rect_changed {
+            if cx.shifted.get() && !node.paint_bounds().is_empty() {
+                tree.spoil_shift();
+            }
             return;
         }
         let container_kind = match &node.kind {
@@ -994,12 +1001,14 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
         node.dirty.remove(DirtyFlags::ANY_LAYOUT);
         changed
     };
-    if rect_changed {
-        if !prev_bounds.is_empty() {
-            tree.push_damage_rect(prev_bounds);
+    let node = tree.node(idx).expect("arranged node exists");
+    if !rect_changed {
+        if cx.shifted.get() && node.paints() {
+            tree.spoil_shift();
         }
-        let new_bounds = tree.node(idx).expect("arranged node exists").paint_bounds();
-        tree.push_damage_rect(new_bounds);
+    } else {
+        let (new_bounds, paints) = (node.paint_bounds(), node.paints());
+        tree.push_moved(prev_bounds, new_bounds, paints, cx.shifted.get(), cx.scale);
         if let Some(node) = tree.node_mut(idx) {
             node.dirty.insert(DirtyFlags::PAINT);
         }
@@ -1086,6 +1095,11 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                 let max_scroll = (content_ext - view_ext).max(0.0);
                 let offset = {
                     let node = tree.node_mut(idx).expect("arranged node exists");
+                    let before = (
+                        node.state.scroll_content_extent,
+                        node.state.scroll_viewport_extent,
+                        node.state.scroll_arranged_offset,
+                    );
                     node.state.scroll_content_extent = content_ext;
                     node.state.scroll_viewport_extent = view_ext;
                     if props.reveal != node.state.scroll_reveal {
@@ -1099,8 +1113,15 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                         .offset
                         .unwrap_or(node.state.scroll_offset)
                         .clamp(0.0, max_scroll);
-                    node.state.scroll_arranged_offset = node.state.scroll_offset;
-                    node.state.scroll_offset
+                    // On whole pixels, so that the same content looks the
+                    // same at every offset.
+                    let pixels = cx.scale.to_physical_f32(node.state.scroll_offset).round();
+                    let offset = pixels / cx.scale.factor();
+                    node.state.scroll_arranged_offset = offset;
+                    if before != (content_ext, view_ext, offset) {
+                        tree.mark_thumb_moved(idx);
+                    }
+                    offset
                 };
                 let child_rect = match props.axis {
                     Axis::Vertical => Rect::new(
@@ -1116,7 +1137,10 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                         viewport.height,
                     ),
                 };
+                let shifted = tree.begin_shift(idx, offset, cx.scale);
+                let outer = cx.shifted.replace(cx.shifted.get() || shifted);
                 arrange_node(tree, child, child_rect, cx);
+                cx.shifted.set(outer);
             }
         }
         Some(ContainerKind::Box(props)) => {
@@ -1413,7 +1437,7 @@ fn paint_node<Msg: Clone>(
         (
             node.cached_rect,
             node.layout.padding,
-            node.paint_bounds(),
+            node.draw_bounds(),
             node.surface,
             node.theme_side,
             container_kind,
