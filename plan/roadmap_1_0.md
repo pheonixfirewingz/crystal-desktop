@@ -46,11 +46,16 @@ Cannot be implemented or verified without the target hardware:
     proprietary & NVK, additional HDR panels, Vulkan + software fallback; Intel
     i915 + PDM280UHD HDR10 PQ + YouTube HDR verified live).
 - [ ] **ARM (aarch64): Raspberry Pi 5 Model B first, then phones.** Waiting for
-  an SD card for the Pi, and for phone hardware.
+  an SD card for the Pi, and for phone hardware. Do not start before then.
+  - To start on the Pi: a 64-bit Linux with Vulkan drivers (Mesa `v3dv`) on the
+    card, SSH access, Rust 1.97.1, and a clone of this repository. Get
+    `cargo test -p crystal-sys` passing first, then the renderer, then a
+    `--backend offscreen` session, and only then a real VT.
   - `crystal-sys` builds only on x86-64. Add `src/linux/arch/aarch64.rs`
     (numbers, `svc`, `ppoll`, `dup3`, `O_NOFOLLOW`) and fix unsigned `c_char`;
     `PORTING.md` lists every known difference.
-  - NEON pixel vectors in `src/simd/`, timed against the plain loops on the Pi.
+  - NEON pixel vectors in `src/simd/`, timed on the Pi against the
+    plain loops (`RUSTFLAGS="--cfg crystal_portable"`).
   - The Pi's split display and render nodes (`vc4`/`v3d`) with Vulkan and with
     the software renderer, 16 KiB pages, and idle power.
   - Then the phone: portrait panel at about 300%, touch only, power key and
