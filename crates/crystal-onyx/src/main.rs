@@ -1106,6 +1106,7 @@ impl App for OnyxApp {
             self.sessions.current().id,
             term,
             self.cell_size,
+            self.scale,
             self.selection,
             search_query,
             active_match,
@@ -1513,6 +1514,15 @@ mod tests {
 
     fn make_host(width: u32, height: u32, luma: f32) -> (HeadlessSurface<Msg>, OnyxApp) {
         let font = SoftwareFont::from_bytes(minimal_mono_ttf()).unwrap();
+        make_host_with(font, width, height, luma)
+    }
+
+    fn make_host_with(
+        font: SoftwareFont,
+        width: u32,
+        height: u32,
+        luma: f32,
+    ) -> (HeadlessSurface<Msg>, OnyxApp) {
         let mut surface = HeadlessSurface::new(width, height, Scale::ONE, font);
         let tokens = Tokens::derive(luma, None, None, true);
         surface.set_tokens(tokens);
@@ -1564,6 +1574,59 @@ mod tests {
             "expected compact row damage, got {band:?}"
         );
         assert!(band.y >= app.cell_size.height as i32);
+    }
+
+    /// Output that scrolls the screen, the wheel, and a selection.
+    #[test]
+    fn a_scrolled_screen_matches_one_drawn_afresh() {
+        let open = SoftwareFont::open_default;
+        if open().is_err() {
+            return;
+        }
+        let mut moves = 0;
+        for lightness in [0.1, 0.9] {
+            let (mut surface, mut app) = make_host_with(open().unwrap(), 760, 470, lightness);
+            surface.render_app(&app);
+            for step in 0..90u64 {
+                let terminal = &mut app.sessions[0].terminal;
+                match step * 7 % 5 {
+                    0 | 1 => {
+                        for line in 0..=step % 4 {
+                            let text = format!("\r\n\x1b[3{}m{step} gÅ_{line}\x1b[0m |", step % 8);
+                            terminal.feed(text.as_bytes());
+                        }
+                    }
+                    2 => drop(terminal.scroll_up(3)),
+                    3 => drop(terminal.scroll_down(2)),
+                    _ => {
+                        let top = terminal.top_abs_line();
+                        app.selection = Some(((top + step % 9, 2), (top + 9, 4)));
+                    }
+                }
+                let before = surface.pixels().to_vec();
+                let frame = surface.render_app(&app);
+                moves += u32::from(frame.scrolled.is_some());
+                let drawn = surface.pixels().to_vec();
+                let told = |at: usize| {
+                    let pixel = crystal_renderer::Rect {
+                        x: (at % 760) as i32,
+                        y: (at / 760) as i32,
+                        width: 1,
+                        height: 1,
+                    };
+                    frame.damage.iter().any(|r| r.intersect(pixel).is_some())
+                };
+                let differs = |&at: &usize| before[at] != drawn[at];
+                assert!((0..drawn.len()).filter(differs).all(told), "step {step}");
+                let (mut fresh, _) = make_host_with(open().unwrap(), 760, 470, lightness);
+                fresh.render_app(&app);
+                let wrong = drawn.iter().zip(fresh.pixels()).position(|(a, b)| a != b);
+                // The scrollbar shows for a while where the screen moved.
+                let wrong = wrong.filter(|at| at % 760 < 740);
+                assert_eq!(wrong.map(|at| (at % 760, at / 760)), None, "step {step}");
+            }
+        }
+        assert!(moves > 40, "only {moves} frames moved pixels");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::icon::IconCache;
 use crate::text::TextEngine;
 use crate::theme::Theme;
 use crate::tree::{Node, WidgetState};
-use crate::widgets::{CustomDiff, CustomWidget};
+use crate::widgets::{CustomDiff, CustomWidget, Moved};
 use crystal_renderer::{ArgbImage, Canvas, Orientation, Placement};
 use std::any::Any;
 use std::sync::Arc;
@@ -197,15 +197,20 @@ impl PictureView {
         self.fit();
     }
 
-    /// The picture's node; give it the whole area it is shown in.
-    pub fn node<M>(&self) -> Node<M> {
-        Node::custom(Arc::new(PictureWidget { view: self.clone() }))
+    /// The picture's node, for a surface at `scale`; give it the whole area
+    /// it is shown in.
+    pub fn node<M>(&self, scale: Scale) -> Node<M> {
+        Node::custom(Arc::new(PictureWidget {
+            view: self.clone(),
+            scale,
+        }))
     }
 }
 
 #[derive(Debug)]
 struct PictureWidget {
     view: PictureView,
+    scale: Scale,
 }
 
 impl CustomWidget for PictureWidget {
@@ -217,7 +222,7 @@ impl CustomWidget for PictureWidget {
         self
     }
 
-    fn diff(&self, next: &dyn CustomWidget, _: Rect) -> CustomDiff {
+    fn diff(&self, next: &dyn CustomWidget, rect: Rect) -> CustomDiff {
         match next.as_any().downcast_ref::<Self>() {
             Some(next)
                 if Arc::ptr_eq(&next.view.image, &self.view.image)
@@ -226,6 +231,23 @@ impl CustomWidget for PictureWidget {
                     && next.view.center == self.view.center =>
             {
                 CustomDiff::None
+            }
+            Some(next)
+                if Arc::ptr_eq(&next.view.image, &self.view.image)
+                    && next.view.orientation == self.view.orientation
+                    && next.view.zoom == self.view.zoom
+                    && next.scale == self.scale =>
+            {
+                // Dragged.
+                let area = Size::new(rect.width, rect.height);
+                let from = self.view.physical_origin(area, self.scale);
+                let to = next.view.physical_origin(area, self.scale);
+                CustomDiff::Moved(Moved {
+                    area: self.scale.to_physical_rect(rect),
+                    by: ((to.0 - from.0) as i32, (to.1 - from.1) as i32),
+                    changed: Vec::new(),
+                    damage: Rect::new(0.0, 0.0, rect.width, rect.height),
+                })
             }
             _ => CustomDiff::PaintAll,
         }

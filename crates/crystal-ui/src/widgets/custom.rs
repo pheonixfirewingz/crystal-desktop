@@ -11,7 +11,7 @@ use crate::icon::IconCache;
 use crate::text::TextEngine;
 use crate::theme::Theme;
 use crate::tree::WidgetState;
-use crystal_renderer::Canvas;
+use crystal_renderer::{Canvas, Rect as PxRect};
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
@@ -24,10 +24,27 @@ pub enum CustomDiff {
     None,
     /// Repaint only these widget-local logical rectangles.
     Damage(Vec<Rect>),
+    /// The content scrolled.
+    Moved(Moved),
     /// Repaint the widget's full bounds without re-running layout.
     PaintAll,
     /// Re-measure, re-arrange, and repaint.
     Layout,
+}
+
+/// A widget whose content scrolled: every pixel of `area` moved by `by`, but
+/// for those in `changed` and those that came into view. All of it is in
+/// physical pixels of the surface, for the widget at the rectangle
+/// [`CustomWidget::diff`] was given. What the widget draws that does not
+/// move, but for one flat colour, is in `changed` or outside `area`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved {
+    pub area: PxRect,
+    pub by: (i32, i32),
+    /// Where the widget is to be drawn again, after the move.
+    pub changed: Vec<PxRect>,
+    /// All that may look different, as for [`CustomDiff::Damage`].
+    pub damage: Rect,
 }
 
 /// Trait implemented by app-specific leaf widgets hosted via [`crate::tree::Node::custom`].

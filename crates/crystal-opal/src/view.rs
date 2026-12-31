@@ -219,7 +219,7 @@ impl Opal {
         if let Some(shown) = &self.shown {
             return shown
                 .view
-                .node()
+                .node(self.scale)
                 .on_pointer_down(Message::PointerDown)
                 .on_pointer_drag(Message::PointerDrag)
                 .on_pointer_up(Message::PointerUp)

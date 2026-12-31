@@ -11,6 +11,7 @@ use crate::geom::{Radii, Rect, Scale};
 use crate::layout::{Axis, ContainerKind, PanelBoxProps};
 use crate::theme::{Theme, WidgetGlass};
 use crate::tree::{NodeKind, Tree, WidgetId};
+use crate::widgets::Moved;
 use crate::widgets::scrollbar::SCROLLBAR_HIT_WIDTH;
 use crystal_renderer::{MAX_SCROLLED_PIECES, Rect as PxRect, ScrolledPixels};
 
@@ -35,6 +36,8 @@ pub(crate) struct ScrollMove {
     pub(crate) damage: Vec<Rect>,
     /// How far the content moved, once the view is arranged.
     pub(crate) by: Option<(i32, i32)>,
+    /// Set for a leaf that scrolled what it draws, not for a scroll view.
+    pub(crate) content: Option<Moved>,
     /// Something else happened: draw the whole view.
     pub(crate) spoiled: bool,
 }
@@ -75,8 +78,16 @@ pub(crate) fn plan<Msg>(
     let by = scroll.by.filter(|_| !scroll.spoiled)?;
     let view = tree.index_of(scroll.view)?;
     let node = tree.node(view)?;
-    let NodeKind::Container(ContainerKind::Scroll(props)) = &node.kind else {
-        return None;
+    // What moves in the view, whether that lies on one flat colour, and the
+    // view's thumb.
+    let (content, flat, thumb) = match (&node.kind, &scroll.content) {
+        (NodeKind::Container(ContainerKind::Scroll(props)), None) => (
+            None,
+            node.surface == WidgetGlass::None,
+            Some(thumb_strip(scale, node.cached_rect, props.axis)),
+        ),
+        (NodeKind::Leaf(_), Some(content)) => (Some(content), is_flat(node.surface), None),
+        _ => return None,
     };
     let mut holders = Vec::new();
     let mut cursor = node.parent;
@@ -96,8 +107,11 @@ pub(crate) fn plan<Msg>(
     };
     // Nothing outside the view matters.
     scan.visit(tree.root?, scan.view_px, theme);
-    let area = scan.area.filter(|_| scan.uniform)?;
-    if node.surface != WidgetGlass::None
+    let mut area = scan.area.filter(|_| scan.uniform)?;
+    if let Some(content) = content {
+        area = area.intersect(content.area)?;
+    }
+    if !flat
         || by.0.unsigned_abs() >= area.width
         || by.1.unsigned_abs() >= area.height
         || !moves_as_one(tree, view)
@@ -105,7 +119,7 @@ pub(crate) fn plan<Msg>(
         return None;
     }
     let mut still = scan.still;
-    still.push(thumb_strip(scale, node.cached_rect, props.axis));
+    still.extend(thumb);
 
     let mut damage = Vec::new();
     for rect in area.around(moved(area, by)) {
@@ -117,9 +131,24 @@ pub(crate) fn plan<Msg>(
             rect.into_iter().for_each(|rect| add(&mut damage, rect));
         }
     }
+    let own = content.map_or(&[][..], |content| &content.changed);
+    for rect in own.iter().filter_map(|rect| rect.intersect(bounds)) {
+        add(&mut damage, rect);
+        if damage.len() > MAX_PIECES {
+            return None;
+        }
+    }
     for rect in &scroll.damage {
-        if let Some(rect) = scale.to_physical_rect(*rect).intersect(bounds) {
-            add(&mut damage, rect);
+        let rect = scale.to_physical_rect(*rect);
+        rect.intersect(bounds)
+            .into_iter()
+            .for_each(|rect| add(&mut damage, rect));
+        if content.is_some() {
+            // Arranging a scroll view adds these.
+            rect.intersect(area)
+                .and_then(|rect| moved(rect, by).intersect(area))
+                .into_iter()
+                .for_each(|rect| add(&mut damage, rect));
         }
         if damage.len() > MAX_PIECES {
             return None;
@@ -142,6 +171,18 @@ pub(crate) fn plan<Msg>(
         changed: damage,
         packed: None,
     })
+}
+
+/// Whether a surface that fills its node draws one colour.
+fn is_flat(surface: WidgetGlass) -> bool {
+    matches!(
+        surface,
+        WidgetGlass::None
+            | WidgetGlass::Page
+            | WidgetGlass::Sidebar
+            | WidgetGlass::Read
+            | WidgetGlass::Onyx
+    )
 }
 
 /// Where the thumb of a scroll view at `rect` is drawn.
@@ -242,11 +283,9 @@ impl<Msg> Scan<'_, Msg> {
         // Whether it draws one colour, and lines along the edges.
         let (flat, lined) = match node.surface {
             WidgetGlass::None => (true, false),
-            WidgetGlass::Page | WidgetGlass::Sidebar | WidgetGlass::Read | WidgetGlass::Onyx => {
-                (covers, false)
-            }
+            surface if is_flat(surface) => (covers, false),
             WidgetGlass::WindowFrame | WidgetGlass::Panel => (covers, true),
-            WidgetGlass::Glass { .. } | WidgetGlass::LocalGlass => (false, true),
+            _ => (false, true),
         };
         self.uniform &= flat;
         let plain = PanelBoxProps::default();
@@ -553,6 +592,138 @@ mod tests {
             runs.into_iter().map(|run| run.join().unwrap()).sum()
         });
         assert!(moved > scenes * 8, "only {moved} frames moved pixels");
+    }
+
+    /// A text editor and a picture that scroll what they draw themselves.
+    #[test]
+    fn leaves_that_scroll_match_full_frames() {
+        use crate::layout::Stack;
+        use crate::widgets::picture::PictureView;
+        use crate::widgets::{EditorPointer, TextArea};
+        let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
+            return;
+        };
+        let mut font = Some(font);
+        let mut random = Random(0x51ed_270b_9f3a_77c1);
+        for (seed, scale) in [120, 150, 180, 132].into_iter().enumerate() {
+            let scale = Scale::from_scale_120(scale);
+            let open = || crystal_renderer::SoftwareFont::open_default().unwrap();
+            let font = font.take().unwrap_or_else(open);
+            let mut surface: HeadlessSurface<u64> = HeadlessSurface::new(320, 260, scale, font);
+            let tokens = Tokens::derive(0.2 + seed as f32 / 5.0, None, None, true);
+            surface.set_tokens(tokens);
+            surface.set_clear_color(Some(tokens.window));
+            let words = [
+                "glyph",
+                "Åj()",
+                "a",
+                "two words",
+                "",
+                "scroll\tpixels",
+                "ÀÇq",
+            ];
+            let text: String = (0..220)
+                .map(|_| {
+                    words[random.below(7) as usize].to_owned()
+                        + ["\n", " "][random.below(2) as usize]
+                })
+                .collect();
+            let editor = TextArea::new(text, 1 << 20);
+            editor.set_line_numbers(seed % 2 == 0);
+            editor.set_focus(true);
+            let pixels = (0..300 * 260).map(|_| random.below(1 << 24) as u32 | 0xff00_0000);
+            let image = crystal_renderer::ArgbImage {
+                width: 300,
+                height: 260,
+                pixels: pixels.collect(),
+            };
+            let upright = crystal_renderer::Orientation::UPRIGHT;
+            let mut picture = PictureView::new(std::sync::Arc::new(image), upright, "");
+            let area = crate::geom::Size::new(320.0, 130.0);
+            picture.zoom_to(1.7, None, area, scale);
+            let (mut moves, mut header) = (0, 20.0);
+            for step in 0..120 {
+                for _ in 0..=random.below(2) {
+                    match random.below(12) {
+                        0..=5 => {
+                            let rows = random.below(9) as i32 - 4;
+                            editor.pointer(EditorPointer::Scroll(rows), false);
+                        }
+                        6 => {
+                            let at = random.below(900) as usize;
+                            editor.set_selection(at, at + random.below(60) as usize);
+                        }
+                        7 => drop(
+                            editor
+                                .insert_text(["x", "\n", "long words "][random.below(3) as usize]),
+                        ),
+                        8 => header = 20.0 + random.below(3) as f32,
+                        _ => {
+                            let mut by = || random.below(60) as f32 - 30.0;
+                            picture.pan(by(), by(), area, scale);
+                        }
+                    }
+                }
+                let view = || {
+                    let bar = Node::panel_box(
+                        PanelBox::new(Node::label(Label::new("Over")))
+                            .with_background(ColorToken::GlassStrong),
+                    );
+                    let editor = editor.scrolling_node(|_| 0, |_| 0, 0, 0, |_| 0);
+                    Column::new(vec![
+                        Node::label(Label::new("Header")).height_px(header),
+                        picture.node(scale).height_px(130.0).fill_width(),
+                        Node::stack(Stack::new(vec![
+                            editor,
+                            bar.stack_position(Point::new(90.0, 40.5)).key(9u64),
+                        ]))
+                        .grow(1.0)
+                        .fill_width(),
+                    ])
+                    .with_align(Align::Stretch)
+                    .node()
+                    .glass(WidgetGlass::Page)
+                };
+                surface.surface.reconcile(view());
+                let before = surface.pixels().to_vec();
+                let frame = surface.render_dirty();
+                moves += u32::from(frame.scrolled.is_some());
+                let after = surface.pixels().to_vec();
+                let width = surface.size_px().0 as usize;
+                for (index, (old, new)) in before.iter().zip(&after).enumerate() {
+                    let pixel = PxRect {
+                        x: (index % width) as i32,
+                        y: (index / width) as i32,
+                        width: 1,
+                        height: 1,
+                    };
+                    assert!(
+                        old == new || frame.damage.iter().any(|r| r.intersect(pixel).is_some()),
+                        "seed {seed} step {step}: {pixel:?} changed outside the damage"
+                    );
+                }
+                let full = surface.surface.full_rect_px();
+                surface.surface.damage.push(full);
+                surface.render_dirty();
+                let near = |(a, b): (u8, u8)| a.abs_diff(b) <= 2;
+                let wrong: Vec<_> = (0..after.len())
+                    .filter(|&index| {
+                        let full = surface.pixels()[index].to_le_bytes();
+                        !after[index].to_le_bytes().into_iter().zip(full).all(near)
+                    })
+                    .map(|index| (index % width, index / width))
+                    .collect();
+                assert!(
+                    wrong.is_empty(),
+                    "seed {seed} step {step} moved {:?}: {} wrong, first {:?} last {:?}",
+                    frame.scrolled,
+                    wrong.len(),
+                    wrong.first(),
+                    wrong.last(),
+                );
+            }
+            assert!(moves > 30, "only {moves} frames moved pixels");
+        }
     }
 
     /// Returns how many frames moved pixels.

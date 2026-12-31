@@ -553,6 +553,8 @@ pub struct SoftwareFont {
     filler: PathFiller,
     mask_scratch: AlphaMask,
     contrast: Option<(u32, u16)>,
+    /// The monospace face's glyphs for ASCII, zero for one it lacks.
+    mono_ascii: OnceLock<[u16; 128]>,
 }
 
 impl std::fmt::Debug for SoftwareFont {
@@ -598,6 +600,7 @@ impl SoftwareFont {
             filler: PathFiller::new(),
             mask_scratch: AlphaMask::default(),
             contrast: None,
+            mono_ascii: OnceLock::new(),
         })
     }
 
@@ -1186,17 +1189,27 @@ impl SoftwareFont {
         let mut fallback_faces = FaceCache::default();
         let mut glyphs = Vec::with_capacity(cells.len());
         let mut max_right = 0i32;
+        let ascii = (face != FontFace::Ui).then(|| {
+            self.mono_ascii.get_or_init(|| {
+                std::array::from_fn(|at| parsed.glyph_index(at as u8 as char).map_or(0, |id| id.0))
+            })
+        });
         for &(col, character) in cells {
-            let prefer_color = is_emoji_presentation(character);
-            let Some((font_index, glyph)) = Self::resolve_char(
-                &self.fallbacks,
-                &parsed,
-                &mut fallback_faces,
-                character,
-                None,
-                prefer_color,
-                None,
-            ) else {
+            let plain = ascii
+                .and_then(|glyphs| glyphs.get(character as usize))
+                .filter(|&&glyph| glyph != 0)
+                .map(|&glyph| (0, GlyphId(glyph)));
+            let Some((font_index, glyph)) = plain.or_else(|| {
+                Self::resolve_char(
+                    &self.fallbacks,
+                    &parsed,
+                    &mut fallback_faces,
+                    character,
+                    None,
+                    is_emoji_presentation(character),
+                    None,
+                )
+            }) else {
                 continue;
             };
             let x = col * cell_width;

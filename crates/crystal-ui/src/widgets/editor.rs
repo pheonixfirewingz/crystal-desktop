@@ -1,6 +1,6 @@
 //! Plain-text editing and viewport rendering shared by TextArea and TextField.
 
-use super::{CustomDiff, CustomWidget, Scrollbar};
+use super::{CustomDiff, CustomWidget, Moved, Scrollbar};
 use crate::event::{Breakpoint, DOUBLE_CLICK_SLOP_PX, Key, KeyEvent, double_click_duration};
 use crate::geom::{Constraints, Point, Rect, Scale, Size};
 use crate::icon::IconCache;
@@ -228,6 +228,8 @@ struct State {
     caret_stops: [Option<(Line, CaretStops)>; 2],
     top: usize,
     left: i32,
+    /// `top` and `left` when last painted, which may scroll to the caret.
+    painted: (usize, i32),
     revision: u64,
     /// Rows changed since they were last painted; the end is `usize::MAX`
     /// when everything below moved.
@@ -282,6 +284,7 @@ impl State {
             caret_stops: [None, None],
             top: 0,
             left: 0,
+            painted: (0, 0),
             revision: 0,
             dirty_rows: None,
             caret_rect: None,
@@ -725,6 +728,9 @@ impl State {
         } else {
             self.bar_rows = None;
         }
+        let newlines = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+        // The rows below may stay while their line numbers change.
+        let end = end.filter(|_| !self.line_numbers || newlines(removed) == newlines(inserted));
         let dirty = first..end.unwrap_or(usize::MAX);
         self.dirty_rows = Some(match self.dirty_rows.take() {
             Some(old) => old.start.min(dirty.start)..old.end.max(dirty.end),
@@ -733,7 +739,6 @@ impl State {
         if let Some((at, n)) = self.newline_anchor
             && start < at
         {
-            let newlines = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
             let end = start + removed.len();
             self.newline_anchor = Some(if end <= at {
                 (
@@ -1143,6 +1148,14 @@ impl TextArea {
         let mut state = self.state();
         let selection = state.selection.range();
         let caret_row = state.caret_line().0;
+        let number_row = state.line_numbers.then(|| {
+            let before = &state.text.as_bytes()[..state.selection.caret];
+            let start = before
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |at| at + 1);
+            state.line_at(start).0
+        });
         let selection_rows = (!selection.is_empty())
             .then(|| state.line_at(selection.start).0..=state.line_at(selection.end - 1).0);
         Node::custom(Arc::new(EditorPaint {
@@ -1153,6 +1166,7 @@ impl TextArea {
             selection: state.selection,
             selection_rows,
             caret_row,
+            number_row,
             viewport: (state.top, state.left),
             preedit_version: state.preedit_version,
         }))
@@ -1754,6 +1768,8 @@ struct EditorPaint {
     selection: Selection,
     selection_rows: Option<std::ops::RangeInclusive<usize>>,
     caret_row: usize,
+    /// The row with the number of the caret's line, which stands out.
+    number_row: Option<usize>,
     viewport: (usize, i32),
     preedit_version: u64,
 }
@@ -1771,8 +1787,8 @@ impl CustomWidget for EditorPaint {
         let Some(next) = next.as_any().downcast_ref::<Self>() else {
             return CustomDiff::Layout;
         };
+        let bounds = Rect::new(0.0, 0.0, rect.width, rect.height);
         if !Arc::ptr_eq(&self.editor.0, &next.editor.0)
-            || self.viewport != next.viewport
             || self.highlight_version != next.highlight_version
         {
             return CustomDiff::PaintAll;
@@ -1781,6 +1797,10 @@ impl CustomWidget for EditorPaint {
         let Some(m) = &state.metrics else {
             return CustomDiff::PaintAll;
         };
+        let (top, left) = state.painted;
+        if left != next.viewport.1 {
+            return CustomDiff::PaintAll;
+        }
         let caret_moved =
             self.selection.caret != next.selection.caret || self.caret_row != next.caret_row;
         let mut damage = Vec::new();
@@ -1789,7 +1809,6 @@ impl CustomWidget for EditorPaint {
                 (m.inset.1 + (row as i32 - next.viewport.0 as i32) * m.line_height) as f32,
             )
         };
-        let bounds = Rect::new(0.0, 0.0, rect.width, rect.height);
         let mut damage_rows = |start, end: Option<usize>| {
             let top = y(start);
             let bottom = end.map_or(rect.height, y);
@@ -1816,6 +1835,11 @@ impl CustomWidget for EditorPaint {
                 damage_rows(*rows.start(), Some(*rows.end() + 1));
             }
         }
+        if self.number_row != next.number_row {
+            for row in [self.number_row, next.number_row].into_iter().flatten() {
+                damage_rows(row, Some(row + 1));
+            }
+        }
         if caret_moved || self.preedit_version != next.preedit_version {
             damage_rows(self.caret_row, Some(self.caret_row + 1));
             damage_rows(next.caret_row, Some(next.caret_row + 1));
@@ -1823,6 +1847,47 @@ impl CustomWidget for EditorPaint {
             && let Some(caret) = state.caret_rect
         {
             damage.push(caret);
+        }
+        if top != next.viewport.0 {
+            // The rows scrolled.
+            let full = m.scale.to_physical_rect(rect);
+            let area = crystal_renderer::Rect {
+                y: full.y + m.inset.1,
+                height: m.height as u32,
+                ..full
+            };
+            let rows = top as i64 - next.viewport.0 as i64;
+            let by = rows * i64::from(m.line_height);
+            if by.abs() >= i64::from(area.height) {
+                return CustomDiff::PaintAll;
+            }
+            // Some letters reach into the row next to theirs.
+            let reach = m.line_height / 2;
+            let height = by.unsigned_abs() as i32 + reach;
+            let shown = crystal_renderer::Rect {
+                y: if by > 0 {
+                    area.y
+                } else {
+                    area.y + area.height as i32 - height
+                },
+                height: height as u32,
+                ..area
+            };
+            let mut changed = vec![shown];
+            changed.extend(damage.iter().map(|part| {
+                m.scale.to_physical_rect(Rect::new(
+                    rect.x + part.x,
+                    rect.y + part.y,
+                    part.width,
+                    part.height,
+                ))
+            }));
+            return CustomDiff::Moved(Moved {
+                area,
+                by: (0, by as i32),
+                changed,
+                damage: bounds,
+            });
         }
         if damage.is_empty() {
             CustomDiff::None
@@ -1939,6 +2004,7 @@ impl CustomWidget for EditorPaint {
         let selection = state.selection.range();
         let (caret_row, caret_line) = state.caret_line();
         let top = state.top;
+        state.painted = (top, state.left);
         let x = area.x - state.left;
         let caret_x = x + state.x(caret_line, caret);
         let caret_y = area.y + (caret_row as i32 - top as i32) * line_height;

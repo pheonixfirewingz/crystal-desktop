@@ -43,7 +43,7 @@ pub use controls::{
     AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,
     SearchField, Slider,
 };
-pub use custom::{Custom, CustomDiff, CustomText, CustomWidget};
+pub use custom::{Custom, CustomDiff, CustomText, CustomWidget, Moved};
 pub use divider::Divider;
 pub use editor::{EditResult, EditorPointer, TextArea, TextField, TextStats};
 pub(crate) use editor::{FieldInput, input_field, set_steady_caret};

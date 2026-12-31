@@ -15,7 +15,7 @@ use crate::theme::{Side, WidgetGlass};
 use crate::widgets::scrollbar::{SCROLLBAR_HIT_WIDTH, thumb_rect};
 use crate::widgets::{
     Button, Chip, Custom, CustomDiff, CustomWidget, Divider, Icon, IconButton, Interaction, Label,
-    LeafDiff, LeafWidget, Scrollbar, Slider,
+    LeafDiff, LeafWidget, Moved, Scrollbar, Slider,
 };
 use crystal_renderer::{GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET};
 use std::collections::{HashMap, HashSet};
@@ -932,10 +932,36 @@ impl<Msg> Tree<Msg> {
                     from,
                     damage: self.pending_damage.clone(),
                     by: None,
+                    content: None,
                     spoiled: false,
                 });
             }
         }
+    }
+
+    /// Notes that the content of leaf `idx` scrolled.
+    fn note_moved(&mut self, idx: usize, moved: Moved) {
+        let Some((view, rect)) = self.node(idx).map(|node| (node.id, node.cached_rect)) else {
+            return;
+        };
+        let shown = moved.damage;
+        let shown = Rect::new(
+            rect.x + shown.x,
+            rect.y + shown.y,
+            shown.width,
+            shown.height,
+        );
+        let other = self.scroll.take();
+        let damage = self.pending_damage.clone();
+        self.mark_paint_dirty_rects(idx, &[shown.intersect(rect).unwrap_or(rect)]);
+        self.scroll = Some(ScrollMove {
+            view,
+            from: 0.0,
+            damage,
+            by: Some(moved.by),
+            content: Some(moved),
+            spoiled: other.is_some(),
+        });
     }
 
     /// Called when a scroll view is arranged at `offset`, before its
@@ -1305,7 +1331,7 @@ impl<Msg> Tree<Msg> {
                 self.push_damage_rect(slot.paint_bounds());
             }
 
-            let (needs_layout, needs_paint, partial_damage, semantics_changed) = {
+            let (needs_layout, needs_paint, partial_damage, moved, semantics_changed) = {
                 let slot = self.nodes[idx]
                     .as_mut()
                     .expect("reconciled node slot exists");
@@ -1315,6 +1341,7 @@ impl<Msg> Tree<Msg> {
                 let mut paint_dirty =
                     slot.surface != decl.surface || slot.theme_side != decl.theme_side;
                 let mut partial_damage = Vec::new();
+                let mut moved = None;
 
                 match (&mut slot.kind, decl.kind) {
                     (NodeKind::Container(old_c), NodeKind::Container(new_c)) => {
@@ -1341,6 +1368,7 @@ impl<Msg> Tree<Msg> {
                         };
                         match diff {
                             CustomDiff::None => {}
+                            CustomDiff::Moved(change) => moved = Some(change),
                             CustomDiff::PaintAll => {
                                 paint_dirty = true;
                             }
@@ -1416,9 +1444,16 @@ impl<Msg> Tree<Msg> {
                 slot.interaction = decl.interaction;
                 let semantics_changed = slot.semantics != decl.semantics;
                 slot.semantics = decl.semantics;
-                (layout_dirty, paint_dirty, partial_damage, semantics_changed)
+                (
+                    layout_dirty,
+                    paint_dirty,
+                    partial_damage,
+                    moved,
+                    semantics_changed,
+                )
             };
-            let content_changed = needs_layout || needs_paint || !partial_damage.is_empty();
+            let content_changed =
+                needs_layout || needs_paint || moved.is_some() || !partial_damage.is_empty();
             if semantics_changed || children_changed || (content_changed && !secret && !masked) {
                 self.bump_semantic_revision();
             }
@@ -1434,6 +1469,8 @@ impl<Msg> Tree<Msg> {
                 self.push_own_damage(bounds, paints);
             } else if needs_paint {
                 self.mark_paint_dirty(idx);
+            } else if let Some(moved) = moved {
+                self.note_moved(idx, moved);
             } else if !partial_damage.is_empty() {
                 self.mark_paint_dirty_rects(idx, &partial_damage);
             }

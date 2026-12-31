@@ -3,7 +3,7 @@
 //! per-row damage tracking.
 
 use crate::terminal::{
-    ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_INVERSE, ATTR_ITALIC, ATTR_STRIKE, ATTR_UNDERLINE,
+    ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_INVERSE, ATTR_ITALIC, ATTR_STRIKE, ATTR_UNDERLINE, Cell,
     CursorShape, SearchMatch, Terminal, VisibleRow, WIDE_SPACER, fold_case, fold_query,
 };
 use crystal_renderer::{Canvas, FontFace, Rect as RendererRect};
@@ -13,7 +13,7 @@ use crystal_ui::icon::IconCache;
 use crystal_ui::text::TextEngine;
 use crystal_ui::theme::{Theme, with_alpha_factor};
 use crystal_ui::tree::WidgetState;
-use crystal_ui::widgets::{CustomDiff, CustomText, CustomWidget};
+use crystal_ui::widgets::{CustomDiff, CustomText, CustomWidget, Moved};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,6 +32,7 @@ pub struct TerminalGrid {
     pub columns: usize,
     pub rows: usize,
     pub cell_size: Size,
+    pub scale: Scale,
     pub visible_rows: Vec<VisibleRow>,
     pub cursor: Option<(usize, usize)>,
     pub cursor_shape: CursorShape,
@@ -45,6 +46,7 @@ impl TerminalGrid {
         tab_id: u32,
         terminal: &Terminal,
         cell_size: Size,
+        scale: Scale,
         selection: Option<((u64, usize), (u64, usize))>,
         search_query: Option<Arc<str>>,
         active_match: Option<SearchMatch>,
@@ -55,6 +57,7 @@ impl TerminalGrid {
             columns: terminal.columns,
             rows: terminal.rows,
             cell_size,
+            scale,
             visible_rows,
             cursor: terminal.visible_cursor(),
             cursor_shape: terminal.cursor_shape,
@@ -114,6 +117,28 @@ fn screen_text(rows: &[VisibleRow], columns: usize, cursor: Option<(usize, usize
     CustomText { text, caret }
 }
 
+impl TerminalGrid {
+    /// How many columns from the left hold all that is drawn.
+    fn used_columns(&self) -> usize {
+        if self.selection.is_some() {
+            return self.columns;
+        }
+        let cursor = self.cursor.map_or(0, |(col, _)| col + 1);
+        self.visible_rows.iter().fold(cursor, |used, row| {
+            (used..self.columns)
+                .rev()
+                .find(|&col| row.cells.cell_at(col) != Cell::default())
+                .map_or(used, |col| col + 1)
+        })
+    }
+
+    /// The physical row where the first line of a grid at `rect` starts.
+    fn origin_y(&self, rect: Rect) -> i32 {
+        let y = self.scale.to_physical_f32(rect.y + GRID_PADDING.top);
+        y.round() as i32
+    }
+}
+
 impl CustomWidget for TerminalGrid {
     fn tag(&self) -> u64 {
         0x4f4e_5958_4752_4944
@@ -131,6 +156,7 @@ impl CustomWidget for TerminalGrid {
             || self.columns != other.columns
             || self.rows != other.rows
             || self.cell_size != other.cell_size
+            || self.scale != other.scale
             || self.visible_rows.len() != other.visible_rows.len()
         {
             return CustomDiff::PaintAll;
@@ -139,7 +165,6 @@ impl CustomWidget for TerminalGrid {
         if row_count == 0 {
             return CustomDiff::None;
         }
-        let cursor_changed = self.cursor != other.cursor || self.cursor_shape != other.cursor_shape;
         let query_changed = self.search_query != other.search_query;
         let active_changed = self.active_match != other.active_match;
         let old_query_lc = self
@@ -153,15 +178,26 @@ impl CustomWidget for TerminalGrid {
             .filter(|q| !q.is_empty())
             .map(fold_query);
 
+        // How many rows further down in the output the screen starts.
+        let down = other.visible_rows[0].abs_line as i64 - self.visible_rows[0].abs_line as i64;
+        if down != 0 && query_changed {
+            return CustomDiff::PaintAll;
+        }
         let mut dirty_rows = vec![false; row_count];
         for (r, flag) in dirty_rows.iter_mut().enumerate() {
-            let old_row = &self.visible_rows[r];
             let new_row = &other.visible_rows[r];
+            let old_r = usize::try_from(r as i64 + down).unwrap_or(usize::MAX);
+            let Some(old_row) = self.visible_rows.get(old_r) else {
+                *flag = true;
+                continue;
+            };
             let content_dirty =
                 old_row.abs_line != new_row.abs_line || old_row.version != new_row.version;
-            let cursor_dirty = cursor_changed
-                && (self.cursor.is_some_and(|(_, cr)| cr == r)
-                    || other.cursor.is_some_and(|(_, cr)| cr == r));
+            let old_cursor = self.cursor.filter(|&(_, row)| row == old_r);
+            let new_cursor = other.cursor.filter(|&(_, row)| row == r);
+            let cursor_dirty = (old_cursor.is_some() || new_cursor.is_some())
+                && (old_cursor.map(|(col, _)| col) != new_cursor.map(|(col, _)| col)
+                    || self.cursor_shape != other.cursor_shape);
             let sel_dirty = row_selection_span(self.selection, old_row.abs_line, self.columns)
                 != row_selection_span(other.selection, new_row.abs_line, other.columns);
             let search_dirty = query_changed
@@ -182,13 +218,17 @@ impl CustomWidget for TerminalGrid {
         }
 
         let dirty_count = dirty_rows.iter().filter(|&&d| d).count();
-        if dirty_count == 0 {
+        if dirty_count == 0 && down == 0 {
             return CustomDiff::None;
         }
         if dirty_count == row_count {
             return CustomDiff::PaintAll;
         }
 
+        // Nothing is drawn right of the longest line, before or after.
+        let columns = self.used_columns().max(other.used_columns()) + 1;
+        let width = GRID_PADDING.left + columns as f32 * other.cell_size.width;
+        let width = width.min(rect.width).max(1.0);
         let cell_h = other.cell_size.height.max(1.0);
         let mut bands = Vec::new();
         let mut r = 0usize;
@@ -203,9 +243,31 @@ impl CustomWidget for TerminalGrid {
             }
             let y0 = (GRID_PADDING.top + r0 as f32 * cell_h - 1.0).max(0.0);
             let h = (r - r0) as f32 * cell_h + 2.0;
-            bands.push(Rect::new(0.0, y0, rect.width.max(1.0), h));
+            bands.push(Rect::new(0.0, y0, width, h));
         }
-        CustomDiff::Damage(bands)
+        if down == 0 {
+            return CustomDiff::Damage(bands);
+        }
+        let cell_h = self.scale.to_physical_i32(self.cell_size.height).max(1);
+        let area = RendererRect {
+            y: self.origin_y(rect),
+            height: (row_count as i32 * cell_h) as u32,
+            ..self.scale.to_physical_rect(Rect { width, ..rect })
+        };
+        let physical = |band: &Rect| {
+            self.scale.to_physical_rect(Rect::new(
+                rect.x + band.x,
+                rect.y + band.y,
+                band.width,
+                band.height,
+            ))
+        };
+        CustomDiff::Moved(Moved {
+            area,
+            by: (0, (-down * i64::from(cell_h)) as i32),
+            changed: bands.iter().map(physical).collect(),
+            damage: Rect::new(0.0, 0.0, width, rect.height),
+        })
     }
 
     /// The visible screen, lines without trailing blanks, for the screen
@@ -278,7 +340,7 @@ impl CustomWidget for TerminalGrid {
         let block_cursor = self.cursor_shape == CursorShape::Block;
 
         let origin_x_px = scale.to_physical_f32(rect.x + GRID_PADDING.left).round() as i32;
-        let origin_y_px = scale.to_physical_f32(rect.y + GRID_PADDING.top).round() as i32;
+        let origin_y_px = self.origin_y(rect);
 
         let clip_top = clip.y;
         let clip_bottom = clip.y + clip.height as i32;
@@ -611,16 +673,30 @@ mod tests {
     fn the_screen_reads_as_text_with_the_caret_at_the_cursor() {
         let mut terminal = Terminal::new(20, 4);
         terminal.feed(b"$ echo hi\r\nhi\r\n$ ");
-        let grid =
-            TerminalGrid::from_terminal(1, &terminal, Size::new(8.0, 16.0), None, None, None);
+        let grid = TerminalGrid::from_terminal(
+            1,
+            &terminal,
+            Size::new(8.0, 16.0),
+            Scale::ONE,
+            None,
+            None,
+            None,
+        );
         let content = grid.text_content().unwrap();
         assert_eq!(content.text, "$ echo hi\nhi\n$ ");
         assert_eq!(content.caret, Some(content.text.len()));
         // Hidden text reads as blanks.
         let mut terminal = Terminal::new(20, 2);
         terminal.feed(b"a\x1b[8msecret\x1b[0mb");
-        let grid =
-            TerminalGrid::from_terminal(1, &terminal, Size::new(8.0, 16.0), None, None, None);
+        let grid = TerminalGrid::from_terminal(
+            1,
+            &terminal,
+            Size::new(8.0, 16.0),
+            Scale::ONE,
+            None,
+            None,
+            None,
+        );
         assert_eq!(grid.text_content().unwrap().text, "a      b");
     }
 }

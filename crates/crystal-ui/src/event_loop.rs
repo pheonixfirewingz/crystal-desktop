@@ -12,7 +12,9 @@ enum Seen {
     /// The pointer moved or scrolled, which it does far more often than the
     /// surface draws: more of it can wait for the next frame.
     Movement,
-    /// Anything else, such as a key or an app's own source.
+    /// One of the app's own sources, such as a program's output.
+    Source,
+    /// Anything else, such as a key.
     Other,
 }
 
@@ -899,7 +901,7 @@ impl<A: App> Runner<A> {
         }
         for i in 0..self.extra_source_ids.len() {
             if self.last_wait.is_extra_ready(first_app_source + i) {
-                self.seen = Seen::Other;
+                self.seen = self.seen.max(Seen::Source);
                 let source_id = self.extra_source_ids[i];
                 let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                 let redraw = self.app.on_source(source_id, &mut cx);
