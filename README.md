@@ -12,12 +12,11 @@ OS-specific code lives behind `crystal-sys` so porting to another OS only means 
 It is designed around battery life and low memory use: when nothing is
 happening it sits idle with zero wakeups and stays under 128 MB on a 1080p
 display. Everything is built in-house without libwayland, wlroots, Smithay, a
-GUI toolkit, or an async runtime — the only third-party dependencies are `png`,
-`ttf-parser`, and `serde_json`. The one exception is Opal, the image viewer,
-which uses `image-webp`, `jxl-oxide`, and `resvg` for WebP, JPEG XL, and SVG
-(its JPEG and BMP decoders are Crystal's own). `crystal-sys`, the OS
-boundary, also uses RustCrypto crates for the keyring's encrypted
-session, behind its own API.
+GUI toolkit, or an async runtime — the only third-party dependencies are
+`ttf-parser` and `serde_json`. `crystal-image` decodes every picture format
+in-house (PNG, JPEG, BMP, WebP, GIF, QOI, TIFF, ICO, Netpbm, SVG, JPEG XL).
+`crystal-sys`, the OS boundary, also uses RustCrypto crates for the keyring's
+encrypted session, behind its own API.
 
 Out of the box you get the compositor (Vulkan and software renderers,
 multi-monitor hotplug, per-display scaling, per-display HDR10/BT.2100 PQ with

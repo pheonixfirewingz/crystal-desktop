@@ -9,8 +9,8 @@
 //!   `large`) by the MD5 of the file's `file://` URI, and reused when its
 //!   `Thumb::MTime` matches.
 //! - Missing thumbnails are generated on one short-lived background thread,
-//!   for the files on screen first and then their neighbours: PNG, JPEG, and
-//!   BMP are scaled in-house; everything else goes through installed
+//!   for the files on screen first and then their neighbours: pictures
+//!   `crystal-image` reads are scaled in-house; everything else goes through installed
 //!   thumbnailers (`/usr/share/thumbnailers`, such as `ffmpegthumbnailer` for
 //!   video, `glycin` for images, and `papers`/`evince` for PDFs), each given
 //!   [`THUMBNAILER_TIMEOUT`] before it is killed and reaped. Failures are
@@ -31,6 +31,7 @@
 
 use crate::dnd::file_uri;
 use crate::widgets::Thumbnail;
+use crystal_image::PictureFormat;
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
 use crystal_sys::process::Confinement;
@@ -760,7 +761,7 @@ fn thumbnail(
     let staging = cache
         .join("normal")
         .join(format!(".crystal-{}-{name}", std::process::id()));
-    let made = if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "bmp")
+    let made = if PictureFormat::EXTENSIONS.contains(&extension.as_str())
         && meta.len() <= MAX_SOURCE_BYTES
     {
         crate::wallpaper::open_picture_sized(path, NORMAL, NORMAL)
@@ -781,7 +782,7 @@ fn thumbnail(
                 } else {
                     image.pixels
                 };
-                let png = crystal_renderer::encode_png(width, height, &pixels).ok()?;
+                let png = crystal_image::encode_png(width, height, &pixels).ok()?;
                 write_private(&staging, &with_text(&png, &texts)?)
             })
     } else {
@@ -802,7 +803,7 @@ fn thumbnail(
     if !cancel.load(Ordering::Relaxed) && !external.skipped {
         // A 1×1 PNG records the failure for this version of the file.
         private_dirs(cache, &cache.join("fail/crystal"));
-        if let Ok(png) = crystal_renderer::encode_png(1, 1, &[0])
+        if let Ok(png) = crystal_image::encode_png(1, 1, &[0])
             && let Some(png) = with_text(&png, &texts)
         {
             let staging = failed.with_file_name(format!(".crystal-{}-{name}", std::process::id()));
@@ -893,43 +894,35 @@ pub fn wanted(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    matches!(
-        extension.as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "heic"
-            | "heif"
-            | "avif"
-            | "jxl"
-            | "svg"
-            | "tif"
-            | "tiff"
-            | "bmp"
-            | "mp4"
-            | "mkv"
-            | "webm"
-            | "mov"
-            | "avi"
-            | "m4v"
-            | "ogv"
-            | "wmv"
-            | "pdf"
-            | "epub"
-            | "odt"
-            | "ods"
-            | "odp"
-            | "docx"
-            | "xlsx"
-            | "pptx"
-            | "mp3"
-            | "flac"
-            | "m4a"
-            | "ogg"
-            | "opus"
-    )
+    // `avif` and `heic` by helpers until `crystal-image` reads them.
+    PictureFormat::EXTENSIONS.contains(&extension.as_str())
+        || matches!(
+            extension.as_str(),
+            "heic"
+                | "heif"
+                | "avif"
+                | "mp4"
+                | "mkv"
+                | "webm"
+                | "mov"
+                | "avi"
+                | "m4v"
+                | "ogv"
+                | "wmv"
+                | "pdf"
+                | "epub"
+                | "odt"
+                | "ods"
+                | "odp"
+                | "docx"
+                | "xlsx"
+                | "pptx"
+                | "mp3"
+                | "flac"
+                | "m4a"
+                | "ogg"
+                | "opus"
+        )
 }
 
 impl Thumbs {
@@ -1255,7 +1248,7 @@ mod tests {
 
     #[test]
     fn scrolling_keeps_the_window_decoded_and_evicts_the_oldest() {
-        let image = crystal_renderer::ArgbImage {
+        let image = crystal_image::ArgbImage {
             width: 1,
             height: 1,
             pixels: vec![0xff00_0000],
@@ -1313,7 +1306,7 @@ mod tests {
     fn enforces_hard_rgba_byte_budget() {
         // Each 16×16 thumbnail is 1024 bytes; cap at 3072 bytes (3 thumbnails)
         // even though max_entries allows 16.
-        let image = crystal_renderer::ArgbImage {
+        let image = crystal_image::ArgbImage {
             width: 16,
             height: 16,
             pixels: vec![0xff11_2233; 16 * 16],
@@ -1352,7 +1345,7 @@ mod tests {
 
         // A thumbnail larger than the entire byte budget is rejected.
         let huge = Arc::new(Thumbnail::from_image(
-            &crystal_renderer::ArgbImage {
+            &crystal_image::ArgbImage {
                 width: 64,
                 height: 64,
                 pixels: vec![0; 64 * 64],
@@ -1389,7 +1382,7 @@ mod tests {
 
     #[test]
     fn writes_and_reads_png_text_chunks() {
-        let png = crystal_renderer::encode_png(1, 1, &[0xff00_ff00]).unwrap();
+        let png = crystal_image::encode_png(1, 1, &[0xff00_ff00]).unwrap();
         let tagged = with_text(&png, &[("Thumb::MTime", "1700000000")]).unwrap();
         assert_eq!(
             png_text(&tagged, "Thumb::MTime").as_deref(),
@@ -1397,7 +1390,7 @@ mod tests {
         );
         assert_eq!(png_text(&tagged, "Thumb::URI"), None);
         // Still a valid PNG.
-        let image = crystal_renderer::decode_png(std::io::Cursor::new(tagged)).unwrap();
+        let image = crystal_image::decode_png(std::io::Cursor::new(tagged)).unwrap();
         assert_eq!((image.width, image.height), (1, 1));
         assert_eq!(crc32(b"IEND"), 0xae42_6082);
     }
@@ -1448,7 +1441,7 @@ mod tests {
         let pixels = vec![0xff33_6699; 400 * 200];
         std::fs::write(
             &source,
-            crystal_renderer::encode_png(400, 200, &pixels).unwrap(),
+            crystal_image::encode_png(400, 200, &pixels).unwrap(),
         )
         .unwrap();
         let cache = root.join("cache");

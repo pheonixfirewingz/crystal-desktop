@@ -12,7 +12,8 @@ use crate::text::TextEngine;
 use crate::theme::Theme;
 use crate::tree::{Node, WidgetState};
 use crate::widgets::{CustomDiff, CustomWidget};
-use crystal_renderer::{ArgbImage, Canvas, Orientation, Placement, Rect as PxRect};
+use crystal_image::{ArgbImage, Orientation};
+use crystal_renderer::{Canvas, Placement, Rect as PxRect};
 use std::any::Any;
 use std::sync::Arc;
 

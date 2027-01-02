@@ -1,11 +1,10 @@
-//! App logos: icons from XDG icon themes (PNG, ICO, and SVG via
-//! `rsvg-convert`), `.desktop` / `.flatpakref` files, Windows PE executables
+//! App logos: icons from XDG icon themes (PNG, ICO, and SVG), `.desktop` / `.flatpakref` files, Windows PE executables
 //! (`.exe`), `.ico` files, and AppImages, decoded once and kept at a small
 //! fixed size. When no icon file can be decoded, callers draw the app's glyph
 //! (`crate::icon::app_glyph`) instead.
 
 use crate::runner::Runner;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -18,6 +17,7 @@ pub const LOGO_PIXELS: u32 = 48;
 
 /// Maximum encoded icon payload read from disk or extracted from a binary.
 const MAX_ICON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ICON_PIXELS: usize = 1024 * 1024;
 const MAX_TEXT_FILE: u64 = 64 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -468,7 +468,7 @@ pub fn from_argb_be(width: u32, height: u32, bytes: &[u8]) -> Option<AppLogo> {
     let mut pixels = Vec::with_capacity(count);
     for chunk in bytes.chunks_exact(4) {
         let (a, r, g, b) = (chunk[0], chunk[1], chunk[2], chunk[3]);
-        pixels.push(premultiply(r, g, b, a));
+        pixels.push(crystal_image::premultiply(r, g, b, a));
     }
     scale_logo(width, height, pixels)
 }
@@ -478,11 +478,13 @@ pub fn from_bytes(bytes: &[u8]) -> Option<AppLogo> {
     if bytes.len() > MAX_ICON_BYTES {
         return None;
     }
-    if bytes.starts_with(PNG_MAGIC) {
-        let image = crystal_renderer::decode_png(Cursor::new(bytes)).ok()?;
-        return scale_logo(image.width, image.height, image.pixels);
-    }
-    decode_ico(bytes)
+    let image = if bytes.starts_with(PNG_MAGIC) {
+        crystal_image::decode_png(bytes)
+    } else {
+        crystal_image::decode_icon(bytes, LOGO_PIXELS, MAX_ICON_PIXELS)
+    };
+    let image = image.ok()?;
+    scale_logo(image.width, image.height, image.pixels)
 }
 
 fn from_file(path: &Path) -> Option<AppLogo> {
@@ -490,30 +492,23 @@ fn from_file(path: &Path) -> Option<AppLogo> {
     if std::fs::metadata(path).ok()?.len() > MAX_ICON_BYTES as u64 {
         return None;
     }
-    if path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-    {
-        return from_svg_file(path);
-    }
     let bytes = std::fs::read(path).ok()?;
+    if crystal_image::PictureFormat::has_extension(path, &["svg", "svgz"]) {
+        return from_svg(&bytes);
+    }
     from_bytes(&bytes)
 }
 
-/// Rasterizes an SVG icon to [`LOGO_PIXELS`] using `rsvg-convert` when
-/// installed. Returns `None` cleanly if `rsvg-convert` is unavailable.
-fn from_svg_file(path: &Path) -> Option<AppLogo> {
-    let size = LOGO_PIXELS.to_string();
-    logo_from_helper(
-        Command::new("rsvg-convert")
-            .args(["-w", &size, "-h", &size, "--keep-aspect-ratio"])
-            .arg(path),
-    )
+/// Draws an SVG icon with its longer side [`LOGO_PIXELS`].
+fn from_svg(bytes: &[u8]) -> Option<AppLogo> {
+    let side = LOGO_PIXELS as usize;
+    let fit = |(width, height): (f32, f32)| LOGO_PIXELS as f32 / width.max(height);
+    let image = crystal_image::decode_svg(bytes, fit, side * side).ok()?;
+    scale_logo(image.width, image.height, image.pixels)
 }
 
-/// How long an icon helper (`rsvg-convert`, `unsquashfs`) may run before it
-/// is killed: a hostile SVG or a huge AppImage must not hang the caller.
+/// How long an icon helper (`unsquashfs`) may run before it
+/// is killed: a huge AppImage must not hang the caller.
 const HELPER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Runs `command` and decodes the image it writes to stdout, or `None`
@@ -570,12 +565,15 @@ fn helper_output(command: &mut Command, max: usize) -> Option<Vec<u8>> {
     (complete && status.success()).then_some(bytes)
 }
 
-fn premultiply(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    let alpha = u32::from(a);
-    let pr = (u32::from(r) * alpha + 127) / 255;
-    let pg = (u32::from(g) * alpha + 127) / 255;
-    let pb = (u32::from(b) * alpha + 127) / 255;
-    (alpha << 24) | (pr << 16) | (pg << 8) | pb
+/// Scores a program's icon: the smallest at least [`LOGO_PIXELS`] wide is
+/// best, otherwise the largest below it; ties go to the deeper colours.
+fn icon_score(width: u32, height: u32, bit_count: u16, bytes: u32) -> (u8, u32, u16, u32) {
+    let dim = width.max(height);
+    if dim >= LOGO_PIXELS {
+        (1, u32::MAX - dim, bit_count, bytes)
+    } else {
+        (0, dim, bit_count, bytes)
+    }
 }
 
 fn scale_logo(src_width: u32, src_height: u32, pixels: Vec<u32>) -> Option<AppLogo> {
@@ -595,192 +593,6 @@ fn scale_logo(src_width: u32, src_height: u32, pixels: Vec<u32>) -> Option<AppLo
         height,
         pixels: pixels.into(),
     })
-}
-
-type IconScore = (u8, u32, u16, u32);
-
-/// Score an icon candidate: prefer the smallest icon at least `LOGO_PIXELS`
-/// wide, otherwise the largest below it; break ties by higher bit depth.
-fn icon_score(width: u32, height: u32, bit_count: u16, bytes: u32) -> IconScore {
-    let dim = width.max(height);
-    if dim >= LOGO_PIXELS {
-        (1, u32::MAX - dim, bit_count, bytes)
-    } else {
-        (0, dim, bit_count, bytes)
-    }
-}
-
-fn decode_ico(bytes: &[u8]) -> Option<AppLogo> {
-    if bytes.len() < 6 {
-        return None;
-    }
-    let reserved = read_u16(bytes, 0)?;
-    let kind = read_u16(bytes, 2)?;
-    let count = usize::from(read_u16(bytes, 4)?);
-    if reserved != 0 || kind != 1 || count == 0 || count > 256 {
-        return None;
-    }
-    let mut best: Option<(IconScore, usize, usize)> = None;
-    for i in 0..count {
-        let base = 6 + i * 16;
-        if base + 16 > bytes.len() {
-            break;
-        }
-        let w = match bytes[base] {
-            0 => 256,
-            v => u32::from(v),
-        };
-        let h = match bytes[base + 1] {
-            0 => 256,
-            v => u32::from(v),
-        };
-        let bpp = read_u16(bytes, base + 6)?;
-        let size = read_u32(bytes, base + 8)?;
-        let offset = read_u32(bytes, base + 12)? as usize;
-        let end = offset.checked_add(size as usize)?;
-        if end > bytes.len() {
-            continue;
-        }
-        let score = icon_score(w, h, bpp, size);
-        if best.is_none_or(|(best_score, _, _)| score > best_score) {
-            best = Some((score, offset, end));
-        }
-    }
-    let (_, start, end) = best?;
-    decode_icon_payload(&bytes[start..end])
-}
-
-fn decode_icon_payload(bytes: &[u8]) -> Option<AppLogo> {
-    if bytes.starts_with(PNG_MAGIC) {
-        let image = crystal_renderer::decode_png(Cursor::new(bytes)).ok()?;
-        return scale_logo(image.width, image.height, image.pixels);
-    }
-    decode_dib_icon(bytes)
-}
-
-/// Decodes a Windows ICO/RT_ICON `BITMAPINFOHEADER` + XOR/AND mask payload.
-fn decode_dib_icon(bytes: &[u8]) -> Option<AppLogo> {
-    if bytes.len() < 40 {
-        return None;
-    }
-    let header_size = read_u32(bytes, 0)? as usize;
-    if header_size < 40 || header_size > bytes.len() {
-        return None;
-    }
-    let raw_w = read_i32(bytes, 4)?;
-    let raw_h = read_i32(bytes, 8)?;
-    let bit_count = read_u16(bytes, 14)?;
-    let compression = read_u32(bytes, 16)?;
-    let clr_used = read_u32(bytes, 32)? as usize;
-    if compression != 0 || raw_w <= 0 || raw_w > 1024 {
-        return None;
-    }
-    let width = raw_w as u32;
-    let bottom_up = raw_h > 0;
-    let abs_h = raw_h.unsigned_abs();
-    // ICO DIB headers double biHeight to account for the trailing AND mask.
-    let height = if abs_h >= 2 { abs_h / 2 } else { abs_h };
-    if height == 0 || height > 1024 {
-        return None;
-    }
-    let palette_entries = match bit_count {
-        1 | 4 | 8 => {
-            if clr_used > 0 {
-                clr_used.min(256)
-            } else {
-                1usize << bit_count
-            }
-        }
-        24 | 32 => 0,
-        _ => return None,
-    };
-    let palette_offset = header_size;
-    let pixel_offset = palette_offset.checked_add(palette_entries.checked_mul(4)?)?;
-    let row_stride = ((width as usize * usize::from(bit_count)).div_ceil(32)) * 4;
-    let xor_size = row_stride.checked_mul(height as usize)?;
-    let mask_offset = pixel_offset.checked_add(xor_size)?;
-    if mask_offset > bytes.len() {
-        return None;
-    }
-    let mask_stride = (width as usize).div_ceil(32) * 4;
-    let has_mask = mask_offset
-        .checked_add(mask_stride.checked_mul(height as usize)?)
-        .is_some_and(|end| end <= bytes.len());
-
-    let mut rgba = vec![[0u8; 4]; width as usize * height as usize];
-    let mut any_alpha = false;
-    for row in 0..height as usize {
-        let dst_y = if bottom_up {
-            height as usize - 1 - row
-        } else {
-            row
-        };
-        let row_bytes = &bytes[pixel_offset + row * row_stride..];
-        let mask_row = has_mask.then(|| &bytes[mask_offset + row * mask_stride..]);
-        for x in 0..width as usize {
-            let transparent_by_mask = mask_row.is_some_and(|m| (m[x / 8] & (0x80 >> (x % 8))) != 0);
-            let (r, g, b, a) = match bit_count {
-                32 => {
-                    let b = row_bytes[x * 4];
-                    let g = row_bytes[x * 4 + 1];
-                    let r = row_bytes[x * 4 + 2];
-                    let a = row_bytes[x * 4 + 3];
-                    if a != 0 {
-                        any_alpha = true;
-                    }
-                    (r, g, b, a)
-                }
-                24 => {
-                    let b = row_bytes[x * 3];
-                    let g = row_bytes[x * 3 + 1];
-                    let r = row_bytes[x * 3 + 2];
-                    (r, g, b, if transparent_by_mask { 0 } else { 255 })
-                }
-                8 | 4 | 1 => {
-                    let idx = match bit_count {
-                        8 => usize::from(row_bytes[x]),
-                        4 => {
-                            let byte = row_bytes[x / 2];
-                            usize::from(if x % 2 == 0 { byte >> 4 } else { byte & 0x0f })
-                        }
-                        _ => usize::from((row_bytes[x / 8] >> (7 - (x % 8))) & 1),
-                    };
-                    if idx >= palette_entries {
-                        return None;
-                    }
-                    let p = palette_offset + idx * 4;
-                    let b = bytes[p];
-                    let g = bytes[p + 1];
-                    let r = bytes[p + 2];
-                    (r, g, b, if transparent_by_mask { 0 } else { 255 })
-                }
-                _ => return None,
-            };
-            rgba[dst_y * width as usize + x] = [r, g, b, a];
-        }
-    }
-
-    // Legacy 32-bit icons sometimes leave alpha = 0 and rely on the AND mask.
-    if bit_count == 32 && !any_alpha {
-        for row in 0..height as usize {
-            let dst_y = if bottom_up {
-                height as usize - 1 - row
-            } else {
-                row
-            };
-            let mask_row = has_mask.then(|| &bytes[mask_offset + row * mask_stride..]);
-            for x in 0..width as usize {
-                let transparent = mask_row.is_some_and(|m| (m[x / 8] & (0x80 >> (x % 8))) != 0);
-                rgba[dst_y * width as usize + x][3] = if transparent { 0 } else { 255 };
-            }
-        }
-    }
-
-    let pixels = rgba
-        .into_iter()
-        .map(|[r, g, b, a]| premultiply(r, g, b, a))
-        .collect();
-    scale_logo(width, height, pixels)
 }
 
 /// Extracts the primary application icon from a Windows PE executable (`.exe`).
@@ -848,7 +660,8 @@ fn from_pe_file(path: &Path) -> Option<AppLogo> {
     let icon_entry = pe_find_rsrc_id(&mut file, rsrc_base, icon_dir, u32::from(chosen_id))?;
     let icon_lang = pe_first_rsrc_entry(&mut file, rsrc_base, icon_entry)?;
     let icon_data = pe_read_rsrc_data(&mut file, &sections, rsrc_base, icon_lang, MAX_ICON_BYTES)?;
-    decode_icon_payload(&icon_data)
+    let image = crystal_image::decode_icon_resource(&icon_data, MAX_ICON_PIXELS).ok()?;
+    scale_logo(image.width, image.height, image.pixels)
 }
 
 struct PeSection {
@@ -1125,7 +938,7 @@ pub fn save_cached_pin_logo(key: &str, logo: &AppLogo) {
     let Some(parent) = path.parent() else {
         return;
     };
-    let Ok(bytes) = crystal_renderer::encode_png(logo.width, logo.height, &logo.pixels) else {
+    let Ok(bytes) = crystal_image::encode_png(logo.width, logo.height, &logo.pixels) else {
         return;
     };
     if std::fs::create_dir_all(parent).is_err() {
@@ -1163,29 +976,12 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
-fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
-    Some(i32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn tiny_png(rgba: [u8; 4]) -> Vec<u8> {
-        let mut encoded = Vec::new();
-        let mut encoder = png::Encoder::new(&mut encoded, 2, 2);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        let mut data = Vec::with_capacity(16);
-        for _ in 0..4 {
-            data.extend_from_slice(&rgba);
-        }
-        writer.write_image_data(&data).unwrap();
-        drop(writer);
-        encoded
+    fn tiny_png([r, g, b, a]: [u8; 4]) -> Vec<u8> {
+        crystal_image::encode_png(2, 2, &[crystal_image::premultiply(r, g, b, a); 4]).unwrap()
     }
 
     fn build_minimal_pe_with_icon(icon_payload: &[u8]) -> Vec<u8> {
@@ -1454,12 +1250,9 @@ mod tests {
         assert_eq!(appdir_logo.pixels[0], 0xff10_80f0);
 
         // 6. encode_png round-trips premultiplied AppLogo pixels
-        let encoded = crystal_renderer::encode_png(
-            appdir_logo.width,
-            appdir_logo.height,
-            &appdir_logo.pixels,
-        )
-        .unwrap();
+        let encoded =
+            crystal_image::encode_png(appdir_logo.width, appdir_logo.height, &appdir_logo.pixels)
+                .unwrap();
         let decoded = from_bytes(&encoded).expect("round-tripped PNG");
         assert_eq!((decoded.width, decoded.height), (2, 2));
         assert_eq!(decoded.pixels[0], 0xff10_80f0);

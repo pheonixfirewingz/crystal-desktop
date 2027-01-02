@@ -57,7 +57,7 @@ pub fn thumbnail(width: u32, height: u32, bytes: &[u8]) -> Option<Arc<Thumbnail>
         .chunks_exact(4)
         .map(|px| u32::from_le_bytes([px[0], px[1], px[2], px[3]]))
         .collect();
-    let image = crystal_renderer::ArgbImage {
+    let image = crystal_image::ArgbImage {
         width,
         height,
         pixels,

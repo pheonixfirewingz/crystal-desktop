@@ -117,7 +117,7 @@ No raw Vulkan/GL handles exist outside `crystal-sys`; external apps (Firefox, mp
 
 - Freedesktop Thumbnail Managing Standard under `$XDG_CACHE_HOME/thumbnails/` (`normal/`, `large/`, `fail/crystal/`), shared by Lattice, `FileChooser`, `xdg-desktop-portal-crystal`, Opal, Beryl, and Refract. Keyed by in-house RFC 1321 MD5 of `file://` URIs, validated via `Thumb::MTime`; dirs `0700`, files `0600`.
 - Missing thumbnails build on one short-lived worker thread (exits when empty → zero idle wakeups), ordered from visible files outward:
-  - PNG/JPEG/BMP scale in-house; other formats run `/usr/share/thumbnailers` in `bubblewrap` (no network, no home, read-only `/usr`, single input file, private `/tmp`), or resource-limited on trusted home files if `bubblewrap` is absent.
+  - formats `crystal-image` reads scale in-house; other formats run `/usr/share/thumbnailers` in `bubblewrap` (no network, no home, read-only `/usr`, single input file, private `/tmp`), or resource-limited on trusted home files if `bubblewrap` is absent.
   - Children are killed after 10 s or on cancellation and always reaped.
 - Decoded RGBA buffers are bounded by `ThumbBudget` (entry count + bytes): **128 entries / 4 MiB** default (Lattice), **32 entries / 1 MiB** in `FileChooser` (portal, Opal, Beryl, Refract). Out-of-window entries evict LRU; leaving a folder frees all buffers and cancels the worker.
 

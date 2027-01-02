@@ -388,7 +388,7 @@ impl Greeter {
         } else {
             crystal_ui::theme::set_local_backdrop_blur(None);
         }
-        let image = crystal_renderer::ArgbImage {
+        let image = crystal_image::ArgbImage {
             width,
             height,
             pixels,
@@ -1372,7 +1372,7 @@ mod tests {
 
         let png_path = dir.join("ada.png");
         let pixels = vec![0xff33_6699; 4 * 4];
-        let png_bytes = crystal_renderer::encode_png(4, 4, &pixels).unwrap();
+        let png_bytes = crystal_image::encode_png(4, 4, &pixels).unwrap();
         std::fs::write(&png_path, png_bytes).unwrap();
 
         let mut greeter = Greeter::new();

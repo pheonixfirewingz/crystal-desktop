@@ -7,6 +7,7 @@ license.workspace = true
 description = "Crystal compositor: desktop core, inner Wayland server, and nested/DRM/headless backends"
 
 [dependencies]
+crystal-image = { path = "../crystal-image" }
 crystal-sys = { path = "../crystal-sys" }
 crystal-config = { path = "../crystal-config" }
 crystal-renderer = { path = "../crystal-renderer" }

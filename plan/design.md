@@ -87,7 +87,7 @@ Source of truth for Crystal's look, layout, shell panels, window management, Way
 | Wallpaper | `image` | `#17a2e6` | Memory (usage) | `memory` | `text` |
 
 - **Sizes:** 20px in 26–28px taskbar cell, 30px in banners/notification cards/Start, 14–15px in sidebars/title bars, 36px in file grids (centered in square boxes). Window controls stay 1.4px line glyphs; layout toggles use small diagrams.
-- **Third-party app logos:** Desktop entry `Icon=` (or window `app_id`) PNG from hicolor/`pixmaps` (via `icon-theme.cache` when current; SVG/AppImage helpers killed after 5s), drawn 24px in 26px (taskbar) or 28px (Start) boxes. `app_id` matches desktop id exactly, or by last dotted segment if one side has no dots and uniquely matches. Decoded once on first window or top-24 Start results, ≤48px box-filtered, capped at 48 (Start frees unused on close). Fallback: `xdg_toplevel_icon_v1` pixels/name, else generic window glyph.
+- **Third-party app logos:** Desktop entry `Icon=` (or window `app_id`) PNG or SVG from hicolor/`pixmaps` (via `icon-theme.cache` when current; the AppImage helper is killed after 5s), drawn 24px in 26px (taskbar) or 28px (Start) boxes. `app_id` matches desktop id exactly, or by last dotted segment if one side has no dots and uniquely matches. Decoded once on first window or top-24 Start results, ≤48px box-filtered, capped at 48 (Start frees unused on close). Fallback: `xdg_toplevel_icon_v1` pixels/name, else generic window glyph.
 
 ## Typography, Formatting, Geometry & Cursor
 
@@ -254,7 +254,7 @@ One shared menu model (header, optional quick-action strip, items; strip actions
 | Midnight / Ember | gradient | 0.12 / 0.10 | dim |
 | Nebula | image (`wallpaper.png`) | 0.06 | dim |
 
-- Gradients render once at output size; in software, colours are computed on a grid of at most 8 px and interpolated, with only the dither per pixel. User PNG/JPEG/BMP decodes down to smallest whole factor covering output (≤16 MP); failures fall back to Aurora + notification.
+- Gradients render once at output size; in software, colours are computed on a grid of at most 8 px and interpolated, with only the dither per pixel. A user's picture (any format `crystal-image` reads; an animation's first frame) decodes down to smallest whole factor covering output (≤16 MP); failures fall back to Aurora + notification.
 - **Motion curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)`. Disabled by `animations`, `--no-animations`, reduced motion, and Power saver. Zero looping/idle animations.
 
 | Element | Motion | Duration |

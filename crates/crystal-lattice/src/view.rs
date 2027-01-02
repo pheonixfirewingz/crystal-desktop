@@ -2,6 +2,7 @@ use super::{
     ClipOp, CompressDialog, ConfirmDelete, DropTarget, Entry, Lattice, Layout, Msg, NewItem,
     PendingRun, ServerPrompt, Target, VolumeMsg, archive, files,
 };
+use crystal_image::PictureFormat;
 use crystal_sys::fs;
 pub(crate) use crystal_ui::format::basename;
 use crystal_ui::format::format_bytes;
@@ -89,8 +90,10 @@ pub(crate) fn glyph(path: &Path, directory: bool) -> I {
     if directory {
         return I::Folder;
     }
+    if PictureFormat::has_extension(path, PictureFormat::OPAL_EXTENSIONS) {
+        return I::Image;
+    }
     match path.extension().and_then(|ext| ext.to_str()) {
-        Some("png" | "jpg" | "jpeg" | "svg" | "webp") => I::Image,
         Some("zip" | "gz" | "tar") => I::FileZipper,
         Some("txt" | "md") => I::FileLines,
         _ => I::File,

@@ -602,7 +602,7 @@ pub(super) fn percent_decoded(text: &str) -> String {
 
 /// A copied PNG as an image entry with its thumbnail.
 pub(super) fn image_entry(bytes: Vec<u8>) -> Option<(Arc<str>, ClipboardData)> {
-    let image = crystal_renderer::decode_png(std::io::Cursor::new(&bytes)).ok()?;
+    let image = crystal_image::decode_png(std::io::Cursor::new(&bytes)).ok()?;
     let fit = (f64::from(CLIPBOARD_THUMB) / f64::from(image.width.max(1)))
         .min(f64::from(CLIPBOARD_THUMB) / f64::from(image.height.max(1)))
         .min(1.0);

@@ -68,14 +68,10 @@ impl Lattice {
                     }
                 }
                 let picture = !directory
-                    && path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            crystal_renderer::PictureFormat::EXTENSIONS
-                                .iter()
-                                .any(|known| known.eq_ignore_ascii_case(ext))
-                        });
+                    && crystal_image::PictureFormat::has_extension(
+                        &path,
+                        crystal_image::PictureFormat::OPAL_EXTENSIONS,
+                    );
                 let mut open_with = Vec::new();
                 if picture {
                     open_with.push(row(

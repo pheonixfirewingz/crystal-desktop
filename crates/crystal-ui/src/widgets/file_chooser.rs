@@ -79,7 +79,7 @@ impl FileFilter {
         extensions: &["png"],
     };
 
-    /// The pictures a wallpaper can be: PNG, JPEG, and BMP.
+    /// The pictures a wallpaper can be.
     pub const WALLPAPER: Self = Self {
         name: "Images",
         extensions: crystal_config::WALLPAPER_EXTENSIONS,
@@ -1173,11 +1173,11 @@ impl Thumbnail {
     /// Decodes the PNG at `path` and shrinks it to fit
     /// `max_width`×`max_height`, keeping its shape.
     pub fn load_png(path: &Path, max_width: u32, max_height: u32) -> io::Result<Arc<Self>> {
-        let image = crystal_renderer::open_png(path)?;
+        let image = crystal_image::open_png(path)?;
         Ok(Arc::new(Self::from_image(&image, max_width, max_height)))
     }
 
-    /// Decodes the PNG, JPEG, or BMP at `path`, shrunk while decoding where
+    /// Decodes the picture at `path`, shrunk while decoding where
     /// the format allows, and fits it in `max_width`×`max_height`, keeping
     /// its shape and orientation.
     pub fn load_picture(path: &Path, max_width: u32, max_height: u32) -> io::Result<Arc<Self>> {
@@ -1197,12 +1197,12 @@ impl Thumbnail {
     /// Decodes the PNG at `path` and center-crops it to a `size`×`size` square
     /// (cover scaling), suited for circular avatars.
     pub fn load_square_png(path: &Path, size: u32) -> io::Result<Arc<Self>> {
-        let image = crystal_renderer::open_png(path)?;
+        let image = crystal_image::open_png(path)?;
         Ok(Arc::new(Self::from_image_cover(&image, size, size)))
     }
 
     pub fn from_image_cover(
-        image: &crystal_renderer::ArgbImage,
+        image: &crystal_image::ArgbImage,
         target_width: u32,
         target_height: u32,
     ) -> Self {
@@ -1240,11 +1240,7 @@ impl Thumbnail {
         self.pixels.len().saturating_mul(std::mem::size_of::<u32>())
     }
 
-    pub fn from_image(
-        image: &crystal_renderer::ArgbImage,
-        max_width: u32,
-        max_height: u32,
-    ) -> Self {
+    pub fn from_image(image: &crystal_image::ArgbImage, max_width: u32, max_height: u32) -> Self {
         let scale = (f64::from(max_width.max(1)) / f64::from(image.width.max(1)))
             .min(f64::from(max_height.max(1)) / f64::from(image.height.max(1)))
             .min(1.0);
@@ -1363,14 +1359,9 @@ mod tests {
     }
 
     fn write_png(path: &Path, width: u32, height: u32) {
-        let file = std::fs::File::create(path).unwrap();
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        writer
-            .write_image_data(&vec![0x80; (width * height * 3) as usize])
-            .unwrap();
+        let pixels = vec![0xff80_8080; (width * height) as usize];
+        let png = crystal_image::encode_png(width, height, &pixels).unwrap();
+        std::fs::write(path, png).unwrap();
     }
 
     fn press(key: Key) -> KeyEvent {
@@ -1410,18 +1401,20 @@ mod tests {
     }
 
     #[test]
-    fn the_wallpaper_filter_previews_jpeg_and_bmp() {
+    fn the_wallpaper_filter_lists_every_format_and_previews() {
         let dir = temp("wallpaper-formats");
         std::fs::write(
             dir.join("photo.JPG"),
-            include_bytes!("../../../crystal-renderer/testdata/gradient-baseline.jpg"),
+            include_bytes!("../../../crystal-image/testdata/gradient-baseline.jpg"),
         )
         .unwrap();
-        std::fs::write(dir.join("anim.webp"), "x").unwrap();
+        std::fs::write(dir.join("scan.webp"), "x").unwrap();
+        std::fs::write(dir.join("drawing.jxl"), "x").unwrap();
+        std::fs::write(dir.join("photo.heic"), "x").unwrap();
         let mut chooser = FileChooser::new("Choose", "Set", FileFilter::WALLPAPER, Some(&dir));
         let names: Vec<_> = chooser.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["photo.JPG"]);
-        chooser.update(FileChooserMsg::Click(0));
+        assert_eq!(names, ["drawing.jxl", "photo.JPG", "scan.webp"]);
+        chooser.update(FileChooserMsg::Click(1));
         let preview = chooser.preview().unwrap();
         assert_eq!((preview.source_width, preview.source_height), (37, 21));
         assert_eq!(
@@ -1542,14 +1535,14 @@ mod tests {
 
     #[test]
     fn thumbnails_keep_their_shape_and_never_grow() {
-        let image = crystal_renderer::ArgbImage {
+        let image = crystal_image::ArgbImage {
             width: 1000,
             height: 250,
             pixels: vec![0xff00_0000; 250_000],
         };
         let t = Thumbnail::from_image(&image, 440, 280);
         assert_eq!((t.width, t.height, t.pixels.len()), (440, 110, 440 * 110));
-        let small = crystal_renderer::ArgbImage {
+        let small = crystal_image::ArgbImage {
             width: 8,
             height: 8,
             pixels: vec![0; 64],

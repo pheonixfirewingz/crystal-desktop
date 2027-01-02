@@ -73,7 +73,7 @@ explicitly below.
 |---|---|
 | Geist & Geist Mono (SIL OFL) | UI and terminal faces (shipped in `/usr/share/fonts/geist` on Crystal Linux) |
 | `adwaita-fonts`, `noto-fonts`, `noto-fonts-cjk`, `noto-fonts-emoji` | UI fallback, scripts, and color emoji |
-| `adwaita-cursors`, `hicolor-icon-theme`, `librsvg`, `squashfs-tools` | Cursors, icon base, SVG (`rsvg-convert`) and AppImage (`unsquashfs`) icons |
+| `adwaita-cursors`, `hicolor-icon-theme`, `squashfs-tools` | Cursors, icon base, and AppImage (`unsquashfs`) icons |
 | `flatpak` | App store (Crystal Linux installs Bazaar `io.github.kolunmi.Bazaar` on first networked boot) |
 
 ### Security, Network & Devices

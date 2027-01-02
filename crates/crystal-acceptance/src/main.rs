@@ -33,94 +33,12 @@ const ALLOWED_REGISTRY_PACKAGES: &[(&str, &str)] = &[
     ("zmij", "1.0.23"),
 ];
 
-/// Registry packages only Opal (`crystal-opal`) may use, for the picture
-/// formats not reasonable to write in-house: WebP (`image-webp`), JPEG XL
-/// (`jxl-oxide`), and SVG (`resvg`). The audit checks that no other crate
-/// reaches them.
-const OPAL_ONLY_PACKAGES: &[(&str, &str)] = &[
-    ("alloc-no-stdlib", "2.0.4"),
-    ("alloc-stdlib", "0.2.4"),
-    ("arrayref", "0.3.9"),
-    ("arrayvec", "0.7.9"),
-    ("autocfg", "1.5.1"),
-    ("base64", "0.23.1"),
-    ("brotli-decompressor", "5.0.3"),
-    ("bytemuck", "1.25.2"),
-    ("bytemuck_derive", "1.12.1"),
-    ("byteorder-lite", "0.1.0"),
-    ("data-url", "0.3.2"),
-    ("euclid", "0.22.14"),
-    ("float-cmp", "0.9.0"),
-    ("foldhash", "0.2.0"),
-    ("font-types", "0.12.7"),
-    ("fontconfig-parser", "0.5.8"),
-    ("fontdb", "0.24.0"),
-    ("harfrust", "0.15.0"),
-    ("image-webp", "0.2.4"),
-    ("imagesize", "0.15.0"),
-    ("jxl-bitstream", "1.1.0"),
-    ("jxl-coding", "1.0.1"),
-    ("jxl-color", "0.11.0"),
-    ("jxl-frame", "0.13.3"),
-    ("jxl-grid", "0.6.2"),
-    ("jxl-image", "0.13.0"),
-    ("jxl-jbr", "0.2.1"),
-    ("jxl-modular", "0.11.3"),
-    ("jxl-oxide", "0.12.6"),
-    ("jxl-oxide-common", "1.0.0"),
-    ("jxl-render", "0.12.4"),
-    ("jxl-threadpool", "1.0.0"),
-    ("jxl-vardct", "0.11.1"),
-    ("kurbo", "0.13.1"),
-    ("libc", "0.2.191"),
-    ("log", "0.4.35"),
-    ("memmap2", "0.9.12"),
-    ("num-traits", "0.2.19"),
-    ("once_cell", "1.21.4"),
-    ("pico-args", "0.5.0"),
-    ("pin-project-lite", "0.2.18"),
-    ("polycool", "0.4.0"),
-    ("quick-error", "2.0.1"),
-    ("read-fonts", "0.46.0"),
-    ("resvg", "0.50.0"),
-    ("rgb", "0.8.53"),
-    ("roxmltree", "0.20.0"),
-    ("roxmltree", "0.21.2"),
-    ("simplecss", "0.2.2"),
-    ("siphasher", "1.0.4"),
-    ("skrifa", "0.49.0"),
-    ("slotmap", "1.1.1"),
-    ("smallvec", "1.16.6"),
-    ("stable_deref_trait", "1.2.1"),
-    ("strict-num", "0.1.1"),
-    ("svgtypes", "0.16.2"),
-    ("synstructure", "0.14.0"),
-    ("tiny-skia", "0.12.0"),
-    ("tiny-skia-path", "0.12.0"),
-    ("tinyvec", "1.13.3"),
-    ("tracing", "0.1.44"),
-    ("tracing-core", "0.1.36"),
-    ("unicode-bidi", "0.3.18"),
-    ("unicode-script", "0.5.9"),
-    ("unicode-vo", "0.1.0"),
-    ("usvg", "0.50.0"),
-    ("version_check", "0.9.5"),
-    ("xmlwriter", "0.1.0"),
-    ("yoke", "0.8.4"),
-    ("yoke-derive", "0.8.4"),
-    ("zerofrom", "0.1.8"),
-    ("zerofrom-derive", "0.1.8"),
-];
-/// The one workspace crate allowed [`OPAL_ONLY_PACKAGES`].
-const OPAL_CRATE: &str = "crystal-opal";
-
 /// Registry packages only `crystal-sys`, Crystal's boundary to external
 /// code, may depend on: the RustCrypto crates behind the keyring's
 /// encrypted transfer session (`crystal_sys::secret_session`), with every
 /// package they pull in. Other crates reach them only through crystal-sys's
 /// own API, so the audit checks dependency edges: no package but crystal-sys
-/// and these may depend on one. `libc` and `version_check` are Opal's too;
-/// Opal's packages may depend on those two.
+/// and these may depend on one.
 const SYS_ONLY_PACKAGES: &[(&str, &str)] = &[
     ("aes", "0.8.4"),
     ("block-buffer", "0.10.4"),
@@ -585,9 +503,13 @@ fn run_cases(
                 let pixels = &bytes[format!("P6\n{width} {height}\n255\n").len()..];
                 let golden = golden_dir.join(format!("{name}.png"));
                 if update {
-                    let mut encoder = png::Encoder::new(fs::File::create(&golden)?, width, height);
-                    encoder.set_color(png::ColorType::Rgb);
-                    encoder.write_header()?.write_image_data(pixels)?;
+                    let pixels: Vec<u32> = pixels
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .map(|&[r, g, b]| u32::from_be_bytes([255, r, g, b]))
+                        .collect();
+                    fs::write(&golden, crystal_image::encode_png(width, height, &pixels)?)?;
                 } else {
                     // A missing golden is one more failure, not the end of the run.
                     let file = match fs::File::open(&golden) {
@@ -597,13 +519,16 @@ fn run_cases(
                             continue;
                         }
                     };
-                    let mut reader = png::Decoder::new(io::BufReader::new(file)).read_info()?;
-                    let mut expected = vec![0; pixels.len()];
-                    let info = reader.next_frame(&mut expected)?;
-                    if (info.width, info.height, info.color_type, info.bit_depth)
-                        != (width, height, png::ColorType::Rgb, png::BitDepth::Eight)
-                        || pixels != expected
-                    {
+                    let image = crystal_image::decode_png(file)?;
+                    let expected: Vec<u8> = image
+                        .pixels
+                        .iter()
+                        .flat_map(|pixel| {
+                            let [_, r, g, b] = pixel.to_be_bytes();
+                            [r, g, b]
+                        })
+                        .collect();
+                    if (image.width, image.height) != (width, height) || pixels != expected {
                         failures.push(format!(
                             "{name}: golden mismatch, expected {:016x}, got {:016x}",
                             hash(&expected),
@@ -853,14 +778,8 @@ fn audit_cargo_lock(lock: &str, members: &std::collections::BTreeSet<String>) ->
         .map(|pkg| (pkg.name.as_str(), pkg.version.as_str()))
         .collect();
     let shared: BTreeSet<(&str, &str)> = ALLOWED_REGISTRY_PACKAGES.iter().copied().collect();
-    let opal_only: BTreeSet<(&str, &str)> = OPAL_ONLY_PACKAGES.iter().copied().collect();
     let sys_only: BTreeSet<(&str, &str)> = SYS_ONLY_PACKAGES.iter().copied().collect();
-    let expected: BTreeSet<(&str, &str)> = shared
-        .iter()
-        .chain(&opal_only)
-        .chain(&sys_only)
-        .copied()
-        .collect();
+    let expected: BTreeSet<(&str, &str)> = shared.iter().chain(&sys_only).copied().collect();
     if actual != expected {
         let added = actual.difference(&expected).copied().collect::<Vec<_>>();
         let removed = expected.difference(&actual).copied().collect::<Vec<_>>();
@@ -868,8 +787,6 @@ fn audit_cargo_lock(lock: &str, members: &std::collections::BTreeSet<String>) ->
             "Cargo.lock allowlist mismatch; added={added:?} removed={removed:?}"
         )));
     }
-    // Walk the dependency graph from every workspace crate but Opal: it
-    // may reach only the shared allowlist.
     let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (index, pkg) in packages.iter().enumerate() {
         by_name.entry(pkg.name.as_str()).or_default().push(index);
@@ -904,46 +821,11 @@ fn audit_cargo_lock(lock: &str, members: &std::collections::BTreeSet<String>) ->
             if !target_pkg.registry || !sys_only.contains(&target_key) {
                 continue;
             }
-            let allowed = owns(pkg, SYS_CRATE, &sys_only)
-                || (opal_only.contains(&target_key) && owns(pkg, OPAL_CRATE, &opal_only));
-            if !allowed {
+            if !owns(pkg, SYS_CRATE, &sys_only) {
                 return Err(invalid(format!(
                     "{} depends on crystal-sys-only package {} {}",
                     pkg.name, target_pkg.name, target_pkg.version
                 )));
-            }
-        }
-    }
-    let mut stack: Vec<usize> = packages
-        .iter()
-        .enumerate()
-        .filter(|(_, pkg)| !pkg.registry && pkg.name != OPAL_CRATE)
-        .map(|(index, _)| index)
-        .collect();
-    let mut seen: BTreeSet<usize> = stack.iter().copied().collect();
-    while let Some(index) = stack.pop() {
-        for dependency in &packages[index].dependencies {
-            let target = resolve(dependency)
-                .ok_or_else(|| invalid(format!("Cargo.lock names unknown {dependency}")))?;
-            let target_pkg = &packages[target];
-            if !target_pkg.registry && target_pkg.name == OPAL_CRATE {
-                return Err(invalid(format!(
-                    "{} depends on {OPAL_CRATE}",
-                    packages[index].name
-                )));
-            }
-            let target_key = (target_pkg.name.as_str(), target_pkg.version.as_str());
-            if target_pkg.registry
-                && !shared.contains(&target_key)
-                && !sys_only.contains(&target_key)
-            {
-                return Err(invalid(format!(
-                    "{} reaches Opal-only package {} {}",
-                    packages[index].name, target_pkg.name, target_pkg.version
-                )));
-            }
-            if seen.insert(target) {
-                stack.push(target);
             }
         }
     }
@@ -1035,20 +917,6 @@ mod tests {
             error.contains("two path packages named crystal-sys"),
             "{error}"
         );
-        // Opal-only packages may not be reached by other workspace crates.
-        let tampered = lock.replacen(
-            "name = \"crystal-beryl\"\nversion = \"0.8.0-alpha\"\ndependencies = [\n",
-            "name = \"crystal-beryl\"\nversion = \"0.8.0-alpha\"\ndependencies = [\n \"resvg\",\n",
-            1,
-        );
-        assert_ne!(tampered, lock);
-        let error = audit_cargo_lock(&tampered, &members)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("crystal-beryl reaches Opal-only package resvg"),
-            "{error}"
-        );
     }
 
     #[test]
@@ -1090,9 +958,7 @@ mod tests {
             error.contains("flate2 depends on crystal-sys-only package subtle"),
             "{error}"
         );
-        // The overlap with Opal stays open to Opal's packages, not others.
-        let opal_libc = add_dependency(&lock, "crystal-opal", "libc");
-        audit_cargo_lock(&opal_libc, &members).unwrap();
+        // Other workspace crates may not depend on crystal-sys-only packages.
         let beryl_libc = add_dependency(&lock, "crystal-beryl", "libc");
         let error = audit_cargo_lock(&beryl_libc, &members)
             .unwrap_err()

@@ -2,3 +2,9 @@
 /.tools/
 *.ppm
 !tests/goldens/*.ppm
+__pycache__/
+*.pyc
+# Other people's specifications: references/image/fetch.sh downloads them.
+/references/image/*
+!/references/image/README.md
+!/references/image/fetch.sh

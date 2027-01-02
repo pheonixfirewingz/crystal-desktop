@@ -398,8 +398,7 @@ fn sync_client_buffers<B: Backend>(inner: &InnerServer, backend: &B) -> std::io:
     }
 }
 
-/// Mean Rec. 709 luma of the configured wallpaper (preset or custom PNG,
-/// JPEG, or BMP),
+/// Mean Rec. 709 luma of the configured wallpaper (preset or custom picture),
 /// used before a wallpaper surface is mapped and in `--kiosk` mode where no
 /// wallpaper layer exists.
 fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
@@ -413,7 +412,7 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
     } else {
         PathBuf::from(configured)
     };
-    // PNG, JPEG, or BMP, as the shell draws them; capped like any image.
+    // Read as the shell reads it; capped like any image.
     const MAX_FILE: u64 = 64 << 20;
     const MAX_PIXELS: usize = 8192 * 8192;
     // A mean needs only a small picture: a JPEG decodes at 1/8 size
@@ -424,18 +423,17 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
         let mut data = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_FILE), &mut data)?;
         let head = &data[..data.len().min(512)];
-        match crystal_renderer::PictureFormat::sniff(head, None) {
-            Some(crystal_renderer::PictureFormat::Jpeg) => {
+        match crystal_image::PictureFormat::sniff(head, None) {
+            Some(crystal_image::PictureFormat::Jpeg) => {
                 // The most reduction that still covers COVER×COVER.
-                let (width, height) = crystal_renderer::jpeg_size(&data).unwrap_or((0, 0));
+                let (width, height) = crystal_image::jpeg_size(&data).unwrap_or((0, 0));
                 let reduce = [8, 4, 2]
                     .into_iter()
                     .find(|&reduce| width / reduce >= COVER && height / reduce >= COVER)
                     .unwrap_or(1);
-                crystal_renderer::decode_jpeg_reduced(&data, MAX_PIXELS, reduce)
-                    .map(|jpeg| jpeg.image)
+                crystal_image::decode_jpeg_reduced(&data, MAX_PIXELS, reduce).map(|jpeg| jpeg.image)
             }
-            _ => crystal_renderer::decode_picture_to_cover(
+            _ => crystal_image::decode_picture_to_cover(
                 &data,
                 COVER,
                 COVER,
@@ -455,7 +453,7 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
 
 /// The mean Rec. 709 luma of `image` over a dark backdrop, from at most
 /// about 4096 samples.
-fn mean_luma(image: &crystal_renderer::ArgbImage) -> f32 {
+fn mean_luma(image: &crystal_image::ArgbImage) -> f32 {
     let step = (image.pixels.len() / 4096).max(1);
     let mut sum = 0.0f64;
     let mut count = 0usize;
@@ -666,7 +664,7 @@ mod tests {
     /// The small decode gives the mean a full decode does.
     #[test]
     fn provisional_luma_matches_the_full_picture() {
-        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../crystal-renderer/testdata");
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../crystal-image/testdata");
         // A large PNG, which is shrunk as it streams.
         let (width, height) = (1203, 677);
         let gradient: Vec<u32> = (0..width * height)
@@ -678,7 +676,7 @@ mod tests {
         let png = std::env::temp_dir().join(format!("crystal-luma-{}.png", std::process::id()));
         std::fs::write(
             &png,
-            crystal_renderer::encode_png(width, height, &gradient).unwrap(),
+            crystal_image::encode_png(width, height, &gradient).unwrap(),
         )
         .unwrap();
         let png = png.to_str().unwrap().to_owned();
@@ -689,7 +687,7 @@ mod tests {
         ] {
             let name = &path;
             let data = std::fs::read(&path).unwrap();
-            let full = crystal_renderer::decode_picture(&data, 8192 * 8192).unwrap();
+            let full = crystal_image::decode_picture(&data, 8192 * 8192).unwrap();
             // Every pixel, not a sample, so the stride cannot alias.
             let image = full.image();
             let expected = image

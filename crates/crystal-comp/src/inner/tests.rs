@@ -5783,7 +5783,7 @@ fn clipboard_history_handles_text_files_images_pins_caps_and_exit() {
     assert_eq!(selection.mime_types[0], "text/uri-list");
     assert!(selection.compositor_bytes.is_some() && selection.compositor_text.is_none());
 
-    let png = crystal_renderer::encode_png(300, 150, &vec![0xff00_ff00; 300 * 150]).unwrap();
+    let png = crystal_image::encode_png(300, 150, &vec![0xff00_ff00; 300 * 150]).unwrap();
     let (label, data) = image_entry(png).unwrap();
     assert_eq!(label.as_ref(), "Image · 300 × 150");
     let thumb = data.thumb.clone().unwrap();

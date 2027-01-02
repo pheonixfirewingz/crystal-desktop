@@ -1,11 +1,11 @@
 //! Opal: Crystal's image viewer.
 //!
-//! Shows one picture at a time (PNG, JPEG, BMP, WebP, JPEG XL, SVG) with
+//! Shows one picture at a time (every format of `crystal-image`, JPEG XL, SVG) with
 //! fit and 100% zoom, wheel zoom at the pointer, drag to pan, quarter
 //! turns, fullscreen, copying, and previous/next through the picture's
 //! folder (`plan/apps.md`).
 //!
-//! Animated PNG, WebP, and JPEG XL play (see `playback`): their only
+//! Animated PNG, WebP, GIF, and JPEG XL play (see `playback`): their only
 //! timer is the next frame's, armed once the current frame is on screen,
 //! and they start paused when animations are off (`animations = false`,
 //! `--no-animations`, or Power saver).
@@ -27,7 +27,7 @@ mod folder;
 mod playback;
 mod view;
 
-use crystal_renderer::PictureFormat;
+use crystal_image::PictureFormat;
 use crystal_sys::fd::AsFd;
 use crystal_sys::poll::Waker;
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
@@ -61,7 +61,7 @@ const SWIPE_DISTANCE: f32 = 48.0;
 
 pub const PICTURE_FILTER: FileFilter = FileFilter {
     name: "Pictures",
-    extensions: PictureFormat::EXTENSIONS,
+    extensions: PictureFormat::OPAL_EXTENSIONS,
 };
 
 #[derive(Clone)]
@@ -478,7 +478,7 @@ impl Opal {
             .spawn(move || {
                 let turned = orientation.apply(&image);
                 drop(image);
-                let png = crystal_renderer::encode_png(turned.width, turned.height, &turned.pixels);
+                let png = crystal_image::encode_png(turned.width, turned.height, &turned.pixels);
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(png);
                 }
@@ -1020,7 +1020,7 @@ mod tests {
         let pixels = vec![0xff20_4060; (width * height) as usize];
         std::fs::write(
             path,
-            crystal_renderer::encode_png(width, height, &pixels).unwrap(),
+            crystal_image::encode_png(width, height, &pixels).unwrap(),
         )
         .unwrap();
     }

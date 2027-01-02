@@ -7,7 +7,7 @@
 //! Frames too short to be drawn at the app's frame rate are skipped, so the
 //! animation keeps its speed.
 
-use crystal_renderer::{ArgbImage, Frame};
+use crystal_image::{ArgbImage, Frame};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

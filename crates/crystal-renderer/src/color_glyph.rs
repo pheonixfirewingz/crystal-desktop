@@ -1,8 +1,8 @@
 //! Software color glyph rasterizer supporting OpenType `COLR` (v0 & v1)
 //! vector color glyphs and `CBDT`/`CBLC`/`sbix` color bitmap glyphs.
 
-use crate::image::decode_png;
 use crate::path::{AlphaMask, Path, PathFiller, Transform2D};
+use crystal_image::decode_png;
 use std::io::Cursor;
 use std::sync::Arc;
 use ttf_parser::colr::{
@@ -278,7 +278,7 @@ fn rasterize_colr(
 
     // Determine bounding box from COLR clip_box, glyph bbox, or font metrics.
     let (x_min, y_min, x_max, y_max) = if let Some(colr) = face.tables().colr
-        && let Some(cb) = colr.clip_box(glyph)
+        && let Some(cb) = colr.clip_box(glyph, face.variation_coordinates())
     {
         (cb.x_min, cb.y_min, cb.x_max, cb.y_max)
     } else if let Some(bb) = face.glyph_bounding_box(glyph) {
@@ -468,7 +468,7 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
                 self.note_color(color);
             }
             Paint::LinearGradient(grad) => {
-                let stops = collect_stops(grad.stops(0));
+                let stops = collect_stops(grad.stops(0, &[]));
                 if stops.is_empty() {
                     return;
                 }
@@ -478,7 +478,7 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
                 }
             }
             Paint::RadialGradient(grad) => {
-                let stops = collect_stops(grad.stops(0));
+                let stops = collect_stops(grad.stops(0, &[]));
                 if stops.is_empty() {
                     return;
                 }
@@ -488,7 +488,7 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
                 }
             }
             Paint::SweepGradient(grad) => {
-                let stops = collect_stops(grad.stops(0));
+                let stops = collect_stops(grad.stops(0, &[]));
                 if stops.is_empty() {
                     return;
                 }

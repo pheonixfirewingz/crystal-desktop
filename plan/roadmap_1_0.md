@@ -13,8 +13,12 @@ history lives in git.
 
 ## Actionable Now (Can Build & Test Here)
 
-All buildable/testable 1.0 items are implemented and verified. Remaining work
-is blocked on target hardware or requires live manual testing below.
+- [ ] **`crystal-image`: every picture format in-house, everywhere**
+  (specifications: `references/image/README.md`)
+  - AVIF, which nothing in Crystal reads yet.
+
+Other remaining work is blocked on target hardware or requires live manual
+testing below.
 
 ---
 
@@ -75,7 +79,7 @@ has been run there and removed from this list:
   nested), suspend/resume, VT switching.
 - [ ] **Greeter & auth:** non-blocking session start, typed user names ("Someone
   else…"), Polkit multi-prompt flow, rfkill-driven Wi-Fi toggle & `nmcli --ask`
-  stdin password, JPEG/BMP wallpapers on the login screen.
+  stdin password, JPEG/BMP/WebP/GIF/QOI wallpapers on the login screen.
 - [ ] **Shell & apps:** recording and screen-share pacing, `wifi-slash` icon,
   Wi-Fi/Bluetooth devices connecting mid-scan, Lattice SFTP with custom
   `UserKnownHostsFile` (needs `sshfs`).

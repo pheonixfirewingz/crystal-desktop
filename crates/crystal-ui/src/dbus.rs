@@ -593,7 +593,7 @@ fn image_from_data(body: &[u8], at: usize) -> Option<Arc<crate::widgets::Thumbna
             pixels.push(u32::from(a) << 24 | mul(px[0]) << 16 | mul(px[1]) << 8 | mul(px[2]));
         }
     }
-    let image = crystal_renderer::ArgbImage {
+    let image = crystal_image::ArgbImage {
         width: width as u32,
         height: height as u32,
         pixels,
@@ -730,7 +730,7 @@ fn image_from_path(path: &str, access: &ImageAccess) -> Option<Arc<crate::widget
     }
     let mut bytes = Vec::new();
     (&file).take(MAX_IMAGE_FILE).read_to_end(&mut bytes).ok()?;
-    let image = crystal_renderer::decode_png(io::Cursor::new(bytes)).ok()?;
+    let image = crystal_image::decode_png(io::Cursor::new(bytes)).ok()?;
     Some(Arc::new(crate::widgets::Thumbnail::from_image(
         &image,
         IMAGE_PIXELS,
@@ -1076,7 +1076,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let shared = dir.join("var/app/org.a.B");
         std::fs::create_dir_all(&shared).unwrap();
-        let png = crystal_renderer::encode_png(2, 1, &[0xff00_00ff, 0xffff_0000]).unwrap();
+        let png = crystal_image::encode_png(2, 1, &[0xff00_00ff, 0xffff_0000]).unwrap();
         let inside = shared.join("a.png");
         std::fs::write(&inside, &png).unwrap();
         let outside = dir.join("secret.png");

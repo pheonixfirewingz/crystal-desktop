@@ -1,16 +1,17 @@
 //! Wallpapers: Crystal's six built-in presets (`aurora`, `midnight`, `dusk`,
-//! `ember`, `snow`, `nebula`), plus custom pictures (PNG, JPEG, BMP),
+//! `ember`, `snow`, `nebula`), plus custom pictures (any format `crystal-image` reads),
 //! shrunk to screen size as they load.
 
 use crystal_config::WallpaperPreset;
-use crystal_renderer::{ArgbImage, ProceduralWallpaper};
+use crystal_image::ArgbImage;
+use crystal_renderer::ProceduralWallpaper;
 use std::path::{Path, PathBuf};
 
 /// Largest wallpaper file read.
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 /// Most pixels a wallpaper keeps once shrunk (two 4K screens' worth).
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
-/// Most pixels a JPEG, BMP or interlaced PNG may have, since those are
+/// Most pixels a picture other than a plain PNG may have, since those are
 /// decoded whole before they shrink (an 8K picture fits).
 const MAX_SOURCE_PIXELS: usize = 40 * 1000 * 1000;
 
@@ -87,14 +88,14 @@ pub(crate) fn open_picture_sized(
     }
     let mut data = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_FILE).read_to_end(&mut data)?;
-    let image = crystal_renderer::decode_picture_to_cover(
+    let image = crystal_image::decode_picture_to_cover(
         &data,
         width,
         height,
         MAX_PIXELS,
         MAX_SOURCE_PIXELS,
     )?;
-    let declared = crystal_renderer::picture_size(&data).unwrap_or((image.width, image.height));
+    let declared = crystal_image::picture_size(&data).unwrap_or((image.width, image.height));
     Ok((image, declared))
 }
 

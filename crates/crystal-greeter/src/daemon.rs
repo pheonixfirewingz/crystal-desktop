@@ -328,7 +328,7 @@ impl Daemon {
         }
     }
 
-    /// Stages a user's custom PNG, JPEG, or BMP wallpaper into `/run/crystal-greeter` owned
+    /// Stages a user's custom wallpaper into `/run/crystal-greeter` owned
     /// by `greeter_user` (mode `0600`) so the unprivileged login screen and
     /// compositor can read it even when the user's home directory is `0700`.
     fn stage_wallpaper(&mut self, source: &Path, owner: &User, greeter: &User) -> Option<String> {
@@ -1707,22 +1707,14 @@ fn png_bytes(bytes: Vec<u8>, max_bytes: u64) -> Option<Vec<u8>> {
         .then_some(bytes)
 }
 
-/// `bytes` when they are a PNG, JPEG, or BMP file of at most `max_bytes`,
+/// `bytes` when they are a picture file Crystal reads, of at most `max_bytes`,
 /// with the extension the staged copy gets (the configuration accepts a
 /// wallpaper by its extension; the decoders go by the content).
 fn wallpaper_bytes(bytes: Vec<u8>, max_bytes: u64) -> Option<(Vec<u8>, &'static str)> {
     if bytes.len() as u64 > max_bytes {
         return None;
     }
-    let extension = if bytes.starts_with(PNG_SIGNATURE) {
-        "png"
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        "jpg"
-    } else if bytes.starts_with(b"BM") && bytes.len() >= 18 {
-        "bmp"
-    } else {
-        return None;
-    };
+    let extension = crystal_image::PictureFormat::sniff(&bytes, None)?.extension()?;
     Some((bytes, extension))
 }
 
@@ -1905,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn stages_png_jpeg_and_bmp_wallpapers() {
+    fn stages_every_wallpaper_format() {
         let mut png_data = PNG_SIGNATURE.to_vec();
         png_data.push(0);
         assert_eq!(wallpaper_bytes(png_data.clone(), 64).unwrap().1, "png");
@@ -1916,6 +1908,10 @@ mod tests {
         bmp.resize(54, 0);
         assert_eq!(wallpaper_bytes(bmp, 64).unwrap().1, "bmp");
         assert_eq!(wallpaper_bytes(b"BM".to_vec(), 64), None);
-        assert_eq!(wallpaper_bytes(b"GIF89a".to_vec(), 64), None);
+        let gif = b"GIF89a".to_vec();
+        assert_eq!(wallpaper_bytes(gif, 64).unwrap().1, "gif");
+        assert_eq!(wallpaper_bytes(b"<svg/>".to_vec(), 64).unwrap().1, "svg");
+        assert_eq!(wallpaper_bytes(vec![0xff, 0x0a], 64).unwrap().1, "jxl");
+        assert_eq!(wallpaper_bytes(b"plain text".to_vec(), 64), None);
     }
 }

@@ -148,8 +148,8 @@ pub struct Config {
     pub schema_version: u64,
     /// `"system"` for the adaptive accent, or `"#RRGGBB"`.
     pub accent: String,
-    /// Built-in [`WallpaperPreset`] name or path to a PNG, JPEG, or BMP
-    /// wallpaper (see [`WALLPAPER_EXTENSIONS`]).
+    /// Built-in [`WallpaperPreset`] name or path to a picture
+    /// file (see [`WALLPAPER_EXTENSIONS`]).
     pub wallpaper: String,
     /// Optional time/date/holiday/season wallpaper overrides.
     pub wallpaper_schedule: WallpaperSchedule,
@@ -433,7 +433,7 @@ impl Config {
             "wallpaper",
             WallpaperPreset::Aurora.as_str(),
             validate_wallpaper,
-            "wallpaper must be a preset name, a .png, .jpg, .jpeg, or .bmp path, or null",
+            "wallpaper must be a preset name, a picture file (.png, .jpg, .webp, .gif, .bmp, .tiff, or another Crystal reads), or null",
         )?;
         let blur = match object.get("blur") {
             None => u64::from(DEFAULT_BLUR),
@@ -915,18 +915,11 @@ fn validate_accent(accent: &str) -> Result<(), ConfigError> {
 
 /// The file extensions a custom wallpaper may have: the formats the
 /// wallpaper decoder reads (it sniffs the content, not the name).
-pub const WALLPAPER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp"];
+pub const WALLPAPER_EXTENSIONS: &[&str] = crystal_image::PictureFormat::EXTENSIONS;
 
 /// Whether `path` names a file with one of [`WALLPAPER_EXTENSIONS`].
 pub fn is_wallpaper_file(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            WALLPAPER_EXTENSIONS
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(ext))
-        })
+    crystal_image::PictureFormat::has_extension(std::path::Path::new(path), WALLPAPER_EXTENSIONS)
 }
 
 fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
@@ -937,7 +930,7 @@ fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
         Ok(())
     } else {
         Err(ConfigError::Invalid(
-            "wallpaper must be aurora, midnight, dusk, ember, snow, nebula, or a .png, .jpg, .jpeg, or .bmp path",
+            "wallpaper must be aurora, midnight, dusk, ember, snow, nebula, or a picture file (.png, .jpg, .webp, .gif, .bmp, .tiff, or another Crystal reads)",
         ))
     }
 }
@@ -1176,7 +1169,14 @@ mod tests {
             config.validate().unwrap();
             assert!(config.wallpaper_preset().is_none());
         }
-        for custom in ["/w/a.jpg", "/w/b.JPEG", "/w/c.bmp"] {
+        for custom in [
+            "/w/a.jpg",
+            "/w/b.JPEG",
+            "/w/c.bmp",
+            "/w/d.webp",
+            "/w/e.svg",
+            "/w/f.jxl",
+        ] {
             let json = format!(r#"{{"schema_version":1,"wallpaper":"{custom}"}}"#);
             assert_eq!(Config::parse(json.as_bytes()).unwrap().wallpaper, custom);
         }
@@ -1184,7 +1184,7 @@ mod tests {
         for invalid_wall in [
             "\"\"",
             "\"unknown\"",
-            "\"/tmp/wall.webp\"",
+            "\"/tmp/wall.heic\"",
             "\".png\"",
             "123",
         ] {

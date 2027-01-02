@@ -8,4 +8,4 @@ TryExec=@LIB@/crystal-opal
 Terminal=false
 NoDisplay=false
 Categories=Graphics;Viewer;
-MimeType=image/png;image/jpeg;image/bmp;image/x-bmp;image/webp;image/jxl;image/svg+xml;image/svg+xml-compressed;
+MimeType=image/png;image/jpeg;image/bmp;image/x-bmp;image/webp;image/gif;image/qoi;image/tiff;image/vnd.microsoft.icon;image/x-icon;image/x-portable-bitmap;image/x-portable-graymap;image/x-portable-pixmap;image/x-portable-anymap;image/x-portable-arbitrarymap;image/apng;image/jxl;image/svg+xml;image/svg+xml-compressed;

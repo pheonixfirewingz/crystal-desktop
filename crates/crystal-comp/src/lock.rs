@@ -54,7 +54,7 @@ const LOCK_AVATAR_PIXELS: u32 = 112;
 
 fn load_lock_avatar() -> Option<LockAvatar> {
     let path = crystal_config::current_user_avatar_path()?;
-    let image = crystal_renderer::open_png(&path).ok()?;
+    let image = crystal_image::open_png(&path).ok()?;
     let pixels = crystal_renderer::scale_argb_cover(&image, LOCK_AVATAR_PIXELS, LOCK_AVATAR_PIXELS);
     Some(LockAvatar {
         size: LOCK_AVATAR_PIXELS,

@@ -3,20 +3,17 @@
 mod bidi;
 mod blend;
 mod blur_cache;
-mod bmp;
 mod canvas;
 pub mod color;
 mod color_glyph;
 mod coverage;
+mod damage;
 mod decoration;
 mod font;
 mod glass;
 mod grapheme;
 mod hash;
 mod image;
-mod jpeg;
-pub use jpeg::{JpegImage, decode_jpeg_reduced, jpeg_size};
-mod damage;
 mod lru;
 pub mod motion;
 mod path;
@@ -53,16 +50,10 @@ pub use glass::{
 };
 pub use grapheme::{grapheme_boundaries, prev_grapheme_boundary};
 pub use hash::{FastHash, FastHasher};
-pub use image::{
-    ArgbImage, Frame, decode_png, downscale_argb_box, encode_png, frame_delay, open_png,
-    scale_argb_contain, scale_argb_cover, scale_pixels,
-};
+pub use image::{downscale_argb_box, scale_argb_contain, scale_argb_cover, scale_pixels};
 pub use lru::Lru;
 pub use path::{AlphaMask, CornerRadii, InnerStroke, Path, PathFiller, Transform2D};
-pub use picture::{
-    Orientation, Picture, PictureFormat, Placement, decode_picture, decode_picture_to_cover,
-    picture_size,
-};
+pub use picture::Placement;
 pub use rect::Rect;
 pub use scrolled::{MAX_SCROLLED_PIECES, ScrolledPixels};
 pub use shape::icon;

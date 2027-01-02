@@ -9,8 +9,6 @@ use crystal_renderer::{
     Canvas, CornerRadii, FontFace, GlassColors, Path, PathFiller, Rect, SoftwareFont, Transform2D,
     default_font_path, rgba,
 };
-use std::fs::File;
-use std::io::{BufReader, BufWriter};
 use std::path::{Path as FsPath, PathBuf};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
@@ -21,71 +19,33 @@ fn golden_dir() -> PathBuf {
     FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens")
 }
 
-fn encode_rgba_png(path: &FsPath, width: u32, height: u32, argb: &[u32]) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    let file = File::create(path).unwrap();
-    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().unwrap();
-    let mut bytes = Vec::with_capacity(argb.len() * 4);
-    for &pixel in argb {
-        let a = ((pixel >> 24) & 255) as u8;
-        let r = ((pixel >> 16) & 255) as u8;
-        let g = ((pixel >> 8) & 255) as u8;
-        let b = (pixel & 255) as u8;
-        if a == 255 || a == 0 {
-            bytes.extend_from_slice(&[r, g, b, a]);
-        } else {
-            let unpremul =
-                |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
-            bytes.extend_from_slice(&[unpremul(r), unpremul(g), unpremul(b), a]);
-        }
-    }
-    writer.write_image_data(&bytes).unwrap();
+/// `argb` as a PNG file holds it.
+fn encode(width: u32, height: u32, argb: &[u32]) -> Vec<u8> {
+    crystal_image::encode_png(width, height, argb).unwrap()
 }
 
-fn decode_rgba_png(path: &FsPath) -> (u32, u32, Vec<u8>) {
-    let file = File::open(path).unwrap_or_else(|e| {
+fn assert_or_update_golden(name: &str, width: u32, height: u32, argb: &[u32]) {
+    let path = golden_dir().join(name);
+    let encoded = encode(width, height, argb);
+    if std::env::var_os("CRYSTAL_UPDATE_GOLDENS").is_some() {
+        std::fs::create_dir_all(golden_dir()).unwrap();
+        std::fs::write(&path, encoded).unwrap();
+        return;
+    }
+    let golden = crystal_image::open_png(&path).unwrap_or_else(|e| {
         panic!(
             "missing golden {}: {e} (run with CRYSTAL_UPDATE_GOLDENS=1)",
             path.display()
         )
     });
-    let mut decoder = png::Decoder::new(BufReader::new(file));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
-    (info.width, info.height, buf)
-}
-
-fn assert_or_update_golden(name: &str, width: u32, height: u32, argb: &[u32]) {
-    let path = golden_dir().join(name);
-    if std::env::var_os("CRYSTAL_UPDATE_GOLDENS").is_some() {
-        encode_rgba_png(&path, width, height, argb);
-        return;
-    }
-    let (gw, gh, expected_rgba) = decode_rgba_png(&path);
-    assert_eq!((gw, gh), (width, height), "dimension mismatch for {name}");
-    let mut actual_rgba = Vec::with_capacity(argb.len() * 4);
-    for &pixel in argb {
-        let a = ((pixel >> 24) & 255) as u8;
-        let r = ((pixel >> 16) & 255) as u8;
-        let g = ((pixel >> 8) & 255) as u8;
-        let b = (pixel & 255) as u8;
-        if a == 255 || a == 0 {
-            actual_rgba.extend_from_slice(&[r, g, b, a]);
-        } else {
-            let unpremul =
-                |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
-            actual_rgba.extend_from_slice(&[unpremul(r), unpremul(g), unpremul(b), a]);
-        }
-    }
-    assert_eq!(actual_rgba, expected_rgba, "pixel mismatch for {name}");
+    // Compared as stored: clear pixels have no colour in a file.
+    let actual = crystal_image::decode_png(encoded.as_slice()).unwrap();
+    assert_eq!(
+        (golden.width, golden.height),
+        (width, height),
+        "dimension mismatch for {name}"
+    );
+    assert!(golden.pixels == actual.pixels, "pixel mismatch for {name}");
 }
 
 /// Font Awesome Free 6 Solid `circle-info` glyph path (`viewBox="0 0 512 512"`,

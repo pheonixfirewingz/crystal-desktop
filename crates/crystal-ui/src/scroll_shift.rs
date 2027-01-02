@@ -632,12 +632,12 @@ mod tests {
             editor.set_line_numbers(seed % 2 == 0);
             editor.set_focus(true);
             let pixels = (0..300 * 260).map(|_| random.below(1 << 24) as u32 | 0xff00_0000);
-            let image = crystal_renderer::ArgbImage {
+            let image = crystal_image::ArgbImage {
                 width: 300,
                 height: 260,
                 pixels: pixels.collect(),
             };
-            let upright = crystal_renderer::Orientation::UPRIGHT;
+            let upright = crystal_image::Orientation::UPRIGHT;
             let mut picture = PictureView::new(std::sync::Arc::new(image), upright, "");
             let area = crate::geom::Size::new(320.0, 130.0);
             picture.zoom_to(1.7, None, area, scale);

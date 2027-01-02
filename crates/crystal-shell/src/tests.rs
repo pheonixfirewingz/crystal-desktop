@@ -1598,7 +1598,7 @@ fn logos_follow_icon_files_under_an_unchanged_name() {
         let pixels = vec![0xff11_2233; (side * side) as usize];
         std::fs::write(
             &icon,
-            crystal_renderer::encode_png(side, side, &pixels).unwrap(),
+            crystal_image::encode_png(side, side, &pixels).unwrap(),
         )
         .unwrap();
     };

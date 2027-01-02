@@ -35,14 +35,12 @@ The higher priority wins a trade-off. Say so in the change description.
   (`shm::pixel_memfd`, `shm::Mapping`). Bound every cache and queue.
 - One poll set, not a thread per object.
 - Never `mmap` peer memory. Read client `wl_shm` pools with positioned I/O.
-- No new third-party crates. The allowlist (`png`, `ttf-parser`,
-  `serde_json`) is closed and enforced by `crystal-acceptance --audit-lock`.
-  The one exception is `crystal-opal`, which may use `image-webp`,
-  `jxl-oxide`, and `resvg` (with their dependencies, listed in
-  `OPAL_ONLY_PACKAGES`) for formats not reasonable to write in-house. The
-  audit fails if any other crate reaches them. JPEG and BMP stay in-house
-  (`crystal-renderer`). The other exception is `crystal-sys`, the boundary
-  to external code: RustCrypto crates (`crypto-bigint`, `sha2`,
+- No new third-party crates. The allowlist (`ttf-parser`, `serde_json`)
+  is closed and enforced by `crystal-acceptance --audit-lock`. (`png` stays
+  only as what `crystal-image`'s specification tests compare with.)
+  Every picture format is decoded in-house in `crystal-image`, from the
+  specifications in `references/image/`. The one exception is `crystal-sys`,
+  the boundary to external code: RustCrypto crates (`crypto-bigint`, `sha2`,
   `hkdf`, `aes`, `cbc`, with their dependencies, listed in
   `SYS_ONLY_PACKAGES`) for the keyring's encrypted transfer session
   (`crystal_sys::secret_session`). The audit fails if any other crate
@@ -55,7 +53,8 @@ The higher priority wins a trade-off. Say so in the change description.
 | `crystal-sys` | The only OS boundary: Linux in `src/linux/`, LunaOS stubs in `src/luna/` |
 | `crystal-comp` | Compositor: desktop core, inner Wayland server, nested/DRM/headless backends |
 | `crystal-wayland`, `crystal-protocol-gen` | Wayland wire format and protocol code generation |
-| `crystal-renderer` | Software canvas, glass, shapes, fonts, images |
+| `crystal-image` | Picture files for the whole desktop: PNG, JPEG, BMP, WebP, GIF, QOI, TIFF, ICO, Netpbm, SVG, JPEG XL |
+| `crystal-renderer` | Software canvas, glass, shapes, fonts, drawing pictures |
 | `crystal-ui` | App framework: Wayland client, D-Bus, widgets |
 | `crystal-config` | Shared configuration |
 | `crystal-shell` | Taskbar, Start, Quick Settings, notifications |
@@ -81,6 +80,10 @@ The higher priority wins a trade-off. Say so in the change description.
   must also work without it: test with `RUSTFLAGS="--cfg crystal_portable"`.
 - The compositor core never branches on the backend. Backend code goes
   behind `crystal_comp::desktop::Backend`.
+- `crates/crystal-image/tests/` holds the specification tests. Whoever writes
+  a decoder never writes or edits its tests: a separate agent does, from the
+  specification and the public API alone, and changes one only when the
+  specification says it is wrong. A failing test means the decoder is fixed.
 - Widgets go in `crystal-ui`, never in an app. Colours come only from the
   adaptive theme tokens. There is no light or dark mode.
 - Write framework code as the apps need it. Borrow no UI code.

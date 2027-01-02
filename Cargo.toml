@@ -3,6 +3,7 @@ members = [
     "crates/crystal-sys",
     "crates/crystal-wayland",
     "crates/crystal-protocol-gen",
+    "crates/crystal-image",
     "crates/crystal-renderer",
     "crates/crystal-config",
     "crates/crystal-beryl",
@@ -34,7 +35,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 serde_json = { version = "1", default-features = false, features = ["std"] }
-ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts", "gvar-alloc"] }
 png = { version = "0.18", default-features = false }
 
 [workspace.lints.rust]
@@ -58,4 +59,7 @@ codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.crystal-renderer]
+opt-level = 3
+
+[profile.release.package.crystal-image]
 opt-level = 3

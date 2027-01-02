@@ -1,9 +1,10 @@
 //! Default Apps: which installed app opens each kind of file, and
 //! Crystal's recommended apps for the jobs it does not do natively.
 //!
-//! Crystal's own image viewer, Opal, reads PNG, JPEG, BMP, WebP, JPEG XL,
-//! and SVG; its desktop file lists only those, so choosing it for Images
-//! leaves GIF, HEIF, AVIF, and TIFF with the apps that read them. Crystal
+//! Crystal's own image viewer, Opal, reads PNG, JPEG, BMP, WebP, GIF,
+//! QOI, TIFF, icons, Netpbm, JPEG XL, and SVG; its desktop file lists only
+//! those, so choosing it for Images leaves HEIF and AVIF with the apps that
+//! read them. Crystal
 //! 1.0 ships no document viewer, media player, calculator, calendar, or
 //! mail app of its own: well-maintained GNOME apps from Flathub do these
 //! jobs, cost nothing until opened, and Bazaar (the distribution's store)

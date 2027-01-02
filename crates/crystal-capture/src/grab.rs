@@ -27,7 +27,7 @@ const EVT_WINDOWS_DONE: u16 = 2;
 const MAX_SIDE: u32 = 8192;
 
 /// One frame: premultiplied ARGB.
-pub use crystal_renderer::ArgbImage as Frame;
+pub use crystal_image::ArgbImage as Frame;
 
 /// The part of the frame inside `(x, y, width, height)`, clamped to
 /// the frame and at least one pixel.
@@ -60,7 +60,7 @@ pub fn crop(frame: &Frame, x: i32, y: i32, width: u32, height: u32) -> Frame {
 
 /// The frame encoded as a PNG file.
 pub fn png(frame: &Frame) -> io::Result<Vec<u8>> {
-    crystal_renderer::encode_png(frame.width, frame.height, &frame.pixels)
+    crystal_image::encode_png(frame.width, frame.height, &frame.pixels)
 }
 
 /// The colour at `(x, y)` as 0–1 sRGB, unpremultiplied; `None` outside

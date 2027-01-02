@@ -572,7 +572,7 @@ impl WallpaperSchedule {
     }
 }
 
-/// Scans `dir` for wallpaper files (PNG, JPEG, or BMP) whose filename stem matches a built-in season
+/// Scans `dir` for wallpaper files whose filename stem matches a built-in season
 /// or holiday (e.g. `autumn.png`, `christmas.png`, `easter.png`,
 /// `halloween.png`, `spring.png`, `summer.png`, `winter.png`) and returns
 /// ready-to-use rules sorted in a deterministic order (holidays first, then
