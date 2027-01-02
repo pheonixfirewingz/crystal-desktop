@@ -63,4 +63,5 @@ mv "$work/out/CrystalLinux_$version.efi" "$work/out"/CrystalLinux_"$version".usr
 } >"$state/staged.new"
 chmod 0644 "$state/staged.new"
 mv -f "$state/staged.new" "$state/staged"
+/usr/lib/crystal-linux/crystal-linux-flatpak-codecs || true
 echo "Crystal Linux $version is installed; it starts at the next reboot."

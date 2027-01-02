@@ -1584,6 +1584,11 @@ fn execute_flatpak_update(
 /// Uninstalls one Flatpak app, then the runtimes and extensions no other
 /// app needs any more (as `pacman -Rs` removes unused dependencies). Pinned
 /// runtimes stay; the app's data in `~/.var/app` is kept.
+///
+/// Passes `--no-related` to `--unused` and checks remaining runtimes'
+/// declared extensions afterward: Flatpak's `autodelete` pass can otherwise
+/// remove shared extensions such as `org.freedesktop.Platform.codecs-extra`
+/// that another installed runtime still needs (flatpak#6820).
 fn execute_flatpak_uninstall(
     name: &str,
     id: &str,
@@ -1611,6 +1616,7 @@ fn execute_flatpak_uninstall(
     if !matches!(result, Ok((0, _))) {
         return flatpak_message(result, &done, &format!("Failed to uninstall {name}"));
     }
+    let runtimes_before = flatpak_runtime_refs(scope);
     set_progress(progress, waker, "Removing unused runtimes…".into());
     match run_streaming(
         "flatpak",
@@ -1618,16 +1624,264 @@ fn execute_flatpak_uninstall(
             "uninstall",
             scope.flag(),
             "--unused",
+            "--no-related",
             "-y",
             "--noninteractive",
         ],
         progress,
         waker,
     ) {
-        Ok((0, _)) => format!("Uninstalled {name} and the runtimes only it used."),
+        Ok((0, _)) => {
+            let remaining: HashSet<String> = flatpak_runtime_refs(scope)
+                .into_iter()
+                .map(|r| r.ref_)
+                .collect();
+            let lost = shared_extensions_removed(&runtimes_before, &remaining, |ref_| {
+                flatpak_runtime_metadata(scope, ref_)
+            });
+            if lost.is_empty() {
+                return format!("Uninstalled {name} and the runtimes only it used.");
+            }
+            set_progress(
+                progress,
+                waker,
+                "Restoring shared runtime extensions…".into(),
+            );
+            let mut failed = false;
+            for ext in &lost {
+                if !matches!(
+                    run_streaming(
+                        "flatpak",
+                        &[
+                            "install",
+                            scope.flag(),
+                            "-y",
+                            "--noninteractive",
+                            "--",
+                            &ext.origin,
+                            &ext.ref_,
+                        ],
+                        progress,
+                        waker,
+                    ),
+                    Ok((0, _))
+                ) {
+                    failed = true;
+                }
+            }
+            if failed {
+                format!(
+                    "Uninstalled {name}, but a shared runtime extension could not be restored; \
+                     run a Flatpak update to repair it."
+                )
+            } else {
+                format!("Uninstalled {name} and the runtimes only it used.")
+            }
+        }
         // The app is gone; leftover runtimes go with the next uninstall.
         _ => format!("{done} Unused runtimes were kept."),
     }
+}
+
+/// One installed Flatpak runtime ref and the remote it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlatpakRuntimeRef {
+    ref_: String,
+    origin: String,
+}
+
+/// One `[Extension ...]` declaration inside a Flatpak runtime's metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlatpakExtension {
+    id: String,
+    arch: Option<String>,
+    versions: Vec<String>,
+    subdirectories: bool,
+}
+
+fn flatpak_runtime_refs(scope: FlatpakScope) -> Vec<FlatpakRuntimeRef> {
+    match run_capture(
+        "flatpak",
+        &["list", scope.flag(), "--runtime", "--columns=ref,origin"],
+    ) {
+        Ok((0, out, _)) => parse_flatpak_runtime_refs(&out),
+        _ => Vec::new(),
+    }
+}
+
+fn flatpak_runtime_metadata(scope: FlatpakScope, ref_: &str) -> Option<String> {
+    match run_capture(
+        "flatpak",
+        &["info", scope.flag(), "--show-metadata", "--", ref_],
+    ) {
+        Ok((0, out, _)) => Some(out),
+        _ => None,
+    }
+}
+
+/// Parses `flatpak list --runtime --columns=ref,origin`.
+fn parse_flatpak_runtime_refs(output: &str) -> Vec<FlatpakRuntimeRef> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let raw_ref = parts.next()?.trim();
+            let origin = parts.next().unwrap_or("").trim();
+            let ref_ = format!("runtime/{raw_ref}");
+            if !is_valid_flatpak_ref(&ref_) {
+                return None;
+            }
+            Some(FlatpakRuntimeRef {
+                ref_,
+                origin: origin.to_owned(),
+            })
+        })
+        .take(MAX_OUTPUT_PACKAGES)
+        .collect()
+}
+
+fn is_valid_flatpak_origin(origin: &str) -> bool {
+    !origin.is_empty()
+        && !origin.starts_with('-')
+        && origin
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Splits `runtime/ID/ARCH/BRANCH` into `(id, arch, branch)`.
+fn split_runtime_ref(ref_: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = ref_.split('/');
+    let (Some("runtime"), Some(id), Some(arch), Some(branch), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    Some((id, arch, branch))
+}
+
+/// Parses `[Extension ...]` blocks from `flatpak info --show-metadata`.
+fn parse_flatpak_runtime_extensions(metadata: &str, default_branch: &str) -> Vec<FlatpakExtension> {
+    let mut extensions = Vec::new();
+    let mut current: Option<FlatpakExtension> = None;
+
+    let flush = |slot: &mut Option<FlatpakExtension>, out: &mut Vec<FlatpakExtension>| {
+        if let Some(mut ext) = slot.take() {
+            if ext.versions.is_empty() {
+                ext.versions.push(default_branch.to_owned());
+            }
+            out.push(ext);
+        }
+    };
+
+    for raw_line in metadata.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            flush(&mut current, &mut extensions);
+            if let Some(name) = header.strip_prefix("Extension ") {
+                let name = name.trim();
+                if !name.is_empty() {
+                    let (id, arch) = match name.split_once('@') {
+                        Some((id, arch)) if !id.is_empty() && !arch.is_empty() => {
+                            (id.to_owned(), Some(arch.to_owned()))
+                        }
+                        _ => (name.to_owned(), None),
+                    };
+                    current = Some(FlatpakExtension {
+                        id,
+                        arch,
+                        versions: Vec::new(),
+                        subdirectories: false,
+                    });
+                }
+            }
+            continue;
+        }
+        let Some(ext) = current.as_mut() else {
+            continue;
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "version" => {
+                if !value.is_empty() && !ext.versions.iter().any(|v| v == value) {
+                    ext.versions.push(value.to_owned());
+                }
+            }
+            "versions" => {
+                for version in value.split(';').map(str::trim).filter(|v| !v.is_empty()) {
+                    if !ext.versions.iter().any(|v| v == version) {
+                        ext.versions.push(version.to_owned());
+                    }
+                }
+            }
+            "subdirectories" => {
+                ext.subdirectories = value == "true";
+            }
+            _ => {}
+        }
+    }
+    flush(&mut current, &mut extensions);
+    extensions
+}
+
+/// Previously-installed extensions that disappeared during `--unused` even
+/// though a remaining installed runtime still declares them.
+fn shared_extensions_removed(
+    before: &[FlatpakRuntimeRef],
+    remaining: &HashSet<String>,
+    metadata_for: impl Fn(&str) -> Option<String>,
+) -> Vec<FlatpakRuntimeRef> {
+    if remaining.is_empty() {
+        return Vec::new();
+    }
+    let removed: Vec<&FlatpakRuntimeRef> = before
+        .iter()
+        .filter(|rt| !remaining.contains(&rt.ref_) && is_valid_flatpak_origin(&rt.origin))
+        .collect();
+    if removed.is_empty() {
+        return Vec::new();
+    }
+    let mut declared: Vec<(String, FlatpakExtension)> = Vec::new();
+    for ref_ in remaining {
+        let Some((_, arch, branch)) = split_runtime_ref(ref_) else {
+            continue;
+        };
+        let Some(metadata) = metadata_for(ref_) else {
+            continue;
+        };
+        for ext in parse_flatpak_runtime_extensions(&metadata, branch) {
+            let ext_arch = ext.arch.clone().unwrap_or_else(|| arch.to_owned());
+            declared.push((ext_arch, ext));
+        }
+    }
+    removed
+        .into_iter()
+        .filter(|rt| {
+            let Some((rid, rarch, rbranch)) = split_runtime_ref(&rt.ref_) else {
+                return false;
+            };
+            declared.iter().any(|(ext_arch, ext)| {
+                ext_arch == rarch
+                    && ext.versions.iter().any(|v| v == rbranch)
+                    && (rid == ext.id
+                        || (ext.subdirectories
+                            && rid
+                                .strip_prefix(&ext.id)
+                                .is_some_and(|rest| rest.starts_with('.'))))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn execute_uninstall(
@@ -2429,5 +2683,60 @@ mod tests {
         assert!(!is_cache_fresh(1_700_000_000, 1_700_007_200));
         assert!(!is_cache_fresh(1_700_000_500, 1_700_000_000));
         crystal_sys::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn detects_shared_flatpak_extensions_removed_by_unused() {
+        let before = parse_flatpak_runtime_refs(
+            "org.kde.Platform/x86_64/6.10\tflathub\n\
+             org.kde.Platform.Locale/x86_64/6.10\tflathub\n\
+             org.kde.Platform/x86_64/6.11\tflathub\n\
+             org.kde.Platform.Locale/x86_64/6.11\tflathub\n\
+             org.freedesktop.Platform.codecs-extra/x86_64/25.08-extra\tflathub\n\
+             org.freedesktop.Platform.GL.default/x86_64/25.08-extra\tflathub\n\
+             org.freedesktop.Platform.codecs-extra/x86_64/26.08-extra\tflathub\n",
+        );
+        // Removing 6.10 accidentally took 25.08-extra codecs and GL.default
+        // even though 6.11 still declares both; 6.10's locale and 26.08-extra
+        // are genuinely unused.
+        let remaining = HashSet::from([
+            "runtime/org.kde.Platform/x86_64/6.11".into(),
+            "runtime/org.kde.Platform.Locale/x86_64/6.11".into(),
+        ]);
+        let kde_611_meta = "\
+[Runtime]
+name = org.kde.Platform
+
+[Extension org.kde.Platform.Locale]
+directory = share/runtime/locale
+autodelete = true
+
+[Extension org.freedesktop.Platform.GL]
+versions = 25.08;25.08-extra;1.4
+version = 1.4
+subdirectories = true
+autodelete = false
+
+[Extension org.freedesktop.Platform.codecs-extra]
+directory = lib/x86_64-linux-gnu/codecs-extra
+version = 25.08-extra
+autodelete = true
+";
+        let lost = shared_extensions_removed(&before, &remaining, |ref_| {
+            (ref_ == "runtime/org.kde.Platform/x86_64/6.11").then(|| kde_611_meta.to_owned())
+        });
+        assert_eq!(
+            lost,
+            vec![
+                FlatpakRuntimeRef {
+                    ref_: "runtime/org.freedesktop.Platform.codecs-extra/x86_64/25.08-extra".into(),
+                    origin: "flathub".into(),
+                },
+                FlatpakRuntimeRef {
+                    ref_: "runtime/org.freedesktop.Platform.GL.default/x86_64/25.08-extra".into(),
+                    origin: "flathub".into(),
+                },
+            ]
+        );
     }
 }

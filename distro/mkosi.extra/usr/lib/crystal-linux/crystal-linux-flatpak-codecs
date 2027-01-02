@@ -1,0 +1,61 @@
+#!/bin/bash
+# Restores missing `org.freedesktop.Platform.codecs-extra` runtime extensions
+# for installed system Flatpak runtimes. Flatpak's `uninstall --unused`
+# autodelete pass can strip a shared codecs-extra branch when an older sibling
+# runtime is removed (flatpak#6820), breaking H.264/MP4 playback in browsers
+# such as Tor Browser.
+set -euo pipefail
+command -v flatpak >/dev/null 2>&1 || exit 0
+
+declare -A installed=()
+runtimes=()
+while IFS=$'\t' read -r ref origin; do
+    [[ -n "$ref" ]] || continue
+    installed["runtime/$ref"]=1
+    runtimes+=("$ref"$'\t'"$origin")
+done < <(flatpak list --system --runtime --columns=ref,origin 2>/dev/null || true)
+
+[[ ${#runtimes[@]} -gt 0 ]] || exit 0
+
+declare -A repaired=()
+for entry in "${runtimes[@]}"; do
+    IFS=$'\t' read -r ref origin <<<"$entry"
+    [[ -n "$origin" && "$origin" != -* ]] || continue
+    IFS='/' read -r id arch branch <<<"$ref"
+    [[ -n "$id" && -n "$arch" && -n "$branch" ]] || continue
+    meta="/var/lib/flatpak/runtime/$id/$arch/$branch/active/metadata"
+    [[ -r "$meta" ]] || continue
+
+    # Extract version/versions from `[Extension org.freedesktop.Platform.codecs-extra]`.
+    versions="$(awk -v def="$branch" '
+        /^\[/ {
+            in_ext = ($0 == "[Extension org.freedesktop.Platform.codecs-extra]")
+            if (in_ext) seen_ext = 1
+            next
+        }
+        in_ext && /^versions[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            n = split($0, parts, ";")
+            for (i = 1; i <= n; i++) {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", parts[i])
+                if (parts[i] != "") { print parts[i]; found = 1 }
+            }
+        }
+        in_ext && /^version[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+            if ($0 != "") { print $0; found = 1 }
+        }
+        END { if (seen_ext && !found) print def }
+    ' "$meta")"
+    [[ -n "$versions" ]] || continue
+
+    while IFS= read -r ver; do
+        [[ -n "$ver" ]] || continue
+        ext="runtime/org.freedesktop.Platform.codecs-extra/$arch/$ver"
+        [[ -z "${installed[$ext]:-}" && -z "${repaired[$ext]:-}" ]] || continue
+        repaired["$ext"]=1
+        echo "restoring missing Flatpak codec extension $ext from $origin"
+        flatpak install --system --noninteractive -y -- "$origin" "$ext" || true
+    done <<<"$versions"
+done
